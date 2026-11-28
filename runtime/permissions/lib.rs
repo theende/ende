@@ -283,6 +283,16 @@ fn in_app_check() -> bool {
   IN_APP_CHECK.with(|cell| cell.get())
 }
 
+/// `isolate["…"]` or `extension:…`.
+impl std::fmt::Display for ThreadLabel {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Extension(name) => write!(f, "extension:{name}"),
+      Self::Sandbox(rule) => write!(f, "isolate[\"{rule}\"]"),
+    }
+  }
+}
+
 impl ThreadLabel {
   /// How denials name it: the extension's name or the rule's matcher.
   fn name(&self) -> &str {

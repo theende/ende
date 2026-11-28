@@ -19,10 +19,30 @@
       "output": "TS2322 [ERROR]: Type 'Promise<number>' is not assignable to type 'number'.[WILDCARD]jsr_sync.ts:3:7[WILDCARD]",
       "exitCode": 1
     },
-    // Importing a class is an error at the import, as when the app runs.
+    // A class crosses as a handle: importing it is fine, `new`, its
+    // statics and its instances' methods are async.
     "class_import": {
       "args": "check --quiet class_import.ts",
-      "output": "class_import.out",
+      "output": ""
+    },
+    "classes": {
+      "args": "check --quiet classes.ts",
+      "output": ""
+    },
+    "classes_run": {
+      "args": "run --quiet --check classes.ts",
+      "output": "Recorded [WILDLINE]\nA b C\n"
+    },
+    // A method used as sync is a type error.
+    "class_method_sync_use": {
+      "args": "check --quiet class_sync.ts",
+      "output": "TS2322 [ERROR]: Type 'Promise<string>' is not assignable to type 'string'.[WILDCARD]class_sync.ts:4:7[WILDCARD]",
+      "exitCode": 1
+    },
+    // A let binding is an error at the import, as when the app runs.
+    "let_import": {
+      "args": "check --quiet let_import.ts",
+      "output": "let_import.out",
       "exitCode": 1
     },
     // Used only as a type, it is fine: running accepts it too.

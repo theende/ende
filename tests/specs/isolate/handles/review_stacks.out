@@ -1,0 +1,9 @@
+[WILDCARD]
+direct arg: Error stack="Error: app secret message" extra=undefined
+Map value: Error stack="Error: app secret message" extra=undefined
+Set item: Error stack="Error: app secret message" extra=undefined
+getter: Error stack="Error: app secret message" extra=undefined
+Map cause: Error stack="Error: app secret message" extra=undefined
+thrown Map: Error stack="Error: app secret message" extra=undefined
+returned getter: Error stack="Error: app secret message" extra=undefined
+inner got: stack="Error: outer secret" extra=undefined

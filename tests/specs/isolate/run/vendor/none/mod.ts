@@ -14,7 +14,8 @@ export default function greet(name: string): string {
 export const VERSION = "1.2.3";
 export const LIMITS = { rows: 10, columns: ["a", "b"] };
 
-// None of these can leave the sandbox.
+// A class crosses as a handle, even one that shows only when the sandbox
+// runs; the others can't leave the sandbox.
 export class Parser {}
 export let counter = 0;
 export const made = (() => class Made {})();

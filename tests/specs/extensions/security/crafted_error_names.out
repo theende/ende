@@ -2,4 +2,7 @@ Recorded extension "@sec/errors" in ende.lock; it will run with: no permissions
 true hasOwnProperty named hasOwnProperty
 true constructor named constructor
 true __proto__ named __proto__
+x: 
+Error: m
+undefined
 host still alive

@@ -34,6 +34,12 @@ pub enum SyncFetchErrorKind {
   #[class(type)]
   #[error("Blob URLs are not supported in this context.")]
   BlobUrlsNotSupportedInContext,
+  /// A classic script from a `blob:` URL a sandbox or extension created,
+  /// on another thread (Ende only; see
+  /// `ende_web::check_object_url_code_load`).
+  #[class("NotCapable")]
+  #[error("{0}")]
+  ForeignBlob(String),
   #[class(inherit)]
   #[error("{0}")]
   Io(
@@ -103,6 +109,18 @@ pub fn op_worker_sync_fetch(
     .try_borrow::<Arc<dyn BlobStoreTrait>>()
     .ok_or(SyncFetchErrorKind::BlobUrlsNotSupportedInContext)?
     .clone();
+
+  // A sandbox's or extension's blob never runs as a classic script on
+  // another thread (Ende only). Checked here, on the worker's own thread:
+  // the fetch below runs on a thread of its own.
+  for script in &scripts {
+    if let Ok(url) = Url::parse(script)
+      && url.scheme() == "blob"
+    {
+      ende_web::check_object_url_code_load(&url)
+        .map_err(SyncFetchErrorKind::ForeignBlob)?;
+    }
+  }
 
   // TODO(andreubotella): make the below thread into a resource that can be
   // re-used. This would allow parallel fetching of multiple scripts.

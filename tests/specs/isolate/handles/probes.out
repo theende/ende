@@ -1,0 +1,14 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+false "constructor" is not a method of this function
+false "toString" is not a method of this function
+false "call" is not a method of this function
+false "__proto__" is not a method of this function
+false callback is not a constructor
+own Function: true
+own global: true
+read through it: NotCapable
+method's Function: true
+__proto__: true true undefined
+app: clean clean
+sandbox: clean clean
+app's own: true true true true undefined pong

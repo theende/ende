@@ -1647,6 +1647,23 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
       )));
     }
 
+    // Nor from a blob: URL a sandbox or extension created, on any other
+    // thread (see `ende_web::check_object_url_code_load`).
+    if specifier.scheme() == "blob"
+      && !matches!(
+        options.requested_module_type,
+        RequestedModuleType::Text
+          | RequestedModuleType::Bytes
+          | RequestedModuleType::Json
+      )
+      && let Err(message) =
+        ende_runtime::ende_web::check_object_url_code_load(specifier)
+    {
+      return ende_core::ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(
+        message,
+      )));
+    }
+
     self.0.loaded_files.borrow_mut().insert(specifier.clone());
 
     let specifier = specifier.clone();

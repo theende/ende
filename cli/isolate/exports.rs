@@ -2,9 +2,9 @@
 
 //! What crosses a sandbox's boundary, read from source: the exports of a
 //! sandboxed module and what kind each is, and which exports an importer
-//! asks for. Only functions and structured-clonable constants cross (see
-//! `runtime/js/11_workers.js`); classes and `let`/`var` bindings never do,
-//! and the kind of the rest shows only when the sandbox runs.
+//! asks for. Functions and classes cross as handles, and constants as
+//! snapshots (see `runtime/js/11_workers.js`); `let`/`var` bindings never
+//! do, and the kind of the rest shows only when the sandbox runs.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -20,7 +20,7 @@ use deno_graph::ModuleGraph;
 pub enum ExportKind {
   /// A function declaration or a `const` holding a function expression.
   Function,
-  /// A class: it can't cross.
+  /// A class: it crosses as a handle (`new` and its statics are async).
   Class,
   /// A `let` or `var` binding: its value can change, so it can't cross.
   Mutable,
@@ -34,11 +34,10 @@ impl ExportKind {
   /// Why an export of this kind can't cross, if it can't.
   pub fn unsupported(&self) -> Option<&'static str> {
     match self {
-      Self::Class => Some("a class"),
       Self::Mutable => {
         Some("a let or var binding, whose value can change after a snapshot")
       }
-      Self::Function | Self::Value | Self::Unknown => None,
+      Self::Function | Self::Class | Self::Value | Self::Unknown => None,
     }
   }
 }

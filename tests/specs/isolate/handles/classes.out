@@ -1,0 +1,11 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+2 7
+getter undefined
+11 2
+102
+103
+tally 2 5 0
+Class constructor Counter cannot be invoked without 'new'
+RangeError too far true
+resolved in the sandbox
+undefined true pong

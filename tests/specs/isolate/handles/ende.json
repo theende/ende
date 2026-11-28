@@ -1,0 +1,8 @@
+{
+  "isolate": {
+    "./vendor/none/": { "permissions": [] },
+    "./vendor/data/": { "permissions": { "read": ["./data"] } },
+    "./vendor/outer/": { "permissions": { "read": ["./data"] } },
+    "./vendor/inner/": { "permissions": [] }
+  }
+}

@@ -9,10 +9,15 @@
 //! TypeScript stub instead, which presents the module as its proxy does:
 //!
 //! - each function export with the same parameters and its result wrapped
-//!   in a `Promise` (`__Proxied`, as for extensions), each constant as it
-//!   is;
-//! - exports that can't cross (a class, a `let`/`var` binding, `then`) only
-//!   as types, through `export type *`, so a type-only use still works.
+//!   in a `Promise` (`__Proxied`), each class as a constructor whose `new`
+//!   and statics resolve to `Promise`s, each constant as it is;
+//! - what a call resolves to as it crosses (`__Remote`): a function or
+//!   class as a handle (as above), an object's methods as async methods,
+//!   its data as it is;
+//! - a class's type as its instances' handles (`__Remote` of the
+//!   instance), so `const w: Widget = await new Widget()` checks;
+//! - exports that can't cross (a `let`/`var` binding, `then`) only as
+//!   types, through `export type *`, so a type-only use still works.
 //!   Importing one by value is an error at the import (see
 //!   [`unsupported_imports`]), as it is when the app runs;
 //! - the module's types (interfaces, type aliases) as they are.
@@ -48,6 +53,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Classifier;
+use super::exports::ExportKind;
 use super::exports::ModuleExports;
 use super::exports::value_imports;
 use super::paths_of;
@@ -119,18 +125,17 @@ pub fn stub_source(
     "{INFO_PREFIX}{}\n\
      // Types of a module in the sandbox of isolate[{}] as its proxy\n\
      // presents them: every call crosses to the sandbox's worker, so every\n\
-     // result is a Promise.\n\
+     // result is a Promise, and functions and objects with methods cross\n\
+     // as handles, whose calls are async too.\n\
      import {import};\n\
      import type * as __entry from {import};\n\
      export type * from {import};\n\
-     type __Proxied<T> = T extends abstract new (...args: any) => any ? never\n  \
-     : T extends (...args: infer A) => infer R\n    \
-     ? (...args: A) => Promise<Awaited<R>>\n  : T;\n",
+     {REMOTE_TYPES}",
     serde_json::to_string(info).unwrap(),
     serde_json::to_string(&info.rule).unwrap(),
   );
   let mut index = 0;
-  for name in exports.names.keys() {
+  for (name, kind) in &exports.names {
     if info.unsupported.contains_key(name) {
       // Only its type crosses: a type-only use works, as when the app runs
       // (TypeScript drops the import), and a use as a value is an error
@@ -146,13 +151,50 @@ pub fn stub_source(
     } else {
       quoted.clone()
     };
-    text.push_str(&format!(
-      "declare const __e{index}: __Proxied<(typeof __entry)[{quoted}]>;\nexport {{ __e{index} as {exported} }};\n"
-    ));
+    let value = format!("(typeof __entry)[{quoted}]");
+    match kind {
+      // Data, as the source writes it.
+      ExportKind::Value => text.push_str(&format!(
+        "declare const __e{index}: {value};\n"
+      )),
+      // A class is a type too: its instances' handles.
+      ExportKind::Class => text.push_str(&format!(
+        "declare const __e{index}: __Remote<{value}>;\ntype __e{index} = __Remote<InstanceType<{value}>>;\n"
+      )),
+      _ => text.push_str(&format!(
+        "declare const __e{index}: __Remote<{value}>;\n"
+      )),
+    }
+    text.push_str(&format!("export {{ __e{index} as {exported} }};\n"));
     index += 1;
   }
   text
 }
+
+/// How values look once they cross (see `runtime/js/11_workers.js`):
+/// `__Proxied` is a function or class handle, whose calls, `new` and
+/// statics resolve to `Promise`s of what crosses back; `__Remote` is any
+/// value that crosses: functions and classes as handles, an object's
+/// methods as async methods (never `then`) and its data as it is, and
+/// built-in data as it is. TypeScript can't tell a class's instance from a
+/// plain object by its type, so an instance's getters and data are typed
+/// as present, as a plain object's are (see the plan's Stage 5 limits).
+const REMOTE_TYPES: &str = "type __Fn = (...args: any) => any;
+type __Data = Date | RegExp | Error | ArrayBuffer | ArrayBufferView | Map<any, any> | Set<any>;
+type __Remote<T> = 0 extends 1 & T ? T
+  : T extends (abstract new (...args: any) => any) | __Fn ? __Proxied<T>
+  : T extends __Data ? T
+  : T extends readonly unknown[] ? { [K in keyof T]: __Remote<T[K]> }
+  : T extends object ? { [K in keyof T as K extends \"then\" | \"constructor\" ? never : K]: __Remote<T[K]> }
+  : T;
+type __Statics<T> = { [K in keyof T as K extends \"prototype\" | \"then\" ? never : T[K] extends __Fn ? K : never]: __Proxied<T[K]> };
+type __Proxied<T> = T extends abstract new (...args: infer A) => infer I
+    ? (new (...args: A) => Promise<__Remote<I>>) & __Statics<T>
+  : T extends (...args: infer A) => infer R
+    ? [keyof T] extends [never] ? (...args: A) => Promise<__Remote<Awaited<R>>>
+    : ((...args: A) => Promise<__Remote<Awaited<R>>>) & __Statics<T>
+  : T;
+";
 
 /// The stub before the module's exports are known: it only brings the
 /// module into the graph. Each stub imports its module as code too, so a
@@ -792,7 +834,6 @@ mod test {
   use pretty_assertions::assert_eq;
 
   use super::*;
-  use crate::isolate::exports::ExportKind;
 
   #[test]
   fn stub_specifiers_round_trip() {
@@ -807,12 +848,13 @@ mod test {
   }
 
   #[test]
-  fn stub_proxies_functions_and_keeps_unsupported_exports_as_types() {
+  fn stub_proxies_functions_and_classes() {
     let exports = ModuleExports {
       names: BTreeMap::from([
         ("parse".to_string(), ExportKind::Function),
         ("VERSION".to_string(), ExportKind::Value),
         ("Widget".to_string(), ExportKind::Class),
+        ("counter".to_string(), ExportKind::Mutable),
         ("a-b".to_string(), ExportKind::Unknown),
         ("default".to_string(), ExportKind::Function),
       ]),
@@ -827,7 +869,11 @@ mod test {
     };
     assert_eq!(
       info.unsupported,
-      BTreeMap::from([("Widget".to_string(), "a class".to_string())])
+      BTreeMap::from([(
+        "counter".to_string(),
+        "a let or var binding, whose value can change after a snapshot"
+          .to_string()
+      )])
     );
     let text = stub_source(&info, "file:///app/vendor/a/mod.ts", &exports);
     assert_eq!(stub_info(&text), Some(info));
@@ -835,15 +881,22 @@ mod test {
       "import \"file:///app/vendor/a/mod.ts\";\nimport type * as __entry from \"file:///app/vendor/a/mod.ts\";\nexport type * from \"file:///app/vendor/a/mod.ts\";"
     ));
     assert!(text.contains(
-      "__Proxied<(typeof __entry)[\"parse\"]>;\nexport { __e3 as parse };"
+      "__Remote<(typeof __entry)[\"parse\"]>;\nexport { __e4 as parse };"
     ));
-    assert!(text.contains("export { __e0 as VERSION };"));
-    assert!(text.contains("export { __e1 as \"a-b\" };"));
-    assert!(text.contains("export { __e2 as default };"));
-    // A class crosses only as a type.
-    assert!(!text.contains("as Widget"));
+    // A constant as the source writes it.
     assert!(text.contains(
-      "export type { Widget } from \"file:///app/vendor/a/mod.ts\";"
+      "declare const __e0: (typeof __entry)[\"VERSION\"];\nexport { __e0 as VERSION };"
+    ));
+    // A class is a value (its handle) and a type (its instances' handles).
+    assert!(text.contains(
+      "declare const __e1: __Remote<(typeof __entry)[\"Widget\"]>;\ntype __e1 = __Remote<InstanceType<(typeof __entry)[\"Widget\"]>>;\nexport { __e1 as Widget };"
+    ));
+    assert!(text.contains("export { __e2 as \"a-b\" };"));
+    assert!(text.contains("export { __e3 as default };"));
+    // A let binding crosses only as a type.
+    assert!(!text.contains("as counter"));
+    assert!(text.contains(
+      "export type { counter } from \"file:///app/vendor/a/mod.ts\";"
     ));
   }
 
@@ -853,8 +906,8 @@ mod test {
       rule: "./vendor/a/".to_string(),
       module: "file:///app/vendor/a/mod.ts".to_string(),
       unsupported: BTreeMap::from([(
-        "Widget".to_string(),
-        "a class".to_string(),
+        "Counter".to_string(),
+        "a let or var binding".to_string(),
       )]),
       manifest: None,
       manifest_error: None,
@@ -872,19 +925,19 @@ mod test {
     // crosses, as when the app runs.
     assert_eq!(
       found(
-        "import type { Widget as W } from \"./vendor/a/mod.ts\";\nimport { parse, Widget } from \"./vendor/a/mod.ts\";\nlet w: Widget | W | undefined;\nconsole.log(parse, w);\n"
+        "import type { Counter as W } from \"./vendor/a/mod.ts\";\nimport { parse, Counter } from \"./vendor/a/mod.ts\";\nlet w: Counter | W | undefined;\nconsole.log(parse, w);\n"
       ),
       []
     );
     // Used as a value: an error at the import.
     let found = found(
-      "import { parse, Widget } from \"./vendor/a/mod.ts\";\nconsole.log(parse, new Widget());\n",
+      "import { parse, Counter } from \"./vendor/a/mod.ts\";\nconsole.log(parse, Counter);\n",
     );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].start, (0, 16));
     assert!(
       found[0].message.starts_with(
-        "Cannot import \"Widget\" from \"file:///app/vendor/a/mod.ts\": it is a class, which can't leave the sandbox of isolate[\"./vendor/a/\"]."
+        "Cannot import \"Counter\" from \"file:///app/vendor/a/mod.ts\": it is a let or var binding, which can't leave the sandbox of isolate[\"./vendor/a/\"]."
       ),
       "{}",
       found[0].message

@@ -31,6 +31,66 @@ pub enum BlobError {
   #[class(generic)]
   #[error(transparent)]
   Url(#[from] ende_core::url::ParseError),
+  #[class("NotCapable")]
+  #[error(
+    "{0} can't revoke \"{1}\": a sandbox or extension may only revoke the blob: URLs it created"
+  )]
+  NotOwnObjectUrl(String, Url),
+}
+
+/// Names what runs on the current thread if it is a sandbox or an
+/// extension (`isolate["…"]`, `extension:…`), `None` for the app. Set once
+/// by the runtime (see [`set_object_url_owner_of_thread`]).
+static OWNER_OF_THREAD: std::sync::OnceLock<fn() -> Option<String>> =
+  std::sync::OnceLock::new();
+
+/// The object URLs a sandbox or an extension created, with which one. A
+/// record outlives a revoke (it is never removed): a URL a labelled thread
+/// created must never look unowned, or a revoke racing a load that already
+/// holds the blob (`new Worker` captures its root) would let it through.
+///
+/// Ende only: upstream Deno, like the File API's same-origin agents, shares
+/// every blob URL with every worker of the process. Here code a sandbox or
+/// extension puts in a `blob:` URL never loads as code on another thread
+/// (where it would run with that thread's permissions, and count as its
+/// own code: see [`check_object_url_code_load`]), and a sandbox or extension
+/// can't revoke a URL it didn't create.
+static OBJECT_URL_OWNERS: std::sync::LazyLock<Mutex<HashMap<Url, String>>> =
+  std::sync::LazyLock::new(Default::default);
+
+/// Sets how the current thread is named, if it is a sandbox's or an
+/// extension's (Ende only). Later calls are ignored.
+pub fn set_object_url_owner_of_thread(owner: fn() -> Option<String>) {
+  let _ = OWNER_OF_THREAD.set(owner);
+}
+
+fn owner_of_thread() -> Option<String> {
+  OWNER_OF_THREAD.get().and_then(|owner| owner())
+}
+
+fn without_fragment(url: &Url) -> Url {
+  let mut url = url.clone();
+  url.set_fragment(None);
+  url
+}
+
+/// Errors unless the current thread may load the `blob:` module `url` as
+/// code: one a sandbox or an extension created loads only on its own
+/// threads (Ende only; see [`OBJECT_URL_OWNERS`]).
+pub fn check_object_url_code_load(url: &Url) -> Result<(), String> {
+  let Some(owner) = OBJECT_URL_OWNERS
+    .lock()
+    .get(&without_fragment(url))
+    .cloned()
+  else {
+    return Ok(());
+  };
+  if owner_of_thread().as_deref() == Some(owner.as_str()) {
+    return Ok(());
+  }
+  Err(format!(
+    "Module \"{url}\" is a blob: URL {owner} created, and code a sandbox or extension creates never loads outside it, where it would run with other permissions"
+  ))
 }
 
 use crate::Location;
@@ -325,6 +385,9 @@ pub fn op_blob_create_object_url(
 
   let url = blob_store
     .insert_object_url(blob, maybe_location.map(|location| location.0.clone()));
+  if let Some(owner) = owner_of_thread() {
+    OBJECT_URL_OWNERS.lock().insert(url.clone(), owner);
+  }
 
   Ok(url.into())
 }
@@ -336,6 +399,12 @@ pub fn op_blob_revoke_object_url(
 ) -> Result<(), BlobError> {
   let url = Url::parse(url)?;
   let blob_store = state.borrow::<Arc<dyn BlobStoreTrait>>();
+  if let Some(current) = owner_of_thread()
+    && blob_store.get_object_url(url.clone()).is_some()
+    && OBJECT_URL_OWNERS.lock().get(&without_fragment(&url)) != Some(&current)
+  {
+    return Err(BlobError::NotOwnObjectUrl(current, url));
+  }
   blob_store.remove_object_url(&url);
   Ok(())
 }

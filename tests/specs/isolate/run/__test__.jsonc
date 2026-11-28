@@ -99,12 +99,12 @@
         }
       ]
     },
-    // Exports that can't cross are an error at the import, naming them.
+    // A class crosses as a handle (see ../handles).
     "class_import": {
       "args": "run --quiet class_import.ts",
-      "output": "class_import.out",
-      "exitCode": 1
+      "output": "class_import.out"
     },
+    // Exports that can't cross are an error at the import, naming them.
     "let_import": {
       "args": "run --quiet let_import.ts",
       "output": "let_import.out",

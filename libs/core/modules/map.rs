@@ -138,6 +138,9 @@ pub(crate) struct ModuleMap {
   /// Tracks module IDs currently being evaluated via `op_import_sync` to
   /// detect require() cycles that V8's module status alone cannot catch.
   pub(crate) import_sync_eval_stack: RefCell<Vec<ModuleId>>,
+
+  /// Script id to module, for [`loaded_module_name_of_script`]. (Ende only.)
+  script_index: RefCell<ScriptIndex>,
 }
 
 struct LoadingInternalModulesGuard<'a> {
@@ -252,7 +255,15 @@ impl ModuleMap {
       data: Default::default(),
       loading_internal_modules: Default::default(),
       import_sync_eval_stack: Default::default(),
+      script_index: Default::default(),
     }
+  }
+
+  /// How many module handles [`loaded_module_name_of_script`] has looked
+  /// at, in all: each once, however many lookups there are. (Ende only.)
+  #[cfg(test)]
+  pub(crate) fn script_index_scans(&self) -> usize {
+    self.script_index.borrow().scans
   }
 
   pub(crate) fn set_loading_internal_modules(&self, value: bool) {
@@ -1818,6 +1829,56 @@ pub(crate) fn synthetic_module_evaluation_steps<'s>(
   let undefined = v8::undefined(tc_scope);
   resolver.resolve(tc_scope, undefined.into());
   Some(resolver.get_promise(tc_scope).into())
+}
+
+/// Script id to the index of its module in `ModuleMapData::handles`,
+/// filled as modules are added: each handle is looked at once.
+#[derive(Default)]
+struct ScriptIndex {
+  by_script: HashMap<i32, usize>,
+  /// How many of the handles are indexed.
+  indexed: usize,
+  /// Handles looked at, in all (for tests).
+  scans: usize,
+}
+
+/// The name of the module this realm's loader loaded whose script has id
+/// `script_id` (a `v8::Function::script_id`), if any. It tells a function
+/// defined in a loaded module from one `eval` or `new Function` made, whose
+/// script origin names whatever `//# sourceURL=` it claims. A lookup costs
+/// the same however many modules are loaded: new handles are indexed once
+/// (modules are only ever added). A module whose evaluation threw has no
+/// script id any more, so its functions are never found (fail closed), and
+/// neither is anything while the module map can't be read. (Ende only.)
+pub fn loaded_module_name_of_script(
+  scope: &mut v8::PinScope,
+  script_id: i32,
+) -> Option<String> {
+  if script_id <= 0 {
+    return None;
+  }
+  let module_map = JsRealm::module_map_from(scope);
+  let data = module_map.get_data().try_borrow().ok()?;
+  let mut index = module_map.script_index.try_borrow_mut().ok()?;
+  if index.indexed > data.handles.len() {
+    *index = ScriptIndex::default();
+  }
+  while index.indexed < data.handles.len() {
+    let at = index.indexed;
+    let module = v8::Local::new(scope, &data.handles[at]);
+    if let Some(id) = module.script_id() {
+      index.by_script.insert(id, at);
+    }
+    index.indexed += 1;
+    index.scans += 1;
+  }
+  let at = *index.by_script.get(&script_id)?;
+  // Still that module, and not errored since it was indexed.
+  let module = v8::Local::new(scope, &data.handles[at]);
+  if module.script_id() != Some(script_id) {
+    return None;
+  }
+  data.info.get(at).map(|info| info.name.as_str().to_string())
 }
 
 pub fn script_origin<'s, 'i>(

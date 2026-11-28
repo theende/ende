@@ -1,0 +1,3 @@
+[WILDCARD]TS2305 [ERROR]: Cannot import "count" from "[WILDLINE]/vendor/pkg/widgets.ts": it is a let or var binding, whose value can change after a snapshot, which can't leave the sandbox of isolate["./vendor/pkg/"].[WILDCARD]Only its type can be used outside the sandbox.
+    at [WILDLINE]let_import.ts:1:10
+[WILDCARD]

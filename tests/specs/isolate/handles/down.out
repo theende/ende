@@ -1,0 +1,12 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+Ende: TypeError: args[0].test is a method of Ende's own code, which isn't the app's own code; pass a function that does what the sandbox needs instead
+globalThis: TypeError: args[0] is an instance of Window, which isn't the app's own code; pass a function that does what the sandbox needs instead
+an FsFile: TypeError: args[0].file is an instance of FsFile, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a class extending EventTarget: TypeError: args[0][1] is an instance of Emitter, which extends EventTarget, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a class extending Map: TypeError: args[0] is an instance of Registry, which extends Map, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a Map with a method: TypeError: args[0] is an instance of Map with methods of its own, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a Uint8Array with a method: TypeError: args[0] is an instance of Uint8Array with methods of its own, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a Request: TypeError: args[0].request is an instance of Request, which isn't the app's own code; pass a function that does what the sandbox needs instead
+Ende.readTextFile as a method: TypeError: args[0].read is a method of Ende's own code, which isn't the app's own code; pass a function that does what the sandbox needs instead
+result: TypeError: result.file is an instance of FsFile, which isn't the app's own code; pass a function that does what the sandbox needs instead
+hi plain 1 2 4 data 1

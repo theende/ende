@@ -6,6 +6,8 @@ const {
   op_create_extension_worker,
   op_create_sandbox_worker,
   op_create_worker,
+  op_sandbox_function_origin,
+  op_sandbox_own_names,
   op_host_post_message,
   op_host_post_message_raw,
   op_host_recv_ctrl,
@@ -16,24 +18,42 @@ const {
 const {
   ArrayIsArray,
   ArrayPrototypeFilter,
+  ArrayPrototypeIncludes,
   ArrayPrototypeJoin,
   ArrayPrototypePush,
   Error,
+  ErrorPrototype,
   EvalError,
+  FunctionPrototype,
+  FunctionPrototypeToString,
+  Map,
   MapPrototypeDelete,
   MapPrototypeForEach,
   MapPrototypeGet,
   MapPrototypeSet,
+  ObjectGetOwnPropertyDescriptor,
+  ObjectGetOwnPropertyNames,
   ObjectGetPrototypeOf,
   ObjectHasOwn,
+  ObjectKeys,
   ObjectPrototype,
   ObjectValues,
   PromiseReject,
   RangeError,
   ReferenceError,
+  ReflectApply,
+  ReflectConstruct,
+  RegExpPrototypeTest,
+  SafeFinalizationRegistry,
   SafeMap,
+  SafeRegExp,
   SafeSet,
+  SafeWeakMap,
+  SafeWeakRef,
+  SafeWeakSet,
+  Set,
   SetPrototypeAdd,
+  SetPrototypeForEach,
   SetPrototypeHas,
   JSONStringify,
   ObjectDefineProperty,
@@ -77,6 +97,7 @@ const {
   MessagePortPrototype,
   serializeJsMessageData,
   serializeMessageData,
+  structuredClone,
 } = core.loadExtScript("ext:ende_web/13_message_port.js");
 const { DOMException } = core.loadExtScript(
   "ext:ende_web/01_dom_exception.js",
@@ -530,8 +551,8 @@ function onExtensionMessage(extension, data) {
   }
   if (data.ok === true) {
     call.resolve(data.value);
-  } else if (data.error !== undefined) {
-    call.reject(reviveExtensionError(data.error));
+  } else if (data.error !== null && typeof data.error === "object") {
+    call.reject(reviveOrInvalid("The extension", data.error));
   } else {
     call.reject(data.thrown);
   }
@@ -604,7 +625,18 @@ const builtinErrors = {
 // own property of the error tables picks a class (never `constructor` or
 // `hasOwnProperty`), and anything that fails to construct becomes a plain
 // `Error` carrying the same name and message.
-function reviveExtensionError({ name, message, stack, isDOMException }) {
+// `described` comes from another thread, so it is data: a name, message or
+// stack that isn't a string is replaced, never converted (converting one
+// could call code, or throw in the message handler).
+function reviveExtensionError(described) {
+  const name = typeof described?.name === "string" ? described.name : "Error";
+  const message = typeof described?.message === "string"
+    ? described.message
+    : "";
+  const stack = typeof described?.stack === "string"
+    ? described.stack
+    : `${name}: ${message}`;
+  const isDOMException = described?.isDOMException;
   const { errors } = core.loadExtScript("ext:runtime/01_errors.js");
   let error;
   try {
@@ -624,10 +656,10 @@ function reviveExtensionError({ name, message, stack, isDOMException }) {
     error = undefined;
   }
   if (error === undefined) {
-    error = new Error(String(message));
+    error = new Error(message);
     ObjectDefineProperty(error, "name", {
       __proto__: null,
-      value: String(name),
+      value: name,
       writable: true,
       configurable: true,
     });
@@ -641,74 +673,1077 @@ function reviveExtensionError({ name, message, stack, isDOMException }) {
   return error;
 }
 
+// Revives an error a worker sent, or, if that fails, an error saying the
+// worker sent an invalid one: a malformed reply rejects its call, it never
+// throws out of the message handler.
+function reviveOrInvalid(label, described) {
+  try {
+    return reviveExtensionError(described);
+  } catch {
+    return new TypeError(`${label} sent an invalid error`);
+  }
+}
+
 // Sandboxed packages (`isolate` in ende.json). An import of a sandboxed
 // module from outside its sandbox gets a generated proxy that calls `start`
 // once; the sandbox itself runs in a worker of its own, started by Rust from
 // the app's configuration alone (op_create_sandbox_worker), whose
 // permissions are the rule's grant checked together with the app's own. One
-// worker serves every entry of a sandbox. As with extensions, only
-// structured-cloned values and transferred `Ende.Root`s cross.
+// worker serves every entry of a sandbox: its main module (the harness, see
+// cli/isolate/sandbox.rs) calls `serve`.
+//
+// Both sides speak one protocol over the worker's messages, and only
+// structured-clone data crosses, so no object, prototype or global is shared
+// (S3). Plain data is structured-cloned as it is. A value holding a function,
+// or an object with methods, is sent as a tree (see `encode`) in which each
+// of those is a handle: an id in the sender's table of exports, with the
+// names of its methods. The receiver makes a stand-in for it (see `decode`)
+// whose calls are messages back to the sender, which runs them on the
+// original, in its own thread, with its own permissions. So a function the
+// app passes into a sandbox runs with the app's authority when the sandbox
+// calls it: a capability the app hands over. Only the names the sender listed
+// can be called, so a handle never leads to `constructor`, a prototype or a
+// global of the other side, and `then` is never one of them, so a stand-in
+// is never a thenable. A stand-in that is garbage-collected releases its
+// handle (FinalizationRegistry), and the sender drops the original once
+// every stand-in it sent for it is released.
+//
+// Into a sandbox (from the app, or from an outer sandbox into one nested in
+// it), where a call through a handle would run with more authority than the
+// sandbox has, only the sender's own code crosses as a handle (see
+// `refusedGoingDown`), and errors keep only their name, message and cause.
+// What a sandbox sends up is unchanged.
+//
+// Extensions keep their own clone-only protocol (`callExtension`).
 
-/** rule -> { worker, ready, pending, nextId, failure, entries } */
+/** stand-in -> { connection, id, kind }: the handle a stand-in calls. */
+const handleOwners = new SafeWeakMap();
+/** The methods `adopt` gives stand-ins. */
+const standInMethods = new SafeWeakSet();
+// Names a handle never has as methods: what `Object.prototype` and
+// `Function.prototype` already have (`toString`, `valueOf`,
+// `hasOwnProperty`, `constructor`, `__proto__`, `call`, `apply`, `bind`, ...),
+// and the hooks the language and JSON call on their own (`then`, `toJSON`).
+// A stand-in keeps the receiver's own, so coercion, `JSON.stringify` and
+// `await` never call into the other side (where a rejection nobody awaits
+// would end the app). Symbol-keyed methods never cross at all.
+const NOT_METHODS = new SafeSet(["then", "toJSON"]);
+const NOT_METHODS_OF = [ObjectPrototype, FunctionPrototype];
+for (let i = 0; i < NOT_METHODS_OF.length; i++) {
+  const names = ObjectGetOwnPropertyNames(NOT_METHODS_OF[i]);
+  for (let j = 0; j < names.length; j++) {
+    SetPrototypeAdd(NOT_METHODS, names[j]);
+  }
+}
+// Where the sender's own code is defined: the modules it loads.
+const OWN_CODE_SCHEMES = ["file:", "http:", "https:", "data:", "blob:"];
+const CLASS_SOURCE = new SafeRegExp("^class\\b");
+const IDENTIFIER = new SafeRegExp("^[A-Za-z_$][\\w$]*$");
+const THEN_EXPORT =
+  "a then export, which would make the module look like a promise";
+
+// `down`: values this side sends go into a sandbox (see `refusedGoingDown`).
+function createConnection(label, post, down = false) {
+  const connection = {
+    label,
+    down,
+    /** (message, transfer) => void */
+    post,
+    failure: undefined,
+    nextRequest: 0,
+    /** request id -> { resolve, reject } */
+    pending: new SafeMap(),
+    /** handle id -> { target, kind, name, methods, sent } */
+    exports: new SafeMap(),
+    /** target -> handle id */
+    exportIds: new SafeWeakMap(),
+    nextHandle: 0,
+    /** handle id -> { ref, counter }: function and class stand-ins */
+    imported: new SafeMap(),
+    registry: undefined,
+    /** Called with true when a request starts and none was pending, with
+     * false when the last one ends. */
+    busy: undefined,
+  };
+  connection.registry = new SafeFinalizationRegistry((counter) =>
+    releaseImport(connection, counter)
+  );
+  return connection;
+}
+
+// A worker that closed (`Ende.exit()`, `close()`) or failed rejects the
+// requests in flight and later ones.
+function failConnection(connection, error) {
+  if (connection.failure !== undefined) return;
+  connection.failure = error;
+  connection.rejectReady?.(error);
+  const pending = connection.pending;
+  connection.pending = new SafeMap();
+  MapPrototypeForEach(pending, (call) => call.reject(error));
+}
+
+function own(data, key) {
+  return ObjectHasOwn(data, key) ? data[key] : undefined;
+}
+
+function invalidMessage(connection) {
+  return new TypeError(`${connection.label} sent an invalid message`);
+}
+
+function isClass(value) {
+  try {
+    return RegExpPrototypeTest(CLASS_SOURCE, FunctionPrototypeToString(value));
+  } catch {
+    return false;
+  }
+}
+
+// Values that are structured-cloned (or, for `Ende.Root`s, transferred) as
+// they are, even inside a tree: built-in data, errors, host objects, and
+// what can't be cloned at all (posting it fails, as before).
+function isLeaf(value) {
+  return value[core.hostObjectBrand] !== undefined || core.isDate(value) ||
+    core.isRegExp(value) || core.isMap(value) || core.isSet(value) ||
+    core.isAnyArrayBuffer(value) || core.isArrayBufferView(value) ||
+    core.isNativeError(value) ||
+    ObjectPrototypeIsPrototypeOf(ErrorPrototype, value) ||
+    core.isBoxedPrimitive(value) || core.isPromise(value) ||
+    core.isWeakMap(value) || core.isWeakSet(value);
+}
+
+// The methods of `target`: its own function-valued data properties and
+// those of its prototypes, up to `stop` (Object.prototype for objects,
+// Function.prototype for functions and classes, whose methods are their
+// statics). The nearest property of a name wins, so a method shadowed by
+// data or an accessor isn't one. Getters and setters are left out, and so
+// are the `NOT_METHODS`.
+function methodsOf(target, stop) {
+  const methods = new SafeMap();
+  const seen = new SafeSet();
+  for (
+    let object = target;
+    object !== null && object !== stop;
+    object = ObjectGetPrototypeOf(object)
+  ) {
+    const names = ObjectGetOwnPropertyNames(object);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (SetPrototypeHas(seen, name)) continue;
+      SetPrototypeAdd(seen, name);
+      if (SetPrototypeHas(NOT_METHODS, name)) continue;
+      const descriptor = ObjectGetOwnPropertyDescriptor(object, name);
+      if (
+        descriptor !== undefined && ObjectHasOwn(descriptor, "value") &&
+        typeof descriptor.value === "function"
+      ) {
+        MapPrototypeSet(methods, name, descriptor.value);
+      }
+    }
+  }
+  return methods;
+}
+
+// Whether `value` holds a function or an object with methods, through
+// arrays and the own data properties of objects (what `encode` copies). If
+// not, a value going up is structured-cloned as before; going down, every
+// value is sent as a tree (see `sendValue`).
+function needsHandles(value, seen = new SafeSet()) {
+  if (typeof value === "function") return true;
+  if (
+    value === null || typeof value !== "object" ||
+    SetPrototypeHas(seen, value) || isLeaf(value)
+  ) {
+    return false;
+  }
+  SetPrototypeAdd(seen, value);
+  if (ArrayIsArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (needsHandles(value[i], seen)) return true;
+    }
+    return false;
+  }
+  if (methodsOf(value, ObjectPrototype).size > 0) return true;
+  const keys = ObjectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const descriptor = ObjectGetOwnPropertyDescriptor(value, keys[i]);
+    if (
+      descriptor !== undefined && ObjectHasOwn(descriptor, "value") &&
+      needsHandles(descriptor.value, seen)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isError(value) {
+  return core.isNativeError(value) ||
+    ObjectPrototypeIsPrototypeOf(ErrorPrototype, value);
+}
+
+// Whether `fn` is code the sender wrote: defined in a module its loader
+// loaded (op_sandbox_function_origin looks the function's script up in the
+// module map, so `eval`, `new Function` and their `sourceURL` don't count).
+// Native and bound functions have no module, and Ende's own code is `ext:`,
+// so neither is (fail closed). A stand-in, and its methods, count as the
+// sender's: they only call into the side that sent them, with that side's
+// authority, which the sender holds anyway.
+function isOwnCode(fn) {
+  if (handleOwners.has(fn) || standInMethods.has(fn)) return true;
+  const origin = op_sandbox_function_origin(fn);
+  if (typeof origin !== "string") return false;
+  for (let i = 0; i < OWN_CODE_SCHEMES.length; i++) {
+    if (StringPrototypeStartsWith(origin, OWN_CODE_SCHEMES[i])) return true;
+  }
+  return false;
+}
+
+function nameOf(prototype) {
+  const constructor = ObjectGetOwnPropertyDescriptor(prototype, "constructor")
+    ?.value;
+  const name = typeof constructor === "function"
+    ? ObjectGetOwnPropertyDescriptor(constructor, "name")?.value
+    : undefined;
+  return typeof name === "string" && name !== "" ? name : "object";
+}
+
+function instanceOf(name) {
+  return `an instance of ${name}`;
+}
+
+// Why `methods` (of an object or a function sent down) aren't all the
+// sender's own code: [name, what] of the first that isn't.
+function foreignMethod(methods) {
+  let found;
+  MapPrototypeForEach(methods, (method, name) => {
+    if (found !== undefined || isOwnCode(method)) return;
+    const origin = op_sandbox_function_origin(method);
+    found = [
+      name,
+      typeof origin === "string"
+        ? "a method of Ende's own code"
+        : "a method defined in no module (native, bound, or made by eval or new Function)",
+    ];
+  });
+  return found;
+}
+
+// Why built-in data (a leaf) sent down can't cross, if it can't: it has
+// methods of its own, or is an instance of a class of the sender's that
+// extends a built-in one (structured clone would drop that code).
+function ownCodeOfData(value) {
+  if (value[core.hostObjectBrand] !== undefined || isError(value)) {
+    return undefined;
+  }
+  // Without indices: a large typed array's are many, and never methods.
+  const names = op_sandbox_own_names(value);
+  if (!ArrayIsArray(names)) return "built-in data that can't be inspected";
+  for (let i = 0; i < names.length; i++) {
+    const descriptor = ObjectGetOwnPropertyDescriptor(value, names[i]);
+    if (
+      descriptor !== undefined && ObjectHasOwn(descriptor, "value") &&
+      typeof descriptor.value === "function"
+    ) {
+      return `${
+        instanceOf(nameOf(ObjectGetPrototypeOf(value)))
+      } with methods of its own`;
+    }
+  }
+  for (
+    let prototype = ObjectGetPrototypeOf(value);
+    prototype !== null;
+    prototype = ObjectGetPrototypeOf(prototype)
+  ) {
+    const constructor = ObjectGetOwnPropertyDescriptor(prototype, "constructor")
+      ?.value;
+    if (typeof constructor === "function" && isOwnCode(constructor)) {
+      const builtin = ObjectGetPrototypeOf(prototype);
+      return `${instanceOf(nameOf(prototype))}, which extends ${
+        builtin === null ? "a built-in type" : nameOf(builtin)
+      }`;
+    }
+  }
+  return undefined;
+}
+
+// Why `value`, an object with `methods` sent down into a sandbox, can't
+// cross as a handle, if it can't: as [path suffix, what]. Only the sender's
+// own code may: a plain object (prototype `Object.prototype` or `null`), or
+// an instance whose every prototype up to `Object.prototype` is a class of
+// the sender's (its own `constructor` is the sender's code, and that
+// constructor's `prototype` is it), and every method the sender's code.
+// Anything else (`Ende`, `globalThis`, an `FsFile`, a `Request`, a class
+// extending `EventTarget`) would hand the sandbox methods that run with the
+// sender's authority but that it didn't write.
+function refusedGoingDown(value, methods) {
+  const first = ObjectGetPrototypeOf(value);
+  for (
+    let prototype = first;
+    prototype !== ObjectPrototype && prototype !== null;
+    prototype = ObjectGetPrototypeOf(prototype)
+  ) {
+    const constructor = ObjectGetOwnPropertyDescriptor(prototype, "constructor")
+      ?.value;
+    if (
+      typeof constructor !== "function" || !isOwnCode(constructor) ||
+      ObjectGetOwnPropertyDescriptor(constructor, "prototype")?.value !==
+        prototype
+    ) {
+      return [
+        "",
+        prototype === first
+          ? instanceOf(nameOf(prototype))
+          : `${instanceOf(nameOf(first))}, which extends ${nameOf(prototype)}`,
+      ];
+    }
+  }
+  const method = foreignMethod(methods);
+  return method === undefined
+    ? undefined
+    : [childPath("", method[0]), method[1]];
+}
+
+function childPath(path, key) {
+  if (typeof key === "number") return `${path}[${key}]`;
+  return RegExpPrototypeTest(IDENTIFIER, key)
+    ? `${path}.${key}`
+    : `${path}[${JSONStringify(key)}]`;
+}
+
+function refusal(path, what) {
+  const sender = serving === undefined
+    ? "the app's"
+    : `isolate["${serving}"]'s`;
+  return new TypeError(
+    `${path} is ${what}, which isn't ${sender} own code; pass a function that does what the sandbox needs instead`,
+  );
+}
+
+// The tree `value` is sent as:
+// - ["v", leaf]: structured-cloned (primitives and `isLeaf` values);
+// - ["a", items]: an array, item by item (holes and other properties are
+//   left out);
+// - ["o", props, handle?]: an object's own enumerable data, as
+//   [key, tree] pairs (a getter is read, as structured clone reads it), and,
+//   if it has methods, the handle they are called through;
+// - ["h", handle]: a function or a class;
+// - ["e", { name, message, isDOMException }, cause?]: an error sent down
+//   (see `describeGoingDown`);
+// - ["m", [[key, value], ...]] and ["s", items]: a Map or Set sent down,
+//   entry by entry (going up they are leaves);
+// - ["r", index]: the index-th array, object, error, Map or Set already in
+//   the tree.
+// Every handle sent is pushed to `exported`, and every root to `transfer`.
+// `path` names `value` in what is sent, for a refusal going down.
+function encode(connection, value, refs, transfer, exported, path) {
+  if (typeof value === "function") {
+    return ["h", exportHandle(connection, value, exported, undefined, path)];
+  }
+  if (value === null || typeof value !== "object") return ["v", value];
+  const index = MapPrototypeGet(refs, value);
+  if (index !== undefined) return ["r", index];
+  if (isLeaf(value)) {
+    if (connection.down && isError(value)) {
+      MapPrototypeSet(refs, value, refs.size);
+      const node = ["e", describeGoingDown(value)];
+      const cause = ObjectGetOwnPropertyDescriptor(value, "cause");
+      if (cause !== undefined && ObjectHasOwn(cause, "value")) {
+        node[2] = encode(
+          connection,
+          cause.value,
+          refs,
+          transfer,
+          exported,
+          `${path}.cause`,
+        );
+      }
+      return node;
+    }
+    if (connection.down) {
+      const what = ownCodeOfData(value);
+      if (what !== undefined) throw refusal(path, what);
+      if (core.isMap(value)) {
+        MapPrototypeSet(refs, value, refs.size);
+        const entries = [];
+        MapPrototypeForEach(value, (item, key) => {
+          const at = `${path}.entries()[${entries.length}]`;
+          ArrayPrototypePush(entries, [
+            encode(connection, key, refs, transfer, exported, `${at}[0]`),
+            encode(connection, item, refs, transfer, exported, `${at}[1]`),
+          ]);
+        });
+        return ["m", entries];
+      }
+      if (core.isSet(value)) {
+        MapPrototypeSet(refs, value, refs.size);
+        const items = [];
+        SetPrototypeForEach(value, (item) => {
+          const at = `${path}.values()[${items.length}]`;
+          ArrayPrototypePush(
+            items,
+            encode(connection, item, refs, transfer, exported, at),
+          );
+        });
+        return ["s", items];
+      }
+    }
+    if (
+      value[core.hostObjectBrand] === "EndeRoot" &&
+      !ArrayPrototypeIncludes(transfer, value)
+    ) {
+      ArrayPrototypePush(transfer, value);
+    }
+    return ["v", value];
+  }
+  MapPrototypeSet(refs, value, refs.size);
+  if (ArrayIsArray(value)) {
+    const items = [];
+    for (let i = 0; i < value.length; i++) {
+      items[i] = encode(
+        connection,
+        value[i],
+        refs,
+        transfer,
+        exported,
+        childPath(path, i),
+      );
+    }
+    return ["a", items];
+  }
+  const methods = methodsOf(value, ObjectPrototype);
+  if (connection.down && methods.size > 0) {
+    const refused = refusedGoingDown(value, methods);
+    if (refused !== undefined) {
+      throw refusal(`${path}${refused[0]}`, refused[1]);
+    }
+  }
+  const props = [];
+  const keys = ObjectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const descriptor = ObjectGetOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined) continue;
+    const isData = ObjectHasOwn(descriptor, "value");
+    // A method: called through the handle, not copied.
+    if (isData && typeof descriptor.value === "function") continue;
+    const item = isData ? descriptor.value : value[key];
+    if (SetPrototypeHas(NOT_METHODS, key) && typeof item === "function") {
+      continue;
+    }
+    ArrayPrototypePush(props, [
+      key,
+      encode(connection, item, refs, transfer, exported, childPath(path, key)),
+    ]);
+  }
+  if (methods.size === 0) return ["o", props];
+  return ["o", props, exportHandle(connection, value, exported, methods)];
+}
+
+// Adds `target` to the exports (once: the same target keeps its id while
+// any stand-in for it lives) and returns its handle.
+function exportHandle(connection, target, exported, methods, path) {
+  let kind = "object";
+  let name = "";
+  if (typeof target === "function") {
+    // A class's stand-in, passed on (a nested sandbox's class), is one too.
+    kind = handleOwners.get(target)?.kind === "class" || isClass(target)
+      ? "class"
+      : "function";
+    methods = methodsOf(target, FunctionPrototype);
+    // Going down, any function crosses (a capability passed on purpose),
+    // but only the sender's own functions bring their statics, which must
+    // be its own code too.
+    if (connection.down) {
+      if (!isOwnCode(target)) {
+        methods = new SafeMap();
+      } else {
+        const method = foreignMethod(methods);
+        if (method !== undefined) {
+          throw refusal(childPath(path, method[0]), method[1]);
+        }
+      }
+    }
+    const descriptor = ObjectGetOwnPropertyDescriptor(target, "name");
+    if (typeof descriptor?.value === "string") name = descriptor.value;
+  }
+  let id = connection.exportIds.get(target);
+  let record = id === undefined
+    ? undefined
+    : MapPrototypeGet(connection.exports, id);
+  if (record === undefined) {
+    id = connection.nextHandle++;
+    record = { target, kind, name, methods, sent: 0 };
+    connection.exportIds.set(target, id);
+    MapPrototypeSet(connection.exports, id, record);
+  } else {
+    record.methods = methods;
+  }
+  // One per stand-in the receiver makes or reuses for it; each release
+  // gives back what it was sent (see `releaseImport`).
+  record.sent++;
+  ArrayPrototypePush(exported, id);
+  const names = [];
+  MapPrototypeForEach(methods, (_, key) => ArrayPrototypePush(names, key));
+  return { id, kind, name, methods: names };
+}
+
+// The receiver released `count` stand-ins of handle `id`. A count from the
+// other side is only ever its own loss: a wrong one drops the original
+// early, and its own calls through the handle fail.
+function releaseExport(connection, id, count) {
+  const record = MapPrototypeGet(connection.exports, id);
+  if (record === undefined) return;
+  record.sent -= typeof count === "number" && count >= 1 ? count : 1;
+  if (record.sent > 0) return;
+  MapPrototypeDelete(connection.exports, id);
+  if (connection.exportIds.get(record.target) === id) {
+    connection.exportIds.delete(record.target);
+  }
+}
+
+function decodeValue(connection, data) {
+  return ObjectHasOwn(data, "node")
+    ? decode(connection, data.node, [])
+    : own(data, "value");
+}
+
+// Builds what a tree from `encode` stands for, in this realm: data is
+// copied into fresh objects (keys are defined, so `__proto__` is an own
+// property, never a prototype), and every handle becomes a stand-in.
+function decode(connection, node, refs) {
+  if (!ArrayIsArray(node)) throw invalidMessage(connection);
+  switch (node[0]) {
+    case "v":
+      return node[1];
+    case "r": {
+      const index = node[1];
+      if (typeof index !== "number" || !(index >= 0 && index < refs.length)) {
+        throw invalidMessage(connection);
+      }
+      return refs[index];
+    }
+    case "a": {
+      const items = node[1];
+      if (!ArrayIsArray(items)) throw invalidMessage(connection);
+      const array = [];
+      ArrayPrototypePush(refs, array);
+      for (let i = 0; i < items.length; i++) {
+        array[i] = decode(connection, items[i], refs);
+      }
+      return array;
+    }
+    case "o": {
+      const props = node[1];
+      if (!ArrayIsArray(props)) throw invalidMessage(connection);
+      const object = {};
+      ArrayPrototypePush(refs, object);
+      for (let i = 0; i < props.length; i++) {
+        const prop = props[i];
+        if (!ArrayIsArray(prop) || typeof prop[0] !== "string") {
+          throw invalidMessage(connection);
+        }
+        const value = decode(connection, prop[1], refs);
+        if (
+          SetPrototypeHas(NOT_METHODS, prop[0]) && typeof value === "function"
+        ) {
+          continue;
+        }
+        ObjectDefineProperty(object, prop[0], {
+          __proto__: null,
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      if (node.length > 2) {
+        const handle = handleOf(connection, node[2]);
+        if (handle.kind !== "object") throw invalidMessage(connection);
+        adopt(connection, object, handle);
+      }
+      return object;
+    }
+    case "h":
+      return importFunction(connection, handleOf(connection, node[1]));
+    case "m": {
+      const entries = node[1];
+      if (!ArrayIsArray(entries)) throw invalidMessage(connection);
+      // A plain Map, as structured clone would give, not a SafeMap.
+      // deno-lint-ignore ende-internal/prefer-primordials
+      const map = new Map();
+      ArrayPrototypePush(refs, map);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!ArrayIsArray(entry)) throw invalidMessage(connection);
+        MapPrototypeSet(
+          map,
+          decode(connection, entry[0], refs),
+          decode(connection, entry[1], refs),
+        );
+      }
+      return map;
+    }
+    case "s": {
+      const items = node[1];
+      if (!ArrayIsArray(items)) throw invalidMessage(connection);
+      // A plain Set, as structured clone would give, not a SafeSet.
+      // deno-lint-ignore ende-internal/prefer-primordials
+      const set = new Set();
+      ArrayPrototypePush(refs, set);
+      for (let i = 0; i < items.length; i++) {
+        SetPrototypeAdd(set, decode(connection, items[i], refs));
+      }
+      return set;
+    }
+    case "e": {
+      const described = node[1];
+      if (described === null || typeof described !== "object") {
+        throw invalidMessage(connection);
+      }
+      const name = typeof own(described, "name") === "string"
+        ? described.name
+        : "Error";
+      const message = typeof own(described, "message") === "string"
+        ? described.message
+        : "";
+      const error = reviveExtensionError({
+        name,
+        message,
+        stack: `${name}: ${message}`,
+        isDOMException: own(described, "isDOMException") === true,
+      });
+      ArrayPrototypePush(refs, error);
+      if (node.length > 2) {
+        ObjectDefineProperty(error, "cause", {
+          __proto__: null,
+          value: decode(connection, node[2], refs),
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      return error;
+    }
+  }
+  throw invalidMessage(connection);
+}
+
+function handleOf(connection, handle) {
+  if (
+    handle === null || typeof handle !== "object" ||
+    typeof own(handle, "id") !== "number"
+  ) {
+    throw invalidMessage(connection);
+  }
+  const name = own(handle, "name");
+  const methods = own(handle, "methods");
+  return {
+    id: handle.id,
+    kind: own(handle, "kind"),
+    name: typeof name === "string" ? name : "",
+    methods: ArrayIsArray(methods) ? methods : [],
+  };
+}
+
+// Makes `standIn` the stand-in of `handle`: gives it the handle's methods
+// and releases the handle once it is collected. The methods hold the
+// stand-in, so a method kept on its own keeps the handle too.
+function adopt(connection, standIn, handle) {
+  handleOwners.set(standIn, {
+    connection,
+    id: handle.id,
+    kind: handle.kind,
+  });
+  const methods = handle.methods;
+  for (let i = 0; i < methods.length; i++) {
+    const name = methods[i];
+    if (
+      typeof name !== "string" || SetPrototypeHas(NOT_METHODS, name) ||
+      ObjectHasOwn(standIn, name)
+    ) {
+      continue;
+    }
+    const method = (...args) => callHandle(standIn, { method: name }, args);
+    standInMethods.add(method);
+    ObjectDefineProperty(method, "name", {
+      __proto__: null,
+      value: name,
+      configurable: true,
+    });
+    ObjectDefineProperty(standIn, name, {
+      __proto__: null,
+      value: method,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  const counter = { id: handle.id, count: 1 };
+  connection.registry.register(standIn, counter);
+  return counter;
+}
+
+// The stand-in of a function or class handle. While one lives, receiving
+// the handle again returns it, so a function passed twice is the same
+// function on this side.
+function importFunction(connection, handle) {
+  if (handle.kind !== "function" && handle.kind !== "class") {
+    throw invalidMessage(connection);
+  }
+  const known = MapPrototypeGet(connection.imported, handle.id);
+  const existing = known?.ref.deref();
+  if (existing !== undefined) {
+    known.counter.count++;
+    return existing;
+  }
+  const name = handle.name;
+  let standIn;
+  if (handle.kind === "class") {
+    // `new` resolves to the instance's stand-in: `await new Widget()`.
+    standIn = function (...args) {
+      if (new.target === undefined) {
+        throw new TypeError(
+          `Class constructor ${name} cannot be invoked without 'new'`,
+        );
+      }
+      return callHandle(standIn, { construct: true }, args);
+    };
+  } else {
+    standIn = (...args) => callHandle(standIn, {}, args);
+  }
+  ObjectDefineProperty(standIn, "name", {
+    __proto__: null,
+    value: name,
+    configurable: true,
+  });
+  const counter = adopt(connection, standIn, handle);
+  MapPrototypeSet(connection.imported, handle.id, {
+    ref: new SafeWeakRef(standIn),
+    counter,
+  });
+  return standIn;
+}
+
+function releaseImport(connection, counter) {
+  const known = MapPrototypeGet(connection.imported, counter.id);
+  if (known?.counter === counter) {
+    MapPrototypeDelete(connection.imported, counter.id);
+  }
+  if (connection.failure !== undefined) return;
+  connection.post({ release: counter.id, count: counter.count }, []);
+}
+
+function callHandle(standIn, message, args) {
+  const { connection, id } = handleOwners.get(standIn);
+  message.call = id;
+  return request(connection, message, args);
+}
+
+// Posts `message` carrying `value`, as it is when it needs no handles.
+// `path` names it for a refusal going down ("args", "result").
+function sendValue(connection, message, value, path) {
+  const exported = [];
+  let transfer;
+  // Going down, always as a tree, so that every error in it, wherever it
+  // is (in a Map or Set, behind a getter, a cause), is reduced, and every
+  // object is checked; structured clone would keep an error's stack.
+  if (connection.down || needsHandles(value)) {
+    transfer = [];
+    try {
+      message.node = encode(
+        connection,
+        value,
+        new SafeMap(),
+        transfer,
+        exported,
+        path,
+      );
+    } catch (error) {
+      for (let i = 0; i < exported.length; i++) {
+        releaseExport(connection, exported[i], 1);
+      }
+      throw error;
+    }
+  } else {
+    message.value = value;
+    transfer = transferredRoots(value);
+  }
+  try {
+    connection.post(message, transfer);
+  } catch (error) {
+    // Nothing was sent, so the receiver never makes these stand-ins.
+    for (let i = 0; i < exported.length; i++) {
+      releaseExport(connection, exported[i], 1);
+    }
+    throw error;
+  }
+}
+
+function request(connection, message, value) {
+  if (connection.failure !== undefined) {
+    return PromiseReject(connection.failure);
+  }
+  const id = connection.nextRequest++;
+  message.id = id;
+  try {
+    sendValue(connection, message, value, "args");
+  } catch (error) {
+    return PromiseReject(error);
+  }
+  if (connection.pending.size === 0) connection.busy?.(true);
+  return new Promise((resolve, reject) => {
+    MapPrototypeSet(connection.pending, id, { resolve, reject });
+  });
+}
+
+// Handles a message from the other side: a reply to one of this side's
+// requests, a release, or a call into one of this side's exports (and, in
+// a sandbox, `load` of an entry).
+function receive(connection, data, load) {
+  if (data === null || typeof data !== "object") return;
+  if (ObjectHasOwn(data, "reply")) {
+    const id = data.reply;
+    const call = MapPrototypeGet(connection.pending, id);
+    if (call === undefined) return;
+    MapPrototypeDelete(connection.pending, id);
+    if (connection.pending.size === 0) connection.busy?.(false);
+    const error = own(data, "error");
+    if (own(data, "ok") === true) {
+      let value;
+      try {
+        value = decodeValue(connection, data);
+      } catch (error) {
+        call.reject(error);
+        return;
+      }
+      call.resolve(value);
+    } else if (error !== null && typeof error === "object") {
+      call.reject(reviveOrInvalid(connection.label, error));
+    } else if (ObjectHasOwn(data, "node") || ObjectHasOwn(data, "value")) {
+      // What was thrown on the way down (see `replyError`).
+      let thrown;
+      try {
+        thrown = decodeValue(connection, data);
+      } catch (error) {
+        thrown = error;
+      }
+      call.reject(thrown);
+    } else {
+      call.reject(own(data, "thrown"));
+    }
+  } else if (ObjectHasOwn(data, "release")) {
+    releaseExport(connection, data.release, own(data, "count"));
+  } else if (
+    ObjectHasOwn(data, "call") ||
+    (load !== undefined && ObjectHasOwn(data, "load"))
+  ) {
+    serveRequest(connection, data, load);
+  }
+}
+
+async function serveRequest(connection, data, load) {
+  const id = own(data, "id");
+  let value;
+  try {
+    value = ObjectHasOwn(data, "call")
+      ? await callExport(connection, data)
+      : await loadExports(load, data.load);
+  } catch (thrown) {
+    replyError(connection, id, thrown);
+    return;
+  }
+  try {
+    sendValue(connection, { reply: id, ok: true }, value, "result");
+  } catch (error) {
+    replyError(connection, id, error);
+  }
+}
+
+// Runs a call the other side makes through one of this side's handles.
+// Only what the handle lists can run: the function itself, `new` of a
+// class, or one of its methods, never any other property of the target.
+function callExport(connection, data) {
+  const record = MapPrototypeGet(connection.exports, own(data, "call"));
+  if (record === undefined) {
+    throw new TypeError(
+      `${connection.label}: the function or object this call is for was released`,
+    );
+  }
+  const args = decodeValue(connection, data);
+  if (!ArrayIsArray(args)) throw invalidMessage(connection);
+  if (own(data, "construct") === true) {
+    if (record.kind !== "class") {
+      throw new TypeError(`${record.name || "This"} is not a constructor`);
+    }
+    return ReflectConstruct(record.target, args);
+  }
+  const name = own(data, "method");
+  if (name === undefined) {
+    if (record.kind === "function") {
+      return ReflectApply(record.target, undefined, args);
+    }
+    throw new TypeError(
+      record.kind === "class"
+        ? `Class constructor ${record.name} cannot be invoked without 'new'`
+        : "This object is not a function",
+    );
+  }
+  const method = MapPrototypeGet(record.methods, name);
+  if (method === undefined) {
+    throw new TypeError(
+      `"${typeof name === "string" ? name : "?"}" is not a method of this ${
+        record.kind === "object" ? "object" : record.kind
+      }`,
+    );
+  }
+  return ReflectApply(method, record.target, args);
+}
+
+// Going down, what was thrown is sent as a value (so an error in it keeps
+// only its name, message and cause); going up, an error as
+// `{ name, message, stack, isDOMException }`, anything else cloned.
+function replyError(connection, id, thrown) {
+  try {
+    if (connection.down) {
+      sendValue(connection, { reply: id, ok: false }, thrown, "the error");
+      return;
+    }
+    const error = describeError(thrown);
+    connection.post(
+      error === undefined
+        ? { reply: id, ok: false, thrown }
+        : { reply: id, ok: false, error },
+      [],
+    );
+  } catch (failure) {
+    try {
+      connection.post({
+        reply: id,
+        ok: false,
+        error: connection.down
+          ? describeGoingDown(failure)
+          : describeError(failure),
+      }, []);
+    } catch {
+      // Not even that could be sent (an error whose fields can't be
+      // cloned): a reply that can always be, so the call still settles.
+      connection.post({
+        reply: id,
+        ok: false,
+        error: {
+          name: "Error",
+          message: "The error couldn't be sent",
+          stack: "Error: The error couldn't be sent",
+        },
+      }, []);
+    }
+  }
+}
+
+// An error going up crosses as `{ name, message, stack, isDOMException }`
+// and is revived on the other side (see `reviveExtensionError`).
+function describeError(error) {
+  if (ObjectPrototypeIsPrototypeOf(DOMException.prototype, error)) {
+    return {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+      isDOMException: true,
+    };
+  }
+  if (isError(error)) {
+    return { name: error.name, message: error.message, stack: error.stack };
+  }
+  return undefined;
+}
+
+// `value` if it is a string, else `fallback`: never converted, which could
+// run code or throw.
+function stringOr(value, fallback) {
+  return typeof value === "string" ? value : fallback;
+}
+
+// An error going down keeps its name and message only, as strings (its
+// cause goes with it, the same way: see `encode`); the receiver gives it a
+// stack of just `name: message`.
+function describeGoingDown(error) {
+  let name;
+  let message;
+  try {
+    name = stringOr(error.name, "Error");
+    message = stringOr(error.message, "");
+  } catch {
+    name = "Error";
+    message = "";
+  }
+  return {
+    name,
+    message,
+    stack: `${name}: ${message}`,
+    isDOMException: ObjectPrototypeIsPrototypeOf(
+      DOMException.prototype,
+      error,
+    ),
+  };
+}
+
+// --- The app's side (and an outer sandbox's, for a nested one) ---
+
+/** rule -> connection, with { worker, ready, entries } */
 const sandboxWorkers = new SafeMap();
 
 function sandboxWorker(rule) {
   let sandbox = MapPrototypeGet(sandboxWorkers, rule);
   if (sandbox === undefined) {
+    const label = `isolate["${rule}"]`;
     const id = op_create_sandbox_worker(rule);
     const worker = new Worker(existingWorkerKey, {
       id,
-      name: `isolate["${rule}"]`,
-      onClose: () => failExtension(current, stoppedError(`isolate["${rule}"]`)),
+      name: label,
+      onClose: () => failConnection(current, stoppedError(label)),
     });
-    sandbox = {
-      worker,
-      ready: undefined,
-      resolveReady: undefined,
-      rejectReady: undefined,
-      pending: new SafeMap(),
-      nextId: 0,
-      failure: undefined,
-      /** entry -> Promise<SafeMap<name, { kind, value, what }>> */
-      entries: new SafeMap(),
-    };
+    sandbox = createConnection(
+      label,
+      (message, transfer) => worker.postMessage(message, transfer),
+      true,
+    );
     const current = sandbox;
+    current.worker = worker;
+    /** entry -> Promise<SafeMap<name, { kind, value, what }>> */
+    current.entries = new SafeMap();
+    // An idle sandbox doesn't keep the process alive; a call in flight
+    // does.
+    current.busy = (busy) => worker[privateWorkerRef](busy);
     current.ready = new Promise((resolve, reject) => {
       current.resolveReady = resolve;
       current.rejectReady = reject;
     });
-    worker.onmessage = (event) => onExtensionMessage(current, event.data);
+    worker.onmessage = (event) => {
+      const data = event.data;
+      if (
+        data !== null && typeof data === "object" &&
+        own(data, "ready") === true
+      ) {
+        // Only the first one counts (see `busy`).
+        if (!current.started) {
+          current.started = true;
+          worker[privateWorkerRef](false);
+          current.resolveReady();
+        }
+        return;
+      }
+      receive(current, data, undefined);
+    };
     worker.onerror = (event) => {
       event.preventDefault();
-      failExtension(
+      failConnection(
         current,
-        new Error(
-          `${stoppedError(`isolate["${rule}"]`).message}: ${event.message}`,
-        ),
+        new Error(`${stoppedError(label).message}: ${event.message}`),
       );
     };
     MapPrototypeSet(sandboxWorkers, rule, sandbox);
   }
   return sandbox;
-}
-
-function sandboxRequest(sandbox, message, transfer) {
-  if (sandbox.failure !== undefined) {
-    return PromiseReject(sandbox.failure);
-  }
-  const id = sandbox.nextId++;
-  message.id = id;
-  try {
-    sandbox.worker.postMessage(message, transfer);
-  } catch (error) {
-    return PromiseReject(error);
-  }
-  if (sandbox.pending.size === 0) {
-    sandbox.worker[privateWorkerRef](true);
-  }
-  return new Promise((resolve, reject) => {
-    MapPrototypeSet(sandbox.pending, id, { resolve, reject });
-  });
 }
 
 /** The exports of `entry`, loaded in the sandbox once per entry. */
@@ -717,7 +1752,7 @@ function sandboxEntry(sandbox, entry) {
   if (exports === undefined) {
     exports = (async () => {
       await sandbox.ready;
-      const list = await sandboxRequest(sandbox, { load: entry }, []);
+      const list = await request(sandbox, { load: entry }, undefined);
       const map = new SafeMap();
       for (let i = 0; i < list.length; i++) {
         const { 0: name, 1: kind, 2: payload } = list[i];
@@ -725,7 +1760,6 @@ function sandboxEntry(sandbox, entry) {
           kind,
           value: kind === "value" ? payload : undefined,
           what: kind === "unsupported" ? String(payload) : undefined,
-          binding: undefined,
         });
       }
       return map;
@@ -735,22 +1769,9 @@ function sandboxEntry(sandbox, entry) {
   return exports;
 }
 
-function sandboxBinding(sandbox, entry, name, info) {
-  if (info.kind === "value") return info.value;
-  if (info.binding === undefined) {
-    info.binding = (...args) =>
-      sandboxRequest(
-        sandbox,
-        { entry, name, args },
-        transferredRoots(args),
-      );
-  }
-  return info.binding;
-}
-
 function unsupportedExport(rule, entry, name, what) {
   return new TypeError(
-    `Cannot import "${name}" from "${entry}": it is ${what}, which can't leave the sandbox of isolate["${rule}"]. A sandboxed package can only export functions (called async, with arguments and results structured-cloned) and structured-clonable constants`,
+    `Cannot import "${name}" from "${entry}": it is ${what}, which can't leave the sandbox of isolate["${rule}"]. A sandboxed package can only export functions and classes (called async, through handles) and constants`,
   );
 }
 
@@ -758,7 +1779,8 @@ function unsupportedExport(rule, entry, name, what) {
 // per entry), and returns the bindings of `named` then `implicit`, in that
 // order. `named` are the exports the importer names; `implicit` are the
 // others a namespace import sees. Either way an export the sandbox can't
-// hand over is an error at the import, naming it.
+// hand over is an error at the import, naming it. Every importer gets the
+// same stand-ins.
 async function startSandbox(rule, entry, named, implicit) {
   const sandbox = sandboxWorker(rule);
   const exports = await sandboxEntry(sandbox, entry);
@@ -774,10 +1796,7 @@ async function startSandbox(rule, entry, named, implicit) {
     if (info.kind === "unsupported") {
       throw unsupportedExport(rule, entry, name, info.what);
     }
-    ArrayPrototypePush(
-      bindings,
-      sandboxBinding(sandbox, entry, name, info),
-    );
+    ArrayPrototypePush(bindings, info.value);
   }
   for (let i = 0; i < implicit.length; i++) {
     const name = implicit[i];
@@ -789,17 +1808,111 @@ async function startSandbox(rule, entry, named, implicit) {
         }. A namespace import leaves out the exports that can't cross only when their kind shows in the source; this one's shows only when the sandbox runs, so import the exports you use by name`,
       );
     }
-    ArrayPrototypePush(
-      bindings,
-      sandboxBinding(sandbox, entry, name, info),
-    );
+    ArrayPrototypePush(bindings, info.value);
   }
   return bindings;
+}
+
+// --- The sandbox's side ---
+
+// Why constant `value` can't be snapshotted, if it can't: a host object, or
+// a getter or setter in what would be copied (a snapshot of one would go
+// stale). Functions and objects with methods cross as handles.
+function notCopyable(value, seen = new SafeSet()) {
+  if (
+    value === null || typeof value !== "object" || SetPrototypeHas(seen, value)
+  ) {
+    return undefined;
+  }
+  SetPrototypeAdd(seen, value);
+  if (value[core.hostObjectBrand] !== undefined) return "a host object";
+  let reason;
+  if (core.isMap(value)) {
+    MapPrototypeForEach(value, (item, key) => {
+      reason ??= notCopyable(key, seen) ?? notCopyable(item, seen);
+    });
+    return reason;
+  }
+  if (core.isSet(value)) {
+    SetPrototypeForEach(value, (item) => {
+      reason ??= notCopyable(item, seen);
+    });
+    return reason;
+  }
+  if (isLeaf(value)) return undefined;
+  const keys = ObjectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const descriptor = ObjectGetOwnPropertyDescriptor(value, keys[i]);
+    if (descriptor === undefined) continue;
+    if (!ObjectHasOwn(descriptor, "value")) {
+      return `a value with a getter or setter ("${keys[i]}")`;
+    }
+    reason = notCopyable(descriptor.value, seen);
+    if (reason !== undefined) return reason;
+  }
+  return undefined;
+}
+
+function exportKind(name, value) {
+  if (name === "then") return ["unsupported", THEN_EXPORT];
+  if (typeof value === "function") return ["value", value];
+  const reason = notCopyable(value);
+  if (reason !== undefined) return ["unsupported", reason];
+  if (!needsHandles(value)) {
+    try {
+      structuredClone(value);
+    } catch {
+      return ["unsupported", "a value that can't be structured-cloned"];
+    }
+  }
+  return ["value", value];
+}
+
+// Each export of `entry`, as [name, "value", value] (a function or class
+// crosses as a handle, a constant as a snapshot) or [name, "unsupported",
+// why]. `load(entry)` resolves to a module whose `ns` is the entry's
+// namespace: awaiting the namespace itself would call a `then` it exports.
+async function loadExports(load, entry) {
+  if (typeof entry !== "string") throw new TypeError("Invalid entry");
+  const namespace = (await load(entry)).ns;
+  const names = ObjectKeys(namespace);
+  const list = [];
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const kind = exportKind(name, namespace[name]);
+    ArrayPrototypePush(list, [name, kind[0], kind[1]]);
+  }
+  return list;
+}
+
+/** The rule of the sandbox this worker serves, once it does. */
+let serving;
+
+// Serves the app (or the outer sandbox) from a sandbox's worker: called
+// once, by the harness, before any sandboxed code runs (see `loadExports`
+// for `load`). It runs in the sandbox's own realm, so
+// sandboxed code could tamper with it, but only to its own detriment: what
+// it sends is still only messages.
+function serveSandbox(rule, load) {
+  const post = globalThis.postMessage;
+  if (serving !== undefined || typeof post !== "function") {
+    throw new TypeError("Only a sandbox's worker serves its sandbox, once");
+  }
+  serving = String(rule);
+  const connection = createConnection(
+    `isolate["${rule}"]`,
+    (message, transfer) => ReflectApply(post, globalThis, [message, transfer]),
+  );
+  globalThis.addEventListener(
+    "message",
+    (event) => receive(connection, event.data, load),
+  );
+  ReflectApply(post, globalThis, [{ ready: true }]);
 }
 
 return {
   Worker,
   extensions: { start: startExtension, call: callExtension },
-  sandboxes: { start: startSandbox },
+  sandboxes: { start: startSandbox, serve: serveSandbox },
 };
 })();

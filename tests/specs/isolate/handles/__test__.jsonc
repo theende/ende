@@ -1,0 +1,100 @@
+{
+  "tempDir": true,
+  "tests": {
+    // An imported class: `new`, its statics and its instances' methods are
+    // async, and an instance a function or method returns is a handle too.
+    // A plain object's data is copied and its methods run on the original.
+    // Getters are left out, errors keep their class, and `then` is never
+    // proxied.
+    "classes_and_instances": {
+      "args": "run --quiet classes.ts",
+      "output": "classes.out"
+    },
+    // A stand-in that is collected releases its handle, and the owning side
+    // frees the object: both ways.
+    "released_after_gc": {
+      "args": "run --quiet --v8-flags=--expose-gc gc.ts",
+      "output": "Recorded [WILDLINE]\npong\nfreed in the sandbox: 1\nfreed in the app: 1\n"
+    },
+    // A callback the app passes runs with the app's permissions, while the
+    // sandbox's own calls keep its own; a function a sandbox returns runs
+    // with the sandbox's, even when the app calls it.
+    "callbacks_and_returned_functions": {
+      "args": "run --quiet --allow-read callbacks.ts",
+      "output": "callbacks.out"
+    },
+    // Neither side reaches the other's objects, prototypes or globals
+    // through a handle.
+    "no_shared_objects": {
+      "args": "run --quiet --allow-read probes.ts",
+      "output": "probes.out"
+    },
+    // Into a sandbox, only the app's own code crosses as a handle: built-in
+    // and Ende-internal objects and methods are refused at the call, while
+    // a plain object with methods, an app class's instance and a function
+    // (even a built-in one) still cross.
+    "only_own_code_goes_down": {
+      "args": "run --quiet --allow-read down.ts",
+      "output": "down.out"
+    },
+    // Errors going down carry name, message and cause only; going up they
+    // keep their stack.
+    "errors_going_down_lose_their_stack": {
+      "args": "run --quiet error_paths.ts",
+      "output": "Recorded [WILDLINE]\nRangeError app failed true false  TypeError the cause false\nSyntaxError as data false\nsandbox failed true\n"
+    },
+    // From the 5a security review: errors going down lose their stack
+    // wherever they are (in a Map or Set, behind a getter, a cause, thrown
+    // inside a Map, from an outer sandbox to an inner one).
+    "review_error_stacks": {
+      "args": "run --quiet review_stacks.ts",
+      "output": "review_stacks.out"
+    },
+    // A malformed message from a sandbox rejects the call it answers, or is
+    // ignored; none throws out of the app's message handler.
+    "review_malformed_messages": {
+      "args": "run --quiet review_messages.ts",
+      "output": "review_messages.out"
+    },
+    // Names Object.prototype and Function.prototype have, and toJSON, are
+    // never a handle's methods, so coercion never calls into a sandbox.
+    "review_coercion": {
+      "args": "run --quiet review_coercion.ts",
+      "output": "review_coercion.out"
+    },
+    // eval and new Function aren't the app's own code, whatever sourceURL
+    // they claim.
+    "review_origins": {
+      "args": "run --quiet review_origins.ts",
+      "output": "review_origins.out"
+    },
+    // A sandbox's blob: URL never loads as code in the app, nor in an app
+    // worker, and a sandbox can't revoke the app's.
+    "review_blob_urls": {
+      "args": "run --quiet --allow-read review_blob.ts",
+      "output": "review_blob.out"
+    },
+    // Nor when the sandbox revokes it after `new Worker` captured it (the
+    // re-check's race), in a module or a classic worker.
+    "review_blob_revoke_race": {
+      "args": "run --quiet --allow-read review_blob_race.ts",
+      "output": "[WILDCARD]module refused, refused, refused, refused, refused\n"
+    },
+    "review_blob_classic_worker": {
+      "args": "run --quiet --allow-read --enable-testing-features-do-not-use review_blob_race.ts classic",
+      "output": "[WILDCARD]classic refused, refused, refused, refused, refused\n"
+    },
+    // No MessagePort crosses either way, so a write root can't reach a
+    // sandbox past rule B's check.
+    "review_no_ports": {
+      "args": "run --quiet review_port.ts",
+      "output": "review_port.out"
+    },
+    // Handles pass through a nested sandbox, and the inner one regains no
+    // authority except by calling what it is handed.
+    "nesting": {
+      "args": "run --quiet --allow-read nesting.ts",
+      "output": "nesting.out"
+    }
+  }
+}

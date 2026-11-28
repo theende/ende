@@ -877,8 +877,8 @@ fn lsp_extension_types_remote_and_jsr() {
 fn lsp_isolate_types() {
   // An import into a sandboxed module (local, https and jsr) is typed as
   // its proxy presents it: a sync result becomes a Promise. Importing a
-  // class is an error at the import, and hovering the import shows what the
-  // sandbox runs with.
+  // let binding is an error at the import (a class isn't: it crosses as a
+  // handle), and hovering the import shows what the sandbox runs with.
   let context = TestContextBuilder::new()
     .use_http_server()
     .use_temp_cwd()
@@ -901,7 +901,8 @@ fn lsp_isolate_types() {
     "export const manifest = { permissions: { read: true } };\n\
      export function shout(text: string): string {\n  \
        return text.toUpperCase();\n}\n\
-     export class Widget {}\n",
+     export class Widget {}\n\
+     export let counter = 0;\n",
   );
   let main_url = temp_dir.url().join("main.ts").unwrap();
   let main_text = "import { shout, Widget } from \"./vendor/pkg/mod.ts\";\n\
@@ -910,7 +911,8 @@ fn lsp_isolate_types() {
     const a: string = shout(\"a\");\n\
     const b: number = answer();\n\
     const c: number = double(2);\n\
-    console.log(a, b, c, typeof Widget);\n";
+    console.log(a, b, c, typeof Widget, counter);\n\
+    import { counter } from \"./vendor/pkg/mod.ts\";\n";
   temp_dir.write("main.ts", main_text);
 
   let mut client = context.new_lsp_command().build();
@@ -970,11 +972,18 @@ fn lsp_isolate_types() {
       "line {line}: {messages:#?}"
     );
   }
-  // The class import is an error at the import, naming the rule.
+  // The let import is an error at the import, naming the rule; the class
+  // import isn't.
   assert!(
-    messages.iter().any(|m| m.starts_with("0:16 ende: ")
-      && m.contains("Cannot import \"Widget\"")
+    messages.iter().any(|m| m.starts_with("7:9 ende: ")
+      && m.contains("Cannot import \"counter\"")
       && m.contains("isolate[\"./vendor/pkg/\"]")),
+    "{messages:#?}"
+  );
+  assert!(
+    !messages
+      .iter()
+      .any(|m| m.contains("Cannot import \"Widget\"")),
     "{messages:#?}"
   );
   // The package's own code isn't reported missing or typed as the app's.
@@ -1016,6 +1025,86 @@ fn lsp_isolate_types() {
   let value = res.pointer("/contents").map(|v| v.to_string()).unwrap();
   assert!(
     value.contains("(value: number) => Promise<number>"),
+    "{value}"
+  );
+
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_isolate_class_types() {
+  // An imported class is typed as its handle: `new` and its statics resolve
+  // to Promises, and so do its instances' methods; the class's type is its
+  // instances' handles.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "isolate": { "./vendor/pkg/": { "permissions": [] } } }"#,
+  );
+  temp_dir.write(
+    "vendor/pkg/mod.ts",
+    "export class Gadget {\n  \
+       static make(): Gadget {\n    return new Gadget();\n  }\n  \
+       shout(text: string): string {\n    return text.toUpperCase();\n  }\n}\n",
+  );
+  let main_url = temp_dir.url().join("main.ts").unwrap();
+  let main_text = "import { Gadget } from \"./vendor/pkg/mod.ts\";\n\
+    const gadget = await new Gadget();\n\
+    const a: string = gadget.shout(\"a\");\n\
+    const made = await Gadget.make();\n\
+    const b: string = await made.shout(\"b\");\n\
+    const c: Gadget = new Gadget();\n\
+    const d: Gadget = await new Gadget();\n\
+    console.log(a, b, c, d);\n";
+  temp_dir.write("main.ts", main_text);
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&main_url).unwrap();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": main_text,
+    }
+  }));
+  let diagnostics = client.read_diagnostics();
+  let messages = diagnostics
+    .all()
+    .iter()
+    .map(|d| format!("{}: {}", d.range.start.line, d.message))
+    .collect::<Vec<_>>();
+  // A method used as sync, and `new` without await, are type errors.
+  assert!(
+    messages.iter().any(|m| m.starts_with("2:")
+      && m
+        .contains("Type 'Promise<string>' is not assignable to type 'string'")),
+    "{messages:#?}"
+  );
+  assert!(
+    messages
+      .iter()
+      .any(|m| m.starts_with("5:") && m.contains("in type 'Promise<")),
+    "{messages:#?}"
+  );
+  // Importing the class is fine, and so is the rest.
+  assert_eq!(messages.len(), 2, "{messages:#?}");
+
+  // An instance's method shows its proxied type.
+  let res = client.write_request(
+    "textDocument/hover",
+    json!({
+      "textDocument": { "uri": uri },
+      "position": { "line": 2, "character": 26 }
+    }),
+  );
+  let value = res.pointer("/contents").map(|v| v.to_string()).unwrap();
+  assert!(
+    value.contains("shout(text: string): Promise<string>"),
     "{value}"
   );
 

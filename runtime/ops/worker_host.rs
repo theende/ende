@@ -15,6 +15,7 @@ use ende_core::JsRuntimeInspector;
 use ende_core::ModuleSpecifier;
 use ende_core::OpState;
 use ende_core::op2;
+use ende_core::v8;
 use ende_permissions::ChildPermissionsArg;
 use ende_permissions::PermissionsContainer;
 use ende_web::Blob;
@@ -198,6 +199,8 @@ ende_core::extension!(
     op_create_worker,
     op_create_extension_worker,
     op_create_sandbox_worker,
+    op_sandbox_function_origin,
+    op_sandbox_own_names,
     op_host_terminate_worker,
     op_host_post_message,
     op_host_recv_ctrl,
@@ -240,6 +243,12 @@ pub enum CreateWorkerError {
   #[class("DOMExceptionNotSupportedError")]
   #[error("Classic workers are not supported.")]
   ClassicWorkers,
+  /// A worker started from a `blob:` URL a sandbox or extension created,
+  /// on another thread (Ende only; see
+  /// `ende_web::check_object_url_code_load`).
+  #[class("NotCapable")]
+  #[error("{0}")]
+  ForeignBlob(String),
   #[class(inherit)]
   #[error(transparent)]
   Permission(ende_permissions::ChildPermissionError),
@@ -426,6 +435,61 @@ fn op_create_sandbox_worker(
   )
 }
 
+/// Where the function `value` was defined: the name of the module the
+/// loader loaded that defines it; or, for Ende's own code that isn't one
+/// (`ext:`/`node:` scripts), its script's resource name, which only names
+/// it in errors. `None` for a native or bound function, code `eval` or
+/// `new Function` made (whatever `//# sourceURL=` it claims: V8's resource
+/// name follows that comment, the module map doesn't), or not a function.
+/// The sandbox proxy uses it to let only the sender's own code cross into a
+/// sandbox as a handle (see `runtime/js/11_workers.js`). (Ende only.)
+#[op2]
+#[string]
+fn op_sandbox_function_origin<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  value: v8::Local<'s, v8::Value>,
+) -> Option<String> {
+  let function = v8::Local::<v8::Function>::try_from(value).ok()?;
+  let script_id = function.script_id();
+  if let Some(name) = ende_core::loaded_module_name_of_script(scope, script_id)
+  {
+    return Some(name);
+  }
+  if script_id <= 0 {
+    return None;
+  }
+  let name = function.get_script_origin(scope).resource_name()?;
+  let name = name.is_string().then(|| name.to_rust_string_lossy(scope))?;
+  (name.starts_with("ext:") || name.starts_with("node:")).then_some(name)
+}
+
+/// The own string-keyed property names of the object `value`, without its
+/// indices, so that listing a large typed array's costs nothing; `null` if
+/// they can't be listed. The sandbox proxy uses it to find methods attached
+/// to built-in data sent into a sandbox (see `runtime/js/11_workers.js`).
+/// (Ende only.)
+#[op2]
+fn op_sandbox_own_names<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+  v8::Local::<v8::Object>::try_from(value)
+    .ok()
+    .and_then(|object| {
+      object.get_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+          mode: v8::KeyCollectionMode::OwnOnly,
+          property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+          index_filter: v8::IndexFilter::SkipIndices,
+          key_conversion: v8::KeyConversionMode::ConvertToString,
+        },
+      )
+    })
+    .map(Into::into)
+    .unwrap_or_else(|| v8::null(scope).into())
+}
+
 struct SpawnWorker {
   name: String,
   parent_permissions: PermissionsContainer,
@@ -476,6 +540,12 @@ fn spawn_worker(
   // This anchors only the worker root; blob URL dependencies still resolve
   // through the normal blob store at load time.
   let maybe_main_module_blob = if module_specifier.scheme() == "blob" {
+    // A sandbox's or extension's blob never starts a worker elsewhere
+    // (Ende only). Checked here, where the root is captured: the worker's
+    // loader checks it again, but a revoke between the two mustn't matter,
+    // and the worker gets this thread's label, so this is its check.
+    ende_web::check_object_url_code_load(&module_specifier)
+      .map_err(CreateWorkerError::ForeignBlob)?;
     let blob_store = state.borrow::<Arc<dyn BlobStoreTrait>>();
     blob_store.get_object_url(module_specifier.clone())
   } else {

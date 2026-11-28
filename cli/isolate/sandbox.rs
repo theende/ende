@@ -1602,7 +1602,7 @@ pub(super) fn cannot_import_message(
   what: &str,
 ) -> String {
   format!(
-    "Cannot import \"{name}\" from \"{entry}\": it is {what}, which can't leave the sandbox of isolate[\"{rule}\"]. A sandboxed package can only export functions (called async, with arguments and results structured-cloned) and structured-clonable constants"
+    "Cannot import \"{name}\" from \"{entry}\": it is {what}, which can't leave the sandbox of isolate[\"{rule}\"]. A sandboxed package can only export functions and classes (called async, through handles) and constants"
   )
 }
 
@@ -1716,141 +1716,17 @@ fn proxy_module_code(
   code
 }
 
-/// The main module of a sandbox's worker. It loads an entry when the app
-/// first imports it and reports each export as a function, a constant
-/// (snapshotted here) or something that can't cross, then serves the app's
-/// calls. It runs in the sandbox's own realm, so sandboxed code can tamper
-/// with it, but only to its own detriment: the app only ever receives
-/// structured-cloned data.
-const HARNESS: &str = r#"const rule = __ENDE_RULE__;
-const entries = new Map();
-const hostObjectBrand = Symbol.for("Deno.core.hostObject");
-const functionToString = Function.prototype.toString;
-function roots(value, found = [], seen = new Set()) {
-  if (value === null || typeof value !== "object" || seen.has(value)) {
-    return found;
-  }
-  seen.add(value);
-  if (value[hostObjectBrand] === "EndeRoot") {
-    found.push(value);
-  } else if (Array.isArray(value)) {
-    for (const item of value) roots(item, found, seen);
-  } else if (Object.getPrototypeOf(value) === Object.prototype) {
-    for (const item of Object.values(value)) roots(item, found, seen);
-  }
-  return found;
-}
-function describe(error) {
-  if (error instanceof DOMException) {
-    return { name: error.name, message: error.message, stack: error.stack, isDOMException: true };
-  }
-  if (error instanceof Error) {
-    return { name: error.name, message: error.message, stack: error.stack };
-  }
-  return undefined;
-}
-function isClass(value) {
-  try {
-    return /^class\b/.test(functionToString.call(value));
-  } catch {
-    return false;
-  }
-}
-// Why `value` can't be snapshotted as plain data, if it can't.
-function notData(value, seen = new Set()) {
-  if (typeof value === "function") return "an object holding a function";
-  if (value === null || typeof value !== "object" || seen.has(value)) {
-    return undefined;
-  }
-  seen.add(value);
-  if (value[hostObjectBrand] !== undefined) return "a host object";
-  const proto = Object.getPrototypeOf(value);
-  if (Array.isArray(value) || proto === Object.prototype || proto === null) {
-    for (const key of Reflect.ownKeys(value)) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (descriptor.get || descriptor.set) {
-        return `a value with a getter or setter ("${String(key)}")`;
-      }
-      const reason = notData(descriptor.value, seen);
-      if (reason !== undefined) return reason;
-    }
-    return undefined;
-  }
-  if (value instanceof Map) {
-    for (const [key, item] of value) {
-      const reason = notData(key, seen) ?? notData(item, seen);
-      if (reason !== undefined) return reason;
-    }
-    return undefined;
-  }
-  if (value instanceof Set) {
-    for (const item of value) {
-      const reason = notData(item, seen);
-      if (reason !== undefined) return reason;
-    }
-    return undefined;
-  }
-  if (
-    value instanceof Date || value instanceof RegExp ||
-    value instanceof ArrayBuffer || ArrayBuffer.isView(value) ||
-    value instanceof Error
-  ) {
-    return undefined;
-  }
-  const name = proto?.constructor?.name;
-  return name ? `an instance of ${name}` : "an object with a prototype of its own";
-}
-function kindOf(name, value) {
-  if (name === "then") {
-    return ["unsupported", "a then export, which would make the module look like a promise"];
-  }
-  if (typeof value === "function") {
-    return isClass(value) ? ["unsupported", "a class"] : ["function"];
-  }
-  const reason = notData(value);
-  if (reason !== undefined) return ["unsupported", reason];
-  try {
-    structuredClone(value);
-  } catch {
-    return ["unsupported", "a value that can't be structured-cloned"];
-  }
-  return ["value", value];
-}
-addEventListener("message", async ({ data }) => {
-  const id = data?.id;
-  let reply;
-  try {
-    if (typeof data.load === "string") {
-      // Through a module that re-exports the entry's namespace: awaiting
-      // the namespace itself would call a `then` it exports.
-      const { ns: namespace } = await import(
-        "isolate-entry:" + encodeURIComponent(data.load)
-      );
-      entries.set(data.load, namespace);
-      const list = [];
-      for (const name of Object.keys(namespace)) {
-        list.push([name, ...kindOf(name, namespace[name])]);
-      }
-      reply = { id, ok: true, value: list };
-    } else {
-      const { entry, name, args } = data;
-      const namespace = entries.get(entry);
-      if (namespace === undefined || typeof namespace[name] !== "function") {
-        throw new TypeError(`"${name}" is not a function that "${entry}" exports in the sandbox of isolate["${rule}"]`);
-      }
-      reply = { id, ok: true, value: await namespace[name](...args) };
-    }
-  } catch (thrown) {
-    const error = describe(thrown);
-    reply = error === undefined ? { id, ok: false, thrown } : { id, ok: false, error };
-  }
-  try {
-    postMessage(reply, roots(reply.value));
-  } catch (error) {
-    postMessage({ id, ok: false, error: describe(error) });
-  }
-});
-postMessage({ ready: true });
+/// The main module of a sandbox's worker: it serves the app's requests
+/// (see `serve` in `runtime/js/11_workers.js`), loading an entry when the
+/// app first imports it and reporting each export: a function or class (as
+/// a handle), a constant (snapshotted here) or something that can't cross,
+/// with why. It runs in the sandbox's own realm, so sandboxed code can
+/// tamper with it, but only to its own detriment: the app only ever
+/// receives structured-cloned data and handles.
+const HARNESS: &str = r#"const { serve } = globalThis.Ende[globalThis.Ende.internal].sandboxes;
+// Through a module that re-exports the entry's namespace as `ns`: awaiting
+// the namespace itself would call a `then` it exports.
+serve(__ENDE_RULE__, (entry) => import("isolate-entry:" + encodeURIComponent(entry)));
 "#;
 
 #[cfg(test)]

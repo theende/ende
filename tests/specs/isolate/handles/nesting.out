@@ -1,0 +1,6 @@
+[WILDCARD]
+inner got: secret
+inner reader: NotCapable
+data NotCapable
+gift gift opened inside
+args[0].file is an instance of FsFile, which isn't isolate["./vendor/outer/"]'s own code; pass a function that does what the sandbox needs instead

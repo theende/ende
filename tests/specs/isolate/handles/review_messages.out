@@ -1,0 +1,11 @@
+[WILDCARD]
+0 rejected: x: 
+1 rejected: Error: m
+2 rejected: TypeError: 
+3 rejected: undefined
+4 resolved: [Error: ]
+5 resolved: [WILDLINE]
+6 rejected: RangeError: Maximum call stack size exceeded
+7 rejected: TypeError: isolate["./vendor/none/"] sent an invalid message
+sent
+app alive: crossed

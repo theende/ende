@@ -643,6 +643,12 @@ impl<TSys: EndeLibSys> LibMainWorkerFactory<TSys> {
     options: LibMainWorkerOptions,
     roots: LibWorkerFactoryRoots,
   ) -> Self {
+    // Blob URLs a sandbox or an extension creates are recorded as theirs
+    // (see `ende_web::check_object_url_code_load`). (Ende only.)
+    ende_runtime::ende_web::set_object_url_owner_of_thread(|| {
+      ende_runtime::ende_permissions::current_thread_label()
+        .map(|label| label.to_string())
+    });
     Self {
       shared: Arc::new(LibWorkerFactorySharedState {
         blob_store,

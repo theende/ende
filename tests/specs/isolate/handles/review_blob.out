@@ -1,0 +1,6 @@
+[WILDCARD]
+refused: Module "blob:null/[WILDLINE]" is a blob: URL isolate["./vendor/none/"] created, and code a sandbox or extension creates never loads outside it, where it would run with other permissions
+[WILDCARD]worker refused: Module "blob:null/[WILDLINE]" is a blob: URL isolate["./vendor/none/"] created, and code a sandbox or extension creates never loads outside it, where it would run with other permissions
+its own blob
+NotCapable: isolate["./vendor/none/"] can't revoke "blob:null/[WILDLINE]": a sandbox or extension may only revoke the blob: URLs it created
+the app still has its blob

@@ -3566,3 +3566,44 @@ async fn test_dynamic_import_waits_for_statically_evaluating_tla_graph() {
     assert!(read_bool(&mut runtime, "cachedSame && executions === 1"));
   }
 }
+
+/// A lookup by script id looks at each module once, however many lookups
+/// there are, and finds each module's own name. (Ende only.)
+#[test]
+fn script_lookups_index_each_module_once() {
+  let loader = Rc::new(StaticModuleLoader::default());
+  let mut runtime = JsRuntime::new(RuntimeOptions {
+    module_loader: Some(loader),
+    ..Default::default()
+  });
+  let module_map = runtime.module_map().clone();
+  ende_core::scope!(scope, runtime);
+  let mut modules = Vec::new();
+  for i in 0..300 {
+    let name = format!("file:///m{i}.js");
+    let id = module_map
+      .new_es_module(
+        scope,
+        false,
+        name.clone().into(),
+        format!("export const f{i} = () => {i};").into(),
+        false,
+        None,
+      )
+      .unwrap();
+    let handle = module_map.get_handle(id).unwrap();
+    let script_id = v8::Local::new(scope, handle).script_id().unwrap();
+    modules.push((script_id, name));
+  }
+  let handles = module_map.get_data().borrow().handles.len();
+  for _ in 0..10 {
+    for (script_id, name) in &modules {
+      assert_eq!(
+        crate::loaded_module_name_of_script(scope, *script_id).as_deref(),
+        Some(name.as_str())
+      );
+    }
+  }
+  assert_eq!(crate::loaded_module_name_of_script(scope, i32::MAX), None);
+  assert_eq!(module_map.script_index_scans(), handles);
+}

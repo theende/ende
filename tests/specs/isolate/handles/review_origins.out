@@ -1,0 +1,8 @@
+[WILDCARD]
+arrow crossed
+helper crossed
+dataModule crossed
+newFunction args[0].m is a method defined in no module (native, bound, or made by eval or new Function), which isn't the app's own code; pass a function that does what the sandbox needs instead
+newFunctionSourceURL args[0].m is a method defined in no module (native, bound, or made by eval or new Function), which isn't the app's own code; pass a function that does what the sandbox needs instead
+evalSourceURL args[0].m is a method defined in no module (native, bound, or made by eval or new Function), which isn't the app's own code; pass a function that does what the sandbox needs instead
+indirectEvalSourceURL args[0].m is a method defined in no module (native, bound, or made by eval or new Function), which isn't the app's own code; pass a function that does what the sandbox needs instead
