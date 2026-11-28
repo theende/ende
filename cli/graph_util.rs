@@ -21,6 +21,11 @@ use deno_graph::ResolutionError;
 use deno_graph::SpecifierError;
 use deno_graph::WorkspaceFastCheckOption;
 use deno_graph::packages::JsrVersionResolver;
+use deno_graph::source::EnsureCachedFuture;
+use deno_graph::source::LoadError;
+use deno_graph::source::LoadFuture;
+use deno_graph::source::LoadOptions;
+use deno_graph::source::LoadResponse;
 use deno_graph::source::Loader;
 use deno_graph::source::ResolveError;
 use deno_path_util::url_to_file_path;
@@ -30,6 +35,7 @@ use ende_config::ende_json::CompilerOptionTypesDeserializeError;
 use ende_config::workspace::JsrPackageConfig;
 use ende_core::ModuleSpecifier;
 use ende_core::error::AnyError;
+use ende_core::futures::FutureExt;
 use ende_core::parking_lot::Mutex;
 use ende_core::serde_json;
 use ende_resolver::cache::ParsedSourceCache;
@@ -53,6 +59,8 @@ use crate::args::jsr_url;
 use crate::cache;
 use crate::cache::GlobalHttpCache;
 use crate::cache::ModuleInfoCache;
+use crate::civet::CivetOptions;
+use crate::civet::CivetResolver;
 use crate::colors;
 use crate::file_fetcher::CliDenoGraphLoader;
 use crate::file_fetcher::CliFileFetcher;
@@ -508,7 +516,7 @@ impl ModuleGraphCreator {
     &self,
     options: CreatePublishGraphOptions<'_>,
   ) -> Result<ModuleGraph, AnyError> {
-    struct PublishLoader(CliDenoGraphLoader);
+    struct PublishLoader(CliGraphLoader);
 
     impl Loader for PublishLoader {
       fn load(
@@ -743,8 +751,125 @@ pub struct BuildGraphOptions<'a> {
   pub loader: Option<&'a dyn Loader>,
 }
 
+/// The CLI graph loader with `.civet` sources replaced by their TypeScript
+/// output. Everything else is delegated to [`CliDenoGraphLoader`].
+pub struct CliGraphLoader {
+  inner: CliDenoGraphLoader,
+  civet: Arc<CivetResolver>,
+}
+
+impl CliGraphLoader {
+  pub fn new(inner: CliDenoGraphLoader, civet: Arc<CivetResolver>) -> Self {
+    Self { inner, civet }
+  }
+
+  pub fn insert_file_header_override(
+    &mut self,
+    specifier: ModuleSpecifier,
+    headers: HashMap<String, String>,
+  ) {
+    self.inner.insert_file_header_override(specifier, headers);
+  }
+
+  #[allow(
+    clippy::disallowed_types,
+    reason = "Arc is needed for source content"
+  )]
+  pub fn set_file_content_overrides(
+    &mut self,
+    overrides: HashMap<ModuleSpecifier, Arc<[u8]>>,
+  ) {
+    self.inner.set_file_content_overrides(overrides);
+  }
+
+  pub fn enable_loading_cache_info(&mut self) {
+    self.inner.enable_loading_cache_info();
+  }
+}
+
+fn is_civet_specifier(specifier: &ModuleSpecifier) -> bool {
+  specifier.path().to_ascii_lowercase().ends_with(".civet")
+}
+
+fn civet_load_error(error: impl std::fmt::Display) -> LoadError {
+  LoadError::Other(Arc::new(JsErrorBox::generic(error.to_string())))
+}
+
+impl Loader for CliGraphLoader {
+  fn load(
+    &self,
+    specifier: &ModuleSpecifier,
+    options: LoadOptions,
+  ) -> LoadFuture {
+    let response = self.inner.load(specifier, options);
+    if !is_civet_specifier(specifier) {
+      return response;
+    }
+
+    let civet = self.civet.clone();
+    async move {
+      let Some(response) = response.await? else {
+        return Ok(None);
+      };
+      match response {
+        LoadResponse::Module {
+          content,
+          mtime,
+          specifier: final_specifier,
+          maybe_headers,
+        } => {
+          let compiler = civet.compiler().map_err(civet_load_error)?;
+          let source = String::from_utf8_lossy(&content).into_owned();
+          let filename = final_specifier.to_string();
+          let output = compiler
+            .compile(source, filename, CivetOptions::default())
+            .await
+            .map_err(civet_load_error)?;
+          let mut headers = maybe_headers.unwrap_or_default();
+          headers.insert(
+            "content-type".to_string(),
+            "text/tsx; charset=utf-8".to_string(),
+          );
+          Ok(Some(LoadResponse::Module {
+            content: output.code.into_bytes().into(),
+            mtime,
+            specifier: final_specifier,
+            maybe_headers: Some(headers),
+          }))
+        }
+        other => Ok(Some(other)),
+      }
+    }
+    .boxed_local()
+  }
+
+  fn ensure_cached(
+    &self,
+    specifier: &ModuleSpecifier,
+    options: LoadOptions,
+  ) -> EnsureCachedFuture {
+    self.inner.ensure_cached(specifier, options)
+  }
+
+  fn cache_info_enabled(&self) -> bool {
+    self.inner.cache_info_enabled()
+  }
+
+  fn get_cache_info(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> Option<deno_graph::source::CacheInfo> {
+    self.inner.get_cache_info(specifier)
+  }
+
+  fn max_redirects(&self) -> usize {
+    self.inner.max_redirects()
+  }
+}
+
 pub struct ModuleGraphBuilder {
   caches: Arc<cache::Caches>,
+  civet: Arc<CivetResolver>,
   cli_options: Arc<CliOptions>,
   compiler_options_resolver: Arc<CompilerOptionsResolver>,
   file_fetcher: Arc<CliFileFetcher>,
@@ -780,8 +905,11 @@ impl ModuleGraphBuilder {
     sys: CliSys,
     load_reporter: Option<GraphLoaderReporterRc>,
   ) -> Self {
+    let civet =
+      Arc::new(CivetResolver::new(cli_options.initial_cwd().to_path_buf()));
     Self {
       caches,
+      civet,
       cli_options,
       compiler_options_resolver,
       file_fetcher,
@@ -830,7 +958,7 @@ impl ModuleGraphBuilder {
     #[allow(clippy::large_enum_variant, reason = "not important")]
     enum LoaderRef<'a> {
       Borrowed(&'a dyn Loader),
-      Owned(CliDenoGraphLoader),
+      Owned(CliGraphLoader),
     }
 
     impl LoaderRef<'_> {
@@ -1167,9 +1295,7 @@ impl ModuleGraphBuilder {
   }
 
   /// Creates the default loader used for creating a graph.
-  pub fn create_graph_loader_with_root_permissions(
-    &self,
-  ) -> CliDenoGraphLoader {
+  pub fn create_graph_loader_with_root_permissions(&self) -> CliGraphLoader {
     self.create_graph_loader_with_permissions(
       self.root_permissions_container.clone(),
       None,
@@ -1180,17 +1306,22 @@ impl ModuleGraphBuilder {
     &self,
     permissions: PermissionsContainer,
     file_permission_api_name: Option<&'static str>,
-  ) -> CliDenoGraphLoader {
-    CliDenoGraphLoader::new(
-      self.file_fetcher.clone(),
-      self.global_http_cache.clone(),
-      self.sys.clone(),
-      ende_resolver::file_fetcher::DenoGraphLoaderOptions {
-        file_header_overrides: self.cli_options.resolve_file_header_overrides(),
-        permissions: Some(permissions),
-        file_permission_api_name,
-        reporter: self.load_reporter.clone(),
-      },
+  ) -> CliGraphLoader {
+    CliGraphLoader::new(
+      CliDenoGraphLoader::new(
+        self.file_fetcher.clone(),
+        self.global_http_cache.clone(),
+        self.sys.clone(),
+        ende_resolver::file_fetcher::DenoGraphLoaderOptions {
+          file_header_overrides: self
+            .cli_options
+            .resolve_file_header_overrides(),
+          permissions: Some(permissions),
+          file_permission_api_name,
+          reporter: self.load_reporter.clone(),
+        },
+      ),
+      self.civet.clone(),
     )
   }
 

@@ -3,6 +3,7 @@
 mod args;
 mod cache;
 mod cdp;
+mod civet;
 mod ende_types;
 mod extensions;
 mod factory;
