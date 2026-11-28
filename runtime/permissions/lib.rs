@@ -922,10 +922,13 @@ fn config_in_folder(dir: &Path, code_too: bool) -> Option<PathBuf> {
     let Ok(entries) = std::fs::read_dir(&folder) else {
       return Some(folder);
     };
+    let Ok(mut entries) = entries.collect::<Result<Vec<_>, _>>() else {
+      return Some(folder);
+    };
+    // By name, so the entry a refusal names is the same on every file system
+    // (APFS lists folders sorted, ext4 doesn't). (Ende only.)
+    entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-      let Ok(entry) = entry else {
-        return Some(folder);
-      };
       let path = entry.path();
       if is_config_name(&path) {
         return Some(path);

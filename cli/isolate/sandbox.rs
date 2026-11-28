@@ -1421,10 +1421,13 @@ fn code_in_folder(
     let Ok(entries) = std::fs::read_dir(&dir) else {
       return Some(CodeFound::Opaque(dir));
     };
+    let Ok(mut entries) = entries.collect::<Result<Vec<_>, _>>() else {
+      return Some(CodeFound::Opaque(dir));
+    };
+    // By name, so the entry a refusal names is the same on every file system
+    // (APFS lists folders sorted, ext4 doesn't). (Ende only.)
+    entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-      let Ok(entry) = entry else {
-        return Some(CodeFound::Opaque(dir));
-      };
       let path = entry.path();
       if own.is_some_and(|own| path.starts_with(own)) {
         continue;
