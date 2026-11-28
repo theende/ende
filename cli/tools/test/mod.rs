@@ -2122,7 +2122,8 @@ async fn fetch_specifiers_with_test_mode(
     if matches!(
       media_type,
       MediaType::Unknown | MediaType::Dts | MediaType::Markdown
-    ) {
+    ) && !is_civet_specifier(specifier)
+    {
       *mode = TestMode::Documentation
     }
   }
@@ -2130,8 +2131,12 @@ async fn fetch_specifiers_with_test_mode(
   Ok(specifiers_with_mode)
 }
 
+fn is_civet_specifier(specifier: &ModuleSpecifier) -> bool {
+  specifier.path().to_ascii_lowercase().ends_with(".civet")
+}
+
 /// Returns whether the specifier points at a file the module graph can parse
-/// (i.e. a script, not a markdown doc-test file). Mirrors the partition used in
+/// (i.e., a script, not a markdown doc-test file). Mirrors the partition used in
 /// watch mode.
 fn is_script_specifier(specifier: &ModuleSpecifier) -> bool {
   deno_path_util::url_to_file_path(specifier)

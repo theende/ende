@@ -14,7 +14,7 @@ pub fn is_script_ext(path: &Path) -> bool {
   if let Some(ext) = get_extension(path) {
     matches!(
       ext.as_str(),
-      "ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts"
+      "ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts" | "civet"
     )
   } else {
     false
@@ -34,6 +34,7 @@ pub fn is_importable_ext(path: &Path) -> bool {
         | "mts"
         | "cjs"
         | "cts"
+        | "civet"
         | "json"
         | "wasm"
     )
@@ -292,6 +293,8 @@ mod test {
     assert!(is_script_ext(Path::new("testdata/run/002_hello.ts")));
     assert!(is_script_ext(Path::new("foo.jsx")));
     assert!(is_script_ext(Path::new("foo.tsx")));
+    assert!(is_script_ext(Path::new("foo.civet")));
+    assert!(is_script_ext(Path::new("foo.CIVET")));
     assert!(is_script_ext(Path::new("foo.TS")));
     assert!(is_script_ext(Path::new("foo.TSX")));
     assert!(is_script_ext(Path::new("foo.JS")));
