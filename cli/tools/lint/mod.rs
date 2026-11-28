@@ -54,6 +54,7 @@ use crate::util::display;
 use crate::util::file_watcher;
 use crate::util::file_watcher::WatcherCommunicator;
 use crate::util::fs::canonicalize_path;
+use crate::util::path::is_civet_ext;
 use crate::util::path::is_script_ext;
 use crate::util::sync::AtomicFlag;
 
@@ -119,17 +120,40 @@ pub async fn lint(
       &lint_flags,
       factory.workspace_resolver().await?.maybe_import_map(),
     )?;
-    for paths_with_options in paths_with_options_batches {
-      linter
-        .lint_files(
-          cli_options,
-          paths_with_options.options,
-          paths_with_options.dir,
-          paths_with_options.paths,
+    let mut civet_has_error = false;
+    let mut checked_non_civet = false;
+    for mut paths_with_options in paths_with_options_batches {
+      let (civet_paths, paths): (Vec<_>, Vec<_>) = paths_with_options
+        .paths
+        .drain(..)
+        .partition(|path| is_civet_ext(path));
+      if !civet_paths.is_empty() {
+        civet_has_error |= crate::civet::lint::lint(
+          &civet_paths,
+          paths_with_options.options.fix,
+          lint_flags.json,
+          cli_options.initial_cwd(),
         )
         .await?;
+      }
+      if !paths.is_empty() {
+        checked_non_civet = true;
+        linter
+          .lint_files(
+            cli_options,
+            paths_with_options.options,
+            paths_with_options.dir,
+            paths,
+          )
+          .await?;
+      }
     }
-    linter.finish()
+    let linter_success = if checked_non_civet {
+      linter.finish()
+    } else {
+      true
+    };
+    linter_success && !civet_has_error
   };
   if !success {
     ende_runtime::exit(1);
@@ -176,6 +200,19 @@ async fn lint_with_watch_inner(
     };
   }
 
+  let mut civet_paths = Vec::new();
+  for paths_with_options in &mut paths_with_options_batches {
+    let (civet, paths): (Vec<_>, Vec<_>) = paths_with_options
+      .paths
+      .drain(..)
+      .partition(|path| is_civet_ext(path));
+    civet_paths.extend(civet);
+    paths_with_options.paths = paths;
+  }
+
+  let checked_non_civet = paths_with_options_batches
+    .iter()
+    .any(|batch| !batch.paths.is_empty());
   let mut linter = WorkspaceLinter::new(
     factory.caches()?.clone(),
     factory.lint_rule_provider().await?,
@@ -185,17 +222,31 @@ async fn lint_with_watch_inner(
     &cli_options.resolve_workspace_lint_options(&lint_flags)?,
   );
   for paths_with_options in paths_with_options_batches {
-    linter
-      .lint_files(
-        cli_options,
-        paths_with_options.options,
-        paths_with_options.dir,
-        paths_with_options.paths,
-      )
-      .await?;
+    if !paths_with_options.paths.is_empty() {
+      linter
+        .lint_files(
+          cli_options,
+          paths_with_options.options,
+          paths_with_options.dir,
+          paths_with_options.paths,
+        )
+        .await?;
+    }
   }
 
-  linter.finish();
+  if checked_non_civet {
+    linter.finish();
+  }
+
+  if !civet_paths.is_empty() {
+    let _ = crate::civet::lint::lint(
+      &civet_paths,
+      lint_flags.fix,
+      lint_flags.json,
+      cli_options.initial_cwd(),
+    )
+    .await;
+  }
 
   Ok(())
 }

@@ -9,6 +9,7 @@ use crate::lsp::language_server::LanguageServer;
 mod analysis;
 mod cache;
 mod capabilities;
+mod civet_proxy;
 mod client;
 mod code_lens;
 mod compiler_options;
@@ -39,6 +40,16 @@ mod tsc;
 mod urls;
 
 pub async fn start() -> Result<(), AnyError> {
+  if std::env::var_os("ENDE_LSP_INTERNAL").is_none()
+    && let Some(civet_lsp) =
+      civet_proxy::find_civet_lsp(&std::env::current_dir()?)
+  {
+    return civet_proxy::run(civet_lsp).await;
+  }
+  start_inner().await
+}
+
+async fn start_inner() -> Result<(), AnyError> {
   let stdin = tokio::io::stdin();
   let stdout = tokio::io::stdout();
 

@@ -43,6 +43,11 @@ pub fn is_importable_ext(path: &Path) -> bool {
   }
 }
 
+/// Whether the path is a Civet source file.
+pub fn is_civet_ext(path: &Path) -> bool {
+  get_extension(path).is_some_and(|ext| ext == "civet")
+}
+
 /// Get the extension of a file in lowercase.
 pub fn get_extension(file_path: &Path) -> Option<String> {
   file_path

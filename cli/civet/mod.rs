@@ -21,6 +21,8 @@
 //! The compiler runtime has no Ende ops or permissions, so `comptime` code has
 //! no capabilities.
 
+pub mod lint;
+
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
