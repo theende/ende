@@ -42,7 +42,7 @@ mod urls;
 pub async fn start() -> Result<(), AnyError> {
   if std::env::var_os("ENDE_LSP_INTERNAL").is_none()
     && let Some(civet_lsp) =
-      civet_proxy::find_civet_lsp(&std::env::current_dir()?)
+      civet_proxy::find_civet_lsp(&crate::util::env::resolve_cwd(None)?)
   {
     return civet_proxy::run(civet_lsp).await;
   }

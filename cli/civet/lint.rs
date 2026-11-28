@@ -60,7 +60,7 @@ pub async fn lint(
       "Civet lint needs `civetlint` from `eslint-plugin-civet`. Install it, or point ENDE_CIVET_LINT at the binary."
     )
   })?;
-  let linter = std::fs::canonicalize(&linter).unwrap_or(linter);
+  let linter = crate::util::fs::canonicalize_path(&linter).unwrap_or(linter);
   let mut command = if matches!(
     linter.extension().and_then(|ext| ext.to_str()),
     Some("js" | "mjs" | "cjs")

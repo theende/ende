@@ -381,7 +381,8 @@ fn find_bundle(start_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn bundle_from_path(path: &Path) -> Option<PathBuf> {
-  let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+  let path = crate::util::fs::canonicalize_path(path)
+    .unwrap_or_else(|_| path.to_path_buf());
   if path.is_file() && path.file_name().is_some_and(|name| name == BUNDLE_NAME)
   {
     return Some(path);

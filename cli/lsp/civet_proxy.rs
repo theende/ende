@@ -163,12 +163,16 @@ pub async fn run(civet_lsp: PathBuf) -> Result<(), AnyError> {
               }
             }
           }
-        } else if let Some(id) = message.get("id") {
-          if let Some((server, original_id)) = pending_client_responses.remove(id) {
-            let response = with_id(&message, original_id);
-            let child = match server { Server::Ende => &ende, Server::Civet => &civet };
-            child.send(&response).await?;
-          }
+        } else if let Some(id) = message.get("id")
+          && let Some((server, original_id)) =
+            pending_client_responses.remove(id)
+        {
+          let response = with_id(&message, original_id);
+          let child = match server {
+            Server::Ende => &ende,
+            Server::Civet => &civet,
+          };
+          child.send(&response).await?;
         }
       }
       message = ende.messages.recv() => {
@@ -219,7 +223,7 @@ async fn spawn_ende() -> Result<Child, AnyError> {
 }
 
 async fn spawn_civet(path: PathBuf) -> Result<Child, AnyError> {
-  let path = std::fs::canonicalize(&path).unwrap_or(path);
+  let path = crate::util::fs::canonicalize_path(&path).unwrap_or(path);
   let mut command = if matches!(
     path.extension().and_then(|ext| ext.to_str()),
     Some("js" | "mjs" | "cjs")
