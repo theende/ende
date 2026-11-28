@@ -1,0 +1,1 @@
+[WILDCARD]isolate["./vendor/none/"] may write [WILDCARD]fifo, which holds [WILDCARD]pipe, a FIFO, socket or device, which Ende doesn't open, so it can't tell whether the folder holds code; grant a folder of data instead

@@ -363,7 +363,8 @@ pub struct LibMainWorkerOptions {
   pub extension_worker_provider:
     Option<Arc<dyn ende_runtime::ops::worker_host::ExtensionWorkerProvider>>,
   /// Starts the workers of the sandboxes the app declares (`isolate` in
-  /// ende.json). Only the main worker gets it.
+  /// ende.json). Only the main worker and the sandboxes' own workers get
+  /// it.
   pub sandbox_worker_provider:
     Option<Arc<dyn ende_runtime::ops::worker_host::SandboxWorkerProvider>>,
 }
@@ -436,6 +437,12 @@ impl<TSys: EndeLibSys> LibWorkerFactorySharedState<TSys> {
         };
       let create_web_worker_cb =
         shared.create_web_worker_callback(stdio.clone());
+      // A sandbox's own worker may start the sandboxes of the rules its
+      // package imports (nested rules); a worker it starts may not.
+      let sandbox_host = args
+        .sandbox_rule
+        .as_ref()
+        .and(shared.options.sandbox_worker_provider.clone());
 
       // The worker of an extension or a sandbox, or one they started (this
       // runs on the new worker's thread, which carries their label): it
@@ -587,6 +594,13 @@ impl<TSys: EndeLibSys> LibWorkerFactorySharedState<TSys> {
         WebWorker::from_options(services, options);
 
       worker.bootstrap(&bootstrap_options);
+      if let Some(provider) = sandbox_host {
+        worker
+          .js_runtime
+          .op_state()
+          .borrow_mut()
+          .put(ende_runtime::ops::worker_host::SandboxWorkerHost(provider));
+      }
 
       // When resource limits are set, install a near-heap-limit callback
       // that terminates the worker's isolate gracefully instead of

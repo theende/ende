@@ -197,6 +197,28 @@ impl LspScopedResolver {
     self.sandbox_rules.as_ref()?.runs_with(rule, manifests)
   }
 
+  /// What the sandbox of `rule` runs with nested in the sandbox of `outer`
+  /// (see `crate::isolate::types::SandboxRules::runs_nested_with`).
+  pub fn sandbox_runs_nested_with<'a>(
+    &self,
+    rule: &str,
+    manifests: impl Iterator<Item = &'a ende_core::serde_json::Value>,
+    outer: &str,
+    outer_manifests: impl Iterator<Item = &'a ende_core::serde_json::Value>,
+  ) -> Option<String> {
+    self.sandbox_rules.as_ref()?.runs_nested_with(
+      rule,
+      manifests,
+      outer,
+      outer_manifests,
+    )
+  }
+
+  /// The matcher of the rule whose sandbox holds `specifier`, if any.
+  pub fn sandbox_rule_of(&self, specifier: &ModuleSpecifier) -> Option<String> {
+    Some(self.sandbox_rules.as_ref()?.rule_of(specifier)?.to_string())
+  }
+
   /// An extension's entry module and its text: read from disk for a local
   /// source, from the HTTP cache for a remote or `jsr:` one. The module is
   /// what the source resolves to (after redirects, or the jsr package's

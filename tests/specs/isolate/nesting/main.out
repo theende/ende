@@ -1,0 +1,12 @@
+Recorded isolate["./vendor/inner/"] in ende.lock; it will run with: read [WILDCARD]data, [WILDCARD]more
+Recorded isolate["./vendor/outer/"] in ende.lock; it will run with: read [WILDCARD]data, [WILDCARD]other
+outer reads data: "data"
+outer reads other: "other"
+inner is proxied: true
+inner reads data: "data"
+inner reads more: NotCapable: ./vendor/inner/: Requires read access to "more/m.txt", which isolate["./vendor/outer/"] isn't allowed. isolate["./vendor/inner/"] is imported from inside the sandbox of isolate["./vendor/outer/"], so it can only narrow that sandbox's permissions; grant it in ende.json under isolate["./vendor/outer/"].permissions.read too
+inner reads other: NotCapable: ./vendor/inner/: Requires read access to "other/o.txt"; grant it in ende.json under isolate["./vendor/inner/"].permissions.read
+inner opens a root: NotCapable: ./vendor/inner/: Requires read access to "other"; grant it in ende.json under isolate["./vendor/inner/"].permissions.read
+outer passes a root: "other"
+inner from the app reads more: "more"
+inner from the app reads other: NotCapable: ./vendor/inner/: Requires read access to "other/o.txt"; grant it in ende.json under isolate["./vendor/inner/"].permissions.read

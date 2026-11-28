@@ -1,0 +1,10 @@
+Recorded isolate["./vendor/granted/"] in ende.lock; it will run with: [WILDLINE]
+write x.txt: "written"
+write x.js: NotCapable: ./vendor/granted/: Requires write access to "data2/x.js", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+write X.JS: NotCapable: ./vendor/granted/: Requires write access to "data2/X.JS", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+rename x.txt to x.js: NotCapable: ./vendor/granted/: Requires write access to "data2/x.js", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+copy x.txt to y.mjs: NotCapable: ./vendor/granted/: Requires write access to "data2/y.mjs", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+open z.cjs to create it: NotCapable: ./vendor/granted/: Requires write access to "data2/z.cjs", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+temp file ending .ts: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD].ts", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+temp file ending .txt: "created"
+write its own gen.js: "written"

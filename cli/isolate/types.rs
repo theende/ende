@@ -4,8 +4,9 @@
 //!
 //! At run time the app imports a sandboxed module through a generated proxy
 //! (see `super::sandbox`). For type checking, an import from outside a
-//! sandbox into a module it holds resolves to a TypeScript stub instead,
-//! which presents the module as its proxy does:
+//! sandbox into a module it holds (from the app, or from another rule's
+//! sandbox, which a nested rule's package runs inside) resolves to a
+//! TypeScript stub instead, which presents the module as its proxy does:
 //!
 //! - each function export with the same parameters and its result wrapped
 //!   in a `Promise` (`__Proxied`, as for extensions), each constant as it
@@ -292,8 +293,9 @@ impl SandboxRules {
   }
 
   /// Whether an import in `referrer` that resolved to `resolved` is typed
-  /// through a stub: it goes from outside every sandbox into a sandboxed
-  /// module of code.
+  /// through a stub: it goes from outside a sandbox (the app's module, or
+  /// another sandbox's: a nested rule) into a module of code that sandbox
+  /// holds.
   ///
   /// `target` is what `resolved` redirects to, when known: a URL that
   /// redirects into a sandbox is sandboxed when the app runs, so it is
@@ -304,12 +306,14 @@ impl SandboxRules {
     resolved: &ModuleSpecifier,
     target: Option<&ModuleSpecifier>,
   ) -> bool {
+    let from = self.rule_of(referrer);
+    let crosses = |module: &ModuleSpecifier| {
+      self.rule_of(module).is_some_and(|to| Some(to) != from)
+    };
     referrer.scheme() != TYPES_SCHEME
       && referrer.scheme() != "data"
       && (is_code(resolved) || target.is_some_and(is_code))
-      && self.rule_of(referrer).is_none()
-      && (self.rule_of(resolved).is_some()
-        || target.is_some_and(|target| self.rule_of(target).is_some()))
+      && (crosses(resolved) || target.is_some_and(crosses))
   }
 
   /// The `permissions` of the manifest `module` (in the sandbox of `rule`,
@@ -335,6 +339,37 @@ impl SandboxRules {
     rule: &str,
     manifests: impl Iterator<Item = &'a serde_json::Value>,
   ) -> Option<String> {
+    Some(crate::pins::describe_permissions(
+      &self.runs_with_options(rule, manifests)?,
+    ))
+  }
+
+  /// What the sandbox of `rule` runs with nested in the sandbox of `outer`
+  /// (a module of `outer` imports it): what each runs with, as
+  /// [`Self::runs_with`] works it out from their entries' manifests,
+  /// intersected.
+  pub fn runs_nested_with<'a>(
+    &self,
+    rule: &str,
+    manifests: impl Iterator<Item = &'a serde_json::Value>,
+    outer: &str,
+    outer_manifests: impl Iterator<Item = &'a serde_json::Value>,
+  ) -> Option<String> {
+    let inner = self.runs_with_options(rule, manifests)?;
+    let outer = self.runs_with_options(outer, outer_manifests)?;
+    let parser =
+      ende_runtime::ende_permissions::RuntimePermissionDescriptorParser::new(
+        self.sys.clone(),
+      );
+    let (nested, _) = outer.intersect_requested(&inner, &parser).ok()?;
+    Some(crate::pins::describe_permissions(&nested))
+  }
+
+  fn runs_with_options<'a>(
+    &self,
+    rule: &str,
+    manifests: impl Iterator<Item = &'a serde_json::Value>,
+  ) -> Option<ende_runtime::ende_permissions::PermissionsOptions> {
     let config = self.config.rules.get(rule)?;
     let grant =
       crate::args::extension_grant_permissions_options(&config.permissions)
@@ -366,7 +401,7 @@ impl SandboxRules {
       &parser,
     )
     .ok()?;
-    Some(crate::pins::describe_permissions(&options))
+    Some(options)
   }
 }
 
@@ -418,8 +453,8 @@ impl IsolateTypes {
     let mut found = HashMap::new();
     for from in graph.redirects.keys() {
       let target = graph.resolve(from);
-      if self.rules.rule_of(from).is_none()
-        && self.rules.rule_of(target).is_some()
+      if self.rules.rule_of(target).is_some()
+        && self.rules.rule_of(from) != self.rules.rule_of(target)
         && is_code(target)
       {
         found.insert(from.clone(), target.clone());
@@ -433,15 +468,15 @@ impl IsolateTypes {
       let deno_graph::Module::Js(module) = module else {
         continue;
       };
-      if stub_entry(&module.specifier).is_some()
-        || self.rules.rule_of(&module.specifier).is_some()
-      {
+      if stub_entry(&module.specifier).is_some() {
         continue;
       }
+      let own = self.rules.rule_of(&module.specifier);
       if module.dependencies.values().any(|dependency| {
         dependency
           .get_code()
-          .is_some_and(|code| found.contains_key(code))
+          .and_then(|code| found.get(code))
+          .is_some_and(|target| self.rules.rule_of(target) != own)
       }) {
         importers.push(module.specifier.clone());
       }

@@ -1,0 +1,7 @@
+Recorded isolate["./vendor/granted/"] in ende.lock; it will run with: [WILDLINE]
+make its own tool executable: "chmod"
+link its tool into data2: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD]tool" to link "[WILDCARD]tool" there, which is in its own folder: a hard link would put a file of its own folder (and what is later written to it there) outside it, so no sandbox or extension may link out of its own folder
+link its notes into data2: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD]notes" to link "[WILDCARD]mod.ts" there, which is in its own folder: a hard link would put a file of its own folder (and what is later written to it there) outside it, so no sandbox or extension may link out of its own folder
+chmod +x a linked file in its own folder: NotCapable: ./vendor/granted/: Requires write access to "vendor/granted/later", which has more than one name (a hard link), so writing it would change it under its other names too, which may be outside what this sandbox or extension may write
+write a linked file in its own folder: NotCapable: ./vendor/granted/: Requires write access to "vendor/granted/later", which has more than one name (a hard link), so writing it would change it under its other names too, which may be outside what this sandbox or extension may write
+data2/later: echo later

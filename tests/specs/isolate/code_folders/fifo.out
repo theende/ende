@@ -1,0 +1,2 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+write root on fifo: NotCapable: isolate["./vendor/none/"] may write [WILDCARD]fifo through the Ende.Root it is passed, which holds [WILDCARD]pipe, a FIFO, socket or device, which Ende doesn't open, so it can't tell whether the folder holds code; pass it a root on a folder of data instead, or a read-only root

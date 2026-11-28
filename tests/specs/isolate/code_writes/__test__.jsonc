@@ -1,0 +1,32 @@
+{
+  "tempDir": true,
+  "tests": {
+    // Through a write root on a folder of data, a sandbox writes data but
+    // creates, renames into or opens to create no file Ende could load as
+    // code, in any case.
+    "through_a_root": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write=data root.ts",
+      "output": "root.out"
+    },
+    // By a write grant on a folder of data, the same, copies and temp files
+    // included; its own folder still takes code.
+    "by_a_grant": {
+      "args": "run --quiet --allow-read --allow-write grant.ts",
+      "output": "grant.out"
+    },
+    // Nor does a sandbox make a file executable outside its own folder (by
+    // chmod, or a mode it writes a file with); it still may in its own.
+    // A hard link doesn't put a file of the sandbox's own folder outside it,
+    // and a file with another name is neither made executable nor written.
+    "no_links_out_of_its_folder": {
+      "if": "unix",
+      "args": "run --quiet --allow-read --allow-write link.ts",
+      "output": "link.out"
+    },
+    "no_executables_outside_its_folder": {
+      "if": "unix",
+      "args": "run --quiet --unstable-fs --allow-read --allow-write exec.ts",
+      "output": "exec.out"
+    }
+  }
+}

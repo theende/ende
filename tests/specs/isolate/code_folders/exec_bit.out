@@ -1,0 +1,2 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+write root on bin: NotCapable: isolate["./vendor/none/"] may write [WILDCARD]bin through the Ende.Root it is passed, which holds [WILDCARD]tool, a file Ende could load as code (another entry point, a test or a module a later run starts with the app's permissions); pass it a root on a folder of data instead, or a read-only root

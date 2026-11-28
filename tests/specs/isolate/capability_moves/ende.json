@@ -1,0 +1,12 @@
+{
+  "workspace": ["./packages/*"],
+  "isolate": {
+    "./vendor/none/": { "permissions": [] },
+    "./vendor/granted/": {
+      "permissions": {
+        "read": ["./vendor/granted", "./packages"],
+        "write": ["./vendor/granted", "./packages"]
+      }
+    }
+  }
+}

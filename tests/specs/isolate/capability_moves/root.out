@@ -1,0 +1,5 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+root over a staged config folder: NotCapable: isolate["./vendor/none/"] may write [WILDCARD]staging through the Ende.Root it is passed, which holds [WILDCARD], a file Ende could load as code (another entry point, a test or a module a later run starts with the app's permissions); pass it a root on a folder of data instead, or a read-only root
+move a folder holding ende.lock: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]moved" to move "[WILDCARD]stage" there, but it holds [WILDCARD]ende.lock, a config file or lockfile Ende looks for (by any spelling), a file Ende could load as code or an executable file (outside its own folder), or a link it can't look into, so no sandbox or extension may move it
+drop/moved: false
+move a plain folder: "moved"

@@ -162,6 +162,11 @@ pub fn op_ffi_load<'scope>(
     Some(loader) => loader.load_and_resolve_path(&path)?,
     None => Cow::Borrowed(path.as_ref()),
   };
+  // A native library is code: none is loaded from where a sandbox or
+  // extension may write, or a file one wrote, as for modules (see
+  // `ende_permissions::check_code_load`). (Ende only.)
+  ende_permissions::check_code_load(real_path.as_ref())
+    .map_err(|message| JsErrorBox::new("NotCapable", message))?;
   let lib = Library::open(real_path.as_ref()).map_err(|e| {
     dlopen2::Error::OpeningLibraryError(std::io::Error::other(format_error(
       e, &real_path,

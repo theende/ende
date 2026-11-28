@@ -14,6 +14,10 @@
 //!   the sandbox's permissions.
 //! - Its permissions come from ende.json alone, through
 //!   [`CliSandboxWorkerProvider`], never from JS.
+//! - Its package may import another rule's package the same way, through
+//!   that package's proxy: it then runs in a sandbox nested in this one,
+//!   whose permissions are chained to this sandbox's (see
+//!   `op_create_sandbox_worker`).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -94,6 +98,11 @@ pub struct SandboxRegistry {
   /// The folder commands run from, for the `ende install --entrypoint`
   /// command a block message prints.
   cwd: PathBuf,
+  /// What rule B checks write grants against, kept for write roots.
+  write_context: std::sync::OnceLock<WriteContext>,
+  /// Whether the write grants hold no code (checked once, see
+  /// [`Self::check_write_grants_against_graph`]).
+  grants_hold_no_code: std::sync::OnceLock<Result<(), String>>,
 }
 
 /// A sandbox whose entries' manifests were read and whose pin was checked.
@@ -146,6 +155,8 @@ impl SandboxRegistry {
       prepared: Default::default(),
       noticed: Default::default(),
       cwd,
+      write_context: Default::default(),
+      grants_hold_no_code: Default::default(),
     }
   }
 
@@ -844,9 +855,10 @@ impl SandboxRegistry {
     crate::pins::approve_changes(items, lockfile, yes)
   }
 
-  /// The error for an import, from inside sandbox `outer`, of a module in
-  /// another sandbox.
-  pub fn nested_error(
+  /// The error for an import, in a worker that sandbox `outer` started, of
+  /// a module in another sandbox: only the sandbox's own worker starts the
+  /// sandboxes nested in it.
+  pub fn nested_in_worker_error(
     &self,
     outer: SandboxId,
     inner: SandboxId,
@@ -854,7 +866,23 @@ impl SandboxRegistry {
     referrer: &str,
   ) -> JsErrorBox {
     JsErrorBox::type_error(format!(
-      "\"{specifier}\" is in the sandbox of isolate[\"{}\"], but it is imported from inside the sandbox of isolate[\"{}\"] (by {referrer}). Sandboxes can't be nested yet: change the rules so that one sandbox holds both",
+      "\"{specifier}\" is in the sandbox of isolate[\"{}\"], and it is imported in a worker that the sandbox of isolate[\"{}\"] started (by {referrer}). A sandbox imports another rule's package only in its own worker, not in a worker it starts",
+      self.matcher(inner),
+      self.matcher(outer),
+    ))
+  }
+
+  /// The error for loading, in sandbox `outer`'s worker, a module of
+  /// another sandbox as code: it runs only in a sandbox of its own, nested
+  /// in this one, behind its proxy.
+  pub fn nested_load_error(
+    &self,
+    outer: SandboxId,
+    inner: SandboxId,
+    specifier: &ModuleSpecifier,
+  ) -> JsErrorBox {
+    JsErrorBox::type_error(format!(
+      "\"{specifier}\" is in the sandbox of isolate[\"{}\"], so it runs only there, imported from inside the sandbox of isolate[\"{}\"] through its proxy",
       self.matcher(inner),
       self.matcher(outer),
     ))
@@ -985,15 +1013,30 @@ impl SandboxRegistry {
 
   /// Errors if a rule grants write access to the folder that holds the
   /// app's ende.json (or to everything): the sandbox could then rewrite the
-  /// app around the protected paths.
+  /// app around the protected paths. Nor may a grant hold what
+  /// [`Self::check_writable`] refuses (rule B). Keeps what it was checked
+  /// against, for the roots the app passes into sandboxes later
+  /// ([`Self::check_write_root`]).
   pub fn check_write_grants(
     &self,
     project_root: &std::path::Path,
     extension_folders: &[(String, PathBuf)],
     task_paths: &[(String, PathBuf)],
   ) -> Result<(), JsErrorBox> {
-    let root =
-      real_path(project_root).unwrap_or_else(|| project_root.to_path_buf());
+    let context = self.write_context.get_or_init(|| WriteContext {
+      project_root: real_path(project_root)
+        .unwrap_or_else(|| project_root.to_path_buf()),
+      extension_folders: extension_folders.to_vec(),
+      task_paths: task_paths
+        .iter()
+        .map(|(task, path)| {
+          (
+            task.clone(),
+            real_path(path).unwrap_or_else(|| path.clone()),
+          )
+        })
+        .collect(),
+    });
     for (matcher, rule) in &self.config.rules {
       let grant = extension_grant_permissions_options(&rule.permissions)
         .map_err(|err| JsErrorBox::type_error(err.to_string()))?;
@@ -1003,12 +1046,52 @@ impl SandboxRegistry {
         Some(list) => list.iter().any(|entry| {
           let entry = std::path::Path::new(entry);
           let entry = real_path(entry).unwrap_or_else(|| entry.to_path_buf());
-          root.starts_with(entry)
+          context.project_root.starts_with(entry)
         }),
       };
       if holds_root {
         return Err(JsErrorBox::type_error(format!(
           "isolate[\"{matcher}\"] grants write access to the folder that holds ende.json, or above it (or to everything). A sandbox could then rewrite the app; grant only the folders it writes, like \"./out\"."
+        )));
+      }
+    }
+    for (matcher, writable) in self.write_grant_paths() {
+      self.check_writable(context, &matcher, &writable, WriteAccess::Grant)?;
+    }
+    Ok(())
+  }
+
+  /// Rule B for a folder that sandbox `matcher` may write (`writable`, with
+  /// symlinks resolved), by a write grant or through a write root: it may
+  /// not overlap, either way, a script a task runs, what configures or pins
+  /// the app (its protected paths), or the folder of another sandbox or of
+  /// an extension. (The project's folder, and the app's modules, are
+  /// checked by the callers.)
+  fn check_writable(
+    &self,
+    context: &WriteContext,
+    matcher: &str,
+    writable: &std::path::Path,
+    access: WriteAccess,
+  ) -> Result<(), JsErrorBox> {
+    let within = ende_runtime::ende_permissions::path_within;
+    let subject = access.subject(matcher, writable);
+    let remedy = access.remedy();
+    for (task, path) in &context.task_paths {
+      if within(path, writable) || within(writable, path) {
+        let (noun, narrow) = match access {
+          WriteAccess::Grant => (
+            "write grant",
+            "Move the script out of the granted folder, or narrow the grant",
+          ),
+          WriteAccess::Root => (
+            "write root",
+            "Move the script out of the root's folder, or pass a narrower root",
+          ),
+        };
+        return Err(access.error(format!(
+          "{subject}, which holds {}, which task \"{task}\" runs; a sandbox's {noun} can't cover a script a task runs. {narrow}",
+          path.display()
         )));
       }
     }
@@ -1019,55 +1102,74 @@ impl SandboxRegistry {
       .iter()
       .map(|path| real_path(path).unwrap_or_else(|| path.clone()))
       .collect::<Vec<_>>();
+    if let Some(path) = protected.iter().find(|path| within(path, writable)) {
+      return Err(access.error(format!(
+        "{subject}, which holds {}, a config file or lockfile Ende uses (or its import map, vendor folder, node_modules or module cache); {remedy}",
+        path.display()
+      )));
+    }
+    if let Some(path) = protected.iter().find(|path| within(writable, path)) {
+      return Err(access.error(format!(
+        "{subject}, which is inside {}, where the app keeps its config, lockfile, import map, vendor folder, node_modules or module cache; {remedy}",
+        path.display()
+      )));
+    }
     let own_folders = self.own_folders();
-    for (matcher, writable) in self.write_grant_paths() {
-      let within = ende_runtime::ende_permissions::path_within;
-      for (task, path) in task_paths {
-        let path = real_path(path).unwrap_or_else(|| path.clone());
-        if within(&path, &writable) || within(&writable, &path) {
-          return Err(JsErrorBox::type_error(format!(
-            "isolate[\"{matcher}\"] may write {}, which holds {}, which task \"{task}\" runs; a sandbox's write grant can't cover a script a task runs. Move the script out of the granted folder, or narrow the grant",
-            writable.display(),
-            path.display()
-          )));
-        }
-      }
-      if let Some(path) = protected.iter().find(|path| within(path, &writable))
-      {
-        return Err(JsErrorBox::type_error(format!(
-          "isolate[\"{matcher}\"] may write {}, which holds {}, a config file or lockfile Ende uses (or its import map, vendor folder, node_modules or module cache); grant a folder of data instead",
-          writable.display(),
-          path.display()
+    let others = own_folders
+      .iter()
+      .filter(|(other, _)| other != matcher)
+      .map(|(other, folder)| (format!("isolate[\"{other}\"]"), folder))
+      .chain(
+        context
+          .extension_folders
+          .iter()
+          .map(|(name, folder)| (format!("extension \"{name}\""), folder)),
+      );
+    for (other, folder) in others {
+      if within(folder, writable) || within(writable, folder) {
+        return Err(access.error(format!(
+          "{subject}, which overlaps {}, the folder of {other}; {remedy}",
+          folder.display()
         )));
-      }
-      if let Some(path) = protected.iter().find(|path| within(&writable, path))
-      {
-        return Err(JsErrorBox::type_error(format!(
-          "isolate[\"{matcher}\"] may write {}, which is inside {}, where the app keeps its config, lockfile, import map, vendor folder, node_modules or module cache; grant a folder of data instead",
-          writable.display(),
-          path.display()
-        )));
-      }
-      let others = own_folders
-        .iter()
-        .filter(|(other, _)| *other != matcher)
-        .map(|(other, folder)| (format!("isolate[\"{other}\"]"), folder))
-        .chain(
-          extension_folders
-            .iter()
-            .map(|(name, folder)| (format!("extension \"{name}\""), folder)),
-        );
-      for (other, folder) in others {
-        if within(folder, &writable) || within(&writable, folder) {
-          return Err(JsErrorBox::type_error(format!(
-            "isolate[\"{matcher}\"] may write {}, which overlaps {}, the folder of {other}; grant a folder of data instead",
-            writable.display(),
-            folder.display()
-          )));
-        }
       }
     }
     Ok(())
+  }
+
+  /// Rule B for a write root on `folder` that the app (or an enclosing
+  /// sandbox) passes into the sandbox of `rule`, checked as it is
+  /// transferred: it may hold no more than a write grant may (see
+  /// [`Self::check_write_grants`]), the project's folder and the app's
+  /// modules included. A read-only root isn't checked. (A refinement of
+  /// decision 3: a root carries its opener's authority, but never over the
+  /// app's code or config, so that what a sandbox writes through it can't
+  /// run with the app's authority on a later run.)
+  pub fn check_write_root(
+    &self,
+    rule: &str,
+    folder: &std::path::Path,
+  ) -> Result<(), JsErrorBox> {
+    let id = self.id_of(rule)?;
+    let matcher = self.matcher(id).to_string();
+    let access = WriteAccess::Root;
+    let writable = real_path(folder).unwrap_or_else(|| folder.to_path_buf());
+    let Some(context) = self.write_context.get() else {
+      return Err(access.error(format!(
+        "{}, which can't be checked before the app's write grants are; pass it a read-only root",
+        access.subject(&matcher, &writable)
+      )));
+    };
+    if context.project_root.starts_with(&writable) {
+      return Err(access.error(format!(
+        "{}, which is the folder that holds ende.json, or above it. A sandbox could then rewrite the app; pass it a root on only the folders it writes, like \"./out\", or a read-only root",
+        access.subject(&matcher, &writable)
+      )));
+    }
+    self.check_writable(context, &matcher, &writable, access)?;
+    let graph = self.main_graph.graph();
+    self
+      .check_writable_against_graph(&graph, &matcher, id, &writable, access)?;
+    self.check_holds_no_code(&matcher, id, &writable, access)
   }
 
   /// What each rule's write grant names, as written (absolute).
@@ -1112,10 +1214,77 @@ impl SandboxRegistry {
     &self,
     graph: &ModuleGraph,
   ) -> Result<(), JsErrorBox> {
-    let writable = self.write_grant_paths();
-    if writable.is_empty() {
-      return Ok(());
+    for (matcher, folder) in self.write_grant_paths() {
+      let id = self.id_of(&matcher)?;
+      self.check_writable_against_graph(
+        graph,
+        &matcher,
+        id,
+        &folder,
+        WriteAccess::Grant,
+      )?;
     }
+    self
+      .grants_hold_no_code
+      .get_or_init(|| {
+        for (matcher, folder) in self.write_grant_paths() {
+          let id = self.id_of(&matcher).map_err(|err| err.to_string())?;
+          self
+            .check_holds_no_code(&matcher, id, &folder, WriteAccess::Grant)
+            .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+      })
+      .clone()
+      .map_err(JsErrorBox::type_error)
+  }
+
+  /// Rule B (decided 2026-11-28): sandbox `id` (`matcher`) may not write
+  /// `folder` if it holds, at any depth, a file Ende could load as code (by
+  /// its extension, see [`is_code_file`]) outside the sandbox's own folder:
+  /// what it wrote there could run with the app's authority on a later run
+  /// (another entry point, a test, a module reached only by a computed
+  /// import), which the in-process fence can't see. A link to a folder, or
+  /// an entry that can't be read, refuses too.
+  fn check_holds_no_code(
+    &self,
+    matcher: &str,
+    id: SandboxId,
+    folder: &std::path::Path,
+    access: WriteAccess,
+  ) -> Result<(), JsErrorBox> {
+    let own = self.classifier.canonical_folder(id, &self.sys);
+    let Some(found) = code_in_folder(folder, own.as_deref()) else {
+      return Ok(());
+    };
+    let subject = access.subject(matcher, folder);
+    let remedy = access.remedy();
+    Err(access.error(match found {
+      CodeFound::Code(path) => format!(
+        "{subject}, which holds {}, a file Ende could load as code (another entry point, a test or a module a later run starts with the app's permissions); {remedy}",
+        path.display()
+      ),
+      CodeFound::Opaque(path) => format!(
+        "{subject}, which holds {}, a link to a folder or an entry Ende can't read, so it can't tell whether the folder holds code; {remedy}",
+        path.display()
+      ),
+      CodeFound::Special(path) => format!(
+        "{subject}, which holds {}, a FIFO, socket or device, which Ende doesn't open, so it can't tell whether the folder holds code; {remedy}",
+        path.display()
+      ),
+    }))
+  }
+
+  /// Rule B against `graph`: sandbox `id` (`matcher`) may not write
+  /// `folder` if it holds a local module of the graph that isn't its own.
+  fn check_writable_against_graph(
+    &self,
+    graph: &ModuleGraph,
+    matcher: &str,
+    id: SandboxId,
+    folder: &std::path::Path,
+    access: WriteAccess,
+  ) -> Result<(), JsErrorBox> {
     for module in graph.modules() {
       let specifier = module.specifier();
       if specifier.scheme() != "file" {
@@ -1126,18 +1295,242 @@ impl SandboxRegistry {
       let Some(real) = self.cached_paths(specifier).pop() else {
         continue;
       };
-      for (matcher, folder) in &writable {
-        let id = self.id_of(matcher)?;
-        if real.starts_with(folder) && !self.is_own(id, graph, specifier) {
-          return Err(JsErrorBox::type_error(format!(
-            "isolate[\"{matcher}\"] may write {}, which holds the app's module {}; grant a folder of data instead",
-            folder.display(),
-            real.display()
-          )));
-        }
+      if real.starts_with(folder) && !self.is_own(id, graph, specifier) {
+        return Err(access.error(format!(
+          "{}, which holds the app's module {}; {}",
+          access.subject(matcher, folder),
+          real.display(),
+          access.remedy()
+        )));
       }
     }
     Ok(())
+  }
+}
+
+/// What [`code_in_folder`] found.
+enum CodeFound {
+  Code(PathBuf),
+  /// A link to a folder, or an entry that can't be read.
+  Opaque(PathBuf),
+  /// A FIFO, a socket or a device: never opened to look into it.
+  Special(PathBuf),
+}
+
+/// Whether Ende could load the file at `path` as a module, by its
+/// extension (`ende_permissions::is_code_file_name`: the list the labelled
+/// write guard refuses outside a sandbox's own folder too).
+fn is_code_file(path: &std::path::Path) -> bool {
+  ende_runtime::ende_permissions::is_code_file_name(path)
+}
+
+/// Whether the regular file at `path` (with `metadata`) is a script or a
+/// program a later run or the user could start, whatever its name (decided
+/// 2026-11-28): it starts with `#!`, or with the magic of a native binary
+/// (Mach-O and its fat header, ELF, PE's `MZ`; only the first four bytes are
+/// read), or on Unix has an executable bit (Windows has none). `Err` when it
+/// can't be read, which refuses. Only ever called for an entry that was a
+/// regular file; one swapped for something else since is refused once open.
+/// Why [`is_script`] can't tell.
+#[derive(Debug)]
+enum ScriptRefused {
+  /// The file can't be opened or read.
+  Unreadable,
+  /// Once opened, it isn't a regular file (swapped since its entry was
+  /// read): a FIFO, a socket or a device.
+  Special,
+}
+
+fn is_script(
+  path: &std::path::Path,
+  metadata: &std::fs::Metadata,
+) -> Result<bool, ScriptRefused> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 != 0 {
+      return Ok(true);
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = metadata;
+  use std::io::Read;
+  let mut start = [0u8; 4];
+  // Opened without blocking, and its type checked again on the open file:
+  // something outside Ende may have swapped a FIFO in since the entry's
+  // type was read. (Windows has no FIFOs a plain open would block on, so it
+  // opens as usual and checks the type the same way.)
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK);
+  }
+  let mut file = options.open(path).map_err(|_| ScriptRefused::Unreadable)?;
+  match file.metadata() {
+    Ok(opened) if opened.is_file() => {}
+    Ok(_) => return Err(ScriptRefused::Special),
+    Err(_) => return Err(ScriptRefused::Unreadable),
+  }
+  let mut read = 0;
+  while read < start.len() {
+    match file.read(&mut start[read..]) {
+      Ok(0) => break,
+      Ok(n) => read += n,
+      Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+      Err(_) => return Err(ScriptRefused::Unreadable),
+    }
+  }
+  let start = &start[..read];
+  const MAGIC: [&[u8]; 9] = [
+    // Mach-O, 32 and 64 bits, either byte order, and the fat header
+    &[0xfe, 0xed, 0xfa, 0xce],
+    &[0xfe, 0xed, 0xfa, 0xcf],
+    &[0xce, 0xfa, 0xed, 0xfe],
+    &[0xcf, 0xfa, 0xed, 0xfe],
+    &[0xca, 0xfe, 0xba, 0xbe],
+    &[0xca, 0xfe, 0xba, 0xbf],
+    // ELF
+    &[0x7f, b'E', b'L', b'F'],
+    // PE
+    b"MZ",
+    b"#!",
+  ];
+  Ok(MAGIC.iter().any(|magic| start.starts_with(magic)))
+}
+
+/// The first code file (see [`is_code_file`] and [`is_script`]) in `folder`
+/// at any depth,
+/// leaving out `own` (a sandbox's own folder, with symlinks resolved), or
+/// the first entry it can't look into. `None` for a folder that doesn't
+/// exist (yet), or isn't a folder.
+fn code_in_folder(
+  folder: &std::path::Path,
+  own: Option<&std::path::Path>,
+) -> Option<CodeFound> {
+  let start = real_path(folder).unwrap_or_else(|| folder.to_path_buf());
+  if own.is_some_and(|own| start.starts_with(own)) {
+    return None;
+  }
+  if !std::fs::symlink_metadata(&start).is_ok_and(|m| m.is_dir()) {
+    return None;
+  }
+  let mut pending = vec![start];
+  while let Some(dir) = pending.pop() {
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+      return Some(CodeFound::Opaque(dir));
+    };
+    for entry in entries {
+      let Ok(entry) = entry else {
+        return Some(CodeFound::Opaque(dir));
+      };
+      let path = entry.path();
+      if own.is_some_and(|own| path.starts_with(own)) {
+        continue;
+      }
+      let Ok(kind) = entry.file_type() else {
+        return Some(CodeFound::Opaque(path));
+      };
+      if kind.is_symlink() {
+        let Some(target) = real_path(&path) else {
+          return Some(CodeFound::Opaque(path));
+        };
+        match std::fs::metadata(&target) {
+          Ok(metadata) if metadata.is_dir() => {
+            return Some(CodeFound::Opaque(path));
+          }
+          Ok(metadata) if !metadata.is_file() => {
+            return Some(CodeFound::Special(path));
+          }
+          Ok(_) if is_code_file(&path) || is_code_file(&target) => {
+            return Some(CodeFound::Code(path));
+          }
+          Ok(metadata) => match is_script(&target, &metadata) {
+            Ok(true) => return Some(CodeFound::Code(path)),
+            Ok(false) => {}
+            Err(ScriptRefused::Special) => {
+              return Some(CodeFound::Special(path));
+            }
+            Err(ScriptRefused::Unreadable) => {
+              return Some(CodeFound::Opaque(path));
+            }
+          },
+          Err(_) => return Some(CodeFound::Opaque(path)),
+        }
+      } else if kind.is_dir() {
+        pending.push(path);
+      } else if !kind.is_file() {
+        // The entry's own type, not followed: nothing but a regular file is
+        // opened.
+        return Some(CodeFound::Special(path));
+      } else if is_code_file(&path) {
+        return Some(CodeFound::Code(path));
+      } else {
+        let Ok(metadata) = entry.metadata() else {
+          return Some(CodeFound::Opaque(path));
+        };
+        match is_script(&path, &metadata) {
+          Ok(true) => return Some(CodeFound::Code(path)),
+          Ok(false) => {}
+          Err(ScriptRefused::Special) => {
+            return Some(CodeFound::Special(path));
+          }
+          Err(ScriptRefused::Unreadable) => {
+            return Some(CodeFound::Opaque(path));
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+/// What rule B was first checked against (see
+/// [`SandboxRegistry::check_write_grants`]), with symlinks resolved.
+struct WriteContext {
+  project_root: PathBuf,
+  extension_folders: Vec<(String, PathBuf)>,
+  task_paths: Vec<(String, PathBuf)>,
+}
+
+/// How a sandbox may write a folder, for rule B's wording: by its write
+/// grant, or through a write root it is passed.
+#[derive(Clone, Copy)]
+enum WriteAccess {
+  Grant,
+  Root,
+}
+
+impl WriteAccess {
+  fn subject(self, matcher: &str, folder: &std::path::Path) -> String {
+    match self {
+      Self::Grant => {
+        format!("isolate[\"{matcher}\"] may write {}", folder.display())
+      }
+      Self::Root => format!(
+        "isolate[\"{matcher}\"] may write {} through the Ende.Root it is passed",
+        folder.display()
+      ),
+    }
+  }
+
+  fn remedy(self) -> &'static str {
+    match self {
+      Self::Grant => "grant a folder of data instead",
+      Self::Root => {
+        "pass it a root on a folder of data instead, or a read-only root"
+      }
+    }
+  }
+
+  /// A grant's error is a config error when the app starts; a root's is a
+  /// denial when it is passed.
+  fn error(self, message: String) -> JsErrorBox {
+    match self {
+      Self::Grant => JsErrorBox::type_error(message),
+      Self::Root => JsErrorBox::new("NotCapable", message),
+    }
   }
 }
 
@@ -1218,6 +1611,14 @@ pub(super) fn cannot_import_message(
 pub struct CliSandboxWorkerProvider(pub Arc<SandboxRegistry>);
 
 impl SandboxWorkerProvider for CliSandboxWorkerProvider {
+  fn check_write_root(
+    &self,
+    rule: &str,
+    folder: &std::path::Path,
+  ) -> Result<(), JsErrorBox> {
+    self.0.check_write_root(rule, folder)
+  }
+
   fn worker_spec(&self, rule: &str) -> Result<SandboxWorkerSpec, JsErrorBox> {
     let registry = &self.0;
     let id = registry.id_of(rule)?;
@@ -1455,6 +1856,106 @@ postMessage({ ready: true });
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn code_files_are_told_by_extension_in_any_case() {
+    for name in [
+      "a.ts", "a.TSX", "a.mts", "a.cts", "a.d.ts", "a.js", "a.JSX", "a.mjs",
+      "a.cjs", "a.json", "a.jsonc", "a.wasm", "a.ts.", "a.js ",
+    ] {
+      assert!(is_code_file(std::path::Path::new(name)), "{name}");
+    }
+    for name in ["a.txt", "a.csv", "a.css", "a.md", "a.json5", "a.map", "a"] {
+      assert!(!is_code_file(std::path::Path::new(name)), "{name}");
+    }
+  }
+
+  #[test]
+  fn a_folder_holding_code_is_found_outside_the_own_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real_path(dir.path()).unwrap();
+    std::fs::create_dir_all(root.join("data").join("deep")).unwrap();
+    std::fs::write(root.join("data").join("a.txt"), "a").unwrap();
+    assert!(code_in_folder(&root.join("data"), None).is_none());
+    std::fs::write(root.join("data").join("deep").join("x.MJS"), "").unwrap();
+    assert!(matches!(
+      code_in_folder(&root.join("data"), None),
+      Some(CodeFound::Code(path)) if path.ends_with("x.MJS")
+    ));
+    // A sandbox's own folder doesn't count, inside the folder or as it.
+    let own = root.join("data").join("deep");
+    assert!(code_in_folder(&root.join("data"), Some(&own)).is_none());
+    assert!(code_in_folder(&own, Some(&own)).is_none());
+    // A folder that doesn't exist yet holds nothing.
+    assert!(code_in_folder(&root.join("missing"), None).is_none());
+    // A binary under any name is told by its magic; so is a script.
+    for (name, start) in [
+      ("macho", &[0xcf, 0xfa, 0xed, 0xfe][..]),
+      ("macho32", &[0xfe, 0xed, 0xfa, 0xce][..]),
+      ("fat", &[0xca, 0xfe, 0xba, 0xbe][..]),
+      ("elf", &[0x7f, b'E', b'L', b'F'][..]),
+      ("pe", &b"MZ\x90\x00"[..]),
+      ("script", &b"#!/bin/sh\n"[..]),
+    ] {
+      let folder = root.join(format!("bin_{name}"));
+      std::fs::create_dir_all(&folder).unwrap();
+      std::fs::write(folder.join("blob"), start).unwrap();
+      assert!(
+        matches!(code_in_folder(&folder, None), Some(CodeFound::Code(_))),
+        "{name}"
+      );
+    }
+    let folder = root.join("short");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("one"), "M").unwrap();
+    assert!(code_in_folder(&folder, None).is_none());
+    #[cfg(unix)]
+    {
+      // A FIFO swapped in after the entry's type was read: opened without
+      // blocking, and refused once the open file's type shows it.
+      let swapped = root.join("swapped");
+      let status = std::process::Command::new("mkfifo")
+        .arg(&swapped)
+        .status()
+        .unwrap();
+      assert!(status.success());
+      let regular = std::fs::metadata(root.join("data").join("a.txt")).unwrap();
+      let (done, check) = std::sync::mpsc::channel();
+      std::thread::spawn(move || {
+        let _ = done.send(matches!(
+          is_script(&swapped, &regular),
+          Err(ScriptRefused::Special)
+        ));
+      });
+      assert_eq!(
+        check.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok(true),
+        "a FIFO opened by the scan must not block it, and must refuse"
+      );
+      // A FIFO is refused by its type, never opened (that would block).
+      let fifo_folder = root.join("fifo");
+      std::fs::create_dir_all(&fifo_folder).unwrap();
+      let status = std::process::Command::new("mkfifo")
+        .arg(fifo_folder.join("pipe"))
+        .status()
+        .unwrap();
+      assert!(status.success());
+      assert!(matches!(
+        code_in_folder(&fifo_folder, None),
+        Some(CodeFound::Special(_))
+      ));
+      std::fs::create_dir_all(root.join("plain")).unwrap();
+      std::os::unix::fs::symlink(
+        root.join("data"),
+        root.join("plain").join("l"),
+      )
+      .unwrap();
+      assert!(matches!(
+        code_in_folder(&root.join("plain"), None),
+        Some(CodeFound::Opaque(_))
+      ));
+    }
+  }
 
   #[test]
   fn proxy_specifiers_round_trip() {

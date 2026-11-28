@@ -1023,6 +1023,94 @@ fn lsp_isolate_types() {
 }
 
 #[test(timeout = 300)]
+fn lsp_isolate_nested_types() {
+  // An import from inside one rule's sandbox into another rule's package
+  // (a nested rule) is typed through its proxy too, and hovering it shows
+  // what the nested sandbox runs with: its grant ∩ the enclosing one's.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{
+  "isolate": {
+    "./vendor/outer/": { "permissions": { "read": ["./data", "./other"] } },
+    "./vendor/inner/": { "permissions": { "read": ["./data", "./more"] } }
+  }
+}"#,
+  );
+  temp_dir.write(
+    "vendor/inner/mod.ts",
+    "export function readIn(path: string): string {\n  \
+       return Ende.readTextFileSync(path);\n}\n",
+  );
+  let outer_text = "import { readIn } from \"../inner/mod.ts\";\n\
+    export function viaInner(path: string): string {\n  \
+      const text: string = readIn(path);\n  \
+      return text;\n}\n";
+  temp_dir.write("vendor/outer/mod.ts", outer_text);
+  temp_dir.write(
+    "main.ts",
+    "import { viaInner } from \"./vendor/outer/mod.ts\";\n\
+     console.log(await viaInner(\"data/a.txt\"));\n",
+  );
+  let outer_url = temp_dir.url().join("vendor/outer/mod.ts").unwrap();
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&outer_url).unwrap();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": outer_text,
+    }
+  }));
+  let diagnostics = client.read_diagnostics();
+  let messages = diagnostics
+    .all()
+    .iter()
+    .map(|d| format!("{}: {}", d.range.start.line, d.message))
+    .collect::<Vec<_>>();
+  // The inner package's function returns a Promise to the outer package.
+  assert!(
+    messages.iter().any(|m| m.starts_with("2:")
+      && m
+        .contains("Type 'Promise<string>' is not assignable to type 'string'")),
+    "{messages:#?}"
+  );
+
+  let res = client.write_request(
+    "textDocument/hover",
+    json!({
+      "textDocument": { "uri": uri },
+      "position": { "line": 0, "character": 26 }
+    }),
+  );
+  let value = res
+    .pointer("/contents/value")
+    .and_then(|v| v.as_str())
+    .unwrap();
+  assert!(
+    value
+      .contains("**Sandbox**: `isolate[\"./vendor/inner/\"]` runs with: read "),
+    "{value}"
+  );
+  let nested = value
+    .split("Imported here from inside the sandbox of `isolate[\"./vendor/outer/\"]`, it runs in a sandbox nested in that one, with: read ")
+    .nth(1)
+    .unwrap_or_else(|| panic!("{value}"));
+  // Only what both grants allow.
+  assert!(nested.contains("data"), "{value}");
+  assert!(!nested.contains("more"), "{value}");
+  assert!(!nested.contains("other"), "{value}");
+
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
 fn lsp_isolate_types_follow_unsaved_edits() {
   // A sandboxed module open in the editor is read from its open text, so
   // its importers see unsaved edits; a manifest that doesn't parse is shown

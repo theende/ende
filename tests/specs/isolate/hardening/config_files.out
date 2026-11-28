@@ -11,4 +11,4 @@ Recorded isolate["./vendor/writer/"] in ende.lock; it will run with: [WILDLINE]
 "out/ende.json ": NotCapable: ./vendor/writer/: Requires write access to "out/ende.json ", which would configure or pin the app (a config file or lockfile Ende looks for, by any spelling), so no sandbox or extension may write it
 "out/ende.json:stream": NotCapable: ./vendor/writer/: Requires write access to "out/ende.json:stream", which would configure or pin the app (a config file or lockfile Ende looks for, by any spelling), so no sandbox or extension may write it
 "nested/ende.json": NotCapable: ./vendor/writer/: Requires write access to "nested/ende.json", which would configure or pin the app (a config file or lockfile Ende looks for, by any spelling), so no sandbox or extension may write it
-"out/data.json": "written"
+"out/data.txt": "written"

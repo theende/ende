@@ -1,0 +1,12 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+write: "written"
+app reads: hello
+read: "hello"
+sub-root: "written"
+app reads: sub
+up: PathEscape: path ../escaped.txt escapes from its root
+absolute: PathEscape: path [WILDCARD]escaped.txt escapes from its root
+escaped: false
+plain path: NotCapable: ./vendor/none/: Requires write access to "output/c.txt"; grant it in ende.json under isolate["./vendor/none/"].permissions.write
+own root: NotCapable: ./vendor/none/: Requires read access to "output"; grant it in ende.json under isolate["./vendor/none/"].permissions.read
+config name: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]ende.json", which would configure or pin the app (a config file or lockfile Ende looks for, by any spelling), so no sandbox or extension may write it

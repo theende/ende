@@ -41,10 +41,13 @@ use crate::extensions::PackageManifest;
 use crate::extensions::extract_package_manifest;
 
 /// The entries of sandbox `id` in `graph`: what each import from outside
-/// every sandbox resolved to, with the module it names. `sandbox_of` puts
-/// a specifier under its rule. In a type-checked graph an import from the
-/// app goes to a type stub (see `super::types`), which stands for the entry
-/// it types.
+/// that sandbox resolved to, with the module it names: from the app, or
+/// from another rule's sandbox it is then nested in. Every entry's
+/// manifest counts, wherever it is imported from, so each of its workers
+/// (one per sandbox that imports it) runs with the same set, narrowed
+/// further by what encloses it. `sandbox_of` puts a specifier under its
+/// rule. In a type-checked graph such an import goes to a type stub (see
+/// `super::types`), which stands for the entry it types.
 pub fn sandbox_entries(
   graph: &ModuleGraph,
   id: SandboxId,
@@ -56,7 +59,7 @@ pub fn sandbox_entries(
       continue;
     };
     if super::types::stub_entry(&module.specifier).is_some()
-      || sandbox_of(&module.specifier).is_some()
+      || sandbox_of(&module.specifier) == Some(id)
     {
       continue;
     }

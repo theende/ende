@@ -1,0 +1,4 @@
+Recorded isolate["./vendor/outer/"] in ende.lock; it will run with: [WILDLINE]
+Recorded isolate["./vendor/inner/"] in ende.lock; it will run with: [WILDLINE]
+before: "data"
+after the outer revokes: NotCapable: ./vendor/inner/: Requires read access to "data/d.txt", which isolate["./vendor/outer/"] isn't allowed. isolate["./vendor/inner/"] is imported from inside the sandbox of isolate["./vendor/outer/"], so it can only narrow that sandbox's permissions; grant it in ende.json under isolate["./vendor/outer/"].permissions.read too

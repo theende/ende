@@ -387,7 +387,20 @@ fn prepared_guard() -> Option<std::sync::Arc<PreparedGuard>> {
 
 /// Sets what labelled threads may never write (see [`LabelledWriteGuard`]).
 pub fn set_labelled_write_guard(guard: LabelledWriteGuard) {
-  let prepared = PreparedGuard {
+  let prepared = prepare_guard(&guard);
+  if let Ok(mut current) = LABELLED_WRITE_GUARD.write() {
+    *current = Some(std::sync::Arc::new(prepared));
+  }
+  if let Ok(mut live) = LIVE_GRANTS.lock() {
+    *live = None;
+  }
+  if let Ok(mut targets) = GRANT_TARGETS.lock() {
+    targets.clear();
+  }
+}
+
+fn prepare_guard(guard: &LabelledWriteGuard) -> PreparedGuard {
+  PreparedGuard {
     config_files: guard
       .config_files
       .iter()
@@ -416,15 +429,6 @@ pub fn set_labelled_write_guard(guard: LabelledWriteGuard) {
         (label.clone(), granted.clone(), path)
       })
       .collect(),
-  };
-  if let Ok(mut current) = LABELLED_WRITE_GUARD.write() {
-    *current = Some(std::sync::Arc::new(prepared));
-  }
-  if let Ok(mut live) = LIVE_GRANTS.lock() {
-    *live = None;
-  }
-  if let Ok(mut targets) = GRANT_TARGETS.lock() {
-    targets.clear();
   }
 }
 
@@ -556,9 +560,182 @@ fn resolve_write_path(path: &Path) -> Option<PathBuf> {
   }
 }
 
+/// The extensions of the files Ende could load as code, as a file system
+/// may see a name (see [`folded_file_name`]): the media types the module
+/// loader runs or imports (JavaScript and TypeScript in every flavour,
+/// declaration files among them, JSON and JSONC, Wasm), and native
+/// libraries `Ende.dlopen` loads (`.dylib`, `.so`, versioned `.so.1.2`,
+/// `.dll`, `.node`). CSS, JSON5, Markdown and source maps the module loader
+/// refuses as modules, so they are data.
+const CODE_EXTENSIONS: [&str; 15] = [
+  "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc",
+  "wasm", "dylib", "so", "dll", "node",
+];
+
+/// Whether `path`'s file name is, as a file system may see it (case folded,
+/// without what Windows ignores), that of a file Ende could load as code.
+/// Rule B's scan of a granted folder and the labelled write guard use the
+/// same list. (Ende only.)
+pub fn is_code_file_name(path: &Path) -> bool {
+  let Some(name) = path.file_name().map(folded_file_name) else {
+    return false;
+  };
+  if name
+    .rsplit_once('.')
+    .is_some_and(|(_, extension)| CODE_EXTENSIONS.contains(&extension))
+  {
+    return true;
+  }
+  // A versioned shared library: `libx.so.1`, `libx.so.1.2.3`.
+  let parts = name.split('.').collect::<Vec<_>>();
+  parts
+    .iter()
+    .rposition(|part| *part == "so")
+    .is_some_and(|at| {
+      at > 0
+        && at + 1 < parts.len()
+        && parts[at + 1..].iter().all(|part| {
+          !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// Whether every one of `forms` (a path's folded forms) is inside one of
+/// `label`'s own folders.
+fn within_own_folder(
+  guard: &PreparedGuard,
+  label: &ThreadLabel,
+  forms: &[FoldedPath],
+) -> bool {
+  !forms.is_empty()
+    && guard
+      .own_folders
+      .iter()
+      .filter(|(owner, _)| owner == label)
+      .flat_map(|(_, folders)| folders)
+      .any(|own| {
+        forms
+          .iter()
+          .all(|path| own.forms.iter().any(|base| folded_within(path, base)))
+      })
+}
+
+fn folded_forms(path: &Path) -> Vec<FoldedPath> {
+  [absolute_path(path), resolve_write_path(path)]
+    .into_iter()
+    .flatten()
+    .map(|path| fold_path(&path))
+    .collect()
+}
+
+/// Errors if the current thread is labelled and may not write `path` (see
+/// [`labelled_write_denial`]), for a file an op creates under a name the
+/// permission checks didn't see (a temp file's).
+pub fn check_labelled_write(path: &Path) -> Result<(), PermissionCheckError> {
+  match labelled_write_denial(path) {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
+/// Errors if `label` (the thread's, read on it) is set and a hard link at
+/// `to` would give a file of its own folder (`from`, by where it really
+/// is) a name outside that folder: the file, and every later write to it
+/// through its own-folder name, would then be outside it. (Ende only.)
+pub fn check_labelled_link(
+  label: Option<&ThreadLabel>,
+  from: &Path,
+  to: &Path,
+) -> Result<(), PermissionCheckError> {
+  let Some(label) = label else {
+    return Ok(());
+  };
+  let guard = prepared_guard().unwrap_or_default();
+  let from_own = resolve_write_path(from)
+    .is_some_and(|real| within_own_folder(&guard, label, &[fold_path(&real)]));
+  if !from_own || within_own_folder(&guard, label, &folded_forms(to)) {
+    return Ok(());
+  }
+  let access = format!("write access to \"{}\"", to.display());
+  Err(PermissionCheckError::PermissionDenied(
+    PermissionDeniedError {
+      custom_message: Some(format!(
+        "{}: Requires {access} to link \"{}\" there, which is in its own folder: a hard link would put a file of its own folder (and what is later written to it there) outside it, so no sandbox or extension may link out of its own folder",
+        label.name(),
+        from.display()
+      )),
+      access,
+      name: "write",
+      state: PermissionState::Denied,
+    },
+  ))
+}
+
+/// Whether the file at `path` has more than one name (hard links), on Unix.
+#[allow(clippy::disallowed_methods, reason = "where a write really lands")]
+fn has_other_names(path: &Path) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+    false
+  }
+}
+
+/// Errors if `label` (the thread's, read on it) is set and `mode` makes
+/// `path` executable outside the label's own folder: an executable file is
+/// a script a later run, or the user, may start, so no sandbox or
+/// extension makes one where it may only write data. `None` for a file
+/// whose path isn't known, which fails closed. Windows has no executable
+/// bit. (Ende only.)
+pub fn check_labelled_mode(
+  label: Option<&ThreadLabel>,
+  path: Option<&Path>,
+  mode: u32,
+) -> Result<(), PermissionCheckError> {
+  let Some(label) = label else {
+    return Ok(());
+  };
+  if !cfg!(unix) || mode & 0o111 == 0 {
+    return Ok(());
+  }
+  let guard = prepared_guard().unwrap_or_default();
+  // A file with another name may be executable under that name, wherever
+  // it is, so it isn't made executable even in its own folder.
+  if let Some(path) = path
+    && within_own_folder(&guard, label, &folded_forms(path))
+    && !has_other_names(path)
+  {
+    return Ok(());
+  }
+  let shown = path
+    .map(|path| path.display().to_string())
+    .unwrap_or_else(|| "a file".to_string());
+  let access = format!("write access to \"{shown}\"");
+  Err(PermissionCheckError::PermissionDenied(
+    PermissionDeniedError {
+      custom_message: Some(format!(
+        "{}: Requires {access} to make it executable, which would make it a script a later run could start with the app's permissions, so no sandbox or extension may make a file executable outside its own folder",
+        label.name()
+      )),
+      access,
+      name: "write",
+      state: PermissionState::Denied,
+    },
+  ))
+}
+
 /// Why a labelled thread may not write `requested`, if it may not: its
 /// name, as written or where it really lands, is a config or lockfile name,
-/// or it is a file that configures the app (see [`LabelledWriteGuard`]).
+/// or it is a file that configures the app (see [`LabelledWriteGuard`]), or
+/// it is the name of a file Ende could load as code outside the thread's
+/// own folder (decided 2026-11-28): code a sandbox or extension writes
+/// could run with the app's permissions on a later run, where the
+/// in-process fence doesn't reach.
 fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
   let label = current_thread_label()?;
   LABELLED_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -597,6 +774,13 @@ fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
       base.shown.display(),
       owner_name(owner)
     )
+  } else if (is_code_file_name(requested)
+    || paths.iter().any(|path| is_code_file_name(path)))
+    && !within_own_folder(&guard, &label, &forms)
+  {
+    "is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run".to_string()
+  } else if has_other_names(requested) {
+    "has more than one name (a hard link), so writing it would change it under its other names too, which may be outside what this sandbox or extension may write".to_string()
   } else {
     return None;
   };
@@ -612,6 +796,171 @@ fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
       state: PermissionState::Denied,
     },
   ))
+}
+
+/// Errors if the current thread is labelled (an extension's or a
+/// sandbox's) and may not rename `from` to `to`, though each name passes
+/// its own checks: a rename moves a whole folder, and what it holds lands
+/// under `to`. So it is refused when `from` is a folder holding a file whose
+/// name is a config or lockfile name (see [`is_config_name`]), a symlink
+/// to a folder or to such a name, or anything the write guard protects (a
+/// config file or lockfile in use, a protected path, another label's
+/// folder); and when `to` holds one of those protected paths, existing or
+/// not (a folder staged onto the missing parent of one). `label` is the
+/// thread's, read on it: the folder may be walked on another thread.
+/// (Ende only: Deno has no labelled threads.)
+pub fn check_labelled_rename(
+  label: Option<&ThreadLabel>,
+  from: &Path,
+  to: &Path,
+) -> Result<(), PermissionCheckError> {
+  let Some(label) = label else {
+    return Ok(());
+  };
+  rename_denial(label, &prepared_guard().unwrap_or_default(), from, to)
+}
+
+/// [`check_labelled_rename`] against `guard`.
+fn rename_denial(
+  label: &ThreadLabel,
+  guard: &PreparedGuard,
+  from: &Path,
+  to: &Path,
+) -> Result<(), PermissionCheckError> {
+  let deny = |reason: String| {
+    let access = format!("write access to \"{}\"", to.display());
+    Err(PermissionCheckError::PermissionDenied(
+      PermissionDeniedError {
+        custom_message: Some(format!(
+          "{}: Requires {access} to move \"{}\" there, but {reason}, so no sandbox or extension may move it",
+          label.name(),
+          from.display()
+        )),
+        access,
+        name: "write",
+        state: PermissionState::Denied,
+      },
+    ))
+  };
+  let forms_of = |path: &Path| {
+    [absolute_path(path), resolve_write_path(path)]
+      .into_iter()
+      .flatten()
+      .map(|path| fold_path(&path))
+      .collect::<Vec<_>>()
+  };
+  let protected = guard.config_files.iter().chain(&guard.protected).chain(
+    guard
+      .own_folders
+      .iter()
+      .filter(|(owner, _)| owner != label)
+      .flat_map(|(_, folders)| folders),
+  );
+  let (from_forms, to_forms) = (forms_of(from), forms_of(to));
+  for base in protected {
+    let inside = |forms: &[FoldedPath]| {
+      base
+        .forms
+        .iter()
+        .any(|base| forms.iter().any(|path| folded_within(base, path)))
+    };
+    if inside(&from_forms) {
+      return deny(format!(
+        "it holds {}, which configures or holds the app, or is another sandbox's or extension's folder",
+        base.shown.display()
+      ));
+    }
+    if inside(&to_forms) {
+      return deny(format!(
+        "\"{}\" holds {}, which configures or holds the app, or is another sandbox's or extension's folder",
+        to.display(),
+        base.shown.display()
+      ));
+    }
+  }
+  let code_too = !within_own_folder(guard, label, &to_forms);
+  if let Some(found) = config_in_folder(from, code_too) {
+    return deny(format!(
+      "it holds {}, a config file or lockfile Ende looks for (by any spelling), a file Ende could load as code or an executable file (outside its own folder), or a link it can't look into",
+      found.display()
+    ));
+  }
+  Ok(())
+}
+
+/// The first entry in the folder `dir` (if it is one, not followed if it
+/// is a symlink), at any depth, whose name is a config or lockfile name,
+/// or that is a symlink to a folder or to such a name. A folder that can't
+/// be read counts as one too: it fails closed.
+///
+/// With `code_too` (a move out of the thread's own folder), also the first
+/// file whose name is that of a code file, or that is executable on Unix:
+/// moving it out would make code where the thread may only write data. A
+/// moved file (not a folder) is checked for its executable bit.
+#[allow(clippy::disallowed_methods, reason = "walks the folder being moved")]
+fn config_in_folder(dir: &Path, code_too: bool) -> Option<PathBuf> {
+  let metadata = std::fs::symlink_metadata(dir).ok()?;
+  let is_code = |path: &Path, metadata: &std::fs::Metadata| {
+    code_too && (is_code_file_name(path) || is_executable(metadata))
+  };
+  if !metadata.is_dir() {
+    // A file's own new name is checked as a write of `to`.
+    return (code_too && is_executable(&metadata)).then(|| dir.to_path_buf());
+  }
+  let mut pending = vec![dir.to_path_buf()];
+  while let Some(folder) = pending.pop() {
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+      return Some(folder);
+    };
+    for entry in entries {
+      let Ok(entry) = entry else {
+        return Some(folder);
+      };
+      let path = entry.path();
+      if is_config_name(&path) {
+        return Some(path);
+      }
+      let Ok(kind) = entry.file_type() else {
+        return Some(path);
+      };
+      if code_too && kind.is_file() {
+        let Ok(metadata) = entry.metadata() else {
+          return Some(path);
+        };
+        if is_code(&path, &metadata) {
+          return Some(path);
+        }
+      }
+      if kind.is_symlink() {
+        let target = std::fs::canonicalize(&path).ok();
+        if target.as_ref().is_none_or(|target| {
+          is_config_name(target)
+            || (code_too
+              && (is_code_file_name(&path) || is_code_file_name(target)))
+            || std::fs::metadata(target).is_ok_and(|m| m.is_dir())
+        }) {
+          return Some(path);
+        }
+      } else if kind.is_dir() {
+        pending.push(path);
+      }
+    }
+  }
+  None
+}
+
+/// Whether a file has an executable bit set (Unix only).
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = metadata;
+    false
+  }
 }
 
 fn owner_name(owner: &ThreadLabel) -> String {
@@ -645,10 +994,11 @@ pub fn path_within(path: &Path, base: &Path) -> bool {
 /// scoped write grant), except that sandbox or extension from its own
 /// folder. The message says why.
 pub fn check_code_load(path: &Path) -> Result<(), String> {
-  let Some(guard) = prepared_guard() else {
-    return Ok(());
-  };
-  if guard.writable.is_empty() {
+  let any_handle_writes = handle_writes().is_some();
+  let guard = prepared_guard();
+  if !any_handle_writes
+    && guard.as_ref().is_none_or(|guard| guard.writable.is_empty())
+  {
     return Ok(());
   }
   // The module as named and where it really is; each grant as written,
@@ -660,6 +1010,17 @@ pub fn check_code_load(path: &Path) -> Result<(), String> {
     .flatten()
     .map(|path| fold_path(&path))
     .collect::<Vec<_>>();
+  // What a sandbox wrote through a root the app passed it: no one loads it
+  // as code.
+  if any_handle_writes && written_through_handle(&forms) {
+    return Err(format!(
+      "\"{}\" was written by a sandbox through an Ende.Root, and the app never loads code a sandbox or extension may have written",
+      path.display()
+    ));
+  }
+  let Some(guard) = guard else {
+    return Ok(());
+  };
   let live = live_grant_forms(&guard);
   let targets = match GRANT_TARGETS.lock() {
     Ok(targets) => targets.clone(),
@@ -767,6 +1128,20 @@ fn sandbox_app_denied_message(access: &str, name: &'static str) -> String {
   format!(
     "{rule}: Requires {access}, which the app itself isn't allowed. isolate[\"{rule}\"] can only narrow the app's permissions; {}",
     format_permission_error(name)
+  )
+}
+
+/// The denial of an enclosing sandbox's check on behalf of a sandbox nested
+/// in it: the nested sandbox's grant allows it, but the sandbox of
+/// `isolate[outer]`, whose package imports it, may not.
+fn sandbox_enclosing_denied_message(
+  access: &str,
+  name: &'static str,
+  outer: &str,
+) -> String {
+  let rule = current_sandbox_label().unwrap_or_default();
+  format!(
+    "{rule}: Requires {access}, which isolate[\"{outer}\"] isn't allowed. isolate[\"{rule}\"] is imported from inside the sandbox of isolate[\"{outer}\"], so it can only narrow that sandbox's permissions; grant it in ende.json under isolate[\"{outer}\"].permissions.{name} too"
   )
 }
 
@@ -5430,21 +5805,204 @@ impl ManifestNarrowing {
 /// main thread currently checks against. `ende test` and `ende bench` swap
 /// that container while a test or bench narrows its permissions, and update
 /// this too, so a sandbox is narrowed with it.
+///
+/// For a nested sandbox (a rule's package imported from inside another
+/// rule's sandbox), what it is chained to is the enclosing sandbox's
+/// container instead, itself chained to the app's (see
+/// [`AppPermissions::enclosing`]).
 #[derive(Clone, Debug)]
-pub struct AppPermissions(Arc<Mutex<PermissionsContainer>>);
+pub struct AppPermissions {
+  container: Arc<Mutex<PermissionsContainer>>,
+  /// The rule of the enclosing sandbox, when this is a sandbox's container
+  /// rather than the app's.
+  enclosing: Option<String>,
+}
 
 impl AppPermissions {
   pub fn new(container: PermissionsContainer) -> Self {
-    Self(Arc::new(Mutex::new(container)))
+    Self {
+      container: Arc::new(Mutex::new(container)),
+      enclosing: None,
+    }
+  }
+
+  /// The permissions of the sandbox of `rule`, `container`, as a sandbox
+  /// nested in it sees them: every check of the nested sandbox must pass
+  /// them too, so it never gets more than the sandbox that imports it.
+  pub fn enclosing(container: PermissionsContainer, rule: String) -> Self {
+    Self {
+      container: Arc::new(Mutex::new(container)),
+      enclosing: Some(rule),
+    }
   }
 
   /// Makes `container` what sandboxes check against from now on.
   pub fn set(&self, container: PermissionsContainer) {
-    *self.0.lock() = container;
+    *self.container.lock() = container;
   }
 
   fn current(&self) -> PermissionsContainer {
-    self.0.lock().clone()
+    self.container.lock().clone()
+  }
+
+  /// The app's own permissions at the top of this chain.
+  fn top(&self) -> AppPermissions {
+    let mut app = self.clone();
+    while let Some(next) = app.current().app {
+      app = next;
+    }
+    app
+  }
+}
+
+/// The permissions an `Ende.Root` was opened with: the container of the
+/// thread that opened it (see [`PermissionsContainer::handle_authority`]).
+/// A root carries them when it is transferred, but only a sandbox's thread
+/// uses them (see [`PermissionsContainer::through_handle`]); everywhere
+/// else, extensions included, a root carries no authority.
+#[derive(Clone, Debug)]
+pub struct HandleAuthority(PermissionsContainer);
+
+/// Folders and files a labelled thread wrote through a root that carried
+/// its opener's authority, folded: grow-only, and no code loads at or under
+/// one (see [`check_code_load`]), as from a folder a sandbox's grant may
+/// write.
+static HANDLE_WRITES: std::sync::Mutex<
+  Option<std::collections::HashSet<FoldedPath>>,
+> = std::sync::Mutex::new(None);
+
+fn handle_writes()
+-> std::sync::MutexGuard<'static, Option<std::collections::HashSet<FoldedPath>>>
+{
+  match HANDLE_WRITES.lock() {
+    Ok(writes) => writes,
+    Err(poisoned) => poisoned.into_inner(),
+  }
+}
+
+fn record_handle_write(path: &Path) {
+  let forms = [absolute_path(path), resolve_write_path(path)]
+    .into_iter()
+    .flatten()
+    .map(|path| fold_path(&path));
+  handle_writes().get_or_insert_default().extend(forms);
+}
+
+/// Whether one of `forms` (a module's folded paths) is at or under a path
+/// written through a root.
+fn written_through_handle(forms: &[FoldedPath]) -> bool {
+  let writes = handle_writes();
+  let Some(writes) = writes.as_ref() else {
+    return false;
+  };
+  forms
+    .iter()
+    .any(|path| (1..=path.len()).any(|len| writes.contains(&path[..len])))
+}
+
+/// How a sandbox checks an operation through a root it was passed (see
+/// [`PermissionsContainer::through_handle`]).
+pub struct HandleChecks {
+  /// The root opener's container, chained to the app's own permissions.
+  opener: PermissionsContainer,
+  /// The sandbox's own container, for the paths no sandbox may write.
+  sandbox: PermissionsContainer,
+}
+
+impl HandleChecks {
+  /// As [`PermissionsContainer::check_open`], against the root's opener.
+  pub fn check_open<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    access_kind: OpenAccessKind,
+    api_name: Option<&str>,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    if access_kind.is_write() {
+      self.check_not_protected(&path, false)?;
+    }
+    let checked = self
+      .opener
+      .check_open(path.clone(), access_kind, api_name)
+      .map_err(handle_denial)?;
+    if access_kind.is_write() {
+      record_handle_write(&path);
+    }
+    Ok(checked)
+  }
+
+  /// As [`PermissionsContainer::check_write`] (strict: a denied path inside
+  /// `path` denies it too), against the root's opener.
+  pub fn check_write<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    api_name: &str,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    self.check_not_protected(&path, true)?;
+    let checked = self
+      .opener
+      .check_write(path.clone(), api_name)
+      .map_err(handle_denial)?;
+    record_handle_write(&path);
+    Ok(checked)
+  }
+
+  /// A path the sandbox's own container denies outright (not merely
+  /// doesn't grant) stays denied through a root: its deny list holds what
+  /// no sandbox may write (the app's config, lockfile, vendor folder,
+  /// module cache and local modules) and the grant's own deny entries.
+  fn check_not_protected(
+    &self,
+    path: &Path,
+    strict: bool,
+  ) -> Result<(), PermissionCheckError> {
+    let state = self
+      .sandbox
+      .own_query_write(Some(&path.to_string_lossy()))?;
+    let denied = match state {
+      PermissionState::Denied => true,
+      PermissionState::DeniedPartial => strict,
+      _ => false,
+    };
+    if !denied {
+      return Ok(());
+    }
+    let rule = current_sandbox_label().unwrap_or_default();
+    let access = format!("write access to \"{}\"", path.display());
+    Err(PermissionCheckError::PermissionDenied(
+      PermissionDeniedError {
+        custom_message: Some(format!(
+          "{rule}: Requires {access} through an Ende.Root, which is denied to this sandbox whatever the root allows: by a deny list in isolate[\"{rule}\"].permissions, or because no sandbox may write the app's config, lockfile, vendor folder, module cache or code"
+        )),
+        access,
+        name: "write",
+        state: PermissionState::Denied,
+      },
+    ))
+  }
+}
+
+/// A denial of the root opener's own check names the root: the sandbox's
+/// grant has nothing to do with it.
+fn handle_denial(err: PermissionCheckError) -> PermissionCheckError {
+  match err {
+    PermissionCheckError::PermissionDenied(mut err)
+      if err.custom_message.is_none() =>
+    {
+      let rule = current_sandbox_label().unwrap_or_default();
+      err.custom_message = Some(match err.state {
+        PermissionState::Denied | PermissionState::DeniedPartial => format!(
+          "{rule}: Requires {} through an Ende.Root, which is denied to the code that opened the root. A root carries its opener's permissions and never more",
+          err.access
+        ),
+        _ => format!(
+          "{rule}: Requires {} through an Ende.Root, which the code that opened the root isn't allowed (any more). A root carries its opener's permissions and never more; {}",
+          err.access,
+          format_permission_error(err.name)
+        ),
+      });
+      PermissionCheckError::PermissionDenied(err)
+    }
+    err => err,
   }
 }
 
@@ -5502,6 +6060,11 @@ impl PermissionsContainer {
     let Err(PermissionCheckError::PermissionDenied(mut err)) = own else {
       return own;
     };
+    // Checked on behalf of a sandbox nested in this one: the denial is
+    // worded for that sandbox (see `check_app`).
+    if in_app_check() {
+      return Err(PermissionCheckError::PermissionDenied(err));
+    }
     if let Some(narrowing) = &self.manifests
       && err.custom_message.is_none()
       && !matches!(
@@ -5549,6 +6112,59 @@ impl PermissionsContainer {
     self.app.clone()
   }
 
+  /// For a sandbox's container, the app's own container at the top of its
+  /// chain, as it is now: for a nested sandbox, past the sandboxes that
+  /// enclose it.
+  pub fn top_app(&self) -> Option<PermissionsContainer> {
+    self.app.as_ref().map(|app| app.top().current())
+  }
+
+  /// For a nested sandbox's container, the rules of the sandboxes it is
+  /// nested in, innermost first.
+  pub fn enclosing_sandboxes(&self) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut app = self.app.clone();
+    while let Some(current) = app {
+      if let Some(rule) = &current.enclosing {
+        rules.push(rule.clone());
+      }
+      app = current.current().app;
+    }
+    rules
+  }
+
+  /// What a root opened under this container carries (see
+  /// [`HandleAuthority`]).
+  pub fn handle_authority(&self) -> HandleAuthority {
+    HandleAuthority(self.clone())
+  }
+
+  /// How an operation through a root that carries `authority` is checked
+  /// on this thread: on a sandbox's thread, against the root's opener
+  /// rather than this sandbox's grant, chained to the app's own current
+  /// permissions, so the app's deny rules and revokes still apply and a
+  /// root never gets more than the app (whoever opened it). `None`
+  /// anywhere else (the app, its workers, an extension): there a root
+  /// carries no authority, and this container decides. (Ende only: Deno
+  /// has no sandboxes.)
+  pub fn through_handle(
+    &self,
+    authority: &HandleAuthority,
+  ) -> Option<HandleChecks> {
+    current_sandbox_label()?;
+    let mut opener = authority.0.clone();
+    // Its manifests explain denials of its own sandbox's code, not of a
+    // root it opened.
+    opener.manifests = None;
+    if opener.app.is_none() {
+      opener.app = self.app.as_ref().map(AppPermissions::top);
+    }
+    Some(HandleChecks {
+      opener,
+      sandbox: self.clone(),
+    })
+  }
+
   /// Runs `check` against the app's container, if this one is chained to
   /// it. A denial there names the sandbox's rule and says the app lacks it.
   #[inline(always)]
@@ -5559,13 +6175,18 @@ impl PermissionsContainer {
     let Some(app) = &self.app else {
       return Ok(());
     };
+    let enclosing = app.enclosing.as_deref();
     let mut app = app.current();
     let _guard = AppCheckGuard::enter();
     check(&mut app).map(|_| ()).map_err(|err| match err {
       PermissionCheckError::PermissionDenied(mut err) => {
         if err.custom_message.is_none() {
-          err.custom_message =
-            Some(sandbox_app_denied_message(&err.access, err.name));
+          err.custom_message = Some(match enclosing {
+            Some(outer) => {
+              sandbox_enclosing_denied_message(&err.access, err.name, outer)
+            }
+            None => sandbox_app_denied_message(&err.access, err.name),
+          });
         }
         PermissionCheckError::PermissionDenied(err)
       }
@@ -8106,6 +8727,260 @@ mod tests {
     assert!(sandbox.deep_clone().check_env("HOME").is_err());
   }
 
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_labelled_rename_moves_nothing_that_configures_the_app() {
+    let dir = std::env::temp_dir()
+      .join(format!("ende-labelled-rename-{}", std::process::id()));
+    let staged = dir.join("staged");
+    std::fs::create_dir_all(staged.join("deep")).unwrap();
+    std::fs::write(staged.join("deep").join("Ende.JSON"), "{}").unwrap();
+    let plain = dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("a.txt"), "a").unwrap();
+    // A protected folder that doesn't exist yet, under a missing parent.
+    let cache = dir.join("cache");
+    let guard = prepare_guard(&LabelledWriteGuard {
+      protected: vec![cache.join("ende")],
+      own_folders: vec![(
+        ThreadLabel::Sandbox("other".to_string()),
+        vec![dir.join("other")],
+      )],
+      ..Default::default()
+    });
+    let label = ThreadLabel::Sandbox("mine".to_string());
+    let rename = |from: &Path, to: &Path| {
+      rename_denial(&label, &guard, from, to).map_err(|err| err.to_string())
+    };
+    // A config name at any depth, in any case, stays where it is.
+    let config = rename(&staged, &dir.join("member")).unwrap_err();
+    assert!(config.contains("Ende.JSON"), "{config}");
+    // Nothing is staged onto the missing parent of a protected folder.
+    let onto = rename(&plain, &cache).unwrap_err();
+    assert!(onto.contains("holds"), "{onto}");
+    // Nor is another label's folder moved, or moved onto.
+    assert!(rename(&dir, &dir.join("elsewhere")).is_err());
+    // Anything else moves.
+    assert_eq!(rename(&plain, &dir.join("moved")), Ok(()));
+    // Code moves within its own folder, but not out of it.
+    let own = dir.join("mine");
+    std::fs::create_dir_all(own.join("gen")).unwrap();
+    std::fs::write(own.join("gen").join("a.JS"), "").unwrap();
+    let guard = prepare_guard(&LabelledWriteGuard {
+      own_folders: vec![(label.clone(), vec![own.clone()])],
+      ..Default::default()
+    });
+    let rename = |from: &Path, to: &Path| {
+      rename_denial(&label, &guard, from, to).map_err(|err| err.to_string())
+    };
+    assert_eq!(rename(&own.join("gen"), &own.join("gen2")), Ok(()));
+    let out = rename(&own.join("gen"), &dir.join("gen")).unwrap_err();
+    assert!(out.contains("a.JS"), "{out}");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let tool = own.join("tool");
+      std::fs::write(&tool, "").unwrap();
+      std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+      assert!(rename(&tool, &dir.join("tool")).is_err());
+      assert_eq!(rename(&tool, &own.join("tool2")), Ok(()));
+    }
+    // The app's own thread isn't checked here.
+    assert!(check_labelled_rename(None, &staged, &cache).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn code_file_names_are_folded_as_a_file_system_would() {
+    for name in [
+      "a.ts",
+      "a.TSX",
+      "a.d.ts",
+      "a.mjs",
+      "a.CJS",
+      "a.json",
+      "a.jsonc",
+      "a.wasm",
+      "a.tſ",
+      "a.js.",
+      "a.js ",
+      "a.js:stream",
+    ] {
+      assert!(is_code_file_name(Path::new(name)), "{name}");
+    }
+    // Native libraries, versioned shared objects included.
+    for name in [
+      "libx.dylib",
+      "libx.so",
+      "libx.SO.1",
+      "libx.so.1.2.3",
+      "x.dll",
+      "addon.node",
+      "libx.so.",
+    ] {
+      assert!(is_code_file_name(Path::new(name)), "{name}");
+    }
+    for name in [
+      "a.txt",
+      "a.json5",
+      "a.css",
+      "a.md",
+      "a.map",
+      "a",
+      "js",
+      "so.1",
+      "libx.so.x",
+    ] {
+      assert!(!is_code_file_name(Path::new(name)), "{name}");
+    }
+    // The app's own thread is never checked; a mode without an executable
+    // bit never is either.
+    assert!(check_labelled_mode(None, None, 0o755).is_ok());
+    let label = ThreadLabel::Sandbox("mine".to_string());
+    assert!(check_labelled_mode(Some(&label), None, 0o644).is_ok());
+    // An unknown path fails closed on Unix; Windows has no executable bit.
+    assert_eq!(
+      check_labelled_mode(Some(&label), None, 0o755).is_err(),
+      cfg!(unix)
+    );
+  }
+
+  #[test]
+  fn a_nested_sandbox_never_exceeds_the_one_that_imports_it() {
+    let app_container = container(PermissionsOptions {
+      allow_env: Some(vec![]),
+      ..Default::default()
+    });
+    let app = AppPermissions::new(app_container);
+    let outer = container(PermissionsOptions {
+      allow_env: Some(vec!["HOME".to_string(), "USER".to_string()]),
+      ..Default::default()
+    })
+    .chained_to(app);
+    let inner = container(PermissionsOptions {
+      allow_env: Some(vec!["HOME".to_string(), "PATH".to_string()]),
+      ..Default::default()
+    })
+    .chained_to(AppPermissions::enclosing(
+      outer.clone(),
+      "outer".to_string(),
+    ));
+    assert_eq!(inner.enclosing_sandboxes(), vec!["outer".to_string()]);
+    assert!(outer.enclosing_sandboxes().is_empty());
+    let (home, path, user) = on_sandbox_thread("inner", {
+      let inner = inner.clone();
+      move || {
+        (
+          inner.check_env("HOME").is_ok(),
+          inner.check_env("PATH").unwrap_err().to_string(),
+          inner.check_env("USER").unwrap_err().to_string(),
+        )
+      }
+    });
+    assert!(home);
+    // Its grant allows it, the outer sandbox's doesn't.
+    assert_eq!(
+      path,
+      "inner: Requires env access to \"PATH\", which isolate[\"outer\"] isn't allowed. isolate[\"inner\"] is imported from inside the sandbox of isolate[\"outer\"], so it can only narrow that sandbox's permissions; grant it in ende.json under isolate[\"outer\"].permissions.env too"
+    );
+    // The outer grant doesn't come back through the chain.
+    assert_eq!(
+      user,
+      "inner: Requires env access to \"USER\"; grant it in ende.json under isolate[\"inner\"].permissions.env"
+    );
+    // The outer sandbox's revoke reaches the one nested in it, and a query
+    // there reports the narrower state.
+    outer.revoke_env(Some("HOME"));
+    assert_eq!(inner.query_env(Some("HOME")), PermissionState::Denied);
+    assert!(on_sandbox_thread("inner", move || inner
+      .check_env("HOME")
+      .is_err()));
+  }
+
+  #[test]
+  fn a_root_carries_its_openers_authority_into_sandboxes_only() {
+    let app_container = container(PermissionsOptions {
+      allow_write: Some(vec![]),
+      deny_write: Some(vec!["/out/x".to_string()]),
+      ..Default::default()
+    });
+    let app = AppPermissions::new(app_container.clone());
+    let sandbox = container(PermissionsOptions {
+      deny_write: Some(vec!["/out/protected".to_string()]),
+      ..Default::default()
+    })
+    .chained_to(app.clone());
+    let opened_by_app = app_container.handle_authority();
+    // Off a sandbox's thread (the app, its workers, an extension) a root
+    // carries no authority.
+    assert!(sandbox.through_handle(&opened_by_app).is_none());
+    let results = on_sandbox_thread("./vendor/none/", {
+      let sandbox = sandbox.clone();
+      move || {
+        let handle = sandbox.through_handle(&opened_by_app).unwrap();
+        let write = |path: &str| {
+          handle
+            .check_open(
+              Cow::Owned(PathBuf::from(path)),
+              OpenAccessKind::WriteNoFollow,
+              Some("test"),
+            )
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+        };
+        (write("/out/a"), write("/out/x"), write("/out/protected"))
+      }
+    });
+    // The sandbox's own grant is empty: the root's authority decides.
+    assert_eq!(results.0, Ok(()));
+    // The app's deny rule still applies through the root.
+    assert!(
+      results.1.as_ref().unwrap_err().contains(
+        "through an Ende.Root, which is denied to the code that opened the root"
+      ),
+      "{results:?}"
+    );
+    // What the sandbox's own deny list holds stays denied.
+    assert!(
+      results
+        .2
+        .as_ref()
+        .unwrap_err()
+        .contains("which is denied to this sandbox whatever the root allows"),
+      "{results:?}"
+    );
+
+    // A root opened by something wider than the app (an extension) never
+    // gets more than the app through a sandbox.
+    let wider = container(PermissionsOptions {
+      allow_env: Some(vec![]),
+      allow_write: Some(vec![]),
+      ..Default::default()
+    })
+    .handle_authority();
+    app.set(container(PermissionsOptions::default()));
+    let denied = on_sandbox_thread("./vendor/none/", move || {
+      sandbox
+        .through_handle(&wider)
+        .unwrap()
+        .check_open(
+          Cow::Owned(PathBuf::from("/out/a")),
+          OpenAccessKind::WriteNoFollow,
+          Some("test"),
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    });
+    assert!(
+      denied
+        .as_ref()
+        .unwrap_err()
+        .contains("which the app itself isn't allowed"),
+      "{denied:?}"
+    );
+  }
+
   #[cfg(unix)]
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
@@ -8184,7 +9059,7 @@ mod tests {
   fn sandbox_denials_say_why() {
     let sandbox = container(PermissionsOptions {
       allow_write: Some(vec![]),
-      deny_write: Some(vec!["/app/src/main.ts".to_string()]),
+      deny_write: Some(vec!["/app/src/data.txt".to_string()]),
       ..Default::default()
     })
     .chained_to(AppPermissions::new(PermissionsContainer::allow_all(
@@ -8192,13 +9067,13 @@ mod tests {
     )));
     let denied = on_sandbox_thread("./vendor/", move || {
       sandbox
-        .check_write(Cow::Borrowed(Path::new("/app/src/main.ts")), "test")
+        .check_write(Cow::Borrowed(Path::new("/app/src/data.txt")), "test")
         .unwrap_err()
         .to_string()
     });
     assert_eq!(
       denied,
-      "./vendor/: Requires write access to \"/app/src/main.ts\", which is denied to this sandbox: by a deny list in isolate[\"./vendor/\"].permissions, or because no sandbox may write the app's config, lockfile, vendor folder, module cache or code"
+      "./vendor/: Requires write access to \"/app/src/data.txt\", which is denied to this sandbox: by a deny list in isolate[\"./vendor/\"].permissions, or because no sandbox may write the app's config, lockfile, vendor folder, module cache or code"
     );
   }
 

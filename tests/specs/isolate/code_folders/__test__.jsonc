@@ -1,0 +1,64 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A write root on a folder holding code (an entry point a later run
+    // starts) isn't passed into a sandbox; a read-only root is, and a folder
+    // of data takes a write root or grant. A sandbox still writes its own
+    // folder, code and all.
+    "write_roots_and_grants": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write main.ts",
+      "output": "main.out"
+    },
+    // A file starting with #! is a script, whatever its name...
+    "a_shebang_file_is_code": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write shebang.ts",
+      "output": "shebang.out"
+    },
+    // ...and so is an executable file, on Unix (Windows has no executable
+    // bit).
+    "an_executable_file_is_code": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": ["eval", "--no-config", "Ende.chmodSync('bin/tool', 0o755)"],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --unstable-fs --allow-read --allow-write exec_bit.ts",
+          "output": "exec_bit.out"
+        }
+      ]
+    },
+    // A FIFO, socket or device is never opened to look into it: the folder
+    // is refused, naming it, for a root and for a grant.
+    "a_fifo_is_refused_not_opened": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "-A",
+            "Ende.mkdirSync('fifo'); new Ende.Command('mkfifo', { args: ['fifo/pipe'] }).outputSync();"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --unstable-fs --allow-read --allow-write fifo.ts",
+          "output": "fifo.out"
+        },
+        {
+          "args": "run --quiet --config grant_fifo.json grant_scripts.ts",
+          "output": "grant_fifo.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // Nor may a write grant hold code.
+    "write_grant_on_a_code_folder": {
+      "args": "run --quiet --config grant_scripts.json --allow-read grant_scripts.ts",
+      "output": "grant_scripts.out",
+      "exitCode": 1
+    }
+  }
+}

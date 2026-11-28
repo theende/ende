@@ -1,0 +1,1 @@
+[WILDCARD]isolate["./vendor/none/"] may write [WILDCARD]scripts, which holds [WILDCARD]deploy.ts, a file Ende could load as code (another entry point, a test or a module a later run starts with the app's permissions); grant a folder of data instead

@@ -1,8 +1,8 @@
 Recorded isolate["./vendor/writer/"] in ende.lock; it will run with: [WILDLINE]
-write tool.ts: "written"
+write tool.ts: NotCapable: ./vendor/writer/: Requires write access to "out/tool.ts", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
 write helper: "written"
 write x.txt: "written"
-load tool.ts: TypeError: [WILDCARD]out/tool.ts" is in [WILDCARD]out, which isolate["./vendor/writer/"] may write, and the app never loads code from a folder a sandbox or extension can write[WILDCARD]
+load tool.ts: TypeError: Module not found "[WILDCARD]out/tool.ts".
 load helper: TypeError: [WILDCARD]out/helper" is in [WILDCARD]out, which isolate["./vendor/writer/"] may write[WILDCARD]
 load x.txt: TypeError: [WILDCARD]out/x.txt" is in [WILDCARD]out, which isolate["./vendor/writer/"] may write[WILDCARD]
 [WILDCARD]

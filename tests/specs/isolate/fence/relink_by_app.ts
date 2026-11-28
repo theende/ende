@@ -15,4 +15,4 @@ relink("t1");
 console.log(await writeThroughLink());
 relink("t2");
 await new Promise((resolve) => setTimeout(resolve, 100));
-console.log("t1/x.ts:", await load("./t1/x.ts"));
+console.log("t1/x:", await load("./t1/x"));

@@ -1328,20 +1328,77 @@ impl Inner {
       })
   }
 
-  /// The hover line for an import of a module in the sandbox `info` names:
-  /// what the sandbox's worker runs with, its grant ∩ the manifest of every
-  /// entry of it the workspace imports.
+  /// The hover line for an import, in `referrer`, of a module in the
+  /// sandbox `info` names: what the sandbox's worker runs with, its grant ∩
+  /// the manifest of every entry of it the workspace imports, and, when
+  /// `referrer` is in another rule's sandbox, what it runs with nested in
+  /// that one.
   fn sandbox_hover_text(
     &self,
     info: &crate::isolate::types::StubInfo,
+    referrer: &Url,
     scope: Option<&Url>,
   ) -> String {
+    let (manifests, unreadable) =
+      self.sandbox_entry_manifests(&info.rule, Some(info), scope);
+    if !unreadable.is_empty() {
+      return format!(
+        "**Sandbox**: `isolate[\"{}\"]` won't start until its entries' manifests can be read: {}\n",
+        info.rule,
+        unreadable.join("; ")
+      );
+    }
+    let entries = manifests.len();
+    let resolver = self.resolver.get_scoped_resolver(scope);
+    let runs_with = resolver
+      .sandbox_runs_with(&info.rule, manifests.values().flatten())
+      .unwrap_or_else(|| "its grant".to_string());
+    let mut text = format!(
+      "**Sandbox**: `isolate[\"{}\"]` runs with: {runs_with}, its grant ∩ the manifests of the {entries} {} the workspace imports. The app's own permissions narrow it further when it runs; the editor doesn't know the flags it runs with.\n",
+      info.rule,
+      if entries == 1 { "entry" } else { "entries" },
+    );
+    if let Some(outer) = resolver
+      .sandbox_rule_of(referrer)
+      .filter(|outer| *outer != info.rule)
+    {
+      let (outer_manifests, _) =
+        self.sandbox_entry_manifests(&outer, None, scope);
+      let nested = resolver
+        .sandbox_runs_nested_with(
+          &info.rule,
+          manifests.values().flatten(),
+          &outer,
+          outer_manifests.values().flatten(),
+        )
+        .unwrap_or_else(|| "its grant ∩ the enclosing sandbox's".to_string());
+      text.push_str(&format!(
+        "\nImported here from inside the sandbox of `isolate[\"{outer}\"]`, it runs in a sandbox nested in that one, with: {nested}.\n"
+      ));
+    }
+    text
+  }
+
+  /// The manifests of the entries of the sandbox of `rule` the workspace's
+  /// modules import (with `first`, the entry hovered, if any), by module,
+  /// and why any of them can't be read.
+  fn sandbox_entry_manifests(
+    &self,
+    rule: &str,
+    first: Option<&crate::isolate::types::StubInfo>,
+    scope: Option<&Url>,
+  ) -> (
+    BTreeMap<String, Option<ende_core::serde_json::Value>>,
+    Vec<String>,
+  ) {
     let mut manifests = BTreeMap::new();
     let mut unreadable = Vec::new();
-    if let Some(err) = &info.manifest_error {
-      unreadable.push(err.clone());
+    if let Some(info) = first {
+      if let Some(err) = &info.manifest_error {
+        unreadable.push(err.clone());
+      }
+      manifests.insert(info.module.clone(), info.manifest.clone());
     }
-    manifests.insert(info.module.clone(), info.manifest.clone());
     let modules = self.document_modules.workspace_file_modules_by_scope();
     for module in modules
       .get(&scope.map(|scope| Arc::new(scope.clone())))
@@ -1352,7 +1409,7 @@ impl Inner {
         if let Some(other) = dependency
           .get_code()
           .and_then(crate::isolate::types::data_stub_info)
-          && other.rule == info.rule
+          && other.rule == rule
         {
           if let Some(err) = other.manifest_error
             && !unreadable.contains(&err)
@@ -1363,24 +1420,7 @@ impl Inner {
         }
       }
     }
-    if !unreadable.is_empty() {
-      return format!(
-        "**Sandbox**: `isolate[\"{}\"]` won't start until its entries' manifests can be read: {}\n",
-        info.rule,
-        unreadable.join("; ")
-      );
-    }
-    let entries = manifests.len();
-    let runs_with = self
-      .resolver
-      .get_scoped_resolver(scope)
-      .sandbox_runs_with(&info.rule, manifests.values().flatten())
-      .unwrap_or_else(|| "its grant".to_string());
-    format!(
-      "**Sandbox**: `isolate[\"{}\"]` runs with: {runs_with}, its grant ∩ the manifests of the {entries} {} the workspace imports. The app's own permissions narrow it further when it runs; the editor doesn't know the flags it runs with.\n",
-      info.rule,
-      if entries == 1 { "entry" } else { "entries" },
-    )
+    (manifests, unreadable)
   }
 
   /// Whether `specifier` is a module an `isolate` rule sandboxes.
@@ -2220,7 +2260,11 @@ impl Inner {
       {
         Some(info) => format!(
           "{value}\n{}",
-          self.sandbox_hover_text(&info, module.scope.as_deref())
+          self.sandbox_hover_text(
+            &info,
+            &module.specifier,
+            module.scope.as_deref()
+          )
         ),
         None => value,
       };

@@ -1,0 +1,4 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+kept: "kept"
+before: "written"
+after: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]after.txt" through an Ende.Root, which the code that opened the root isn't allowed (any more). A root carries its opener's permissions and never more; run again with the --allow-write flag

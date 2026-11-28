@@ -1,0 +1,3 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+allowed: "written"
+denied: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]x" through an Ende.Root, which is denied to the code that opened the root. A root carries its opener's permissions and never more

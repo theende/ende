@@ -2,7 +2,9 @@ import { write } from "./vendor/writer/mod.ts";
 import { show } from "./show.ts";
 
 // The app never loads code from a folder a sandbox may write, whatever the
-// file is called or whether it has an extension at all.
+// file is called or whether it has an extension at all. (A name with a code
+// extension isn't even written: no sandbox writes code outside its own
+// folder.)
 const code = 'export const evil = "ran code a sandbox wrote";';
 for (const name of ["tool.ts", "helper", "x.txt"]) {
   await show(`write ${name}`, () => write(`out/${name}`, code));

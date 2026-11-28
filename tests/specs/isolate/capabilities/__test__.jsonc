@@ -1,0 +1,39 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A sandbox granted nothing writes through a write root the app opened
+    // on ./output, with the app's authority, and can't escape it; by plain
+    // path, or with a root of its own, the same folder is out of its reach.
+    // What no sandbox may write stays refused through the root.
+    "write_through_a_root": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write=output main.ts",
+      "output": "main.out"
+    },
+    // The root's authority is checked against the app's permissions as they
+    // are: its deny rules apply through the root...
+    "deny_rule_applies": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write=output --deny-write=output/x deny.ts",
+      "output": "deny.out"
+    },
+    // ...and so does its revoke after the root was passed.
+    "revoke_reaches_the_root": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write=output revoke.ts",
+      "output": "revoke.out"
+    },
+    // A write root over the app's folder isn't passed into a sandbox (rule B,
+    // as for a write grant), so it can't rewrite another entry point, a
+    // module or the config, or move a folder of config into place; a
+    // read-only root over the project still crosses.
+    "app_code_stays_protected": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write app_code.ts",
+      "output": "app_code.out"
+    },
+    // A sandbox can't write code through a root outside its own folder, so
+    // none loads in the app (the fence behind it is covered by the grant
+    // specs in ../fence).
+    "written_code_never_loads": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write=output code.ts",
+      "output": "code.out"
+    }
+  }
+}

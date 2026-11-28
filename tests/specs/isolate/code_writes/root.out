@@ -1,0 +1,7 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+write x.txt: "written"
+write x.js: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]x.js", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+write X.JS: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]X.JS", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+write x.json: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]x.json", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+rename x.txt to x.js: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]x.js", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+open y.mjs to create it: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]y.mjs", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run

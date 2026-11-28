@@ -135,7 +135,39 @@ pub async fn audit(
         .map(|(key, manifest)| (key, manifest.permissions_json))
         .collect::<BTreeMap<_, _>>()
     });
-    effective_by_rule.push((grant, effective, requested));
+    effective_by_rule.push((grant, effective, requested, narrowed));
+  }
+  // A rule's package imported from inside another rule's sandbox runs in a
+  // sandbox nested in it too, with what it runs with ∩ what the enclosing
+  // sandbox runs with when the app imports it (an upper bound when that
+  // one is nested itself).
+  let mut nested_by_rule: Vec<Vec<(String, PermissionsOptions)>> =
+    vec![Vec::new(); config.rules.len()];
+  for module in graph.modules() {
+    let deno_graph::Module::Js(module) = module else {
+      continue;
+    };
+    let Some(outer) = sandbox_of(&module.specifier) else {
+      continue;
+    };
+    for dependency in module.dependencies.values() {
+      let Some(inner) = dependency.get_code().and_then(&sandbox_of) else {
+        continue;
+      };
+      let (outer_matcher, _) = config.rules.get_index(outer.0).unwrap();
+      let nested = &mut nested_by_rule[inner.0];
+      if inner == outer
+        || nested.iter().any(|(matcher, _)| matcher == outer_matcher)
+      {
+        continue;
+      }
+      let effective = sandbox_effective(
+        &effective_by_rule[outer.0].1,
+        &effective_by_rule[inner.0].3,
+        parser.as_ref(),
+      )?;
+      nested.push((outer_matcher.clone(), effective));
+    }
   }
 
   let entries = entries(&graph, &classification, &pinned, &failed, jsr_url());
@@ -146,21 +178,27 @@ pub async fn audit(
         let (matcher, rule) = config.rules.get_index(id.0)?;
         Some((matcher, rule, &effective_by_rule[id.0]))
       });
+      let nested_in = key
+        .sandbox
+        .map(|id| nested_by_rule[id.0].clone())
+        .unwrap_or_default();
       ReportEntry {
         name: key.unit.name(&config),
         kind: key.unit.kind(&config),
         matcher: rule.map(|(matcher, _, _)| matcher.clone()),
         granted: rule.map(|(_, rule, _)| rule.permissions_json.clone()),
-        requested: rule.and_then(|(_, _, (_, _, requested))| requested.clone()),
+        requested: rule
+          .and_then(|(_, _, (_, _, requested, _))| requested.clone()),
         effective: match rule {
-          Some((_, _, (_, effective, _))) => effective.clone(),
+          Some((_, _, (_, effective, _, _))) => effective.clone(),
           None => app.clone(),
         },
+        nested_in,
         can_escape: rule
-          .map(|(_, _, (grant, _, _))| granted_kinds(grant, &["run", "ffi"]))
+          .map(|(_, _, (grant, ..))| granted_kinds(grant, &["run", "ffi"]))
           .unwrap_or_default(),
         process_wide: rule
-          .map(|(_, _, (grant, _, _))| granted_kinds(grant, &["env", "sys"]))
+          .map(|(_, _, (grant, ..))| granted_kinds(grant, &["env", "sys"]))
           .unwrap_or_default(),
         lockfile: entry.lockfile,
         modules: entry.modules,
@@ -432,6 +470,9 @@ struct ReportEntry {
   /// entry.
   requested: Option<BTreeMap<String, Value>>,
   effective: PermissionsOptions,
+  /// For a sandbox whose package another rule's sandbox imports too: what
+  /// it runs with nested in each, by the enclosing rule's matcher.
+  nested_in: Vec<(String, PermissionsOptions)>,
   can_escape: Vec<&'static str>,
   process_wide: Vec<&'static str>,
   lockfile: Lockfile,
@@ -446,12 +487,15 @@ impl ReportEntry {
         .filter_map(|(name, list)| Some((name.to_string(), json!(list?))))
         .collect::<serde_json::Map<_, _>>()
     };
-    let effective = json!({
-      "allow": lists(allow_lists(&self.effective).map(|(n, l)| (n, l.clone()))),
-      "deny": lists(effective_deny_lists(&self.effective)),
-      "prompts": may_prompt(&self.effective),
-    });
-    json!({
+    let describe = |options: &PermissionsOptions| {
+      json!({
+        "allow": lists(allow_lists(options).map(|(n, l)| (n, l.clone()))),
+        "deny": lists(effective_deny_lists(options)),
+        "prompts": may_prompt(options),
+      })
+    };
+    let effective = describe(&self.effective);
+    let mut entry = json!({
       "name": self.name,
       "kind": self.kind,
       "sandboxed": self.matcher.is_some(),
@@ -463,7 +507,17 @@ impl ReportEntry {
       "processWide": self.process_wide,
       "lockfile": self.lockfile.as_str(),
       "modules": self.modules,
-    })
+    });
+    // Only for a nested sandbox, so the other entries keep their shape.
+    if !self.nested_in.is_empty() {
+      entry["nestedIn"] = self
+        .nested_in
+        .iter()
+        .map(|(matcher, options)| (matcher.clone(), describe(options)))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    }
+    entry
   }
 
   fn write_text(&self, output: &mut String) {
@@ -510,6 +564,15 @@ impl ReportEntry {
       ),
       ("effective", effective),
     ];
+    for (outer, options) in &self.nested_in {
+      lines.push((
+        "nested in",
+        format!(
+          "isolate[\"{outer}\"], which imports it: {}",
+          describe(options)
+        ),
+      ));
+    }
     if !self.can_escape.is_empty() {
       lines.push((
         "can escape",

@@ -126,6 +126,15 @@ pub trait SandboxWorkerProvider: Send + Sync {
   /// from the app's configuration alone; nothing passed from JS can choose
   /// them.
   fn worker_spec(&self, rule: &str) -> Result<SandboxWorkerSpec, JsErrorBox>;
+
+  /// Errors unless a write root on `folder` may be passed into the sandbox
+  /// of `rule`: it may hold no more than a write grant may (rule B), since
+  /// the sandbox writes through it with its opener's authority.
+  fn check_write_root(
+    &self,
+    rule: &str,
+    folder: &std::path::Path,
+  ) -> Result<(), JsErrorBox>;
 }
 
 /// Put into the main thread's `OpState` when the app declares `isolate`
@@ -157,6 +166,9 @@ pub struct WorkerThread {
   ctrl_closed: bool,
   message_closed: bool,
   termination_requested: bool,
+  /// For a sandbox's worker, its rule: a write root posted to it is checked
+  /// first (see `op_host_post_message`).
+  sandbox_rule: Option<String>,
 }
 
 impl WorkerThread {
@@ -341,9 +353,13 @@ fn op_create_extension_worker(
 }
 
 /// Starts the worker of the sandbox of `isolate` rule `rule` (see
-/// [`SandboxWorkerProvider`]). Only the main thread can: elsewhere there is
-/// no provider. The worker's permissions are the rule's grant chained to the
-/// app's own, so they never exceed the app's, now or after a revoke.
+/// [`SandboxWorkerProvider`]). Only the main thread and a sandbox's own
+/// worker can: elsewhere there is no provider. The worker's permissions are
+/// the rule's grant chained to the app's own, so they never exceed the
+/// app's, now or after a revoke. Started from a sandbox's worker (a nested
+/// rule: one rule's package imported from inside another's sandbox), they
+/// are chained to that sandbox's instead, which is chained to the app's, so
+/// they never exceed the sandbox that imports it either. (Ende only.)
 #[op2(stack_trace)]
 fn op_create_sandbox_worker(
   state: &mut OpState,
@@ -352,17 +368,43 @@ fn op_create_sandbox_worker(
   let Some(host) = state.try_borrow::<SandboxWorkerHost>().cloned() else {
     return Err(CreateWorkerError::Extension(JsErrorBox::type_error(
       format!(
-        "Sandboxed packages can only be imported in the main thread, not in a worker: isolate[\"{rule}\"]"
+        "Sandboxed packages can only be imported in the main thread or a sandbox's own worker, not in a worker it starts: isolate[\"{rule}\"]"
       ),
     )));
   };
+  let enclosing = match ende_permissions::current_thread_label() {
+    Some(ende_permissions::ThreadLabel::Sandbox(outer)) => Some(outer),
+    _ => None,
+  };
+  if let Some(outer) = &enclosing {
+    // A sandbox that encloses this one, or this one itself: running it
+    // again inside would loop, and could only narrow it further.
+    let mut chain = vec![outer.clone()];
+    chain.extend(state.borrow::<PermissionsContainer>().enclosing_sandboxes());
+    if chain.contains(&rule) {
+      chain.reverse();
+      return Err(CreateWorkerError::Extension(JsErrorBox::type_error(
+        format!(
+          "isolate[\"{rule}\"] is imported from inside the sandbox of isolate[\"{outer}\"], which runs inside isolate[\"{rule}\"] already ({}). Sandboxes can nest, but not in a cycle: change the rules so that one sandbox holds both packages",
+          chain
+            .iter()
+            .map(|rule| format!("isolate[\"{rule}\"]"))
+            .collect::<Vec<_>>()
+            .join(" > ")
+        ),
+      )));
+    }
+  }
   let spec = host
     .0
     .worker_spec(&rule)
     .map_err(CreateWorkerError::Extension)?;
   if !state.has::<ende_permissions::AppPermissions>() {
-    let app = state.borrow::<PermissionsContainer>().clone();
-    state.put(ende_permissions::AppPermissions::new(app));
+    let own = state.borrow::<PermissionsContainer>().clone();
+    state.put(match enclosing {
+      Some(outer) => ende_permissions::AppPermissions::enclosing(own, outer),
+      None => ende_permissions::AppPermissions::new(own),
+    });
   }
   let app = state.borrow::<ende_permissions::AppPermissions>().clone();
   let permissions = spec.permissions.chained_to(app);
@@ -475,6 +517,7 @@ fn spawn_worker(
     }
     (None, None) => ende_permissions::current_thread_label(),
   };
+  let posted_roots_checked_for = sandbox_rule.clone();
   // Spawn it
   thread_builder.spawn(move || {
     // Any error inside this block is terminal:
@@ -549,6 +592,7 @@ fn spawn_worker(
     ctrl_closed: false,
     message_closed: false,
     termination_requested: false,
+    sandbox_rule: posted_roots_checked_for,
   };
 
   // At this point all interactions with worker happen using thread
@@ -720,9 +764,52 @@ fn op_host_post_message(
   if let Some(worker_thread) = state.borrow::<WorkersTable>().get(&id) {
     debug!("post message to worker {}", id);
     let worker_handle = worker_thread.worker_handle.clone();
+    if let Some(rule) = worker_thread.sandbox_rule.clone() {
+      check_roots_into_sandbox(state, &rule, &data.transferables)?;
+    }
     worker_handle.port.send(state, data)?;
   } else {
     debug!("tried to post message to non-existent worker {}", id);
+  }
+  Ok(())
+}
+
+/// A write root posted to the sandbox of `rule` carries its opener's
+/// authority there, so it may hold no more than a write grant may (rule B,
+/// see `SandboxWorkerProvider::check_write_root`); checked here, where the
+/// root leaves for the sandbox, so no path into a sandbox skips it.
+/// (Ende only.)
+fn check_roots_into_sandbox(
+  state: &OpState,
+  rule: &str,
+  transferables: &[ende_web::JsTransferable],
+) -> Result<(), MessagePortError> {
+  let rids = transferables
+    .iter()
+    .flat_map(|transferable| match transferable {
+      ende_web::JsTransferable::Resource(_, rid) => vec![*rid],
+      ende_web::JsTransferable::MultiResource(_, rids) => rids.clone(),
+      ende_web::JsTransferable::ArrayBuffer(_) => Vec::new(),
+    });
+  for rid in rids {
+    let Some(folder) = ende_fs::write_root_folder(state, rid) else {
+      continue;
+    };
+    let refused = |err: JsErrorBox| MessagePortError::Generic(err);
+    let folder = folder.map_err(|err| {
+      refused(JsErrorBox::new(
+        "NotCapable",
+        format!(
+          "isolate[\"{rule}\"] can't be passed a write root whose folder can't be told: {err}"
+        ),
+      ))
+    })?;
+    let Some(host) = state.try_borrow::<SandboxWorkerHost>() else {
+      return Err(refused(JsErrorBox::type_error(format!(
+        "isolate[\"{rule}\"] can't be passed a write root from here"
+      ))));
+    };
+    host.0.check_write_root(rule, &folder).map_err(refused)?;
   }
   Ok(())
 }

@@ -334,3 +334,92 @@ fn ffi_callback_errors() {
     "Illegal unhandled exception in nonblocking callback\n".repeat(3)
   );
 }
+
+#[test_util::test]
+fn ffi_library_a_sandbox_wrote_never_loads() {
+  // A sandbox granted write on ./data copies a real native library there
+  // under a name that isn't a library's (no extension): the app's
+  // `Ende.dlopen` refuses it, as module loads are refused from where a
+  // sandbox may write. (Ende only.)
+  build();
+  let (prefix, suffix) = if cfg!(target_os = "windows") {
+    ("", "dll")
+  } else if cfg!(target_os = "macos") {
+    ("lib", "dylib")
+  } else {
+    ("lib", "so")
+  };
+  let library =
+    test_util::target_dir().join(format!("{prefix}test_ffi.{suffix}"));
+  let temp_dir = test_util::TempDir::new();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "isolate": { "./vendor/none/": { "permissions": { "read": ["./vendor/none", "./data"], "write": ["./data"] } } } }"#,
+  );
+  temp_dir.create_dir_all("data");
+  temp_dir.write(
+    temp_dir
+      .path()
+      .join("vendor")
+      .join("none")
+      .join("payload.bin"),
+    std::fs::read(library.as_path()).unwrap(),
+  );
+  // Not executable: copying an executable out of the sandbox's own folder
+  // is refused for another reason.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      temp_dir
+        .path()
+        .join("vendor")
+        .join("none")
+        .join("payload.bin"),
+      std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+  }
+  temp_dir.write(
+    temp_dir.path().join("vendor").join("none").join("mod.ts"),
+    "export function plant(): string {\n  \
+       Ende.copyFileSync(\"vendor/none/payload.bin\", \"data/plugin\");\n  \
+       return \"planted\";\n}\n",
+  );
+  temp_dir.write(
+    "main.ts",
+    "import { plant } from \"./vendor/none/mod.ts\";\n\
+     console.log(await plant());\n\
+     try {\n  \
+       const lib = Ende.dlopen(\"./data/plugin\", {\n    \
+         add_u32: { parameters: [\"u32\", \"u32\"], result: \"u32\" },\n  \
+       });\n  \
+       console.log(\"loaded:\", lib.symbols.add_u32(1, 2));\n\
+     } catch (e) {\n  \
+       console.log(\"refused:\", (e as Error).message);\n\
+     }\n",
+  );
+  let output = ende_cmd()
+    .current_dir(temp_dir.path())
+    .arg("run")
+    .arg("--quiet")
+    .arg("--allow-read")
+    .arg("--allow-write")
+    .arg("--allow-ffi")
+    .arg("main.ts")
+    .env("NO_COLOR", "1")
+    .output()
+    .unwrap();
+  let stdout = std::str::from_utf8(&output.stdout).unwrap();
+  let stderr = std::str::from_utf8(&output.stderr).unwrap();
+  println!("stdout {stdout}");
+  println!("stderr {stderr}");
+  assert!(output.status.success());
+  assert!(stdout.contains("planted\n"), "{stdout}");
+  assert!(
+    stdout.contains("refused:")
+      && stdout.contains("isolate[\"./vendor/none/\"] may write")
+      && stdout.contains("the app never loads code from a folder a sandbox or extension can write"),
+    "{stdout}"
+  );
+}

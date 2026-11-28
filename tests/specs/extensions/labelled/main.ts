@@ -22,16 +22,20 @@ for (
     "ende.jsonc",
     "deno.json",
     "plugins/ende.j\u017Fon",
+    // A file Ende could load as code isn't written outside its own folder;
+    // data and extensionless files are.
     "plugins/tool.ts",
     "plugins/data.json",
+    "plugins/tool",
+    "plugins/data.txt",
   ]
 ) {
   await show(path, () => write(path));
 }
 // The app never loads code from where an extension may write.
 await show(
-  "load plugins/tool.ts",
-  async () => (await import("./plugins/tool.ts")).evil,
+  "load plugins/tool",
+  async () => (await import("./plugins/tool")).evil,
 );
 await show("chdir", () => chdir());
 await show("stdin", () => readStdin());

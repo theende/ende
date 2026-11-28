@@ -40,8 +40,10 @@ use ende_io::StdFileResourceInner;
 use ende_io::fs::FileResource;
 use ende_io::fs::FsError;
 use ende_io::fs::FsStat;
+use ende_permissions::HandleAuthority;
 use ende_permissions::OpenAccessKind;
 use ende_permissions::PermissionsContainer;
+use ende_permissions::ThreadLabel;
 
 use crate::FsDirEntry;
 use crate::FsRoot;
@@ -65,11 +67,13 @@ use crate::root::split_parent;
 )]
 type SharedRoot = std::sync::Arc<FsRoot>;
 
-/// An open `Ende.Root`: the directory handle and what it was opened for.
+/// An open `Ende.Root`: the directory handle, what it was opened for and
+/// the permissions of the code that opened it.
 struct RootResource {
   root: SharedRoot,
   read: bool,
   write: bool,
+  opened_by: HandleAuthority,
 }
 
 impl Resource for RootResource {
@@ -77,9 +81,12 @@ impl Resource for RootResource {
     "fsRoot".into()
   }
 
-  /// Hands the root to another thread (a worker or an extension), keeping
-  /// what it was opened for. It carries no authority there: every operation
-  /// is still checked against that thread's own permissions.
+  /// Hands the root to another thread (a worker, an extension or a
+  /// sandbox), keeping what it was opened for and its opener's permissions.
+  /// Only a sandbox's thread checks operations against those (see
+  /// `PermissionsContainer::through_handle`); anywhere else every operation
+  /// is checked against that thread's own permissions, so a root carries no
+  /// authority into a worker or an extension.
   fn transfer(
     self: Rc<Self>,
   ) -> Result<Box<dyn ende_core::TransferredResource>, JsErrorBox> {
@@ -87,6 +94,7 @@ impl Resource for RootResource {
       root: self.root.clone(),
       read: self.read,
       write: self.write,
+      opened_by: self.opened_by.clone(),
     }))
   }
 }
@@ -95,6 +103,7 @@ struct TransferredRoot {
   root: SharedRoot,
   read: bool,
   write: bool,
+  opened_by: HandleAuthority,
 }
 
 impl ende_core::TransferredResource for TransferredRoot {
@@ -103,6 +112,7 @@ impl ende_core::TransferredResource for TransferredRoot {
       root: self.root,
       read: self.read,
       write: self.write,
+      opened_by: self.opened_by,
     })
   }
 }
@@ -124,7 +134,21 @@ pub fn op_fs_root_dup(
     root: resource.root.clone(),
     read: resource.read,
     write: resource.write,
+    opened_by: resource.opened_by.clone(),
   }))
+}
+
+/// For a write root behind `rid` (an `Ende.Root` opened with
+/// `{ write: true }`), where its directory really is; `None` for any other
+/// resource, or a read-only root. Checked before a root is transferred into
+/// a sandbox, which can then write there with its opener's authority (see
+/// `op_host_post_message`).
+pub fn write_root_folder(
+  state: &OpState,
+  rid: ResourceId,
+) -> Option<std::io::Result<PathBuf>> {
+  let resource = state.resource_table.get::<RootResource>(rid).ok()?;
+  resource.write.then(|| resource.root.real_path())
 }
 
 /// What an operation needs the root to have been opened for.
@@ -205,12 +229,40 @@ fn get_root(
   Ok(resource.root.clone())
 }
 
+/// Checks `paths` for an operation through the root behind `rid` (`None`
+/// for `Ende.openRoot()` itself): against the root's opener on a sandbox's
+/// thread, which a root carries its opener's permissions into, and against
+/// this thread's own permissions anywhere else.
 fn check(
   state: &OpState,
+  rid: Option<ResourceId>,
   paths: Vec<(PathBuf, Check)>,
   api: &str,
 ) -> Result<(), FsOpsError> {
   let permissions = state.borrow::<PermissionsContainer>();
+  let handle = match rid {
+    Some(rid) => {
+      let resource = state
+        .resource_table
+        .get::<RootResource>(rid)
+        .map_err(|err| FsOpsErrorKind::Resource(err).into_box())?;
+      permissions.through_handle(&resource.opened_by)
+    }
+    None => None,
+  };
+  if let Some(handle) = handle {
+    for (path, check) in paths {
+      match check {
+        Check::Open(kind) => {
+          handle.check_open(Cow::Owned(path), kind, Some(api))?;
+        }
+        Check::WriteStrict => {
+          handle.check_write(Cow::Owned(path), api)?;
+        }
+      }
+    }
+    return Ok(());
+  }
   for (path, check) in paths {
     match check {
       Check::Open(kind) => {
@@ -245,6 +297,7 @@ impl Pre {
 
 fn pre_check(
   state: &OpState,
+  rid: ResourceId,
   root: &FsRoot,
   pre: Pre,
   api: &str,
@@ -263,7 +316,7 @@ fn pre_check(
     };
     paths.push((path, *kind));
   }
-  check(state, paths, api)
+  check(state, Some(rid), paths, api)
 }
 
 /// Reports an escape under the whole name the caller gave, not the part of
@@ -378,9 +431,9 @@ fn run_sync<T, R>(
   act: impl FnOnce(T) -> Result<R, FsOpsError>,
 ) -> Result<R, FsOpsError> {
   let root = get_root(state, rid, needs, api)?;
-  pre_check(state, &root, pre, api)?;
+  pre_check(state, rid, &root, pre, api)?;
   let (target, paths) = resolve(&root)?;
-  check(state, paths, api)?;
+  check(state, Some(rid), paths, api)?;
   act(target)
 }
 
@@ -402,11 +455,11 @@ where
   R: Send + 'static,
 {
   let root = get_root(&state.borrow(), rid, needs, api)?;
-  pre_check(&state.borrow(), &root, pre, api)?;
+  pre_check(&state.borrow(), rid, &root, pre, api)?;
   let (target, paths) = spawn_blocking(move || resolve(&root))
     .await
     .map_err(join_error)??;
-  check(&state.borrow(), paths, api)?;
+  check(&state.borrow(), Some(rid), paths, api)?;
   spawn_blocking(move || act(target))
     .await
     .map_err(join_error)?
@@ -427,17 +480,25 @@ fn add_file(
     .add(FileResource::new(file, "fsFile".to_string()))
 }
 
+/// Adds a root opened under `opened_by`: this thread's permissions for
+/// `Ende.openRoot()`, the parent root's opener for a sub-root.
 fn add_root(
   state: &mut OpState,
   root: FsRoot,
   read: bool,
   write: bool,
+  opened_by: HandleAuthority,
 ) -> ResourceId {
   state.resource_table.add(RootResource {
     root: SharedRoot::new(root),
     read,
     write,
+    opened_by,
   })
+}
+
+fn own_authority(state: &OpState) -> HandleAuthority {
+  state.borrow::<PermissionsContainer>().handle_authority()
 }
 
 // --- Ende.openRoot() ---
@@ -506,7 +567,7 @@ fn check_opened_root(
     OpenAccessKind::Write => OpenAccessKind::WriteNoFollow,
     _ => OpenAccessKind::ReadNoFollow,
   };
-  check(state, vec![(real, Check::Open(kind))], api)
+  check(state, None, vec![(real, Check::Open(kind))], api)
 }
 
 #[op2(stack_trace)]
@@ -520,7 +581,8 @@ pub fn op_fs_root_open_sync(
   let path = check_root_path(state, path, read, write, api)?;
   let (root, real) = open_root_at(&path)?;
   check_opened_root(state, real, read, write, api)?;
-  Ok(add_root(state, root, read, write))
+  let opened_by = own_authority(state);
+  Ok(add_root(state, root, read, write, opened_by))
 }
 
 #[op2(stack_trace)]
@@ -536,7 +598,14 @@ pub async fn op_fs_root_open_async(
     .await
     .map_err(join_error)??;
   check_opened_root(&state.borrow(), real, read, write, api)?;
-  Ok(add_root(&mut state.borrow_mut(), root, read, write))
+  let opened_by = own_authority(&state.borrow());
+  Ok(add_root(
+    &mut state.borrow_mut(),
+    root,
+    read,
+    write,
+    opened_by,
+  ))
 }
 
 // --- Root.openRoot() ---
@@ -551,15 +620,17 @@ fn resolve_sub_root(
   Ok((sub, vec![(real, needs.check())]))
 }
 
+/// What the root behind `rid` was opened for, and by whom: a sub-root
+/// keeps both.
 fn access_of(
   state: &OpState,
   rid: ResourceId,
-) -> Result<(bool, bool), FsOpsError> {
+) -> Result<(bool, bool, HandleAuthority), FsOpsError> {
   let resource = state
     .resource_table
     .get::<RootResource>(rid)
     .map_err(|err| FsOpsErrorKind::Resource(err).into_box())?;
-  Ok((resource.read, resource.write))
+  Ok((resource.read, resource.write, resource.opened_by.clone()))
 }
 
 fn sub_root_needs(read: bool, write: bool) -> Needs {
@@ -578,7 +649,7 @@ pub fn op_fs_root_open_root_sync(
   #[smi] rid: ResourceId,
   #[string] name: &str,
 ) -> Result<ResourceId, FsOpsError> {
-  let (read, write) = access_of(state, rid)?;
+  let (read, write, opened_by) = access_of(state, rid)?;
   let needs = sub_root_needs(read, write);
   let name = Path::new(name);
   let sub = run_sync(
@@ -590,7 +661,7 @@ pub fn op_fs_root_open_root_sync(
     |root| resolve_sub_root(root, name, needs),
     Ok,
   )?;
-  Ok(add_root(state, sub, read, write))
+  Ok(add_root(state, sub, read, write, opened_by))
 }
 
 #[op2(stack_trace)]
@@ -599,7 +670,7 @@ pub async fn op_fs_root_open_root_async(
   #[smi] rid: ResourceId,
   #[string] name: String,
 ) -> Result<ResourceId, FsOpsError> {
-  let (read, write) = access_of(&state.borrow(), rid)?;
+  let (read, write, opened_by) = access_of(&state.borrow(), rid)?;
   let needs = sub_root_needs(read, write);
   let pre = Pre::one("openroot", Path::new(&name), needs.check());
   let sub = run_async(
@@ -612,7 +683,13 @@ pub async fn op_fs_root_open_root_async(
     Ok,
   )
   .await?;
-  Ok(add_root(&mut state.borrow_mut(), sub, read, write))
+  Ok(add_root(
+    &mut state.borrow_mut(),
+    sub,
+    read,
+    write,
+    opened_by,
+  ))
 }
 
 // --- Root.open(), Root.create() ---
@@ -648,15 +725,27 @@ fn resolve_open(
   }
 }
 
-/// The opened file and the path it was checked at.
+/// The opened file and the path it was checked at. On a labelled thread
+/// (`label`, read on it) a file created with a mode that makes it
+/// executable must be in its own folder.
 fn finish_open(
   opened: Opened,
   name: &Path,
   options: &OpenOptions,
+  label: Option<&ThreadLabel>,
 ) -> Result<(std::fs::File, PathBuf), FsOpsError> {
   match opened {
     Opened::Target(file, real) => Ok((file, real)),
     Opened::Leaf(parent) => {
+      if let Some(mode) = options.mode
+        && (options.create || options.create_new)
+      {
+        ende_permissions::check_labelled_mode(
+          label,
+          Some(&parent.checked),
+          mode,
+        )?;
+      }
       let file = parent
         .dir
         .open_leaf(&parent.leaf, options)
@@ -683,6 +772,7 @@ pub fn op_fs_root_open_file_sync(
   let options = open_options(options);
   let name = Path::new(name);
   let needs = Needs::of(&options);
+  let label = ende_permissions::current_thread_label();
   let (file, checked) = run_sync(
     state,
     rid,
@@ -690,7 +780,7 @@ pub fn op_fs_root_open_file_sync(
     "Ende.Root.openSync()",
     Pre::one("open", name, needs.check()),
     |root| resolve_open(root, name, &options),
-    |opened| finish_open(opened, name, &options),
+    |opened| finish_open(opened, name, &options, label.as_ref()),
   )?;
   Ok(add_file(state, file, checked))
 }
@@ -706,6 +796,7 @@ pub async fn op_fs_root_open_file_async(
   let name = PathBuf::from(name);
   let name2 = name.clone();
   let needs = Needs::of(&options);
+  let label = ende_permissions::current_thread_label();
   let (file, checked) = run_async(
     state.clone(),
     rid,
@@ -713,7 +804,7 @@ pub async fn op_fs_root_open_file_async(
     "Ende.Root.open()",
     Pre::one("open", &name, needs.check()),
     move |root| resolve_open(root, &name, &options),
-    move |opened| finish_open(opened, &name2, &options),
+    move |opened| finish_open(opened, &name2, &options, label.as_ref()),
   )
   .await?;
   Ok(add_file(&mut state.borrow_mut(), file, checked))
@@ -835,12 +926,18 @@ pub async fn op_fs_root_read_text_file_async(
 
 // --- Root.writeFile(), Root.writeTextFile() ---
 
+/// Writes the leaf. On a labelled thread (`label`, read on it) a mode that
+/// makes it executable needs it to be in its own folder.
 fn write_leaf(
   parent: Parent,
   name: &Path,
   options: &OpenOptions,
   data: &[u8],
+  label: Option<&ThreadLabel>,
 ) -> Result<(), FsOpsError> {
+  if let Some(mode) = options.mode {
+    ende_permissions::check_labelled_mode(label, Some(&parent.checked), mode)?;
+  }
   let mut file = parent
     .dir
     .open_leaf(&parent.leaf, options)
@@ -876,6 +973,7 @@ pub fn op_fs_root_write_file_sync(
 ) -> Result<(), FsOpsError> {
   let options = OpenOptions::write(create, append, create_new, mode);
   let name = Path::new(name);
+  let label = ende_permissions::current_thread_label();
   run_sync(
     state,
     rid,
@@ -883,7 +981,7 @@ pub fn op_fs_root_write_file_sync(
     "Ende.Root.writeFileSync()",
     Pre::one("writefile", name, Needs::Write.check()),
     |root| resolve_write(root, name),
-    |parent| write_leaf(parent, name, &options, &data),
+    |parent| write_leaf(parent, name, &options, &data, label.as_ref()),
   )
 }
 
@@ -903,6 +1001,7 @@ pub async fn op_fs_root_write_file_async(
   let name = PathBuf::from(name);
   let name2 = name.clone();
   let data = data.0;
+  let label = ende_permissions::current_thread_label();
   run_async(
     state,
     rid,
@@ -910,7 +1009,7 @@ pub async fn op_fs_root_write_file_async(
     "Ende.Root.writeFile()",
     Pre::one("writefile", &name, Needs::Write.check()),
     move |root| resolve_write(root, &name),
-    move |parent| write_leaf(parent, &name2, &options, &data),
+    move |parent| write_leaf(parent, &name2, &options, &data, label.as_ref()),
   )
   .await
 }
@@ -995,6 +1094,7 @@ pub fn op_fs_root_mkdir_sync(
   let root = get_root(state, rid, Needs::Write, api)?;
   pre_check(
     state,
+    rid,
     &root,
     Pre::one("mkdir", name, Needs::Write.check()),
     api,
@@ -1036,6 +1136,7 @@ pub async fn op_fs_root_mkdir_async(
     let root = get_root(&state.borrow(), rid, Needs::Write, api)?;
     pre_check(
       &state.borrow(),
+      rid,
       &root,
       Pre::one("mkdir", &name, Needs::Write.check()),
       api,
@@ -1364,12 +1465,22 @@ const RENAME_FROM: [Check; 2] = [
   Check::WriteStrict,
 ];
 
+/// `to` needs write, and a denied path inside it blocks the rename too:
+/// what `from` holds lands there, so a deny rule on `to/x` would otherwise
+/// be written around by moving a folder holding `x` onto `to`. (Stricter
+/// than a plain `Ende.rename()` by the app, which checks `to` alone, as
+/// upstream does; see `op_fs_rename_sync`.)
+const RENAME_TO: [Check; 2] = [
+  Check::Open(OpenAccessKind::WriteNoFollow),
+  Check::WriteStrict,
+];
+
 fn rename_pre(from: &Path, to: &Path) -> Pre {
   let mut names: Vec<_> = RENAME_FROM
     .iter()
     .map(|check| (from.to_path_buf(), *check))
     .collect();
-  names.push((to.to_path_buf(), Needs::Write.check()));
+  names.extend(RENAME_TO.iter().map(|check| (to.to_path_buf(), *check)));
   Pre {
     operation: "rename",
     names,
@@ -1389,16 +1500,29 @@ fn resolve_rename(
       paths.push((path.clone(), check));
     }
   }
-  let (to_parent, to_paths) =
-    resolve_parent(root, to, "rename", Needs::Write.check())?;
-  paths.extend(to_paths);
+  let (to_parent, to_paths) = resolve_parent(root, to, "rename", RENAME_TO[0])?;
+  for (path, _) in to_paths {
+    for check in RENAME_TO {
+      paths.push((path.clone(), check));
+    }
+  }
   Ok(((from_parent, to_parent), paths))
 }
 
+/// Renames `from`'s leaf to `to`'s. On a labelled thread (`label`, read on
+/// that thread) nothing that configures or holds the app may move in or out
+/// with it (`ende_permissions::check_labelled_rename`), checked where both
+/// names really are, just before the move.
 fn rename_leaves(
   (from_parent, to_parent): (Parent, Parent),
   from: &Path,
+  label: Option<&ThreadLabel>,
 ) -> Result<(), FsOpsError> {
+  ende_permissions::check_labelled_rename(
+    label,
+    &from_parent.checked,
+    &to_parent.checked,
+  )?;
   from_parent
     .dir
     .rename_leaf(&from_parent.leaf, &to_parent.dir, &to_parent.leaf)
@@ -1413,6 +1537,7 @@ pub fn op_fs_root_rename_sync(
   #[string] to: &str,
 ) -> Result<(), FsOpsError> {
   let (from, to) = (Path::new(from), Path::new(to));
+  let label = ende_permissions::current_thread_label();
   run_sync(
     state,
     rid,
@@ -1420,7 +1545,7 @@ pub fn op_fs_root_rename_sync(
     "Ende.Root.renameSync()",
     rename_pre(from, to),
     |root| resolve_rename(root, from, to),
-    |parents| rename_leaves(parents, from),
+    |parents| rename_leaves(parents, from, label.as_ref()),
   )
 }
 
@@ -1433,6 +1558,7 @@ pub async fn op_fs_root_rename_async(
 ) -> Result<(), FsOpsError> {
   let (from, to) = (PathBuf::from(from), PathBuf::from(to));
   let from2 = from.clone();
+  let label = ende_permissions::current_thread_label();
   run_async(
     state,
     rid,
@@ -1440,7 +1566,7 @@ pub async fn op_fs_root_rename_async(
     "Ende.Root.rename()",
     rename_pre(&from, &to),
     move |root| resolve_rename(root, &from, &to),
-    move |parents| rename_leaves(parents, &from2),
+    move |parents| rename_leaves(parents, &from2, label.as_ref()),
   )
   .await
 }

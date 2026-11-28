@@ -18,7 +18,7 @@ for (
     "out/ende.json ",
     "out/ende.json:stream",
     "nested/ende.json",
-    "out/data.json",
+    "out/data.txt",
   ]
 ) {
   await show(JSON.stringify(path), () => write(path));

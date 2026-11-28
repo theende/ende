@@ -1,0 +1,7 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+other entry point: NotCapable: isolate["./vendor/none/"] may write [WILDCARD] through the Ende.Root it is passed, which is the folder that holds ende.json, or above it. A sandbox could then rewrite the app; pass it a root on only the folders it writes, like "./out", or a read-only root
+app module: NotCapable: isolate["./vendor/none/"] may write [WILDCARD] through the Ende.Root it is passed, which is the folder that holds ende.json, or above it. A sandbox could then rewrite the app; pass it a root on only the folders it writes, like "./out", or a read-only root
+rename: NotCapable: isolate["./vendor/none/"] may write [WILDCARD] through the Ende.Root it is passed, which is the folder that holds ende.json, or above it. A sandbox could then rewrite the app; pass it a root on only the folders it writes, like "./out", or a read-only root
+scripts/deploy.ts: console.log("deploy");
+
+read-only root: "console.log(\"deploy\");\n"

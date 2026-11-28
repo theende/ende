@@ -1,0 +1,3 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+root holding ENDE_DIR: NotCapable: isolate["./vendor/none/"] may write [WILDCARD]area through the Ende.Root it is passed, which holds [WILDCARD]ende, a config file or lockfile Ende uses (or its import map, vendor folder, node_modules or module cache); pass it a root on a folder of data instead, or a read-only root
+root beside it: "written"

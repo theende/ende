@@ -1,0 +1,3 @@
+Recorded isolate["./vendor/outer/"] in ende.lock; it will run with: [WILDLINE]
+Recorded isolate["./vendor/sneaky/"] in ende.lock; it will run with: [WILDLINE]
+inner imports the outer package: TypeError: isolate["./vendor/outer/"] is imported from inside the sandbox of isolate["./vendor/sneaky/"], which runs inside isolate["./vendor/outer/"] already (isolate["./vendor/outer/"] > isolate["./vendor/sneaky/"]). Sandboxes can nest, but not in a cycle: change the rules so that one sandbox holds both packages[WILDCARD]

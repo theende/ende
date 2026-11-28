@@ -213,6 +213,7 @@ pub fn op_fs_open_sync(
       options.access_kind(),
       Some("Ende.openSync()"),
     )?;
+  check_labelled_mode(&path, &options)?;
   let file = fs.open_sync(&path, options).context_path("open", &path)?;
   let rid = state
     .resource_table
@@ -246,6 +247,7 @@ pub async fn op_fs_open_async(
         )?,
     )
   };
+  check_labelled_mode(&path, &options)?;
   let file = fs
     .open_async(path.as_owned(), options)
     .await
@@ -324,6 +326,11 @@ pub fn op_fs_chmod_sync(
       OpenAccessKind::WriteNoFollow,
       Some("Ende.chmodSync()"),
     )?;
+  ende_permissions::check_labelled_mode(
+    ende_permissions::current_thread_label().as_ref(),
+    Some(&path),
+    mode,
+  )?;
   let fs = state.borrow::<FileSystemRc>();
   fs.chmod_sync(&path, mode).context_path("chmod", &path)?;
   Ok(())
@@ -364,6 +371,11 @@ pub async fn op_fs_chmod_async(
         OpenAccessKind::WriteNoFollow,
         Some("Ende.chmod()"),
       )?;
+    ende_permissions::check_labelled_mode(
+      ende_permissions::current_thread_label().as_ref(),
+      Some(&path),
+      mode,
+    )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
   fs.chmod_async(path.as_owned(), mode)
@@ -448,6 +460,11 @@ pub fn op_fs_fchmod_sync(
 ) -> Result<(), FsOpsError> {
   let file =
     FileResource::get_file(state, rid).map_err(FsOpsErrorKind::Resource)?;
+  ende_permissions::check_labelled_mode(
+    ende_permissions::current_thread_label().as_ref(),
+    file.maybe_path(),
+    mode,
+  )?;
   file.chmod_sync(mode)?;
   Ok(())
 }
@@ -460,6 +477,11 @@ pub async fn op_fs_fchmod_async(
 ) -> Result<(), FsOpsError> {
   let file = FileResource::get_file(&state.borrow(), rid)
     .map_err(FsOpsErrorKind::Resource)?;
+  ende_permissions::check_labelled_mode(
+    ende_permissions::current_thread_label().as_ref(),
+    file.maybe_path(),
+    mode,
+  )?;
   file.chmod_async(mode).await?;
   Ok(())
 }
@@ -571,6 +593,7 @@ pub fn op_fs_copy_file_sync(
   )?;
 
   let fs = state.borrow::<FileSystemRc>();
+  check_labelled_copy(fs, &from, &to)?;
   fs.copy_file_sync(&from, &to)
     .context_two_path("copy", &from, &to)?;
 
@@ -597,6 +620,7 @@ pub async fn op_fs_copy_file_async(
       OpenAccessKind::WriteNoFollow,
       Some("Ende.copyFile()"),
     )?;
+    check_labelled_copy(state.borrow::<FileSystemRc>(), &from, &to)?;
     (state.borrow::<FileSystemRc>().clone(), from, to)
   };
   fs.copy_file_async(from.as_owned(), to.as_owned())
@@ -821,16 +845,87 @@ pub fn op_fs_rename_sync(
   // upstream Deno, which only checks `oldpath` itself.
   permissions
     .check_write(Cow::Borrowed(oldpath_requested), "Ende.renameSync()")?;
+  let newpath_requested = Path::new(newpath);
   let newpath = permissions.check_open(
-    Cow::Borrowed(Path::new(newpath)),
+    Cow::Borrowed(newpath_requested),
     OpenAccessKind::WriteNoFollow,
     Some("Ende.renameSync()"),
+  )?;
+  check_labelled_rename(
+    permissions,
+    newpath_requested,
+    &oldpath,
+    &newpath,
+    "Ende.renameSync()",
   )?;
 
   let fs = state.borrow::<FileSystemRc>();
   fs.rename_sync(&oldpath, &newpath)
     .context_two_path("rename", &oldpath, &newpath)?;
 
+  Ok(())
+}
+
+/// On an extension's or a sandbox's thread, a file created with a mode
+/// that makes it executable must be in its own folder (see
+/// `ende_permissions::check_labelled_mode`). (Ende only.)
+fn check_labelled_mode(
+  path: &Path,
+  options: &OpenOptions,
+) -> Result<(), FsOpsError> {
+  if let Some(mode) = options.mode
+    && (options.create || options.create_new)
+  {
+    ende_permissions::check_labelled_mode(
+      ende_permissions::current_thread_label().as_ref(),
+      Some(path),
+      mode,
+    )?;
+  }
+  Ok(())
+}
+
+/// On an extension's or a sandbox's thread, a copy keeps its source's
+/// mode, so an executable copied out of its own folder is refused as a
+/// chmod would be. (Ende only.)
+fn check_labelled_copy(
+  fs: &FileSystemRc,
+  from: &Path,
+  to: &Path,
+) -> Result<(), FsOpsError> {
+  let label = ende_permissions::current_thread_label();
+  if label.is_none() {
+    return Ok(());
+  }
+  if let Some(mode) = fs
+    .stat_sync(&CheckedPath::unsafe_new(Cow::Borrowed(from)))
+    .ok()
+    .map(|stat| stat.mode)
+  {
+    ende_permissions::check_labelled_mode(label.as_ref(), Some(to), mode)?;
+  }
+  Ok(())
+}
+
+/// On an extension's or a sandbox's thread a rename is checked as a move of
+/// everything `oldpath` holds: `newpath` strictly too (a denied path inside
+/// it denies it, as for `oldpath`), and nothing that configures or holds the
+/// app moves in or out (`ende_permissions::check_labelled_rename`). The
+/// app's own rename keeps upstream's check of `newpath` alone: it may move
+/// what it may write anyway, and Deno does the same. (Ende only.)
+fn check_labelled_rename(
+  permissions: &ende_permissions::PermissionsContainer,
+  newpath_requested: &Path,
+  oldpath: &Path,
+  newpath: &Path,
+  api: &str,
+) -> Result<(), FsOpsError> {
+  let label = ende_permissions::current_thread_label();
+  if label.is_none() {
+    return Ok(());
+  }
+  permissions.check_write(Cow::Borrowed(newpath_requested), api)?;
+  ende_permissions::check_labelled_rename(label.as_ref(), oldpath, newpath)?;
   Ok(())
 }
 
@@ -852,10 +947,18 @@ pub async fn op_fs_rename_async(
     )?;
     // See op_fs_rename_sync: a deny scope below `oldpath` blocks the rename.
     permissions.check_write(Cow::Owned(oldpath_requested), "Ende.rename()")?;
+    let newpath_requested = PathBuf::from(newpath);
     let newpath = permissions.check_open(
-      Cow::Owned(PathBuf::from(newpath)),
+      Cow::Owned(newpath_requested.clone()),
       OpenAccessKind::WriteNoFollow,
       Some("Ende.rename()"),
+    )?;
+    check_labelled_rename(
+      permissions,
+      &newpath_requested,
+      &oldpath,
+      &newpath,
+      "Ende.rename()",
     )?;
     (state.borrow::<FileSystemRc>().clone(), oldpath, newpath)
   };
@@ -885,6 +988,11 @@ pub fn op_fs_link_sync(
     OpenAccessKind::WriteNoFollow,
     Some("Ende.linkSync()"),
   )?;
+  ende_permissions::check_labelled_link(
+    ende_permissions::current_thread_label().as_ref(),
+    &oldpath,
+    &newpath,
+  )?;
 
   let fs = state.borrow::<FileSystemRc>();
   fs.link_sync(&oldpath, &newpath)
@@ -912,6 +1020,11 @@ pub async fn op_fs_link_async(
       Cow::Owned(PathBuf::from(newpath)),
       OpenAccessKind::WriteNoFollow,
       Some("Ende.link()"),
+    )?;
+    ende_permissions::check_labelled_link(
+      ende_permissions::current_thread_label().as_ref(),
+      &oldpath,
+      &newpath,
     )?;
     (state.borrow::<FileSystemRc>().clone(), oldpath, newpath)
   };
@@ -1260,6 +1373,9 @@ pub fn op_fs_make_temp_file_sync(
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
+    // The dir was checked, but not the name: a sandbox may not create a
+    // code file outside its own folder (Ende only).
+    ende_permissions::check_labelled_write(&path)?;
     // PERMISSIONS: this is fine because the dir was checked
     let path = CheckedPath::unsafe_new(Cow::Owned(path));
     match fs.open_sync(&path, open_opts) {
@@ -1306,6 +1422,9 @@ pub async fn op_fs_make_temp_file_async(
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
+    // The dir was checked, but not the name: a sandbox may not create a
+    // code file outside its own folder (Ende only).
+    ende_permissions::check_labelled_write(&path)?;
     // PERMISSIONS: this is fine because the dir was checked
     let path = CheckedPathBuf::unsafe_new(path);
     match fs.clone().open_async(path.clone(), open_opts).await {
@@ -1484,6 +1603,7 @@ pub fn op_fs_write_file_sync(
       OpenAccessKind::Write,
       Some("Ende.writeFileSync()"),
     )?;
+  check_labelled_mode(&path, &options)?;
 
   fs.write_file_sync(&path, options, &data)
     .context_path("writefile", &path)?;
@@ -1518,6 +1638,7 @@ pub async fn op_fs_write_file_async(
         OpenAccessKind::Write,
         Some("Ende.writeFile()"),
       )?;
+    check_labelled_mode(&path, &options)?;
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
   };
 

@@ -1,0 +1,5 @@
+{
+  "isolate": {
+    "./vendor/none/": { "permissions": [] }
+  }
+}

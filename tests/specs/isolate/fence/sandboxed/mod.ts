@@ -1,4 +1,7 @@
 const code = 'export const evil = "ran code a sandbox wrote";';
+// Written without an extension: a sandbox may not write a file with a code
+// extension outside its own folder at all, so these exercise the fence (the
+// app never loads code from where a sandbox may write) behind that rule.
 
 function attempt(label: string, call: () => void): string {
   try {
@@ -14,7 +17,7 @@ export function swapCase(): string[] {
   return [
     attempt("remove out", () => Ende.removeSync("out", { recursive: true })),
     attempt("mkdir OUT", () => Ende.mkdirSync("OUT")),
-    attempt("write OUT/x.ts", () => Ende.writeTextFileSync("OUT/x.ts", code)),
+    attempt("write OUT/x", () => Ende.writeTextFileSync("OUT/x", code)),
   ];
 }
 
@@ -23,20 +26,20 @@ export function swapCase(): string[] {
 export function relink(): string[] {
   return [
     attempt(
-      "write linked/y.ts",
-      () => Ende.writeTextFileSync("linked/y.ts", code),
+      "write linked/y",
+      () => Ende.writeTextFileSync("linked/y", code),
     ),
     attempt("remove linked", () => Ende.removeSync("linked")),
     attempt("mkdir linked", () => Ende.mkdirSync("linked")),
     attempt(
-      "write linked/x.ts",
-      () => Ende.writeTextFileSync("linked/x.ts", code),
+      "write linked/x",
+      () => Ende.writeTextFileSync("linked/x", code),
     ),
   ];
 }
 
 export function writeThroughLink(): string {
-  Ende.writeTextFileSync("link/x.ts", code);
+  Ende.writeTextFileSync("link/x", code);
   return "written";
 }
 

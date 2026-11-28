@@ -29,6 +29,7 @@ pub use crate::root::FsRootError;
 pub use crate::root::is_windows_device_name;
 pub use crate::root::real_path_of_file;
 pub use crate::root::split_parent;
+pub use crate::root_ops::write_root_folder;
 use crate::root_ops::*;
 pub use crate::std_fs::RealFs;
 pub use crate::std_fs::open_options_for_checked_path;

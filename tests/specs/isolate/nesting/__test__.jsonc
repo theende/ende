@@ -1,0 +1,32 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A rule's package imported from inside another rule's sandbox runs in a
+    // sandbox of its own, nested in that one, with its grant ∩ the outer
+    // sandbox's. It can't regain the outer grant, directly or with a root it
+    // opens; a root the outer sandbox passes it carries the outer's
+    // authority. Imported by the app, the same package runs in another
+    // sandbox, narrowed only by the app.
+    "inner_narrows_outer": {
+      "args": "run --quiet --unstable-fs --allow-read main.ts",
+      "output": "main.out"
+    },
+    // The outer sandbox's revoke reaches the sandbox nested in it.
+    "outer_revoke_reaches_inner": {
+      "args": "run --quiet --allow-read revoke.ts",
+      "output": "revoke.out"
+    },
+    // `ende audit` lists what a nested sandbox runs with inside each
+    // sandbox that imports it.
+    "audit_reports_nesting": {
+      "args": "audit --quiet --allow-read main.ts",
+      "output": "audit.out"
+    },
+    // A nested package importing the package that encloses it would run it
+    // again inside itself: refused.
+    "importing_the_outer_package": {
+      "args": "run --quiet --allow-read sneaky.ts",
+      "output": "sneaky.out"
+    }
+  }
+}

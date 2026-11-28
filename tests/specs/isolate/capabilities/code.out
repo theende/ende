@@ -1,0 +1,3 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+write: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]evil.ts", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+import: TypeError: Module not found "[WILDCARD]evil.ts".

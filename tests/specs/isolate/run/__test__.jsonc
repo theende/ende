@@ -126,15 +126,17 @@
       "args": "run --quiet errors.ts",
       "output": "errors_keep_their_class.out"
     },
-    // A root is transferred, and carries no authority yet.
+    // A root is transferred, and carries the authority it was opened with
+    // (see ../capabilities).
     "root_transfer": {
       "args": "run --quiet --unstable-fs --allow-read root.ts",
       "output": "root.out"
     },
+    // A rule's package imported from inside another rule's sandbox runs in
+    // a sandbox nested in it (see ../nesting).
     "nested_rules": {
       "args": "run --quiet nested.ts",
-      "output": "nested_rules.out",
-      "exitCode": 1
+      "output": "nested_rules.out"
     },
     "default_export_and_constants": {
       "args": "run --quiet defaults.ts",

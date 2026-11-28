@@ -1,0 +1,35 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A sandbox writes no native library outside its own folder, by any of
+    // a library's names.
+    "no_libraries_written": {
+      "args": "run --quiet --allow-read --allow-write write.ts",
+      "output": "write.out"
+    },
+    // Nor may a write grant hold one, by its name...
+    "write_grant_holding_a_library": {
+      "args": "run --quiet --config grant_native.json start.ts",
+      "output": "grant_native.out",
+      "exitCode": 1
+    },
+    // ...or by its magic (here a Mach-O header under another name).
+    "write_grant_holding_a_binary": {
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Ende.mkdirSync('blobs'); Ende.writeFileSync('blobs/blob.bin', new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]))"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --config grant_magic.json start.ts",
+          "output": "grant_magic.out",
+          "exitCode": 1
+        }
+      ]
+    }
+  }
+}

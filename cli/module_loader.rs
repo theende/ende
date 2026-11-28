@@ -495,12 +495,14 @@ impl CliModuleLoaderFactory {
     maybe_main_module_blob: Option<(ModuleSpecifier, Arc<Blob>)>,
     extension_name: Option<String>,
     sandbox: Option<SandboxId>,
+    nests_sandboxes: bool,
   ) -> CreateModuleLoaderResult {
     let module_loader =
       Rc::new(CliModuleLoader(Rc::new(CliModuleLoaderInner {
         lib,
         is_worker,
         extension_name,
+        nests_sandboxes,
         sandbox,
         sandbox_entries: Default::default(),
         parent_permissions,
@@ -529,6 +531,7 @@ impl ModuleLoaderFactory for CliModuleLoaderFactory {
       None,
       None,
       None,
+      false,
     )
   }
 
@@ -564,6 +567,7 @@ impl ModuleLoaderFactory for CliModuleLoaderFactory {
       maybe_main_module_blob,
       None,
       sandbox,
+      false,
     )
   }
 
@@ -590,6 +594,7 @@ impl ModuleLoaderFactory for CliModuleLoaderFactory {
       None,
       Some(extension_name),
       None,
+      false,
     )
   }
 
@@ -604,10 +609,10 @@ impl ModuleLoaderFactory for CliModuleLoaderFactory {
       .as_ref()
       .and_then(|sandboxes| sandboxes.id_of(&rule).ok());
     // The sandbox's own static code is fetched as the app fetched the rest
-    // of its graph; everything else it loads, with its own permissions.
-    let loader_permissions = permissions
-      .chained_app()
-      .unwrap_or_else(|| permissions.clone());
+    // of its graph (for a nested sandbox too: the app's graph holds it);
+    // everything else it loads, with its own permissions.
+    let loader_permissions =
+      permissions.top_app().unwrap_or_else(|| permissions.clone());
     self.create_with_lib(
       // Starts empty: entries add the sandbox's static graph as they load.
       WorkerModuleGraphContainer::new(Arc::new(ModuleGraph::new(
@@ -622,6 +627,7 @@ impl ModuleLoaderFactory for CliModuleLoaderFactory {
       // A loader for a rule that doesn't exist serves nothing: every
       // module then looks outside its sandbox.
       Some(sandbox.unwrap_or(SandboxId(usize::MAX))),
+      true,
     )
   }
 }
@@ -644,6 +650,9 @@ struct CliModuleLoaderInner<TGraphContainer: ModuleGraphContainer> {
   sandbox: Option<SandboxId>,
   /// The entries the app loaded in this sandbox so far.
   sandbox_entries: RefCell<Vec<ModuleSpecifier>>,
+  /// For a sandbox's own worker (not one it starts): it may import other
+  /// rules' packages, each through a proxy to a sandbox nested in it.
+  nests_sandboxes: bool,
   /// The initial set of permissions used to resolve the static imports in the
   /// worker. These are "allow all" for main worker, and parent thread
   /// permissions for Web Worker.
@@ -1291,11 +1300,12 @@ impl<TGraphContainer: ModuleGraphContainer>
   /// Where an import resolves to when the app declares `isolate` rules:
   ///
   /// - from outside a sandbox into a module it holds, to the proxy module
-  ///   (`isolate:`, see `crate::isolate`), but only in the main thread and
-  ///   never as a module that runs on its own (a main, test or preload
-  ///   module);
-  /// - inside a sandbox, to the module itself, unless another sandbox holds
-  ///   it: sandboxes can't be nested yet.
+  ///   (`isolate:`, see `crate::isolate`), but only in the main thread or a
+  ///   sandbox's own worker (a nested rule: the package runs in a sandbox
+  ///   nested in that one), and never as a module that runs on its own (a
+  ///   main, test or preload module);
+  /// - inside a sandbox, to the module itself when it is the sandbox's own
+  ///   or outside every sandbox.
   ///
   /// A JSON module in a sandbox is data, so the app imports it as is.
   #[allow(clippy::too_many_arguments, reason = "resolution context")]
@@ -1319,27 +1329,30 @@ impl<TGraphContainer: ModuleGraphContainer>
       return Ok(specifier);
     }
     if specifier.scheme() == ISOLATE_SCHEME {
-      if self.is_worker {
+      if self.is_worker && !self.nests_sandboxes {
         return Err(JsErrorBox::type_error(format!(
-          "\"{specifier}\" can only be imported in the app's main thread"
+          "\"{specifier}\" can only be imported in the app's main thread or a sandbox's own worker"
         )));
       }
       return Ok(specifier);
     }
-    let target = sandboxes.sandbox_of(graph, &specifier);
-    if let Some(own) = self.sandbox {
-      return match target {
-        Some(inner) if inner != own => {
-          Err(sandboxes.nested_error(own, inner, &specifier, raw_referrer))
-        }
-        _ => Ok(specifier),
-      };
-    }
-    let Some(id) = target else {
-      return Ok(specifier);
+    let id = match (self.sandbox, sandboxes.sandbox_of(graph, &specifier)) {
+      (_, None) => return Ok(specifier),
+      (Some(own), Some(id)) if id == own => return Ok(specifier),
+      (_, Some(id)) => id,
     };
     let rule = sandboxes.matcher(id);
-    if self.is_worker {
+    if let Some(own) = self.sandbox
+      && !self.nests_sandboxes
+    {
+      return Err(sandboxes.nested_in_worker_error(
+        own,
+        id,
+        &specifier,
+        raw_referrer,
+      ));
+    }
+    if self.is_worker && !self.nests_sandboxes {
       return Err(JsErrorBox::type_error(format!(
         "\"{specifier}\" is in the sandbox of isolate[\"{rule}\"], and sandboxed packages can only be imported in the main thread, not in a worker"
       )));
@@ -1396,9 +1409,9 @@ impl<TGraphContainer: ModuleGraphContainer>
         "\"{specifier}\": ende.json has no isolate rules"
       )));
     };
-    if self.is_worker {
+    if self.is_worker && !self.nests_sandboxes {
       return Err(JsErrorBox::type_error(format!(
-        "\"{specifier}\" can only be imported in the app's main thread"
+        "\"{specifier}\" can only be imported in the app's main thread or a sandbox's own worker"
       )));
     }
     let (entry, requested) = crate::isolate::parse_proxy_specifier(specifier)?;
@@ -1455,8 +1468,10 @@ impl<TGraphContainer: ModuleGraphContainer>
         "\"{specifier}\" is in the sandbox of isolate[\"{}\"], so it runs only there, imported from outside through its proxy",
         sandboxes.matcher(id)
       ))),
+      // Another rule's package runs only in its own sandbox, nested in this
+      // one, behind its proxy.
       (Some(own), Some(inner)) if own != inner => {
-        Err(sandboxes.nested_error(own, inner, specifier, "the sandbox"))
+        Err(sandboxes.nested_load_error(own, inner, specifier))
       }
       // A local file outside the sandbox's own folder (by where it really
       // is), code or data, is read with the sandbox's own read access.

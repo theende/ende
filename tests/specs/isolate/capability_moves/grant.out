@@ -1,0 +1,4 @@
+Recorded isolate["./vendor/granted/"] in ende.lock; it will run with: [WILDLINE]
+move a folder holding ende.json: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD]evil" to move "[WILDCARD]payload" there, but it holds [WILDCARD]ende.json, a config file or lockfile Ende looks for (by any spelling), a file Ende could load as code or an executable file (outside its own folder), or a link it can't look into, so no sandbox or extension may move it
+packages/evil: false
+move a plain folder: "moved"

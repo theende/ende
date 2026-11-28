@@ -19,6 +19,12 @@
       "output": "[WILDCARD]isolate[\"./vendor/none/\"] may write [WILDCARD]src, which holds the app's module [WILDCARD]main.ts; grant a folder of data instead[WILDCARD]",
       "exitCode": 1
     },
+    // Nor one that holds a code file at all, even one no run imports.
+    "write_grant_holding_unrelated_code": {
+      "args": "run --quiet --config grant_assets.json src/main.ts",
+      "output": "write_grant_holding_unrelated_code.out",
+      "exitCode": 1
+    },
     "write_grant_holding_the_lockfile": {
       "args": "run --quiet --config grant_config.json --lock=out/app.lock src/main.ts",
       "output": "write_grant_holding_the_lockfile.out",

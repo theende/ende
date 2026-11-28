@@ -1,0 +1,6 @@
+Recorded isolate["./vendor/granted/"] in ende.lock; it will run with: [WILDLINE]
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+chmod +x data2/run.sh: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD]run.sh" to make it executable, which would make it a script a later run could start with the app's permissions, so no sandbox or extension may make a file executable outside its own folder
+write data2/run2.sh with mode 755: NotCapable: ./vendor/granted/: Requires write access to "[WILDCARD]run2.sh" to make it executable, which would make it a script a later run could start with the app's permissions, so no sandbox or extension may make a file executable outside its own folder
+write run3.sh through a root with mode 755: NotCapable: ./vendor/none/: Requires write access to "[WILDCARD]run3.sh" to make it executable, which would make it a script a later run could start with the app's permissions, so no sandbox or extension may make a file executable outside its own folder
+chmod +x its own tool.sh: "chmod"

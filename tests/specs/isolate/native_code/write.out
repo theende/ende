@@ -1,0 +1,7 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: [WILDLINE]
+libx.dylib: NotCapable: ./vendor/none/: Requires write access to "data/libx.dylib", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+libx.so: NotCapable: ./vendor/none/: Requires write access to "data/libx.so", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+libx.so.1.2: NotCapable: ./vendor/none/: Requires write access to "data/libx.so.1.2", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+x.DLL: NotCapable: ./vendor/none/: Requires write access to "data/x.DLL", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+addon.node: NotCapable: ./vendor/none/: Requires write access to "data/addon.node", which is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run
+x.txt: "written"
