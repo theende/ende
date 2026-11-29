@@ -4,24 +4,28 @@
 {
   "tests": {
     "deploy_subcommand": {
+      // (Ende only.) A usage error exits 2.
       "args": "deploy --prod",
       "output": "deploy.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "sandbox_subcommand": {
+      // (Ende only.) A usage error exits 2.
       "args": "sandbox",
       "output": "sandbox.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "tunnel_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --tunnel main.ts",
       "output": "tunnel_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "serve_t_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "serve -t main.ts",
       "output": "serve_t_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "connected_env_var_ignored": {
       "envs": {

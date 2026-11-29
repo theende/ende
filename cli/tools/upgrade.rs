@@ -25,8 +25,8 @@ use once_cell::sync::Lazy;
 use sha2::Digest;
 
 use crate::args::Flags;
-use crate::args::UPGRADE_USAGE;
 use crate::args::UpgradeFlags;
+use crate::args::upgrade_usage;
 use crate::colors;
 use crate::factory::CliFactory;
 use crate::http_util::HttpClient;
@@ -219,10 +219,21 @@ fn print_release_notes(new_version: &ChronVer) {
 }
 
 pub fn upgrade_check_enabled() -> bool {
-  matches!(
-    ende_env::var("ENDE_NO_UPDATE_CHECK"),
-    Err(env::VarError::NotPresent)
-  )
+  match ende_env::var("ENDE_NO_UPDATE_CHECK") {
+    Ok(value) => update_check_enabled_by(Some(&value)),
+    Err(env::VarError::NotPresent) => update_check_enabled_by(None),
+    // Set, to something that isn't text: that turns it off.
+    Err(env::VarError::NotUnicode(_)) => false,
+  }
+}
+
+/// (Ende only.) `ENDE_NO_UPDATE_CHECK` set to `0`, `false` or nothing keeps
+/// the check on; any other value turns it off. Upstream turns it off for
+/// any value, `0` included.
+fn update_check_enabled_by(no_update_check: Option<&str>) -> bool {
+  no_update_check.is_none_or(|value| {
+    value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false")
+  })
 }
 
 pub fn check_for_upgrades(
@@ -995,7 +1006,7 @@ fn requested_version(
       "Invalid version passed ({})\n\n{}\n\nUsage:\n{}",
       colors::gray(passed_version),
       INVALID_VERSION_HELP,
-      UPGRADE_USAGE
+      upgrade_usage()
     ),
   }
 }
@@ -1039,12 +1050,12 @@ async fn find_latest_version_to_upgrade(
   if should_upgrade {
     log::info!(
       "Found latest version {}",
-      color_print::cformat!("<g>v{}</>", latest_version_found)
+      colors::green(format!("v{latest_version_found}"))
     );
   } else {
     log::info!(
       "Local ende version {} is the most recent release",
-      color_print::cformat!("<g>{}</>", current_version)
+      colors::green(current_version)
     );
   }
   log::info!("");
@@ -1668,6 +1679,19 @@ mod test {
   use test_util::assert_contains;
 
   use super::*;
+
+  // (Ende only.) `0`, `false` and empty mean "check"; any other value
+  // turns the check off.
+  #[test]
+  fn no_update_check_values() {
+    assert!(update_check_enabled_by(None));
+    for value in ["", "0", "false", "FALSE", "False"] {
+      assert!(update_check_enabled_by(Some(value)), "{value:?}");
+    }
+    for value in ["1", "true", "yes", "on", "anything"] {
+      assert!(!update_check_enabled_by(Some(value)), "{value:?}");
+    }
+  }
 
   #[test]
   fn test_get_pr_artifact_name() {

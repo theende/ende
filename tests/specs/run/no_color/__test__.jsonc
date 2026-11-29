@@ -2,26 +2,32 @@
   "tempDir": true,
   "envs": { "NO_COLOR": "", "FORCE_COLOR": "" },
   "tests": {
-    "baseline_has_colour": {
+    // (Ende only.) The spec runner pipes the output, and nothing piped gets
+    // colour, so the tests of a setting force colour on first.
+    "a_pipe_turns_colour_off": {
       "args": "run main.ts",
-      "output": "false\n"
+      "output": "true\n"
     },
     // (Ende only.) --no-color is a global flag, so it works before or
     // after the subcommand.
     "flag": {
+      "envs": { "FORCE_COLOR": "1" },
       "args": "run --no-color main.ts",
       "output": "true\n"
     },
     "flag_before_the_subcommand": {
+      "envs": { "FORCE_COLOR": "1" },
       "args": "--no-color run main.ts",
       "output": "true\n"
     },
     "ende_no_color": {
-      "envs": { "ENDE_NO_COLOR": "1" },
+      "envs": { "ENDE_NO_COLOR": "1", "FORCE_COLOR": "1" },
       "args": "run main.ts",
       "output": "true\n"
     },
     // FORCE_COLOR=0 means off (it is `true` upstream: any value forces).
+    // Here the pipe turns it off too; see the unit tests in
+    // cli/util/console.rs.
     "force_color_zero": {
       "envs": { "FORCE_COLOR": "0" },
       "args": "run main.ts",
@@ -29,7 +35,7 @@
     },
     // No such variable ever existed, so there is no fallback to it.
     "deno_no_color_is_not_read": {
-      "envs": { "DENO_NO_COLOR": "1" },
+      "envs": { "DENO_NO_COLOR": "1", "FORCE_COLOR": "1" },
       "args": "run main.ts",
       "output": "false\n"
     },

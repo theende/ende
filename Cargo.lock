@@ -2797,7 +2797,6 @@ dependencies = [
  "capacity_builder",
  "cfb",
  "chrono",
- "color-print",
  "console_static_text",
  "criterion",
  "crossterm",
@@ -2898,7 +2897,6 @@ dependencies = [
  "sha2",
  "shlex 1.3.0",
  "spki 0.7.3",
- "strsim",
  "sys_traits",
  "tar",
  "tempfile",
@@ -3028,6 +3026,7 @@ dependencies = [
  "log",
  "pretty_assertions",
  "serde",
+ "strsim",
  "sys_traits",
 ]
 

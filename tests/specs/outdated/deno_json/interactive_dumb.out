@@ -1,0 +1,1 @@
+error: `--interactive` needs a terminal that can redraw: stdin, stdout and stderr on a terminal, and TERM not dumb. Name the packages to update instead, for example `ende update jsr:@std/path`.

@@ -144,8 +144,16 @@ pub async fn execute_script(
     let tasks_config = start_dir.to_tasks_config()?;
 
     let Some(task_name) = &task_flags.task else {
+      // (Ende only.) For `ende run` with no script, the list is part of a
+      // usage error, so it goes to stderr.
+      let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+      let writer: &mut dyn std::io::Write = if task_flags.is_run {
+        &mut stderr
+      } else {
+        &mut stdout
+      };
       print_available_tasks(
-        &mut std::io::stdout(),
+        writer,
         &cli_options.start_dir,
         &tasks_config,
         None,
@@ -409,7 +417,8 @@ impl<'a> TaskRunner<'a> {
       {
         self.print_available_tasks(&pkg.tasks_config)?;
       }
-      return Ok(1);
+      // (Ende only.) A task that doesn't exist is a usage error.
+      return Ok(2);
     }
 
     self.run_tasks_in_parallel(sorted, kill_signal, argv).await
@@ -1305,11 +1314,11 @@ fn arg_to_task_name_filter(
   };
 
   if !pattern.contains('*') {
+    // (Ende only.) A bad filter is a usage error (exit 2).
     if !exclusions.is_empty() {
-      return Err(anyhow!(
-        "task name filter '{}' uses an exclusion group '(!...)' but has no wildcard '*' to exclude from",
-        input
-      ));
+      return Err(crate::args::usage_error(format!(
+        "task name filter '{input}' uses an exclusion group '(!...)' but has no wildcard '*' to exclude from"
+      )));
     }
     return Ok(TaskNameFilter::Exact(input));
   }

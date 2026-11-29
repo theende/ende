@@ -65,6 +65,10 @@ pub fn load_env_vars(env_vars: &IndexMap<String, String>) {
 
 #[inline(always)]
 pub fn main() {
+  // (Ende only.) Colour as `ende` decides it, from the environment and the
+  // terminal. A compiled binary passes all of its arguments to the program,
+  // so there is no `--no-color` to read.
+  ende_runtime::color_settings::apply(false);
   init_logging(None, None);
 
   // Enable ANSI virtual terminal processing on Windows consoles that don't

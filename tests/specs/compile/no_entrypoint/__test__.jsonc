@@ -5,24 +5,28 @@
 {
   "tests": {
     "compile_cwd": {
+      // (Ende only.) A usage error exits 2.
       "args": "compile -A --output main .",
       "output": "compile_cwd.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "compile_dir": {
+      // (Ende only.) A usage error exits 2.
       "args": "compile -A --output main ./myapp",
       "output": "compile_dir.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "desktop_no_args": {
+      // (Ende only.) A usage error exits 2.
       "args": "desktop",
       "output": "desktop_no_args.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "desktop_dir": {
+      // (Ende only.) A usage error exits 2.
       "args": "desktop ./myapp",
       "output": "desktop_dir.out",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

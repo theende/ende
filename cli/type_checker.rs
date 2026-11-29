@@ -47,15 +47,23 @@ use crate::tsc::tsc7;
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
 #[class(type)]
-#[error("Type checking failed.{}", if self.can_skip {
-  color_print::cstr!(
-    "\n\n  <y>info:</y> The program failed type-checking, but it still might work correctly.\n  <c>hint:</c> Re-run with <u>--no-check</u> to skip type-checking.",
-  )
-} else {
-  ""
-})]
+#[error("Type checking failed.{}", type_check_hint(self.can_skip))]
 pub struct FailedTypeCheckingError {
   can_skip: bool,
+}
+
+/// (Ende only.) Coloured only when colour is on: `color_print` always
+/// coloured it, pipes included.
+fn type_check_hint(can_skip: bool) -> String {
+  if !can_skip {
+    return String::new();
+  }
+  format!(
+    "\n\n  {} The program failed type-checking, but it still might work correctly.\n  {} Re-run with {} to skip type-checking.",
+    colors::yellow("info:"),
+    colors::cyan("hint:"),
+    colors::bold("--no-check"),
+  )
 }
 
 #[derive(Debug, boxed_error::Boxed, deno_error::JsError)]

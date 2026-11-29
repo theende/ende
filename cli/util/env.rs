@@ -259,11 +259,15 @@ impl WatchEnvTracker {
   }
 }
 
+/// (Ende only.) `default_file`: a bare `--env-file` was given, whose `.env`
+/// may be missing (a warning, as upstream). Any other missing file is an
+/// error.
 pub fn load_env_variables_from_env_files(
   cwd: &Path,
   env_file_names: &[String],
   flags_log_level: Option<log::Level>,
-) {
+  default_file: bool,
+) -> Result<(), ende_core::error::AnyError> {
   let original_env_keys: HashSet<OsString> = {
     let process_env = ende_os::ProcessEnvGuard::lock();
     process_env
@@ -281,9 +285,21 @@ pub fn load_env_variables_from_env_files(
       env_file_name,
     ) {
       Ok(Some(resolved)) => resolved,
-      Ok(None) => {
+      Ok(None) if default_file && env_file_name == ".env" => {
         handle_dotenv_not_found(env_file_name, flags_log_level);
         continue;
+      }
+      Ok(None) => {
+        ende_core::anyhow::bail!(
+          "The environment file '{env_file_name}' given to --env-file was not found."
+        );
+      }
+      // (Ende only.) A file named explicitly must be readable too.
+      Err(err) if !(default_file && env_file_name == ".env") => {
+        ende_core::anyhow::bail!(
+          "Couldn't read the environment file '{env_file_name}' given to --env-file: {}",
+          err.source
+        );
       }
       Err(err) => {
         handle_dotenv_io_error(&err, flags_log_level);
@@ -322,6 +338,7 @@ pub fn load_env_variables_from_env_files(
       loaded_keys.insert(key_os);
     }
   }
+  Ok(())
 }
 
 pub fn handle_dotenv_error(

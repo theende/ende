@@ -1,0 +1,1 @@
+error: Ende can't ask whether to install jsr:@endetest/bin-package (stdin and stderr aren't both a terminal). Pass --yes to install it.

@@ -137,13 +137,23 @@ pub fn op_bootstrap_color_depth(state: &mut OpState) -> i32 {
   }
 }
 
+// (Ende only.) Once Ende has decided colour for each stream (see
+// `crate::color_settings`), these follow that decision: `Ende.noColor` and
+// `console.log` follow stdout, `console.error` follows stderr. Upstream
+// forces colour on for any `FORCE_COLOR`, `0` included.
 #[op2(fast)]
 pub fn op_bootstrap_no_color(_state: &mut OpState) -> bool {
-  !deno_terminal::colors::use_color()
+  match crate::color_settings::stdout_color() {
+    Some(color) => !color,
+    None => !deno_terminal::colors::use_color(),
+  }
 }
 
 #[op2(fast)]
 pub fn op_bootstrap_stdout_no_color(_state: &mut OpState) -> bool {
+  if let Some(color) = crate::color_settings::stdout_color() {
+    return !color;
+  }
   if deno_terminal::colors::force_color() {
     return false;
   }
@@ -153,6 +163,9 @@ pub fn op_bootstrap_stdout_no_color(_state: &mut OpState) -> bool {
 
 #[op2(fast)]
 pub fn op_bootstrap_stderr_no_color(_state: &mut OpState) -> bool {
+  if let Some(color) = crate::color_settings::stderr_color() {
+    return !color;
+  }
   if deno_terminal::colors::force_color() {
     return false;
   }

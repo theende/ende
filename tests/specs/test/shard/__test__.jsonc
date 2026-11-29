@@ -18,9 +18,10 @@
       "output": "shard_empty.out"
     },
     "invalid_shard_index": {
+      // (Ende only.) A usage error exits 2.
       "args": "test --shard=3/2 a.test.ts",
       "output": "invalid.out",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

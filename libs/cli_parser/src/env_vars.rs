@@ -62,7 +62,7 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "ENDE_NO_COLOR",
-    description: "Set to disable color (alternative to passing --no-color).",
+    description: "Set to turn off colored output, even with FORCE_COLOR set\n(as --no-color does).",
     example: None,
   },
   EnvVar {
@@ -72,7 +72,7 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "ENDE_NO_UPDATE_CHECK",
-    description: "Set to disable checking if a newer Ende version is available",
+    description: "Set to disable checking if a newer Ende version is available\n(0, false or empty keep the check on).",
     example: None,
   },
   EnvVar {
@@ -129,7 +129,7 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "FORCE_COLOR",
-    description: "Set force color output even if stdout isn't a tty.\nFORCE_COLOR=0 turns color off.",
+    description: "Set to color output even when it isn't a terminal, and even with\nNO_COLOR or TERM=dumb set. --no-color and ENDE_NO_COLOR still turn it off;\nFORCE_COLOR=0 turns color off.",
     example: None,
   },
   EnvVar {
@@ -144,7 +144,7 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "NO_COLOR",
-    description: "Set to disable color.",
+    description: "Set to turn off colored output, unless FORCE_COLOR is set.",
     example: None,
   },
   EnvVar {

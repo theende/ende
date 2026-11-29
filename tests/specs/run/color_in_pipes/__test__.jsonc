@@ -1,0 +1,9 @@
+// (Ende only.) Without a terminal, Ende's own output has no colour, and
+// `Ende.noColor` is true, unless FORCE_COLOR asks for it. The child's output
+// is checked by `driver.ts`, because the spec runner strips escape codes.
+{
+  "tempDir": true,
+  "envs": { "NO_COLOR": "", "FORCE_COLOR": "" },
+  "args": "run -A driver.ts",
+  "output": "driver.out"
+}

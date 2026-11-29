@@ -118,13 +118,16 @@ fn print_suggestion(compatible: bool) {
   } else {
     (" --latest", "available")
   };
+  // (Ende only.) `colors`, which follow the colour settings, not
+  // `color_print`, which always coloured.
   log::info!(
-    "{}",
-    color_print::cformat!(
-      "<p(245)>Run</> <u>ende update{}</> <p(245)>to update to the latest {} versions,</>\n<p(245)>or</> <u>ende outdated --help</> <p(245)>for more information.</>",
-      cmd,
-      txt,
-    )
+    "{} {} {}\n{} {} {}",
+    colors::gray("Run"),
+    colors::bold(format!("ende update{cmd}")),
+    colors::gray(format!("to update to the latest {txt} versions,")),
+    colors::gray("or"),
+    colors::bold("ende outdated --help"),
+    colors::gray("for more information."),
   );
 }
 
@@ -208,35 +211,27 @@ fn print_skipped_warning(skipped: &SkippedPackages) {
 
   log::warn!("");
   log::warn!(
-    "{}",
-    color_print::cformat!(
-      "<yellow>Warning</>: Unable to check updates for {} package(s), their metadata could not be fetched (e.g. private registry auth or network issues).",
-      skipped.len(),
-    )
+    "{}: Unable to check updates for {} package(s), their metadata could not be fetched (e.g. private registry auth or network issues).",
+    colors::yellow("Warning"),
+    skipped.len(),
   );
 
   if log::log_enabled!(log::Level::Debug) {
     for (name, error) in skipped {
       log::warn!(
-        "{}",
-        color_print::cformat!(
-          "  <bold>jsr:{}</> (registry: {})",
-          name,
-          error.registry_url,
-        )
+        "  {} (registry: {})",
+        colors::bold(format!("jsr:{name}")),
+        error.registry_url,
       );
       log::warn!("    Reason: {}", error.reason);
     }
-    log::warn!(
-      "{}",
-      color_print::cformat!("<p(245)>Verify your network connectivity.</>")
-    );
+    log::warn!("{}", colors::gray("Verify your network connectivity."));
   } else {
     log::warn!(
-      "{}",
-      color_print::cformat!(
-        "<p(245)>Run with </><u>--log-level=debug</><p(245)> for details on which packages could not be checked.</>"
-      )
+      "{}{}{}",
+      colors::gray("Run with "),
+      colors::bold("--log-level=debug"),
+      colors::gray(" for details on which packages could not be checked."),
     );
   }
 }
@@ -477,7 +472,8 @@ async fn update(
       to_update.retain(|to_update| selected.contains(&to_update.dep_id));
     } else {
       log::info!("Cancelled, not updating");
-      return Ok(());
+      // (Ende only.) 128 + SIGINT, as for `ende x`.
+      ende_runtime::exit(130);
     }
   }
 

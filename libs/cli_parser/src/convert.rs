@@ -123,7 +123,17 @@ pub fn flags_from_vec(args: Vec<String>) -> Result<Flags, CliError> {
       a
     })
     .collect();
-  let parsed = crate::parse::parse(&crate::defs::ENDE_ROOT, &args)?;
+  let mut parsed = crate::parse::parse(&crate::defs::ENDE_ROOT, &args)?;
+  lock_path_without_equals(&parsed, &args)?;
+  // (Ende only.) See `ParseResult::script_after_double_dash`.
+  if parsed.subcommand.is_none()
+    && let Some(script) = parsed.get_one("script_arg")
+  {
+    let double_dash = args.iter().skip(1).position(|arg| arg == "--");
+    let script_at = args.iter().skip(1).position(|arg| arg == script);
+    parsed.script_after_double_dash =
+      matches!((double_dash, script_at), (Some(dash), Some(at)) if dash < at);
+  }
 
   // If --version was set at the root level (not as a subcommand flag like
   // `upgrade --version <value>`), return DisplayVersion.
@@ -212,7 +222,7 @@ pub fn convert(result: ParseResult) -> Result<Flags, CliError> {
     Some("desktop") => desktop_parse(&result, &mut flags)?,
     Some("x") => x_parse(&result, &mut flags)?,
     Some("json_reference") => json_reference_parse(&mut flags),
-    Some("help") => help_subcommand_parse(&result, &mut flags),
+    Some("help") => help_subcommand_parse(&result, &mut flags)?,
     None => default_parse(&result, &mut flags)?,
     Some(other) => {
       return Err(CliError::new(
@@ -326,6 +336,47 @@ pub(crate) fn removed_flag_tip(
   Some(format!("`{flag}` is not supported in Ende"))
 }
 
+/// (Ende only.) `--lock old.lock` was the old spelling. `--lock` now takes
+/// its path only after `=`, so `old.lock` would be read as the script, the
+/// package or the task: say how to write it instead. Only the word right
+/// after a bare `--lock` counts, and nothing after `--`.
+fn lock_path_without_equals(
+  parsed: &ParseResult,
+  args: &[String],
+) -> Result<(), CliError> {
+  if !parsed.contains("lock") || parsed.get_one("lock").is_some() {
+    return Ok(());
+  }
+  let before_double_dash = args
+    .iter()
+    .skip(1)
+    .take_while(|arg| arg.as_str() != "--")
+    .collect::<Vec<_>>();
+  let lockfile = before_double_dash
+    .windows(2)
+    .find(|pair| pair[0] == "--lock")
+    .map(|pair| pair[1])
+    .filter(|next| next.ends_with(".lock"));
+  match lockfile {
+    Some(lockfile) => Err(CliError::new(
+      CliErrorKind::InvalidValue,
+      format!("`--lock` takes its path after `=`: `--lock={lockfile}`"),
+    )),
+    None => Ok(()),
+  }
+}
+
+/// (Ende only.) Whether `ende <word>` names a command rather than a script.
+/// A script has an extension, a slash (or `\` on Windows) or a URL scheme;
+/// `-` is stdin.
+fn is_bare_word(word: &str) -> bool {
+  let names_a_script = word.is_empty()
+    || word == "-"
+    || word.contains(['.', '/', ':'])
+    || (cfg!(windows) && word.contains('\\'));
+  !names_a_script
+}
+
 /// When no subcommand is provided: if there is a script arg, treat as
 /// bare `run`; otherwise enter REPL.
 fn default_parse(
@@ -339,7 +390,8 @@ fn default_parse(
       return Err(
         CliError::new(
           CliErrorKind::UnknownSubcommand,
-          format!("unrecognized subcommand '{script}'"),
+          // (Ende only.) "unknown command", as for any other word.
+          format!("unknown command '{script}'"),
         )
         .with_suggestion(format!("`ende {script}` is not supported in Ende")),
       );
@@ -410,6 +462,29 @@ fn default_parse(
         }
         return Err(err);
       }
+    }
+
+    // (Ende only.) A word with no extension, no slash and no URL scheme is
+    // a mistyped command, not a script. `ende ./script` or `ende run script`
+    // runs a file with no extension.
+    if !is_known_subcommand
+      && !result.script_after_double_dash
+      && is_bare_word(script)
+    {
+      let mut err = crate::error::unknown_command(
+        script,
+        &crate::defs::ENDE_ROOT,
+        Some(crate::error::run_a_file_tip(script)),
+      );
+      err.unknown_command = Some(script.to_string());
+      return Err(err);
+    }
+    // (Ende only.) The same usage error as `ende x npm:...`.
+    if script.starts_with("npm:") {
+      return Err(CliError::new(
+        CliErrorKind::InvalidValue,
+        format!("npm packages are not supported in Ende (found '{script}')."),
+      ));
     }
 
     // Bare run - same as `ende run` but with bare=true
@@ -875,9 +950,12 @@ fn env_file_arg_parse(result: &ParseResult, flags: &mut Flags) {
       if files.is_empty() {
         files.push(".env".to_string());
       }
+      // (Ende only.) A bare flag's `.env` may be missing; see `Flags`.
+      flags.env_file_default = files.len() > pa.values.len();
       flags.env_file = Some(files);
     } else {
       flags.env_file = Some(vec![".env".to_string()]);
+      flags.env_file_default = true;
     }
   }
 }
@@ -1401,10 +1479,13 @@ fn eval_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
   cpu_prof_parse(result, flags);
 
   let print = result.get_bool("print");
-  let code = result
-    .get_one("code_arg")
-    .map(|s| s.to_string())
-    .unwrap_or_default();
+  // (Ende only.) No code is a usage error, not an empty program.
+  let Some(code) = result.get_one("code_arg").map(|s| s.to_string()) else {
+    return Err(CliError::new(
+      CliErrorKind::MissingRequired,
+      "ende eval needs code to run.\n  Usage: ende eval [OPTIONS] <CODE_ARG> [ARGS]...\n  Example: ende eval \"console.log(1 + 2)\"\n  See `ende eval --help` for the options.",
+    ));
+  };
 
   flags.subcommand = EndeSubcommand::Eval(EvalFlags { print, code });
   Ok(())
@@ -2165,8 +2246,16 @@ fn install_parse(
     let name = result.get_one("name").map(|s| s.to_string());
     let module_urls = result
       .get_many("cmd")
-      .map(|v| v.iter().map(|s| s.to_string()).collect())
+      .map(|v| v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
       .unwrap_or_default();
+    // (Ende only.) Nothing to install is a usage error; it used to exit 0
+    // having done nothing.
+    if module_urls.is_empty() {
+      return Err(CliError::new(
+        CliErrorKind::MissingRequired,
+        "ende install -g needs a package or a URL to install.\n  Usage: ende install -g [OPTIONS] <PACKAGE> [ARGS]...\n  Example: ende install -g -N jsr:@ende/http/file-server\n  See `ende install --help` for the options.",
+      ));
+    }
     let args = result.trailing.clone();
 
     flags.subcommand =
@@ -2955,12 +3044,20 @@ fn json_escape_option(s: Option<&str>) -> String {
   }
 }
 
-fn help_subcommand_parse(result: &ParseResult, flags: &mut Flags) {
+fn help_subcommand_parse(
+  result: &ParseResult,
+  flags: &mut Flags,
+) -> Result<(), CliError> {
   let root = &crate::defs::ENDE_ROOT;
-  let sub_name = result.get_one("subcommand");
-  let cmd = sub_name
-    .and_then(|name| root.find_subcommand(name))
-    .unwrap_or(root);
+  let cmd = match result.get_one("subcommand") {
+    // (Ende only.) Help for a command that doesn't exist is a usage error,
+    // not the top-level help.
+    Some(name) => root
+      .find_subcommand(name)
+      .ok_or_else(|| crate::error::unknown_command(name, root, None))?,
+    None => root,
+  };
   let help_text = crate::help::render_help(cmd);
   flags.subcommand = EndeSubcommand::Help(HelpFlags { help: help_text });
+  Ok(())
 }

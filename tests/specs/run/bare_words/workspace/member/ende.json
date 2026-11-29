@@ -1,0 +1,6 @@
+{
+  "name": "@scope/member",
+  "tasks": {
+    "dev": "echo dev"
+  }
+}

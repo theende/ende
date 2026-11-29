@@ -1,14 +1,15 @@
 {
   "tests": {
+    // (Ende only.) A usage error exits 2.
     "typo_names_the_subcommand": {
       "args": "intall",
       "output": "intall.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "another_typo_names_the_subcommand": {
       "args": "comple",
       "output": "comple.out",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

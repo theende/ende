@@ -23,9 +23,10 @@
       "output": "wrapper_task_in_root.out"
     },
     "members_conflicts_with_recursive": {
+      // (Ende only.) A usage error exits 2.
       "args": "task --members -r dev",
       "output": "[WILDCARD]the argument '--members' cannot be used with '--recursive'\n[WILDCARD]",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

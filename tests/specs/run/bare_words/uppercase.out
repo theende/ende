@@ -1,0 +1,4 @@
+error: unknown command 'FMT'
+
+  tip: a similar command exists: 'fmt'
+  tip: to run a file named 'FMT', use `ende ./FMT` or `ende run FMT`

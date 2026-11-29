@@ -1,0 +1,8 @@
+// (Ende only.) An unformatted file is a failure, not a usage error: it
+// exits 1. (Kept here, where tools/format.js leaves fixtures alone.) See
+// tests/specs/cli/exit_codes for the other codes.
+{
+  "args": "fmt --check unformatted.ts",
+  "output": "[WILDCARD]Found 1 not formatted file[WILDCARD]",
+  "exitCode": 1
+}

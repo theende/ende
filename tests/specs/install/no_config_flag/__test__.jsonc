@@ -2,9 +2,10 @@
   "tempDir": true,
   "steps": [
     {
+      // (Ende only.) A usage error exits 2.
       "args": "install --no-config npm:chalk",
       "output": "err.out",
-      "exitCode": 1
+      "exitCode": 2
     }
   ]
 }

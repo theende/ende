@@ -110,7 +110,6 @@ cab.workspace = true
 capacity_builder.workspace = true
 cfb.workspace = true
 chrono = { workspace = true, features = ["now"] }
-color-print.workspace = true
 console_static_text.workspace = true
 crossterm.workspace = true
 dashmap.workspace = true
@@ -175,7 +174,6 @@ serde_repr.workspace = true
 sha2.workspace = true
 shlex.workspace = true
 spki = { workspace = true, features = ["pem"] }
-strsim.workspace = true
 sys_traits = { workspace = true, features = ["getrandom", "filetime", "libc", "serde_json", "real", "strip_unc", "winapi"] }
 tar.workspace = true
 tempfile.workspace = true

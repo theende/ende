@@ -1,9 +1,10 @@
 {
   "tests": {
     "no_arg": {
+      // (Ende only.) A usage error exits 2.
       "args": "task --eval",
       "output": "no_arg.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "echo_pwd": {
       "args": ["task", "--eval", "echo $(pwd)"],

@@ -3,14 +3,16 @@
 {
   "tests": {
     "subcommand": {
+      // (Ende only.) A usage error exits 2.
       "args": "bundle main.ts",
       "output": "subcommand.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "compile_bundle_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "compile --bundle main.ts",
       "output": "compile_bundle_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "runtime_api": {
       "args": "run main.ts",

@@ -19,20 +19,6 @@ use unicode_general_category::get_general_category;
 
 use super::draw_thread::DrawThread;
 
-/// (Ende only.) Whether color is off by the user's choice: `--no-color`, a
-/// non-empty `ENDE_NO_COLOR`, or `FORCE_COLOR=0` (upstream treats any
-/// `FORCE_COLOR` as "force on", `0` included). `NO_COLOR` is read by
-/// `deno_terminal` itself.
-pub fn color_is_off(
-  no_color_flag: bool,
-  ende_no_color: Option<&std::ffi::OsStr>,
-  force_color: Option<&std::ffi::OsStr>,
-) -> bool {
-  no_color_flag
-    || ende_no_color.is_some_and(|value| !value.is_empty())
-    || force_color.is_some_and(|value| value == "0")
-}
-
 /// (Ende only.) Global flags found in argv before it is parsed, for the
 /// output that comes before the flags are known: the `DENO_LOG` warning and
 /// what the parser prints.
@@ -72,39 +58,23 @@ pub fn scan_early_flags<S: AsRef<str>>(args: &[S]) -> EarlyFlags {
   found
 }
 
-/// (Ende only.) Whether color is on after the user's settings: it was on
-/// before them (`initial`: what `NO_COLOR` and `FORCE_COLOR` made it) and
-/// none of them turns it off. Deciding from `initial` each time lets a later,
-/// better-informed call undo an earlier guess.
-pub fn color_after(initial: bool, off_by_the_user: bool) -> bool {
-  initial && !off_by_the_user
-}
-
-/// (Ende only.) Sets color from what it was before any setting here (the
-/// first call records that) and the user's settings (see [`color_is_off`]).
-/// It is called before the flags are parsed, with a guess from argv, and
-/// again after, with the truth, which undoes a wrong guess.
-pub fn apply_color_settings(no_color_flag: bool) {
-  static INITIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-  let initial = *INITIAL.get_or_init(deno_terminal::colors::use_color);
-  // ENDE_NO_COLOR is new in Ende, so it has no `DENO` name to fall back to
-  // (which `ende_env` would warn about); FORCE_COLOR is a standard name.
+/// (Ende only.) Whether this process's `TERM` is `dumb`: then nothing moves
+/// the cursor or clears lines.
+pub fn term_is_dumb() -> bool {
   #[allow(
     clippy::disallowed_methods,
-    reason = "reads the process environment before anything else is set up"
+    reason = "TERM is a standard name, with no `DENO` name to fall back to"
   )]
-  let (ende_no_color, force_color) = (
-    std::env::var_os("ENDE_NO_COLOR"),
-    std::env::var_os("FORCE_COLOR"),
-  );
-  deno_terminal::colors::set_use_color(color_after(
-    initial,
-    color_is_off(
-      no_color_flag,
-      ende_no_color.as_deref(),
-      force_color.as_deref(),
-    ),
-  ));
+  let term = std::env::var_os("TERM");
+  ende_runtime::color_settings::is_dumb_terminal(term.as_deref())
+}
+
+/// (Ende only.) Decides colour for each stream (see
+/// `ende_runtime::color_settings`). It is called before the flags are
+/// parsed, with a guess from argv, and again after, with the truth, which
+/// undoes a wrong guess.
+pub fn apply_color_settings(no_color_flag: bool) {
+  ende_runtime::color_settings::apply(no_color_flag);
 }
 
 /// Gets the console size.
@@ -501,10 +471,16 @@ pub struct ConfirmOptions {
 ///
 /// Returns `None` when a tty.
 pub fn confirm(options: ConfirmOptions) -> Option<bool> {
-  if !DrawThread::is_supported() {
+  // (Ende only.) A dumb terminal is asked in plain lines (see
+  // `plain_line_confirmation`).
+  let answer = if term_is_dumb() && log::log_enabled!(log::Level::Info) {
+    plain_line_confirmation(options)
+  } else if !DrawThread::is_supported() {
     return None;
-  }
-  match prompt_confirmation(options)? {
+  } else {
+    prompt_confirmation(options)
+  };
+  match answer? {
     Confirmation::Answer(answer) => Some(answer),
     Confirmation::Cancelled => None,
   }
@@ -522,11 +498,64 @@ pub enum Confirmation {
 /// hides logs, not questions), and tells a cancel (Ctrl-C or `q`) apart
 /// from not being able to ask (`None`).
 pub fn confirm_or_cancel(options: ConfirmOptions) -> Option<Confirmation> {
+  if term_is_dumb() {
+    return plain_line_confirmation(options);
+  }
   let _force = DrawThread::force_supported();
   if !DrawThread::is_supported() {
     return None;
   }
   prompt_confirmation(options)
+}
+
+/// (Ende only.) The question as plain lines, for a dumb terminal (Emacs
+/// `M-x shell`, say), which can't redraw: it reads a line in the
+/// terminal's normal mode and asks again on an answer it doesn't know.
+/// `None` when stdin and stderr aren't both terminals.
+fn plain_line_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
+  use std::io::IsTerminal;
+  use std::io::Write;
+
+  use ende_runtime::ende_permissions::prompter::discard_typed_ahead;
+  use ende_runtime::ende_permissions::prompter::read_answer_line;
+  if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    return None;
+  }
+  let choices = if options.default { "[Y/n]" } else { "[y/N]" };
+  let mut asked = false;
+  loop {
+    // What was typed before the question doesn't answer it. On Windows only
+    // before it is first asked (see `discard_typed_ahead`).
+    if !asked || cfg!(unix) {
+      discard_typed_ahead().ok()?;
+    }
+    asked = true;
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{} {choices} ", options.message).ok()?;
+    stderr.flush().ok()?;
+    let line = read_answer_line(&mut io::stdin().lock()).ok()?;
+    let Some(line) = line else {
+      // The end of input (Ctrl-D): what follows starts on its own line.
+      writeln!(stderr).ok()?;
+      return Some(Confirmation::Cancelled);
+    };
+    drop(stderr);
+    if let Some(answer) = plain_line_answer(&line, options.default) {
+      return Some(answer);
+    }
+  }
+}
+
+/// (Ende only.) What a line typed at [`plain_line_confirmation`] means:
+/// `None` for an answer it doesn't know.
+fn plain_line_answer(line: &str, default: bool) -> Option<Confirmation> {
+  match line.trim() {
+    "" => Some(Confirmation::Answer(default)),
+    "y" | "Y" | "yes" => Some(Confirmation::Answer(true)),
+    "n" | "N" | "no" => Some(Confirmation::Answer(false)),
+    "q" => Some(Confirmation::Cancelled),
+    _ => None,
+  }
 }
 
 fn prompt_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
@@ -550,6 +579,8 @@ fn prompt_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
     }
   }
 
+  // (Ende only.) What was typed before the question doesn't answer it.
+  ende_runtime::ende_permissions::prompter::discard_pending_keys().ok()?;
   let _raw_mode = RawMode::enable().ok()?;
   let _hide_cursor_guard = HideCursorGuard::hide().ok()?;
   let selection = Arc::new(Mutex::new(String::new()));
@@ -574,7 +605,8 @@ fn prompt_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
         modifiers,
         ..
       }) => match (code, modifiers) {
-        (KeyCode::Char('c'), KeyModifiers::CONTROL)
+        // (Ende only.) Ctrl-D cancels too.
+        (KeyCode::Char('c') | KeyCode::Char('d'), KeyModifiers::CONTROL)
         | (KeyCode::Char('q'), KeyModifiers::NONE) => {
           return Some(Confirmation::Cancelled);
         }
@@ -646,16 +678,6 @@ mod tests {
     assert_eq!(scan(&["ende", "--", "--no-color"]), Default::default());
   }
 
-  // A wrong early guess (`--no-color` was a flag's value) is undone: colour
-  // comes back when the real parse finds no setting.
-  #[test]
-  fn a_later_call_undoes_an_earlier_guess() {
-    assert!(!color_after(true, true)); // the guess
-    assert!(color_after(true, false)); // the truth
-    // what NO_COLOR turned off stays off
-    assert!(!color_after(false, false));
-  }
-
   #[test]
   fn an_early_guess_takes_a_flags_value_for_a_flag() {
     // the scan can't know `--filter` takes a value; the parse sets it right
@@ -665,21 +687,15 @@ mod tests {
   }
 
   #[test]
-  fn color_is_off_by_the_flag_or_the_env() {
-    use std::ffi::OsStr;
-    let off = |flag, ende_no_color: Option<&str>, force: Option<&str>| {
-      color_is_off(flag, ende_no_color.map(OsStr::new), force.map(OsStr::new))
-    };
-    assert!(!off(false, None, None));
-    assert!(off(true, None, None));
-    assert!(off(false, Some("1"), None));
-    // empty means unset, as for NO_COLOR
-    assert!(!off(false, Some(""), None));
-    assert!(off(false, None, Some("0")));
-    assert!(!off(false, None, Some("1")));
-    assert!(!off(false, None, Some("")));
-    // the flag wins over FORCE_COLOR
-    assert!(off(true, None, Some("1")));
+  fn plain_line_answers() {
+    use Confirmation::*;
+    assert_eq!(plain_line_answer("\n", true), Some(Answer(true)));
+    assert_eq!(plain_line_answer("\n", false), Some(Answer(false)));
+    assert_eq!(plain_line_answer("y\n", false), Some(Answer(true)));
+    assert_eq!(plain_line_answer(" Y \r\n", false), Some(Answer(true)));
+    assert_eq!(plain_line_answer("n\n", true), Some(Answer(false)));
+    assert_eq!(plain_line_answer("q\n", true), Some(Cancelled));
+    assert_eq!(plain_line_answer("maybe\n", true), None);
   }
 
   #[test]

@@ -1,0 +1,6 @@
+{
+  "workspace": ["./member"],
+  "tasks": {
+    "build": "echo build"
+  }
+}

@@ -1,0 +1,4 @@
+error: unknown command 'format'
+
+  tip: a similar command exists: 'fmt'
+  tip: to run a file named 'format', use `ende ./format` or `ende run format`

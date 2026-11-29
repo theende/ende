@@ -134,6 +134,7 @@ pub fn render_help(cmd: &CommandDef) -> String {
   // Environment variables (root help only), mirroring clap's after-help.
   if cmd.name == "ende" {
     out.push_str(&render_env_vars());
+    out.push_str(EXIT_CODES_HELP);
   }
 
   out
@@ -147,6 +148,19 @@ fn has_permission_args(cmd: &CommandDef) -> bool {
     .iter()
     .any(|g| std::ptr::eq(g.as_ptr(), crate::defs::PERMISSION_ARGS.as_ptr()))
 }
+
+/// (Ende only.) The exit codes, at the end of `ende --help`.
+const EXIT_CODES_HELP: &str = "
+Exit codes:
+  0    Success
+  1    A failure while running: an uncaught error, failed tests, lint or
+       format problems, or type errors
+  2    A usage error: an unknown command or flag, or a missing or bad value
+  70   An unstable API was used without its --unstable-* flag
+  130  Interrupted (Ctrl-C)
+A program's own exit code (Ende.exit(n)) and a task's exit code pass
+through unchanged.
+";
 
 /// Render the "Environment variables" section documented in `ende --help`.
 fn render_env_vars() -> String {

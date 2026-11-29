@@ -48,19 +48,20 @@ pub async fn transpile(
     .filter(|file| !MediaType::from_path(Path::new(file)).is_declaration())
     .count();
 
+  // (Ende only.) Flags that can't go together are a usage error (exit 2).
   if input_count > 1 && transpile_flags.output.is_some() {
-    anyhow::bail!(
-      "Cannot use --output with multiple input files. Use --outdir instead."
-    );
+    return Err(crate::args::usage_error(
+      "Cannot use --output with multiple input files. Use --outdir instead.",
+    ));
   }
 
   if transpile_flags.declaration
     && transpile_flags.output.is_none()
     && transpile_flags.output_dir.is_none()
   {
-    anyhow::bail!(
-      "Cannot use --declaration without --output or --outdir. Declaration files must be written to disk."
-    );
+    return Err(crate::args::usage_error(
+      "Cannot use --declaration without --output or --outdir. Declaration files must be written to disk.",
+    ));
   }
 
   let is_stdout_mode = input_count == 1
@@ -70,9 +71,9 @@ pub async fn transpile(
   if is_stdout_mode
     && matches!(transpile_flags.source_map, SourceMapMode::Separate)
   {
-    anyhow::bail!(
-      "Cannot use --source-map separate when outputting to stdout. Use --output or --outdir, or use --source-map inline instead."
-    );
+    return Err(crate::args::usage_error(
+      "Cannot use --source-map separate when outputting to stdout. Use --output or --outdir, or use --source-map inline instead.",
+    ));
   }
 
   let factory = CliFactory::from_flags(flags.clone());

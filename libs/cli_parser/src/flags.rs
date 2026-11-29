@@ -811,6 +811,9 @@ pub struct Flags {
   pub ignore: Vec<String>,
   pub import_map_path: Option<String>,
   pub env_file: Option<Vec<String>>,
+  /// (Ende only.) A bare `--env-file` was given, so a missing `.env` is
+  /// only a warning; a file named with `--env-file=<path>` must exist.
+  pub env_file_default: bool,
   pub inspect_brk: Option<SocketAddr>,
   pub inspect_wait: Option<SocketAddr>,
   pub inspect: Option<SocketAddr>,

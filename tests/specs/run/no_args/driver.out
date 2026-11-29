@@ -1,0 +1,24 @@
+== no_config: exit code 2
+stdout: ""
+stderr:
+error: ende run needs a script or a task name.
+  Usage: ende run [OPTIONS] <SCRIPT_ARG> [ARGS]...
+  Example: ende run main.ts
+  See `ende run --help` for the options.
+
+== with_tasks: exit code 2
+stdout: ""
+stderr:
+error: ende run needs a script or a task name.
+  Usage: ende run [OPTIONS] <SCRIPT_ARG> [ARGS]...
+  Example: ende run main.ts
+  See `ende run --help` for the options.
+
+Available tasks:
+- build
+    echo build
+
+== broken_config: exit code 1
+stdout: ""
+stderr:
+error: [WILDCARD]

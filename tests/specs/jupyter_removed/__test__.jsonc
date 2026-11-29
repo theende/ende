@@ -3,14 +3,16 @@
 {
   "tests": {
     "subcommand": {
+      // (Ende only.) A usage error exits 2.
       "args": "jupyter",
       "output": "subcommand.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "subcommand_install": {
+      // (Ende only.) A usage error exits 2.
       "args": "jupyter --install",
       "output": "subcommand.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "runtime_api": {
       "args": "run main.ts",

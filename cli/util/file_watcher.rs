@@ -146,7 +146,11 @@ impl PrintConfig {
 fn create_print_after_restart_fn(clear_screen: bool) -> impl Fn() {
   move || {
     #[allow(clippy::print_stderr, reason = "want to clear the terminal")]
-    if clear_screen && std::io::stderr().is_terminal() {
+    // (Ende only.) Not on a dumb terminal, which can't clear the screen.
+    if clear_screen
+      && std::io::stderr().is_terminal()
+      && !crate::util::console::term_is_dumb()
+    {
       eprint!("{}", CLEAR_SCREEN);
     }
   }

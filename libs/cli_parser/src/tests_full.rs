@@ -1565,6 +1565,7 @@ fn cache() {
         files: svec!["script.ts"],
       }),
       env_file: Some(svec![".env"]),
+      env_file_default: true,
       ..Flags::default()
     }
   );
@@ -1871,8 +1872,9 @@ fn eval_typescript() {
 
 #[test]
 fn eval_with_flags() {
+  // (Ende only.) `--lock` takes its path after `=`.
   #[rustfmt::skip]
-    let r = flags_from_vec(svec!["ende", "eval", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--no-check", "--reload", "--lock", "lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--env=.example.env", "42"]);
+    let r = flags_from_vec(svec!["ende", "eval", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--no-check", "--reload", "--lock=lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--env=.example.env", "42"]);
   assert_eq!(
     r.unwrap(),
     Flags {
@@ -1993,8 +1995,9 @@ fn repl_trace_ops() {
 
 #[test]
 fn repl_with_flags() {
+  // (Ende only.) `--lock` takes its path after `=`.
   #[rustfmt::skip]
-    let r = flags_from_vec(svec!["ende", "repl", "-A", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--reload", "--lock", "lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--unsafely-ignore-certificate-errors", "--env=.example.env"]);
+    let r = flags_from_vec(svec!["ende", "repl", "-A", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--reload", "--lock=lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--unsafely-ignore-certificate-errors", "--env=.example.env"]);
   assert_eq!(
     r.unwrap(),
     Flags {
@@ -2871,6 +2874,7 @@ fn run_env_default() {
         "script.ts".to_string(),
       )),
       env_file: Some(vec![".env".to_owned()]),
+      env_file_default: true,
       code_cache_enabled: true,
       ..Flags::default()
     }
@@ -2887,6 +2891,7 @@ fn run_env_file_default() {
         "script.ts".to_string(),
       )),
       env_file: Some(vec![".env".to_owned()]),
+      env_file_default: true,
       code_cache_enabled: true,
       ..Flags::default()
     }
@@ -2964,6 +2969,7 @@ fn run_multiple_env_file_defined() {
         "script.ts".to_string(),
       )),
       env_file: Some(vec![".env".to_owned(), ".two_env".to_owned()]),
+      env_file_default: true,
       code_cache_enabled: true,
       ..Flags::default()
     }
@@ -3137,8 +3143,9 @@ fn install() {
 
 #[test]
 fn install_with_flags() {
+  // (Ende only.) `--lock` takes its path after `=`.
   #[rustfmt::skip]
-    let r = flags_from_vec(svec!["ende", "install", "--global", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--no-check", "--unsafely-ignore-certificate-errors", "--reload", "--lock", "lock.json", "--cert", "example.crt", "--cached-only", "--allow-read", "--allow-net", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--name", "file_server", "--root", "/foo", "--force", "--env=.example.env", "jsr:@std/http/file-server", "--", "foo", "bar"]);
+    let r = flags_from_vec(svec!["ende", "install", "--global", "--import-map", "import_map.json", "--no-remote", "--config", "tsconfig.json", "--no-check", "--unsafely-ignore-certificate-errors", "--reload", "--lock=lock.json", "--cert", "example.crt", "--cached-only", "--allow-read", "--allow-net", "--v8-flags=--help", "--seed", "1", "--inspect=127.0.0.1:9229", "--name", "file_server", "--root", "/foo", "--force", "--env=.example.env", "jsr:@std/http/file-server", "--", "foo", "bar"]);
   assert_eq!(
     r.unwrap(),
     Flags {
@@ -5288,8 +5295,9 @@ fn compile_watch_with_no_clear_screen() {
 
 #[test]
 fn compile_with_flags() {
+  // (Ende only.) `--lock` takes its path after `=`.
   #[rustfmt::skip]
-    let r = flags_from_vec(svec!["ende", "compile", "--include", "include.txt", "--exclude", "exclude.txt", "--import-map", "import_map.json", "--no-code-cache", "--no-remote", "--config", "tsconfig.json", "--no-check", "--unsafely-ignore-certificate-errors", "--reload", "--lock", "lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--allow-read", "--allow-net", "--v8-flags=--help", "--seed", "1", "--no-terminal", "--icon", "favicon.ico", "--output", "colors", "--env=.example.env", "https://examples.ende.sh/color-logging.ts", "foo", "bar", "-p", "8080"]);
+    let r = flags_from_vec(svec!["ende", "compile", "--include", "include.txt", "--exclude", "exclude.txt", "--import-map", "import_map.json", "--no-code-cache", "--no-remote", "--config", "tsconfig.json", "--no-check", "--unsafely-ignore-certificate-errors", "--reload", "--lock=lock.json", "--cert", "example.crt", "--cached-only", "--location", "https:foo", "--allow-read", "--allow-net", "--v8-flags=--help", "--seed", "1", "--no-terminal", "--icon", "favicon.ico", "--output", "colors", "--env=.example.env", "https://examples.ende.sh/color-logging.ts", "foo", "bar", "-p", "8080"]);
   assert_eq!(
     r.unwrap(),
     Flags {
@@ -5920,6 +5928,7 @@ fn task_subcommand_env_file() {
         if_present: false,
       }),
       env_file: Some(vec![".env".to_owned()]),
+      env_file_default: true,
       ..Flags::default()
     }
   );
@@ -6551,7 +6560,7 @@ fn jupyter_subcommand_removed() {
   ] {
     let err = flags_from_vec(args).unwrap_err();
     assert_eq!(err.kind, CliErrorKind::UnknownSubcommand);
-    assert_eq!(err.message, "unrecognized subcommand 'jupyter'");
+    assert_eq!(err.message, "unknown command 'jupyter'");
   }
 }
 
@@ -8572,7 +8581,7 @@ fn npm_subcommands_removed() {
   for name in ["approve-scripts", "approve-builds", "pack"] {
     let err = flags_from_vec(svec!["ende", name]).unwrap_err();
     assert_eq!(err.kind, CliErrorKind::UnknownSubcommand, "{name}");
-    assert_eq!(err.message, format!("unrecognized subcommand '{name}'"));
+    assert_eq!(err.message, format!("unknown command '{name}'"));
     assert_eq!(
       err.suggestion,
       Some(format!("`ende {name}` is not supported in Ende"))
@@ -9116,7 +9125,7 @@ fn deploy_subcommands_removed() {
     for args in [svec!["ende", name], svec!["ende", name, "--prod"]] {
       let err = flags_from_vec(args).unwrap_err();
       assert_eq!(err.kind, CliErrorKind::UnknownSubcommand, "{name}");
-      assert_eq!(err.message, format!("unrecognized subcommand '{name}'"));
+      assert_eq!(err.message, format!("unknown command '{name}'"));
       assert_eq!(
         err.suggestion,
         Some(format!("`ende {name}` is not supported in Ende"))
@@ -9250,7 +9259,7 @@ fn every_unstable_feature_has_a_flag() {
 fn bundle_subcommand_removed() {
   let err = flags_from_vec(svec!["ende", "bundle", "main.ts"]).unwrap_err();
   assert_eq!(err.kind, CliErrorKind::UnknownSubcommand);
-  assert_eq!(err.message, "unrecognized subcommand 'bundle'");
+  assert_eq!(err.message, "unknown command 'bundle'");
 }
 
 #[test]
@@ -9439,4 +9448,287 @@ fn help_sentences_are_separated() {
   let mut found = Vec::new();
   visit(&crate::defs::ENDE_ROOT, &mut found);
   assert_eq!(found, Vec::<String>::new());
+}
+
+// (Ende only.) Stage 3 of the CLI design fixes: script-facing behaviour.
+
+// A bare word runs as a script only with an extension, a slash or a scheme;
+// any other word is an unknown command.
+#[test]
+fn a_bare_word_is_an_unknown_command() {
+  for args in [
+    svec!["ende", "nosuchthing"],
+    svec!["ende", "-A", "main"],
+    svec!["ende", "--quiet", "script", "arg"],
+  ] {
+    let err = flags_from_vec(args.clone()).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::UnknownSubcommand, "{args:?}");
+  }
+}
+
+#[test]
+fn an_unknown_command_names_the_file_form() {
+  let err = flags_from_vec(svec!["ende", "script"]).unwrap_err();
+  assert_eq!(
+    err.to_string(),
+    "error: unknown command 'script'\n\n  tip: to run a file named 'script', use `ende ./script` or `ende run script`"
+  );
+}
+
+#[test]
+fn an_unknown_command_suggests_a_close_one() {
+  let err = flags_from_vec(svec!["ende", "format"]).unwrap_err();
+  assert_eq!(
+    err.to_string(),
+    "error: unknown command 'format'\n\n  tip: a similar command exists: 'fmt'\n  tip: to run a file named 'format', use `ende ./format` or `ende run format`"
+  );
+  let err = flags_from_vec(svec!["ende", "intall"]).unwrap_err();
+  assert!(
+    err
+      .to_string()
+      .contains("tip: some similar commands exist: 'uninstall', 'install'"),
+    "{err}"
+  );
+}
+
+#[test]
+fn a_word_that_looks_like_a_path_or_url_is_a_script() {
+  for script in [
+    "script.ts",
+    "fmt.ts",
+    "./script",
+    "dir/script",
+    "../grants",
+    ".hidden",
+    "http://localhost:4545/run/001_hello.js",
+    "jsr:@std/http/file-server",
+    "data:application/javascript,console.log(1)",
+    "-",
+  ] {
+    let flags = flags_from_vec(svec!["ende", "-A", script]).unwrap();
+    match flags.subcommand {
+      EndeSubcommand::Run(run) => assert_eq!(run.script, script),
+      other => panic!("{script}: {other:?}"),
+    }
+  }
+}
+
+#[test]
+fn every_subcommand_and_alias_is_still_a_subcommand() {
+  for command in crate::defs::ENDE_ROOT.subcommands {
+    for name in std::iter::once(&command.name).chain(command.aliases) {
+      let flags = flags_from_vec(svec!["ende", *name, "--help"]).unwrap();
+      assert!(
+        matches!(flags.subcommand, EndeSubcommand::Help(_)),
+        "ende {name} --help: {:?}",
+        flags.subcommand
+      );
+    }
+  }
+}
+
+#[test]
+fn lock_takes_its_value_only_after_equals() {
+  let flags =
+    flags_from_vec(svec!["ende", "check", "--lock", "main.ts"]).unwrap();
+  assert_eq!(flags.lock, Some("ende.lock".to_string()));
+  match flags.subcommand {
+    EndeSubcommand::Check(check) => assert_eq!(check.files, svec!["main.ts"]),
+    other => panic!("{other:?}"),
+  }
+  let flags =
+    flags_from_vec(svec!["ende", "check", "--lock=my.lock", "main.ts"])
+      .unwrap();
+  assert_eq!(flags.lock, Some("my.lock".to_string()));
+}
+
+#[test]
+fn lock_takes_its_value_only_after_equals_on_every_subcommand() {
+  fn visit(cmd: &crate::types::CommandDef, found: &mut Vec<String>) {
+    let args = cmd
+      .args
+      .iter()
+      .chain(cmd.arg_groups.iter().copied().flatten());
+    for arg in args {
+      if arg.long == Some("lock") && !arg.require_equals {
+        found.push(cmd.name.to_string());
+      }
+    }
+    for sub in cmd.subcommands {
+      visit(sub, found);
+    }
+  }
+  let mut found = Vec::new();
+  visit(&crate::defs::ENDE_ROOT, &mut found);
+  assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn eval_needs_code() {
+  let err = flags_from_vec(svec!["ende", "eval"]).unwrap_err();
+  assert_eq!(err.kind, CliErrorKind::MissingRequired);
+  assert!(err.to_string().contains("Usage: ende eval"), "{err}");
+  // Empty code, given explicitly, is still code.
+  assert!(flags_from_vec(svec!["ende", "eval", ""]).is_ok());
+}
+
+#[test]
+fn a_global_install_needs_a_package() {
+  for args in [
+    svec!["ende", "install", "-g"],
+    svec!["ende", "install", "--global", "-A"],
+  ] {
+    let err = flags_from_vec(args.clone()).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::MissingRequired, "{args:?}");
+    assert!(err.to_string().contains("Usage: ende install"), "{err}");
+  }
+}
+
+#[test]
+fn a_bare_env_file_is_the_default_one() {
+  let flags =
+    flags_from_vec(svec!["ende", "run", "--env-file", "main.ts"]).unwrap();
+  assert_eq!(flags.env_file, Some(svec![".env"]));
+  assert!(flags.env_file_default);
+  let flags =
+    flags_from_vec(svec!["ende", "run", "--env-file=.env", "main.ts"]).unwrap();
+  assert!(!flags.env_file_default);
+}
+
+#[test]
+fn the_top_level_help_lists_the_exit_codes() {
+  let help = crate::help::render_help(&crate::defs::ENDE_ROOT);
+  assert!(help.contains("\nExit codes:\n"), "{help}");
+  for code in ["  0 ", "  1 ", "  2 ", "  70 ", "  130 "] {
+    assert!(help.contains(code), "{code}");
+  }
+  assert!(help.contains("Ende.exit(n)"), "{help}");
+}
+
+// The CLI names the file or task in the tip; it needs the word.
+#[test]
+fn an_unknown_command_carries_the_word() {
+  let err = flags_from_vec(svec!["ende", "build"]).unwrap_err();
+  assert_eq!(err.unknown_command.as_deref(), Some("build"));
+}
+
+#[test]
+fn an_unknown_command_is_compared_lowercased() {
+  let err = flags_from_vec(svec!["ende", "FMT"]).unwrap_err();
+  assert!(
+    err
+      .to_string()
+      .contains("tip: a similar command exists: 'fmt'"),
+    "{err}"
+  );
+}
+
+#[test]
+fn the_tip_quotes_a_word_the_shell_would_split() {
+  let err = flags_from_vec(svec!["ende", "hello world"]).unwrap_err();
+  assert!(
+    err
+      .to_string()
+      .contains("use `ende './hello world'` or `ende run 'hello world'`"),
+    "{err}"
+  );
+}
+
+#[test]
+fn a_word_after_double_dash_is_a_script() {
+  let flags = flags_from_vec(svec!["ende", "-A", "--", "foo"]).unwrap();
+  match flags.subcommand {
+    EndeSubcommand::Run(run) => assert_eq!(run.script, "foo"),
+    other => panic!("{other:?}"),
+  }
+}
+
+#[test]
+fn help_for_an_unknown_command_is_an_error() {
+  let err = flags_from_vec(svec!["ende", "help", "nosuch"]).unwrap_err();
+  assert_eq!(err.kind, CliErrorKind::UnknownSubcommand);
+  assert!(
+    err
+      .to_string()
+      .starts_with("error: unknown command 'nosuch'")
+  );
+  assert!(flags_from_vec(svec!["ende", "help", "fmt"]).is_ok());
+  assert!(flags_from_vec(svec!["ende", "help"]).is_ok());
+}
+
+#[test]
+fn a_bare_npm_package_is_a_usage_error() {
+  for args in [
+    svec!["ende", "npm:cowsay"],
+    svec!["ende", "-A", "npm:cowsay", "hi"],
+  ] {
+    let err = flags_from_vec(args).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "error: npm packages are not supported in Ende (found 'npm:cowsay')."
+    );
+  }
+}
+
+// `--lock old.lock` was the old spelling: say so, rather than read the
+// lockfile as a script, a package or a task.
+#[test]
+fn lock_with_a_lockfile_after_it_names_the_new_spelling() {
+  for args in [
+    svec!["ende", "run", "--lock", "old.lock", "main.ts"],
+    svec!["ende", "--lock", "old.lock", "main.ts"],
+    svec!["ende", "install", "--lock", "old.lock"],
+    svec!["ende", "task", "--lock", "old.lock", "build"],
+    svec!["ende", "check", "--lock", "old.lock", "main.ts"],
+  ] {
+    let err = flags_from_vec(args.clone()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "error: `--lock` takes its path after `=`: `--lock=old.lock`",
+      "{args:?}"
+    );
+  }
+  // a script's own arguments are its own
+  assert!(
+    flags_from_vec(svec!["ende", "run", "main.ts", "--lock", "old.lock"])
+      .is_ok()
+  );
+  assert!(flags_from_vec(svec!["ende", "run", "--lock", "main.ts"]).is_ok());
+}
+
+// Only the word right after a bare `--lock` is its old-style value: a
+// lockfile named elsewhere, or after `--`, is the command's own argument.
+#[test]
+fn a_lockfile_elsewhere_is_not_the_old_lock_spelling() {
+  for args in [
+    svec!["ende", "x", "--lock", "--yes", "jsr:@t/hello", "out.lock"],
+    svec!["ende", "test", "--lock", "a_test.ts", "snap.lock"],
+    svec!["ende", "check", "--lock", "args.ts", "b.lock"],
+    svec!["ende", "run", "--lock", "--", "x.lock"],
+    svec!["ende", "--lock", "--", "x.lock"],
+  ] {
+    assert!(flags_from_vec(args.clone()).is_ok(), "{args:?}");
+  }
+}
+
+// FORCE_COLOR wins over NO_COLOR, as in Node; --no-color and ENDE_NO_COLOR
+// win over FORCE_COLOR. The help says so.
+#[test]
+fn the_help_says_which_colour_setting_wins() {
+  let description = |name: &str| {
+    crate::env_vars::ENV_VARS
+      .iter()
+      .find(|var| var.name == name)
+      .unwrap()
+      .description
+  };
+  assert!(description("NO_COLOR").contains("unless FORCE_COLOR is set"));
+  assert!(description("ENDE_NO_COLOR").contains("even with FORCE_COLOR set"));
+  assert!(description("FORCE_COLOR").contains("NO_COLOR"));
+  let help = crate::defs::ENDE_ROOT
+    .all_args()
+    .find(|arg| arg.long == Some("no-color"))
+    .unwrap()
+    .help;
+  assert!(help.contains("even with FORCE_COLOR set"), "{help}");
 }

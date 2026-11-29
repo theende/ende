@@ -8,7 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use color_print::cstr;
 use deno_graph::GraphKind;
 use deno_path_util::normalize_path;
 use deno_path_util::resolve_url_or_path;
@@ -34,16 +33,21 @@ use crate::util::fs::canonicalize_path;
 // does not.
 // ---------------------------------------------------------------------------
 
-pub static UPGRADE_USAGE: &str = cstr!(
-  "<g>Latest</>
-  <bold>ende upgrade</>
-
-<g>Specific version</>
-  <bold>ende upgrade</> <p(245)>2026.10.14</>
-
-<g>From a pull request</> <p(245)>(requires gh CLI)</>
-  <bold>ende upgrade</> <p(245)>pr 12345</>"
-);
+/// (Ende only.) Coloured only when colour is on: `color_print` always
+/// coloured it, pipes included.
+pub fn upgrade_usage() -> String {
+  use deno_terminal::colors;
+  let upgrade = colors::bold("ende upgrade");
+  format!(
+    "{}\n  {upgrade}\n\n{}\n  {upgrade} {}\n\n{} {}\n  {upgrade} {}",
+    colors::green("Latest"),
+    colors::green("Specific version"),
+    colors::gray("2026.10.14"),
+    colors::green("From a pull request"),
+    colors::gray("(requires gh CLI)"),
+    colors::gray("pr 12345"),
+  )
+}
 
 /// Join paths for a path permission flag, doubling each comma in a path so
 /// the parser reads it back as one path.
@@ -697,23 +701,23 @@ pub fn render_version(long: bool) -> String {
   }
 }
 
-// originally copied from clap, https://github.com/clap-rs/clap/blob/4e1a565b8adb4f2ad74a9631565574767fdc37ae/clap_builder/src/parser/features/suggestions.rs#L11-L26
-pub fn did_you_mean<T, I>(v: &str, possible_values: I) -> Vec<String>
-where
-  T: AsRef<str>,
-  I: IntoIterator<Item = T>,
-{
-  let mut candidates: Vec<(f64, String)> = possible_values
-    .into_iter()
-    // GH #4660: using `jaro` because `jaro_winkler` implementation in `strsim-rs` is wrong
-    // causing strings with common prefix >=10 to be considered perfectly similar
-    .map(|pv| (strsim::jaro(v, pv.as_ref()), pv.as_ref().to_owned()))
-    // Confidence of 0.7 so that bar -> baz is suggested
-    .filter(|(confidence, _)| *confidence > 0.8)
-    .collect();
-  candidates
-    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-  candidates.into_iter().map(|(_, pv)| pv).collect()
+/// (Ende only.) A usage error found after parsing, by the command itself:
+/// flags that can't go together, or an argument of the wrong kind. It exits
+/// 2, as the parser's errors do (see `exit_for_error` in cli/lib.rs).
+#[derive(Debug)]
+pub struct UsageError(pub String);
+
+impl std::fmt::Display for UsageError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for UsageError {}
+
+/// (Ende only.) A [`UsageError`] as an [`AnyError`].
+pub fn usage_error(message: impl Into<String>) -> AnyError {
+  UsageError(message.into()).into()
 }
 
 /// Handle a dynamic-completion callback: the shell invoked us with

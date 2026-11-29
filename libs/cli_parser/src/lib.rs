@@ -21,6 +21,8 @@ mod types;
 
 pub use error::CliError;
 pub use error::CliErrorKind;
+pub use error::shell_quote;
+pub use error::unknown_command;
 pub use parse::parse;
 pub use types::*;
 

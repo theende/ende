@@ -1,0 +1,36 @@
+// (Ende only.) `--lock` takes a path only after `=`, as `--check` and
+// `--reload` do. `ende check --lock main.ts` used to read main.ts as the
+// lockfile. The old spelling, `--lock old.lock`, gets a usage error that
+// says how to write it.
+{
+  "tempDir": true,
+  "tests": {
+    "bare_flag_is_the_default_lockfile": {
+      "steps": [{
+        "args": "check --lock main.ts",
+        "output": "Check [WILDCARD]main.ts\n"
+      }, {
+        "args": "run --lock main.ts",
+        "output": "main ran\n"
+      }, {
+        "args": "run --lock=custom.lock main.ts",
+        "output": "main ran\n"
+      }]
+    },
+    "old_spelling_with_run": {
+      "args": "run --lock old.lock main.ts",
+      "output": "old_spelling.out",
+      "exitCode": 2
+    },
+    "old_spelling_with_install": {
+      "args": "install --lock old.lock",
+      "output": "old_spelling.out",
+      "exitCode": 2
+    },
+    "old_spelling_with_task": {
+      "args": "task --lock old.lock build",
+      "output": "old_spelling.out",
+      "exitCode": 2
+    }
+  }
+}

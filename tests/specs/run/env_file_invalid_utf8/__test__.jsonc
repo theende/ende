@@ -1,4 +1,7 @@
+// (Ende only.) A file named with `--env-file=<path>` that can't be read
+// is an error, not a warning.
 {
   "args": "run --env=invalid_utf8_env --allow-env foo.ts",
-  "output": "main.out"
+  "output": "main.out",
+  "exitCode": 1
 }

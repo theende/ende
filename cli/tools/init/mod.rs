@@ -5,11 +5,8 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::Path;
 
-use color_print::cformat;
-use color_print::cstr;
 use deno_semver::jsr::JsrPackageReqReference;
 use ende_core::anyhow::Context;
-use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 use ende_core::futures::FutureExt;
 use ende_core::serde_json::json;
@@ -37,7 +34,10 @@ pub async fn init_project(
     } else if package.starts_with("npm:") {
       return Err(crate::tools::npm_not_supported_error(package));
     } else {
-      bail!("Unknown package kind: {}", package);
+      // (Ende only.) A usage error (exit 2).
+      return Err(crate::args::usage_error(format!(
+        "Unknown package kind: {package}"
+      )));
     }
   }
 
@@ -328,15 +328,17 @@ fn confirm_package_trust(
   }
 
   fn print_manual_usage(script_name: &str, args: &[String]) -> i32 {
+    // (Ende only.) `colors`, which follow the colour settings, not
+    // `color_print`, which always coloured.
     log::info!(
-      "{}",
-      cformat!(
-        "You can initialize project manually by running <u>ende run {}</> and applying desired permissions.",
+      "You can initialize project manually by running {} and applying desired permissions.",
+      colors::bold(format!(
+        "ende run {}",
         std::iter::once(script_name)
           .chain(args.iter().map(|a| a.as_ref()))
           .collect::<Vec<_>>()
           .join(" ")
-      )
+      ))
     );
     1
   }
@@ -344,10 +346,10 @@ fn confirm_package_trust(
   if std::io::stdin().is_terminal() {
     // (Ende only.) The word `Warning`, not a glyph.
     log::info!(
-      cstr!(
-        "<y>Warning</> Do you fully trust <y>{}</> package? Ende will invoke code from it with all permissions. Do you want to continue? <p(245)>[y/n]</>"
-      ),
-      script_name
+      "{} Do you fully trust {} package? Ende will invoke code from it with all permissions. Do you want to continue? {}",
+      colors::yellow("Warning"),
+      colors::yellow(script_name),
+      colors::gray("[y/n]"),
     );
     loop {
       let _ = std::io::stdout().write(b"> ")?;

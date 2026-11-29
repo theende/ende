@@ -8,9 +8,10 @@
       "output": "main.out"
     },
     "unstable_kv_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --unstable-kv main.js",
       "output": "unstable_kv_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "config_unstable_kv_warns": {
       "cwd": "config_key",

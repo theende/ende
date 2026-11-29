@@ -1,4 +1,4 @@
-error: unrecognized subcommand 'comple'
+error: unknown command 'comple'
 
-  tip: some similar subcommands exist: 'completions', 'compile'
-
+  tip: some similar commands exist: 'completions', 'compile'
+  tip: to run a file named 'comple', use `ende ./comple` or `ende run comple`

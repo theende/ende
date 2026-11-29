@@ -345,6 +345,9 @@ pub struct ParseResult {
   pub args: Vec<ParsedArg>,
   /// Remaining positional args after `--` or trailing var args.
   pub trailing: Vec<String>,
+  /// (Ende only.) A bare `ende ... -- <script>`: the word after `--` is a
+  /// script, whatever it looks like.
+  pub script_after_double_dash: bool,
 }
 
 impl ParseResult {
@@ -354,6 +357,7 @@ impl ParseResult {
       subcommand_as_typed: None,
       args: Vec::new(),
       trailing: Vec::new(),
+      script_after_double_dash: false,
     }
   }
 

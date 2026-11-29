@@ -62,24 +62,28 @@
       ]
     },
     "error_output_multiple_files": {
+      // (Ende only.) A usage error exits 2.
       "args": "transpile main.ts helpers.ts -o out.js",
       "output": "[WILDCARD]ende transpile is experimental and subject to changes\nerror: Cannot use --output with multiple input files. Use --outdir instead.\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "error_output_and_outdir": {
+      // (Ende only.) A usage error exits 2.
       "args": "transpile main.ts -o out.js --outdir dist",
       "output": "[WILDCARD]the argument '--output <output>' cannot be used with '--outdir <outdir>'\n[WILDCARD]",
-      "exitCode": 1
+      "exitCode": 2
     },
     "error_declaration_no_output": {
+      // (Ende only.) A usage error exits 2.
       "args": "transpile main.ts --declaration",
       "output": "error_declaration_no_output.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "error_separate_sourcemap_stdout": {
+      // (Ende only.) A usage error exits 2.
       "args": "transpile main.ts --source-map separate",
       "output": "error_separate_sourcemap_stdout.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "skip_js_file": {
       "args": "transpile plain.js",

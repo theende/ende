@@ -69,7 +69,9 @@ static INTERNAL_STATE: Lazy<Arc<Mutex<InternalState>>> = Lazy::new(|| {
 });
 
 static IS_TTY_WITH_CONSOLE_SIZE: Lazy<bool> = Lazy::new(|| {
-  std::io::stderr().is_terminal()
+  // (Ende only.) A dumb terminal can't redraw, so it gets plain lines.
+  !super::console::term_is_dumb()
+    && std::io::stderr().is_terminal()
     && console_size()
       .map(|s| s.cols > 0 && s.rows > 0)
       .unwrap_or(false)

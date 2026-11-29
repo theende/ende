@@ -1,0 +1,1 @@
+error: `--lock` takes its path after `=`: `--lock=old.lock`

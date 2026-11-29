@@ -4,39 +4,46 @@
 {
   "tests": {
     "canary_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade --canary",
       "output": "canary_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "rc_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade --rc",
       "output": "rc_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "release_candidate_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade --release-candidate",
       "output": "release_candidate_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "lts_flag": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade --lts",
       "output": "lts_flag.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "canary_channel": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade canary",
       "output": "canary_channel.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "rc_channel": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade rc",
       "output": "rc_channel.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "commit_hash": {
+      // (Ende only.) A usage error exits 2.
       "args": "upgrade 9bc2dd29ad6ba334fd57a20114e367d3c04763d4",
       "output": "commit_hash.out",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

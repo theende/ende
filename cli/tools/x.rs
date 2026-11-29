@@ -24,8 +24,8 @@ use crate::args::XFlagsKind;
 use crate::factory::CliFactory;
 use crate::tools::pm::CacheTopLevelDepsOptions;
 use crate::util::console::ConfirmOptions;
-use crate::util::console::confirm;
-use crate::util::draw_thread::DrawThread;
+use crate::util::console::Confirmation;
+use crate::util::console::confirm_or_cancel;
 use crate::util::fs::canonicalize_path;
 
 /// Renders the `--minimum-dependency-age` argument for the re-run `ende run`
@@ -369,9 +369,10 @@ pub async fn run(flags: Arc<Flags>, x_flags: XFlags) -> Result<i32, AnyError> {
     || effective_command.starts_with('~')
     || effective_command.starts_with('\\')
     || Path::new(&effective_command).extension().is_some();
+  // (Ende only.) A local file is the wrong kind of argument: a usage error.
   if is_file_like && Path::new(&effective_command).is_file() {
-    return Err(anyhow::anyhow!(
-      "Use 'ende run' to run a local file directly, 'ende x' is intended for running commands from packages."
+    return Err(crate::args::usage_error(
+      "Use 'ende run' to run a local file directly, 'ende x' is intended for running commands from packages.",
     ));
   }
 
@@ -497,22 +498,43 @@ async fn autoinstall_package(
     XTempDir::Existing(_) => Ok(new_factory),
 
     XTempDir::New(temp_dir) => {
-      let confirmed = yes
-        || match confirm(ConfirmOptions {
+      // (Ende only.) Without a terminal to ask on, it refuses unless
+      // `--yes` was given, as approving pins does. Upstream installed with
+      // a warning, which `-q` hid.
+      // `--no-prompt` and ENDE_NO_PROMPT turn the question off, as for pins.
+      use std::io::IsTerminal;
+      let answer = if yes {
+        Some(Confirmation::Answer(true))
+      } else if crate::args::resolve_no_prompt(&old_flags.permissions) {
+        return Err(anyhow::anyhow!(
+          "Installing {} needs approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off. Pass --yes to install it.",
+          req_ref
+        ));
+      } else if std::io::stdin().is_terminal() {
+        confirm_or_cancel(ConfirmOptions {
           default: true,
           message: format!("Install {}?", req_ref),
-        }) {
-          Some(true) => true,
-          Some(false) => false,
-          None if !DrawThread::is_supported() => {
-            log::warn!(
-              "Unable to prompt, installing {} without confirmation",
-              req_ref.req()
-            );
-            true
+        })
+      } else {
+        None
+      };
+      let confirmed = match answer {
+        Some(Confirmation::Answer(answer)) => answer,
+        Some(Confirmation::Cancelled) => {
+          #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+          {
+            eprintln!("Cancelled. {req_ref} was not installed.");
           }
-          None => false,
-        };
+          // 128 + SIGINT, as if the interrupt had not been caught.
+          ende_runtime::exit(130);
+        }
+        None => {
+          return Err(anyhow::anyhow!(
+            "Ende can't ask whether to install {} (stdin and stderr aren't both a terminal). Pass --yes to install it.",
+            req_ref
+          ));
+        }
+      };
       if !confirmed {
         return Err(anyhow::anyhow!("Installation rejected"));
       }

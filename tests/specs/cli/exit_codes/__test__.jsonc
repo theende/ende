@@ -1,0 +1,116 @@
+// (Ende only.) Exit codes: 0 for success, 1 for a runtime failure (test,
+// lint, fmt and type errors included), 2 for a usage error. See the exit
+// codes in `ende --help`.
+{
+  "tempDir": true,
+  "tests": {
+    "unknown_flag": {
+      "args": "--bogus",
+      "output": "error: unexpected argument '--bogus' found\n",
+      "exitCode": 2
+    },
+    "unknown_flag_on_a_subcommand": {
+      "args": "fmt --bogus",
+      "output": "error: unexpected argument '--bogus' found\n",
+      "exitCode": 2
+    },
+    "missing_value": {
+      "args": "run --config",
+      "output": "error: a value is required for '--config' but none was supplied\n",
+      "exitCode": 2
+    },
+    "bad_value": {
+      "args": "test --reporter=zzz",
+      "output": "error: invalid value 'zzz' for '--reporter'[WILDCARD]",
+      "exitCode": 2
+    },
+    "missing_argument": {
+      "args": "add",
+      "output": "error: the following required arguments were not provided: packages\n",
+      "exitCode": 2
+    },
+    "unknown_subcommand": {
+      "args": "nosuchthing",
+      "output": "error: unknown command 'nosuchthing'\n[WILDCARD]",
+      "exitCode": 2
+    },
+    // Usage errors that the command finds, not the parser.
+    "flags_that_cant_go_together": {
+      "args": "transpile throws.ts type_error.ts -o out.js",
+      "output": "[WILDCARD]error: Cannot use --output with multiple input files. Use --outdir instead.\n",
+      "exitCode": 2
+    },
+    "an_npm_package": {
+      "args": "add npm:chalk",
+      "output": "error: npm packages are not supported in Ende (found 'npm:chalk').\n",
+      "exitCode": 2
+    },
+    "a_local_file_for_x": {
+      "args": "x ./throws.ts",
+      "output": "error: Use 'ende run' to run a local file directly, 'ende x' is intended for running commands from packages.\n",
+      "exitCode": 2
+    },
+    "no_entrypoint": {
+      "args": "compile .",
+      "output": "error: No entrypoint given.\n[WILDCARD]",
+      "exitCode": 2
+    },
+    "help_for_an_unknown_command": {
+      "args": "help nosuch",
+      "output": "error: unknown command 'nosuch'\n",
+      "exitCode": 2
+    },
+    "an_unknown_task": {
+      "cwd": "with_tasks",
+      "args": "task nosuch",
+      "output": "Task not found: nosuch\nAvailable tasks:\n- build\n    echo build\n",
+      "exitCode": 2
+    },
+    "a_bare_npm_package": {
+      "args": "npm:cowsay",
+      "output": "error: npm packages are not supported in Ende (found 'npm:cowsay').\n",
+      "exitCode": 2
+    },
+    "help": {
+      "args": "--help",
+      "output": "[WILDCARD]Exit codes:\n[WILDCARD]",
+      "exitCode": 0
+    },
+    "subcommand_help": {
+      "args": "fmt --help",
+      "output": "[WILDCARD]",
+      "exitCode": 0
+    },
+    "version": {
+      "args": "--version",
+      "output": "ende [WILDCARD]",
+      "exitCode": 0
+    },
+    "uncaught_error": {
+      "args": "run throws.ts",
+      "output": "error: Uncaught (in promise) Error: boom\n[WILDCARD]",
+      "exitCode": 1
+    },
+    "missing_module": {
+      "args": "run missing.ts",
+      "output": "error: Module not found [WILDCARD]",
+      "exitCode": 1
+    },
+    "failing_test": {
+      "args": "test failing_test.ts",
+      "output": "[WILDCARD]FAILED[WILDCARD]",
+      "exitCode": 1
+    },
+    "lint_problem": {
+      "args": "lint lint_problem.ts",
+      "output": "[WILDCARD]Found 1 problem[WILDCARD]",
+      "exitCode": 1
+    },
+    // `fmt --check` with an unformatted file is in tests/specs/fmt.
+    "type_error": {
+      "args": "check type_error.ts",
+      "output": "[WILDCARD]TS2322[WILDCARD]",
+      "exitCode": 1
+    }
+  }
+}

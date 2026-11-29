@@ -1,0 +1,83 @@
+// (Ende only.) A bare word runs as a script only with an extension, a slash
+// or a URL scheme. Any other word is an unknown command (exit 2), with a
+// suggestion when a command is close.
+{
+  "tempDir": true,
+  "tests": {
+    "close_to_a_command": {
+      "args": "format",
+      "output": "format.out",
+      "exitCode": 2
+    },
+    "a_file_without_an_extension": {
+      "args": "script",
+      "output": "script.out",
+      "exitCode": 2
+    },
+    "with_flags_before_it": {
+      "args": "-A script",
+      "output": "script.out",
+      "exitCode": 2
+    },
+    "a_task_with_that_name": {
+      "cwd": "with_task",
+      "args": "build",
+      "output": "build.out",
+      "exitCode": 2
+    },
+    // A workspace member sees the root's tasks, as `ende task` does.
+    "a_root_task_from_a_workspace_member": {
+      "cwd": "workspace/member",
+      "args": "build",
+      "output": "build.out",
+      "exitCode": 2
+    },
+    "uppercase": {
+      "args": "FMT",
+      "output": "uppercase.out",
+      "exitCode": 2
+    },
+    "a_file_with_a_space": {
+      "args": ["hello world"],
+      "output": "hello_world.out",
+      "exitCode": 2
+    },
+    "after_double_dash_runs_it": {
+      "args": "-A -- script",
+      "output": "ran script\n"
+    },
+    "a_path_runs_it": {
+      "args": "./script",
+      "output": "ran script\n"
+    },
+    "run_runs_it": {
+      "args": "run script",
+      "output": "ran script\n"
+    },
+    "an_extension_runs_it": {
+      "args": "hello.ts",
+      "output": "hello\n"
+    },
+    "flags_and_an_extension_run_it": {
+      "args": "-A hello.ts",
+      "output": "hello\n"
+    },
+    // `fmt` is a command, but `fmt.ts` is a file.
+    "a_file_named_like_a_command": {
+      "args": "fmt.ts",
+      "output": "fmt.ts ran\n"
+    },
+    "a_url_runs_it": {
+      "args": "http://localhost:4545/run/001_hello.js",
+      "output": "[WILDCARD]Hello World\n"
+    },
+    "a_command_still_runs": {
+      "args": "eval console.log(1)",
+      "output": "1\n"
+    },
+    "an_alias_still_runs": {
+      "args": "audit --help",
+      "output": "[WILDCARD]"
+    }
+  }
+}

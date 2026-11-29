@@ -1,0 +1,7 @@
+// (Ende only.) `ende eval` with no code is a usage error, not an empty
+// program.
+{
+  "args": "eval",
+  "output": "no_code.out",
+  "exitCode": 2
+}

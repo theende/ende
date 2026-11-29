@@ -4,34 +4,40 @@
   "tempDir": true,
   "tests": {
     "subcommand_approve_scripts": {
+      // (Ende only.) A usage error exits 2.
       "args": "approve-scripts",
       "output": "approve_scripts.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "subcommand_pack": {
+      // (Ende only.) A usage error exits 2.
       "args": "pack",
       "output": "pack.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "flag_node_modules_dir": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --node-modules-dir=auto main.ts",
       "output": "flag_node_modules_dir.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "flag_allow_scripts": {
+      // (Ende only.) A usage error exits 2.
       "args": "install --allow-scripts",
       "output": "flag_allow_scripts.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "flag_unstable_byonm": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --unstable-byonm main.ts",
       "output": "flag_unstable_byonm.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "flag_import": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --import=setup.ts main.ts",
       "output": "flag_import.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "config_keys_warn": {
       "cwd": "config_keys",
@@ -49,11 +55,12 @@
         "args": ["eval", "console.log(typeof Ende)"],
         "output": "object\n"
       }, {
-        // `-e` is a Node.js flag, not an Ende one
+        // `-e` is a Node.js flag, not an Ende one. (Ende only.) A usage
+        // error exits 2.
         "commandName": "./node",
         "args": ["-e", "console.log(1)"],
         "output": "binary_named_node.out",
-        "exitCode": 1
+        "exitCode": 2
       }]
     }
   }

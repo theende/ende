@@ -1,0 +1,4 @@
+error: ende install -g needs a package or a URL to install.
+  Usage: ende install -g [OPTIONS] <PACKAGE> [ARGS]...
+  Example: ende install -g -N jsr:@ende/http/file-server
+  See `ende install --help` for the options.

@@ -26,6 +26,7 @@ pub use ende_websocket;
 pub use ende_webstorage;
 
 pub mod code_cache;
+pub mod color_settings;
 pub mod coverage;
 pub mod cpu_profiler;
 pub use cpu_profiler::CpuProfiler;

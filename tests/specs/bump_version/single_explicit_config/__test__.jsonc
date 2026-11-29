@@ -1,9 +1,10 @@
 {
   "tempDir": true,
   "steps": [{
+    // (Ende only.) A usage error exits 2.
     "args": "bump-version --workspace --config package.json patch",
     "output": "conflict.out",
-    "exitCode": 1
+    "exitCode": 2
   }, {
     "args": "bump-version --config package.json patch",
     "output": "patch.out"

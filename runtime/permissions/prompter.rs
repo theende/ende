@@ -335,6 +335,71 @@ fn clear_stdin(
   }
 }
 
+/// (Ende only.) Throws away what was typed before a question that reads a
+/// line, so that type-ahead can't answer it: the permission prompt's own
+/// `clear_stdin`. On Windows that fakes an Enter key press, reads a line
+/// and may move the cursor up, so call it once per question, before it is
+/// first asked, as the permission prompt does.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discard_typed_ahead() -> Result<(), std::io::Error> {
+  clear_stdin(&mut std::io::stdin().lock(), &mut std::io::stderr().lock())
+}
+
+/// (Ende only.) Throws away pending input before a question that reads key
+/// events in raw mode. On Unix that is [`discard_typed_ahead`]; on Windows
+/// only the console input buffer is flushed (no fake Enter, no cursor
+/// move), which is enough for key events.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discard_pending_keys() -> Result<(), std::io::Error> {
+  #[cfg(unix)]
+  {
+    discard_typed_ahead()
+  }
+  #[cfg(not(unix))]
+  {
+    use windows_sys::Win32::Foundation::TRUE;
+    use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
+
+    // SAFETY: Win32 calls on this process's console input handle.
+    let flushed =
+      unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+    if flushed == TRUE {
+      Ok(())
+    } else {
+      Err(std::io::Error::last_os_error())
+    }
+  }
+}
+
+/// (Ende only.) Reads one answer line from stdin, without its line ending.
+/// `None` for the end of input or a Ctrl-D, which a terminal not in
+/// canonical mode delivers as a byte rather than as the end of input.
+pub fn read_answer_line(
+  stdin: &mut impl std::io::Read,
+) -> std::io::Result<Option<String>> {
+  let mut line = Vec::new();
+  let mut byte = [0u8; 1];
+  loop {
+    let read = match stdin.read(&mut byte) {
+      Ok(read) => read,
+      // A signal interrupted the read; it isn't an answer.
+      Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(err) => return Err(err),
+    };
+    if read == 0 || byte[0] == 0x04 {
+      return Ok(None);
+    }
+    if byte[0] == b'\n' {
+      break;
+    }
+    line.push(byte[0]);
+  }
+  let line = String::from_utf8_lossy(&line);
+  Ok(Some(line.trim_end_matches('\r').to_string()))
+}
+
 // Clear n-lines in terminal and move cursor to the beginning of the line.
 #[cfg(not(target_arch = "wasm32"))]
 fn clear_n_lines(stderr_lock: &mut std::io::StderrLock, n: usize) {
@@ -420,7 +485,6 @@ impl PermissionPrompter for TtyPrompter {
     get_stack: Option<GetFormattedStackFn>,
   ) -> PromptResponse {
     use std::fmt::Write;
-    use std::io::BufRead;
     use std::io::IsTerminal;
     use std::io::Write as IoWrite;
 
@@ -431,6 +495,21 @@ impl PermissionPrompter for TtyPrompter {
 
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
       return PromptResponse::Deny;
+    };
+
+    // (Ende only.) A dumb terminal (Emacs `M-x shell`, say) can't move the
+    // cursor or clear lines, so the prompt stays as plain lines: the answer
+    // is printed after it instead of replacing it.
+    #[allow(
+      clippy::disallowed_methods,
+      reason = "TERM describes the terminal, not the program's environment"
+    )]
+    let dumb_terminal =
+      std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+    let clear_n_lines = |stderr_lock: &mut std::io::StderrLock, n: usize| {
+      if !dumb_terminal {
+        clear_n_lines(stderr_lock, n);
+      }
     };
 
     // If stdin has been put into raw mode (e.g. a Node.js library has called
@@ -578,14 +657,25 @@ impl PermissionPrompter for TtyPrompter {
         return PromptResponse::Deny; // don't grant permission if this fails
       }
 
-      let mut input = String::new();
-      let result = stdin_lock.read_line(&mut input);
-      let input = input.trim_end_matches(['\r', '\n']);
-      if result.is_err() || input.len() != 1 {
+      // (Ende only.) Read byte by byte, so a Ctrl-D counts even when the
+      // terminal isn't in canonical mode.
+      let result = read_answer_line(&mut stdin_lock);
+      let clear_n = if api_name.is_some() { 5 } else { 4 } + stack_lines_count;
+      let input = match result {
+        Ok(Some(input)) => input,
+        // The end of input (Ctrl-D): denied, on a line of its own.
+        Ok(None) => {
+          writeln!(stderr_lock).unwrap();
+          clear_n_lines(&mut stderr_lock, clear_n);
+          let msg = format!("Denied {message}.");
+          writeln!(stderr_lock, "{}", colors::bold(&msg)).unwrap();
+          break PromptResponse::Deny;
+        }
+        Err(_) => break PromptResponse::Deny,
+      };
+      if input.len() != 1 {
         break PromptResponse::Deny;
       };
-
-      let clear_n = if api_name.is_some() { 5 } else { 4 } + stack_lines_count;
 
       match input.as_bytes()[0] as char {
         'y' | 'Y' => {
@@ -655,6 +745,27 @@ pub mod tests {
   use std::sync::atomic::Ordering;
 
   use super::*;
+
+  // (Ende only.) A signal that interrupts the read doesn't count as an
+  // answer: the read goes on.
+  #[test]
+  fn read_answer_line_retries_an_interrupted_read() {
+    struct InterruptedOnce(bool, &'static [u8]);
+    impl std::io::Read for InterruptedOnce {
+      fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.0 {
+          self.0 = true;
+          return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = self.1.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.1[..n]);
+        self.1 = &self.1[n..];
+        Ok(n)
+      }
+    }
+    let mut input = InterruptedOnce(false, b"y\n");
+    assert_eq!(read_answer_line(&mut input).unwrap(), Some("y".to_string()));
+  }
 
   pub struct TestPrompter;
 

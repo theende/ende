@@ -24,15 +24,17 @@
     },
     "task_hint_with_config": {
       "cwd": "task_with_config",
+      // (Ende only.) A task that doesn't exist is a usage error, exit 2.
       "args": "task build",
       "output": "task_with_config.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "add_npm": {
       "steps": [{
+        // (Ende only.) A usage error exits 2.
         "args": "add npm:@denotest/esm-basic",
         "output": "error: npm packages are not supported in Ende (found 'npm:@denotest/esm-basic').\n",
-        "exitCode": 1
+        "exitCode": 2
       }, {
         // no ende.json was created
         "args": ["eval", "console.log(Deno.statSync('ende.json'))"],
@@ -41,24 +43,28 @@
       }]
     },
     "install_npm": {
+      // (Ende only.) A usage error exits 2.
       "args": "install npm:@denotest/esm-basic",
       "output": "error: npm packages are not supported in Ende (found 'npm:@denotest/esm-basic').\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "install_global_npm": {
+      // (Ende only.) A usage error exits 2.
       "args": "install -g npm:@denotest/esm-basic",
       "output": "error: npm packages are not supported in Ende (found 'npm:@denotest/esm-basic').\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "x_npm": {
+      // (Ende only.) A usage error exits 2.
       "args": "x npm:@denotest/bin",
       "output": "error: npm packages are not supported in Ende (found 'npm:@denotest/bin').\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "create_npm": {
+      // (Ende only.) A usage error exits 2.
       "args": "create npm:@denotest/create",
       "output": "error: npm packages are not supported in Ende (found 'npm:@denotest/create').\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "compile_npm": {
       "cwd": "compile",
@@ -73,24 +79,28 @@
       "exitCode": 1
     },
     "no_npm_flag_removed": {
+      // (Ende only.) A usage error exits 2.
       "args": "run --no-npm main.ts",
       "output": "error: unexpected argument '--no-npm' found\n\n  tip: `--no-npm` is not supported in Ende\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "add_npm_flag_removed": {
+      // (Ende only.) A usage error exits 2.
       "args": "add --npm @denotest/esm-basic",
       "output": "error: unexpected argument '--npm' found\n\n  tip: `--npm` is not supported in Ende\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "install_dev_flag_removed": {
+      // (Ende only.) A usage error exits 2.
       "args": "install --dev jsr:@endetest/add",
       "output": "error: unexpected argument '--dev' found\n\n  tip: `--dev` is not supported in Ende\n",
-      "exitCode": 1
+      "exitCode": 2
     },
     "init_npm_flag_removed": {
+      // (Ende only.) A usage error exits 2.
       "args": "init --npm vite",
       "output": "error: unexpected argument '--npm' found\n\n  tip: `--npm` is not supported in Ende\n",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

@@ -1,9 +1,10 @@
 {
   "tests": {
     "deno_run_empty": {
+      // (Ende only.) A usage error exits 2.
       "args": "run",
       "output": "empty.out",
-      "exitCode": 1
+      "exitCode": 2
     },
     "deno_run_task": {
       "args": "run main",

@@ -46,9 +46,10 @@
       "output": "[WILDCARD]jsr:@endetest/add@1.0.0\n[WILDCARD]  lockfile:     no lockfile\n[WILDCARD]"
     },
     "needs_an_entry_module": {
+      // (Ende only.) A usage error exits 2.
       "args": "grants",
       "output": "error: the following required arguments were not provided: files\n",
-      "exitCode": 1
+      "exitCode": 2
     }
   }
 }

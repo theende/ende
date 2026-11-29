@@ -1,5 +1,6 @@
 {
+  // (Ende only.) A task that doesn't exist is a usage error, exit 2.
   "args": "task --config ende.json non_existent",
   "output": "task_non_existent.out",
-  "exitCode": 1
+  "exitCode": 2
 }

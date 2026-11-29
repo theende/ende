@@ -94,7 +94,9 @@ fn fmt_test() {
     .run();
 
   // No target files found
-  output.assert_exit_code(1);
+  // (Ende only.) The `--check ...` above is one argument, an unknown flag,
+  // so this is a usage error, which exits 2.
+  output.assert_exit_code(2);
   output.skip_output_check();
 
   // Check without ignore.
@@ -446,7 +448,8 @@ fn fmt_check_fail_fast_requires_check() {
     ])
     .run();
 
-  output.assert_exit_code(1);
+  // (Ende only.) A usage error exits 2.
+  output.assert_exit_code(2);
   assert_contains!(
     output.combined_output(),
     "the following required arguments were not provided"

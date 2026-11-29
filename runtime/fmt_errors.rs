@@ -400,9 +400,9 @@ fn format_js_error_inner(
       match suggestion.message {
         FixSuggestionMessage::Single(msg) => {
           if matches!(suggestion.kind, FixSuggestionKind::Docs) {
-            write!(s, "{}", cformat!("<u>{}</>", msg)).unwrap();
+            write!(s, "{}", styled(&cformat!("<u>{}</>", msg))).unwrap();
           } else {
-            write!(s, "{}", msg).unwrap();
+            write!(s, "{}", styled(msg)).unwrap();
           }
         }
         FixSuggestionMessage::Multiline(messages) => {
@@ -411,7 +411,7 @@ fn format_js_error_inner(
               writeln!(s).unwrap();
               write!(s, "          ").unwrap();
             }
-            write!(s, "{}", message).unwrap();
+            write!(s, "{}", styled(message)).unwrap();
           }
         }
       }
@@ -423,6 +423,31 @@ fn format_js_error_inner(
   }
 
   s
+}
+
+/// (Ende only.) The suggestions are styled with `color_print`, which always
+/// colours: drop the styling when colour is off, as in a pipe.
+fn styled(text: &str) -> Cow<'_, str> {
+  if colors::use_color() || !text.contains('\x1b') {
+    return Cow::Borrowed(text);
+  }
+  let mut plain = String::with_capacity(text.len());
+  let mut chars = text.chars();
+  while let Some(c) = chars.next() {
+    if c == '\x1b' {
+      // An escape sequence: `ESC [`, parameters, then a final letter.
+      if chars.next() == Some('[') {
+        for c in chars.by_ref() {
+          if ('@'..='~').contains(&c) {
+            break;
+          }
+        }
+      }
+    } else {
+      plain.push(c);
+    }
+  }
+  Cow::Owned(plain)
 }
 
 fn get_suggestions_for_terminal_errors(e: &JsError) -> Vec<FixSuggestion<'_>> {
@@ -689,6 +714,17 @@ mod tests {
   use test_util::strip_ansi_codes;
 
   use super::*;
+
+  // (Ende only.)
+  #[test]
+  fn suggestions_lose_their_styling_without_colour() {
+    colors::set_use_color(false);
+    assert_eq!(
+      styled("use \x1b[4mrequire()\x1b[24m here"),
+      "use require() here"
+    );
+    assert_eq!(styled("plain"), "plain");
+  }
 
   fn js_error_with_cause(message: String, cause: Option<JsError>) -> JsError {
     JsError {

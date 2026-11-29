@@ -1,0 +1,1 @@
+error: Installing jsr:@endetest/bin-package needs approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off. Pass --yes to install it.

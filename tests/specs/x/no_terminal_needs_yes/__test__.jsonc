@@ -1,0 +1,34 @@
+// (Ende only.) Without a terminal to ask on, `ende x` refuses to install a
+// package unless `--yes` is given, as approving pins does. It used to
+// install it with a warning that `-q` hid.
+{
+  "tempDir": true,
+  "tests": {
+    "refuses": {
+      "args": "x jsr:@endetest/bin-package foo",
+      "output": "refuses.out",
+      "exitCode": 1
+    },
+    "refuses_quietly_too": {
+      "args": "x -q jsr:@endetest/bin-package foo",
+      "output": "refuses.out",
+      "exitCode": 1
+    },
+    // --no-prompt and ENDE_NO_PROMPT turn the question off, terminal or not.
+    "no_prompt_refuses": {
+      "args": "x --no-prompt jsr:@endetest/bin-package foo",
+      "output": "no_prompt.out",
+      "exitCode": 1
+    },
+    "ende_no_prompt_refuses": {
+      "envs": { "ENDE_NO_PROMPT": "1" },
+      "args": "x jsr:@endetest/bin-package foo",
+      "output": "no_prompt.out",
+      "exitCode": 1
+    },
+    "yes_installs": {
+      "args": "x -y jsr:@endetest/bin-package foo",
+      "output": "Download [WILDCARD]\nfoo\n"
+    }
+  }
+}

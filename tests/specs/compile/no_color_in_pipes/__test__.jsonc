@@ -1,0 +1,39 @@
+{
+  // (Ende only.) A compiled binary decides colour as `ende` does, from the
+  // environment and the terminal: piped, it has none. It reads no
+  // `--no-color`, since its arguments are the program's.
+  "tempDir": true,
+  "envs": { "NO_COLOR": "", "FORCE_COLOR": "" },
+  "steps": [{
+    "if": "unix",
+    "args": "compile --output main main.ts",
+    "output": "[WILDCARD]"
+  }, {
+    "if": "unix",
+    "commandName": "./main",
+    "args": [],
+    "output": "true\n"
+  }, {
+    "if": "unix",
+    "envs": { "FORCE_COLOR": "1" },
+    "commandName": "./main",
+    "args": [],
+    "output": "false\n"
+  }, {
+    // `--no-color` is the program's argument, not a setting.
+    "if": "unix",
+    "envs": { "FORCE_COLOR": "1" },
+    "commandName": "./main",
+    "args": ["--no-color"],
+    "output": "false\n"
+  }, {
+    "if": "windows",
+    "args": "compile --output main.exe main.ts",
+    "output": "[WILDCARD]"
+  }, {
+    "if": "windows",
+    "commandName": "./main.exe",
+    "args": [],
+    "output": "true\n"
+  }]
+}

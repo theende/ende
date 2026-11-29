@@ -225,6 +225,9 @@ pub static COMPILE_ARGS: &[ArgDef] = &[
     .long("lock")
     .action(ArgAction::Set)
     .num_args(NumArgs::Optional)
+    // (Ende only.) A path only after `=`: `--lock main.ts` is the default
+    // lockfile and the file main.ts.
+    .require_equals()
 .help("Check the specified lock file. (If value is not provided, defaults to \"./ende.lock\")"),
   ArgDef::new("no-lock").long("no-lock").set_true()
 .help("Disable auto discovery of the lock file"),
@@ -509,6 +512,9 @@ pub static LOCK_ARGS: &[ArgDef] = &[
     .long("lock")
     .action(ArgAction::Set)
     .num_args(NumArgs::Optional)
+    // (Ende only.) A path only after `=`: `--lock main.ts` is the default
+    // lockfile and the file main.ts.
+    .require_equals()
 .help("Check the specified lock file. (If value is not provided, defaults to \"./ende.lock\")"),
   ArgDef::new("no-lock").long("no-lock").set_true()
 .help("Disable auto discovery of the lock file"),
@@ -1535,6 +1541,9 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
       .long("lock")
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
+      // (Ende only.) A path only after `=`: `--lock main.ts` is the default
+      // lockfile and the file main.ts.
+      .require_equals()
 .help("Check the specified lock file. (If value is not provided, defaults to \"./ende.lock\")"),
     ArgDef::new("no-lock").long("no-lock").set_true()
 .help("Disable auto discovery of the lock file"),
@@ -2544,7 +2553,7 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
     .long("no-color")
     .set_true()
     .global()
-.help("Turn off colored output (also set by ENDE_NO_COLOR, NO_COLOR or FORCE_COLOR=0)"),
+.help("Turn off colored output, even with FORCE_COLOR set (as ENDE_NO_COLOR does). NO_COLOR and FORCE_COLOR=0 also turn it off, but FORCE_COLOR wins over NO_COLOR"),
   // (Ende only.)
   ArgDef::new("http-timeout")
     .long("http-timeout")

@@ -2,7 +2,8 @@
 // `--unstable-tsgo` drove upstream's removed typescript-go fork and did
 // nothing. It is gone; `--unstable-tsc7` replaces it.
 {
+  // (Ende only.) A usage error exits 2.
   "args": "check --unstable-tsgo main.ts",
   "output": "main.out",
-  "exitCode": 1
+  "exitCode": 2
 }

@@ -36,7 +36,6 @@ use std::collections::HashMap;
 use std::env;
 use std::future::Future;
 use std::io::IsTerminal;
-use std::io::Write as _;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -280,16 +279,19 @@ async fn run_subcommand(
         };
         let mut flags = flags;
         flags.subcommand = EndeSubcommand::Task(task_flags.clone());
-        writeln!(
-          &mut std::io::stdout(),
-          "Please specify a {} or a {}.\n",
-          colors::bold("[SCRIPT_ARG]"),
-          colors::bold("task name")
-        )?;
-        std::io::stdout().flush()?;
-        tools::task::execute_script(Arc::new(flags), task_flags)
+        // (Ende only.) A usage error: the message and any task list go to
+        // stderr, and it exits 2 (see the exit codes in `ende --help`). A
+        // config that fails to load is a failure (1), as anywhere else.
+        const NEEDS_A_SCRIPT: &str = "ende run needs a script or a task name.\n  Usage: ende run [OPTIONS] <SCRIPT_ARG> [ARGS]...\n  Example: ende run main.ts\n  See `ende run --help` for the options.";
+        let flags = Arc::new(flags);
+        let factory = factory::CliFactory::from_flags(flags.clone());
+        if !factory.cli_options()?.start_dir.has_ende_json() {
+          return Err(args::usage_error(NEEDS_A_SCRIPT));
+        }
+        log::error!("{}: {NEEDS_A_SCRIPT}\n", colors::red_bold("error"));
+        tools::task::execute_script(flags, task_flags)
           .await
-          .map(|_| 1)
+          .map(|_| 2)
       } else if run_flags.is_stdin() {
         // these futures are boxed to prevent stack overflows on Windows
         tools::run::run_from_stdin(Arc::new(flags), unconfigured_runtime, roots)
@@ -319,35 +321,10 @@ async fn run_subcommand(
           Err(script_err) => {
             let script_err_msg = script_err.to_string();
             if should_fallback_on_run_error(script_err_msg.as_str()) {
+              // (Ende only.) A bare word that might be a mistyped command
+              // never gets here: the parser reports it (see `is_bare_word`).
               if run_flags.bare {
-                let command_names = ende_cli_parser::defs::ENDE_ROOT
-                  .subcommands
-                  .iter()
-                  .map(|command| command.name)
-                  .collect::<Vec<_>>();
-                let suggestions =
-                  args::did_you_mean(&run_flags.script, command_names);
-                if !suggestions.is_empty() && !run_flags.script.contains('.') {
-                  let quoted = suggestions
-                    .iter()
-                    .map(|s| format!("'{s}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                  let tip = if suggestions.len() == 1 {
-                    format!("a similar subcommand exists: {quoted}")
-                  } else {
-                    format!("some similar subcommands exist: {quoted}")
-                  };
-                  Err(unrecognized_subcommand_error(
-                    &ende_cli_parser::CliError::new(
-                      ende_cli_parser::CliErrorKind::UnknownSubcommand,
-                      format!("unrecognized subcommand '{}'", run_flags.script),
-                    )
-                    .with_suggestion(tip),
-                  ))
-                } else {
-                  Err(script_err)
-                }
+                Err(script_err)
               } else {
                 let mut new_flags = flags.deref().clone();
                 let task_flags = TaskFlags {
@@ -689,14 +666,73 @@ fn exit_with_message(message: &str, code: i32) -> ! {
   ende_runtime::exit(code);
 }
 
-/// Render the "unrecognized subcommand" suggestion for the terminal.
-///
-/// This one error is followed by a blank line, which is what clap's formatter
-/// produced for it. Ordinary flag errors are rendered without it (they went
-/// through `clap::Error::raw`, which appended nothing), so they keep using
-/// `CliError`'s plain `Display`.
-fn unrecognized_subcommand_error(err: &ende_cli_parser::CliError) -> AnyError {
-  AnyError::msg(format!("{err}\n"))
+/// (Ende only.) For `ende <word>` that is neither a command nor a script,
+/// says so when a file or a task of that name exists, which the parser
+/// can't see. It looks only at the disk and the nearest ende.json(c), and
+/// any trouble there leaves the error as it was.
+fn with_file_or_task_tip(
+  err: ende_cli_parser::CliError,
+  cwd: Option<&std::path::Path>,
+) -> ende_cli_parser::CliError {
+  let (Some(word), Some(cwd)) = (err.unknown_command.clone(), cwd) else {
+    return err;
+  };
+  let quote = ende_cli_parser::shell_quote;
+  #[allow(clippy::disallowed_methods, reason = "a cheap look, nothing more")]
+  let is_file = cwd.join(&word).is_file();
+  let tip = if is_file {
+    format!(
+      "`./{word}` exists: run `ende {}`",
+      quote(&format!("./{word}"))
+    )
+  } else if has_task(cwd, &word) {
+    format!(
+      "a task named '{word}' exists: run `ende task {}`",
+      quote(&word)
+    )
+  } else {
+    return err;
+  };
+  let mut err = ende_cli_parser::unknown_command(
+    &word,
+    &ende_cli_parser::defs::ENDE_ROOT,
+    Some(tip),
+  );
+  err.unknown_command = Some(word);
+  err
+}
+
+/// (Ende only.) Whether `ende task <name>` would find a task: in the
+/// nearest ende.json(c) above `cwd`, or, from a workspace member, in the
+/// workspace root's.
+fn has_task(cwd: &std::path::Path, name: &str) -> bool {
+  let mut configs = cwd.ancestors().filter_map(|dir| {
+    ["ende.json", "ende.jsonc"].iter().find_map(|file| {
+      #[allow(
+        clippy::disallowed_methods,
+        reason = "a cheap look, nothing more"
+      )]
+      let text = std::fs::read_to_string(dir.join(file)).ok()?;
+      jsonc_parser::parse_to_serde_value::<ende_core::serde_json::Value>(
+        &text,
+        &Default::default(),
+      )
+      .ok()
+    })
+  });
+  let Some(nearest) = configs.next() else {
+    return false;
+  };
+  let has = |config: &ende_core::serde_json::Value| {
+    config
+      .get("tasks")
+      .is_some_and(|tasks| tasks.get(name).is_some())
+  };
+  has(&nearest)
+    || (nearest.get("workspace").is_none()
+      && configs
+        .find(|config| config.get("workspace").is_some())
+        .is_some_and(|root| has(&root)))
 }
 
 fn format_error_without_backtrace(error: &AnyError) -> String {
@@ -735,7 +771,13 @@ fn exit_for_error(error: AnyError, initial_cwd: Option<&std::path::Path>) -> ! {
     error_string.push_str(&hint);
   }
 
-  exit_with_message(&error_string, 1);
+  // (Ende only.) A usage error, which the parser or the command reports,
+  // exits 2; any other failure exits 1. See the exit codes in `ende --help`.
+  let is_usage_error =
+    error.downcast_ref::<ende_cli_parser::CliError>().is_some()
+      || error.downcast_ref::<args::UsageError>().is_some();
+  let code = if is_usage_error { 2 } else { 1 };
+  exit_with_message(&error_string, code);
 }
 
 /// Substring present in every "package rejected because it is newer than the
@@ -950,7 +992,10 @@ fn resolve_flags_and_init(
         ende_print::drop_write_stdout(version.as_bytes());
         ende_runtime::exit(0);
       }
-      Err(err) => exit_for_error(AnyError::from(err), initial_cwd.as_deref()),
+      Err(err) => {
+        let err = with_file_or_task_tip(err, initial_cwd.as_deref());
+        exit_for_error(AnyError::from(err), initial_cwd.as_deref())
+      }
     };
   // (Ende only.) The log level is known now: `--quiet` hides the warnings
   // about `DENO` env var names, and the color settings apply from here on.
@@ -976,7 +1021,12 @@ fn resolve_flags_and_init(
         Err(_) => Cow::Owned(PathBuf::from(".")),
       },
     };
-    load_env_variables_from_env_files(&cwd, files, flags.log_level);
+    load_env_variables_from_env_files(
+      &cwd,
+      files,
+      flags.log_level,
+      flags.env_file_default,
+    )?;
   }
 
   // (Ende only.) After the env files, which may set it; the flag wins.

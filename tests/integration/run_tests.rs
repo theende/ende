@@ -3031,3 +3031,347 @@ fn test_permission_broker() {
 [WILDCARD]"#,
   );
 }
+
+// (Ende only.) A dumb terminal gets no cursor codes and no colour: the
+// download progress is plain lines, and `Ende.noColor` is true.
+#[test]
+fn term_dumb_gets_no_cursor_codes_or_colour() {
+  let context = TestContextBuilder::new()
+    .use_http_server()
+    .use_temp_cwd()
+    .build();
+  context.temp_dir().write(
+    "main.ts",
+    "import 'http://localhost:4545/run/001_hello.js';\nconsole.log('noColor', Ende.noColor, { a: 1 });\n",
+  );
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["run", "--allow-import", "--reload", "main.ts"])
+    .with_pty(|mut console| {
+      console.expect("noColor true { a: 1 }");
+      let output = console.all_output();
+      assert!(!output.contains('\x1b'), "{output:?}");
+      assert_contains!(
+        output,
+        "Download http://localhost:4545/run/001_hello.js"
+      );
+    });
+}
+
+// (Ende only.) On a dumb terminal the permission prompt is plain lines: no
+// cursor moves or line clearing, and the answer is printed after it.
+#[test]
+fn term_dumb_permission_prompt_is_plain_lines() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  context.temp_dir().write(
+    "main.ts",
+    "const status = await Ende.permissions.request({ name: \"env\", variable: \"FOO\" });\nconsole.log('state', status.state);\n",
+  );
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["run", "main.ts"])
+    .with_pty(|mut console| {
+      console.expect("Allow? [y/n/A]");
+      console.human_delay();
+      console.write_line_raw("y");
+      console.expect("Granted env access to \"FOO\".");
+      console.expect("state granted");
+      let output = console.all_output();
+      assert!(!output.contains('\x1b'), "{output:?}");
+    });
+}
+
+// (Ende only.) On a dumb terminal `ende x` still asks before installing,
+// as a plain y/N line.
+#[test]
+fn term_dumb_x_asks_in_plain_lines() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["x", "jsr:@endetest/bin-package", "foo"])
+    .with_pty(|mut console| {
+      console.expect("Install jsr:@endetest/bin-package? [Y/n] ");
+      console.human_delay();
+      console.write_line_raw("y");
+      console.expect("foo");
+      let output = console.all_output();
+      assert!(!output.contains('\x1b'), "{output:?}");
+    });
+}
+
+// (Ende only.) Each stream gets colour by its own terminal: with only stdout
+// piped, `console.error` on the terminal keeps its colour, and what goes
+// into the pipe has none.
+#[test]
+fn console_error_keeps_colour_when_only_stdout_is_piped() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  context.temp_dir().write(
+    "child.ts",
+    "console.log({ out: 1 }, Ende.noColor);\nconsole.error({ err: 2 });\n",
+  );
+  context.temp_dir().write(
+    "main.ts",
+    concat!(
+      "const output = await new Ende.Command(Ende.execPath(), {\n",
+      "  args: ['run', 'child.ts'], stdout: 'piped', stderr: 'inherit',\n",
+      "}).output();\n",
+      "const text = new TextDecoder().decode(output.stdout);\n",
+      "console.log('piped stdout:', JSON.stringify(text));\n",
+    ),
+  );
+  context
+    .new_command()
+    .env("NO_COLOR", "")
+    .args_vec(["run", "-A", "main.ts"])
+    .with_pty(|mut console| {
+      console.expect("piped stdout:");
+      console.expect("{ out: 1 } true");
+      let output = console.all_output();
+      // console.error's number, in yellow, on the terminal
+      assert_contains!(output, "err: \u{1b}[33m2\u{1b}[39m");
+      assert_contains!(output, r#""{ out: 1 } true\n""#);
+    });
+}
+
+// (Ende only.) Ctrl-D at the drawn prompt cancels, like `q`.
+#[test]
+fn ctrl_d_cancels_the_drawn_x_prompt() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .args_vec(["x", "jsr:@endetest/bin-package", "foo"])
+    .with_pty(|mut console| {
+      console.expect("Install jsr:@endetest/bin-package?");
+      console.human_delay();
+      console.write_raw("\u{4}");
+      console.expect("Cancelled. jsr:@endetest/bin-package was not installed.");
+      assert_eq!(console.wait_for_exit(), Some(130));
+    });
+}
+
+// (Ende only.) Ctrl-D at a plain-line prompt cancels on a line of its own.
+#[test]
+fn term_dumb_ctrl_d_cancels_on_its_own_line() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["x", "jsr:@endetest/bin-package", "foo"])
+    .with_pty(|mut console| {
+      console.expect("Install jsr:@endetest/bin-package? [Y/n] ");
+      console.human_delay();
+      console.write_raw("\u{4}");
+      console.expect("Cancelled. jsr:@endetest/bin-package was not installed.");
+      // The terminal may echo the Ctrl-D as `^D`, which is fine.
+      let output = console.all_output().replace("^D", "");
+      assert_contains!(output, "[Y/n] \r\nCancelled.");
+    });
+}
+
+// (Ende only.) Ctrl-D at the permission prompt denies, on a line of its own.
+#[test]
+fn term_dumb_ctrl_d_denies_on_its_own_line() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  context.temp_dir().write(
+    "main.ts",
+    "const status = await Ende.permissions.request({ name: \"env\", variable: \"FOO\" });\nconsole.log('state', status.state);\n",
+  );
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["run", "main.ts"])
+    .with_pty(|mut console| {
+      console.expect("Allow? [y/n/A]");
+      console.human_delay();
+      console.write_raw("\u{4}");
+      console.expect("state denied");
+      // The terminal may echo the Ctrl-D as `^D`, which is fine.
+      let output = console.all_output().replace("^D", "");
+      assert_contains!(output, " > \r\nDenied env access to \"FOO\".");
+    });
+}
+
+// (Ende only.) Runs `ende` under `sh` in a pty and prints the terminal's
+// `echoctl`, `icanon` and `echo` settings before and after, so a test can
+// see that a prompt left them as they were, even after a Ctrl-C. The test's
+// pty isn't the controlling terminal, so typing Ctrl-C sends no signal:
+// once the test creates `interrupt`, a helper sends `ende` SIGINT instead.
+#[cfg(unix)]
+fn sh_reporting_terminal_settings(ende_args: &str) -> String {
+  format!(
+    concat!(
+      "trap true INT; ",
+      "echo \"before: $(stty -a | grep -o -- '-*echoctl\\|-*icanon\\|-*echo ' | tr '\\n' ' ')\"; ",
+      "(i=0; while [ ! -f interrupt ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; ",
+      "[ -f interrupt ] && pkill -INT -P $$) & ",
+      "\"$ENDE_BIN\" {}; echo \"rc=$?\"; ",
+      "echo \"after: $(stty -a | grep -o -- '-*echoctl\\|-*icanon\\|-*echo ' | tr '\\n' ' ')\"",
+    ),
+    ende_args
+  )
+}
+
+#[cfg(unix)]
+fn assert_terminal_settings_unchanged(output: &str) {
+  let setting = |label: &str| {
+    output
+      .lines()
+      .find_map(|line| line.trim_start().strip_prefix(label))
+      .unwrap_or_else(|| panic!("no {label} in {output:?}"))
+      .trim()
+      .to_string()
+  };
+  assert_eq!(setting("before: "), setting("after: "), "{output:?}");
+}
+
+// (Ende only.) Ctrl-C at the permission prompt leaves the terminal settings
+// as they were.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_at_the_permission_prompt_leaves_the_terminal_as_it_was() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  context.temp_dir().write(
+    "main.ts",
+    "await Ende.permissions.request({ name: \"env\", variable: \"FOO\" });\n",
+  );
+  context
+    .new_command()
+    .name("/bin/sh")
+    .env("ENDE_BIN", util::ende_exe_path().to_string())
+    .args_vec(["-c", &sh_reporting_terminal_settings("run main.ts")])
+    .with_pty(|mut console| {
+      console.expect("Allow? [y/n/A]");
+      console.human_delay();
+      context.temp_dir().write("interrupt", "");
+      console.expect("rc=130");
+      console.expect("after: ");
+      console.expect("\n");
+      assert_terminal_settings_unchanged(&console.all_output());
+    });
+}
+
+// (Ende only.) And at a plain-line question (a dumb terminal).
+#[cfg(unix)]
+#[test]
+fn ctrl_c_at_the_plain_line_confirm_leaves_the_terminal_as_it_was() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .name("/bin/sh")
+    .env("ENDE_BIN", util::ende_exe_path().to_string())
+    .env("TERM", "dumb")
+    .args_vec([
+      "-c",
+      &sh_reporting_terminal_settings("x jsr:@endetest/bin-package foo"),
+    ])
+    .with_pty(|mut console| {
+      console.expect("Install jsr:@endetest/bin-package? [Y/n] ");
+      console.human_delay();
+      context.temp_dir().write("interrupt", "");
+      console.expect("rc=130");
+      console.expect("after: ");
+      console.expect("\n");
+      assert_terminal_settings_unchanged(&console.all_output());
+    });
+}
+
+// (Ende only.) What was typed before the question doesn't answer it, at a
+// plain-line question ...
+#[test]
+fn type_ahead_does_not_answer_the_plain_line_confirm() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .env("TERM", "dumb")
+    .env("NO_COLOR", "")
+    .args_vec(["x", "jsr:@endetest/bin-package", "foo"])
+    .with_pty(|mut console| {
+      console.write_raw("y\n");
+      console.expect("Install jsr:@endetest/bin-package? [Y/n] ");
+      console.human_delay();
+      console.write_raw("n\n");
+      console.expect("Installation rejected");
+      assert_not_contains!(console.all_output(), "foo\r\n");
+    });
+}
+
+// (Ende only.) ... or at the drawn one.
+#[test]
+fn type_ahead_does_not_answer_the_drawn_confirm() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context
+    .new_command()
+    .args_vec(["x", "jsr:@endetest/bin-package", "foo"])
+    .with_pty(|mut console| {
+      console.write_raw("y\r");
+      console.expect("Install jsr:@endetest/bin-package?");
+      console.human_delay();
+      console.write_raw("n");
+      console.human_delay();
+      console.write_raw("\r");
+      console.expect("Installation rejected");
+    });
+}
+
+// (Ende only.) The update picker queries the cursor on stdout, so it needs
+// stdout on the terminal too.
+#[cfg(unix)]
+#[test]
+fn update_interactive_needs_stdout_on_a_terminal() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context.temp_dir().write(
+    "ende.json",
+    r#"{ "imports": { "@endetest/add": "jsr:@endetest/add@^0.2.0" } }"#,
+  );
+  context
+    .new_command()
+    .args("install")
+    .run()
+    .skip_output_check();
+  context
+    .new_command()
+    .name("/bin/sh")
+    .env("ENDE_BIN", util::ende_exe_path().to_string())
+    .args_vec([
+      "-c",
+      "\"$ENDE_BIN\" update --interactive > out.txt; echo \"rc=$?\"",
+    ])
+    .with_pty(|mut console| {
+      console.expect("needs a terminal that can redraw");
+      console.expect("rc=2");
+    });
+  assert_eq!(context.temp_dir().read_to_string("out.txt"), "");
+}
+
+// (Ende only.) Ctrl-C at the update picker exits 130, as at `ende x`.
+#[test]
+fn ctrl_c_at_the_update_picker_exits_130() {
+  let context = TestContextBuilder::for_jsr().use_temp_cwd().build();
+  context.temp_dir().write(
+    "ende.json",
+    r#"{ "imports": { "@endetest/add": "jsr:@endetest/add@^0.2.0" } }"#,
+  );
+  context
+    .new_command()
+    .args("install")
+    .run()
+    .skip_output_check();
+  context
+    .new_command()
+    .args_vec(["update", "--interactive"])
+    .with_pty(|mut console| {
+      console.expect("Select which packages to update");
+      console.human_delay();
+      console.write_raw("\u{3}");
+      console.expect("Cancelled, not updating");
+      assert_eq!(console.wait_for_exit(), Some(130));
+    });
+}

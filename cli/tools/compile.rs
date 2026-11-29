@@ -103,10 +103,11 @@ pub fn ensure_entrypoint_given(
   } else {
     return Ok(());
   };
-  bail!(
+  // (Ende only.) A missing or wrong-kind argument: a usage error (exit 2).
+  Err(crate::args::usage_error(format!(
     "No entrypoint given{reason}.\n  {} Pass the main module, for example `ende {subcommand} main.ts`.",
     colors::cyan("hint:"),
-  )
+  )))
 }
 
 pub async fn compile_binary(
@@ -576,8 +577,12 @@ fn ensure_not_npm_entrypoint(
 /// Errors when the program depends on something `ende compile` can't embed.
 fn ensure_compilable_graph(graph: &ModuleGraph) -> Result<(), AnyError> {
   for module in graph.modules() {
+    // (Ende only.) An import, not an argument, so not a usage error.
     if module.npm().is_some() {
-      return Err(super::npm_not_supported_error(module.specifier().as_str()));
+      bail!(
+        "{}",
+        super::npm_not_supported_message(module.specifier().as_str())
+      );
     }
     if let Some(js) = module.js()
       && matches!(js.media_type, MediaType::Cjs | MediaType::Cts)

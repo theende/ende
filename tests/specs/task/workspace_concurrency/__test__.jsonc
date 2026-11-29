@@ -20,8 +20,9 @@
       "output": "sequential.out"
     },
     "invalid_zero": {
+      // (Ende only.) A usage error exits 2.
       "args": "task -r --jobs 0 work",
-      "exitCode": 1,
+      "exitCode": 2,
       "output": "invalid.out"
     }
   }

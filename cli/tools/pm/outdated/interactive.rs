@@ -223,6 +223,19 @@ fn render_package(
 pub fn select_interactive(
   packages: Vec<PackageInfo>,
 ) -> anyhow::Result<Option<HashSet<DepId>>> {
+  // (Ende only.) The picker reads keys from stdin, asks the terminal where
+  // the cursor is on stdout and redraws itself on stderr, which a pipe or a
+  // dumb terminal can't do.
+  use std::io::IsTerminal;
+  if !std::io::stdin().is_terminal()
+    || !std::io::stdout().is_terminal()
+    || !std::io::stderr().is_terminal()
+    || crate::util::console::term_is_dumb()
+  {
+    return Err(crate::args::usage_error(
+      "`--interactive` needs a terminal that can redraw: stdin, stdout and stderr on a terminal, and TERM not dumb. Name the packages to update instead, for example `ende update jsr:@std/path`.",
+    ));
+  }
   let state = State::new(packages)?;
   let name_width = state.name_width;
   let current_width = state.current_width;

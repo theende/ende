@@ -17,6 +17,37 @@
         }
       ]
     },
+    // (Ende only.) The picker can't redraw on a dumb terminal: a usage
+    // error that says to name the packages instead.
+    "interactive_on_a_dumb_terminal": {
+      "envs": { "TERM": "dumb" },
+      "steps": [
+        {
+          "args": "install",
+          "output": "[WILDCARD]"
+        },
+        {
+          "args": "update --interactive",
+          "output": "interactive_dumb.out",
+          "exitCode": 2
+        }
+      ]
+    },
+    // (Ende only.) Nor without a terminal (the spec runner pipes stdin and
+    // stderr).
+    "interactive_without_a_terminal": {
+      "steps": [
+        {
+          "args": "install",
+          "output": "[WILDCARD]"
+        },
+        {
+          "args": "update --interactive",
+          "output": "interactive_dumb.out",
+          "exitCode": 2
+        }
+      ]
+    },
     "print_outdated": {
       "steps": [
         {

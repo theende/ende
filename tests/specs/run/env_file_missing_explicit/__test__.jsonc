@@ -1,0 +1,33 @@
+// (Ende only.) A file named with `--env-file=<path>` must exist. A bare
+// `--env-file` means "the `.env` file, if there is one", so a missing one
+// stays a warning, as upstream.
+{
+  "tempDir": true,
+  "tests": {
+    "named_file": {
+      "args": "run --env-file=missing.env main.ts",
+      "output": "named_file.out",
+      "exitCode": 1
+    },
+    "named_file_before_the_subcommand": {
+      "args": "--env-file=missing.env eval console.log(1)",
+      "output": "named_file.out",
+      "exitCode": 1
+    },
+    "named_dot_env": {
+      "args": "run --env-file=.env main.ts",
+      "output": "named_dot_env.out",
+      "exitCode": 1
+    },
+    // Any failure to read a named file is an error, a directory included.
+    "named_directory": {
+      "args": "run --env-file=adir main.ts",
+      "output": "named_directory.out",
+      "exitCode": 1
+    },
+    "bare_flag": {
+      "args": "run --env-file main.ts",
+      "output": "bare_flag.out"
+    }
+  }
+}

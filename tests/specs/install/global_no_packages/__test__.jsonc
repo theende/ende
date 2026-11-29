@@ -1,0 +1,17 @@
+// (Ende only.) `ende install -g` with nothing to install is a usage error.
+// It used to exit 0 having done nothing.
+{
+  "tempDir": true,
+  "tests": {
+    "short": {
+      "args": "install -g",
+      "output": "global_no_packages.out",
+      "exitCode": 2
+    },
+    "long": {
+      "args": "install --global -A",
+      "output": "global_no_packages.out",
+      "exitCode": 2
+    }
+  }
+}
