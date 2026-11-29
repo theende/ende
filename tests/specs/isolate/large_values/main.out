@@ -1,0 +1,10 @@
+Recorded isolate["./vendor/big/"] in ende.lock; it will run with: no permissions
+12497500
+5000 4999 a,b
+app fn 7
+5
+5
+5000 4999
+sandbox fn 2
+5
+5000 app fn 9

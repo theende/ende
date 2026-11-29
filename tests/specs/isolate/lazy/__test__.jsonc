@@ -1,0 +1,134 @@
+{
+  "tempDir": true,
+  "timeout": 120,
+  "tests": {
+    // Nothing of the sandbox runs at the import: its top-level code (and
+    // so its output) comes with the first call, and later calls don't run
+    // it again.
+    "no_output_until_the_first_call": {
+      "args": "run --quiet first_call.ts",
+      "output": "Recorded isolate[\"./vendor/lazy/\"] in ende.lock; it will run with: [WILDLINE]\nimported hello function\ncalling\nlazy: loaded\nhello world\nhello again\n"
+    },
+    // The same package without "lazy" runs its top-level code at the import.
+    "eager_runs_at_the_import": {
+      "args": "run --quiet eager.ts",
+      "output": "Recorded isolate[\"./vendor/eager/\"] in ende.lock; it will run with: [WILDLINE]\neager: loaded\nimported\nhello world\n"
+    },
+    // Imported and never called: no worker, no output, and the process ends.
+    "nothing_called": {
+      "args": "run --quiet nothing_called.ts",
+      "output": "Recorded isolate[\"./vendor/lazy/\"] in ende.lock; it will run with: [WILDLINE]\nimported function\n"
+    },
+    // A load error is the first call's rejection, and every later call's,
+    // the same error.
+    "load_error": {
+      "args": "run --quiet load_error.ts",
+      "output": "load_error.out"
+    },
+    // Only functions can be lazy: a constant, a class, a namespace import
+    // of a package with either and a dynamic import of it are refused at
+    // the import, naming the rule and the export.
+    "a_const_is_refused": {
+      "args": "run --quiet const_import.ts",
+      "output": "[WILDCARD]Cannot import \"limit\" from \"[WILDLINE]/vendor/mixed/mod.ts\": it is a constant, and isolate[\"./vendor/mixed/\"] has \"lazy\": true[WILDCARD]",
+      "exitCode": 1
+    },
+    "a_class_is_refused": {
+      "args": "run --quiet class_import.ts",
+      "output": "[WILDCARD]Cannot import \"Box\" from \"[WILDLINE]/vendor/mixed/mod.ts\": it is a class, and isolate[\"./vendor/mixed/\"] has \"lazy\": true[WILDCARD]",
+      "exitCode": 1
+    },
+    "a_namespace_import_is_refused": {
+      "args": "run --quiet namespace_import.ts",
+      "output": "a_namespace_import_is_refused.out",
+      "exitCode": 1
+    },
+    "a_dynamic_import_is_refused": {
+      "args": "run --quiet dynamic_import.ts",
+      "output": "a_dynamic_import_is_refused.out"
+    },
+    // The source says function, the loaded module says otherwise: the call
+    // fails with a TypeError (a class, an object with methods, a number).
+    // A sandbox that forges the reply to its own load, with an export
+    // description that isn't a string, fails only its own calls, with an
+    // error naming the module, and never has that value converted.
+    "a_forged_load_reply": {
+      "args": "run --quiet forged_load_reply.ts",
+      "output": "forged_load_reply.out"
+    },
+    "an_export_that_isnt_a_function_when_loaded": {
+      "args": "run --quiet reassigned.ts",
+      "output": "reassigned.out"
+    },
+    // What the importer doesn't take doesn't matter.
+    "only_the_functions_of_a_mixed_package": {
+      "args": "run --quiet only_functions.ts",
+      "output": "Recorded isolate[\"./vendor/mixed/\"] in ende.lock; it will run with: [WILDLINE]\nfn\n"
+    },
+    // A namespace or dynamic import of a package whose exports are all
+    // functions works, and is lazy too.
+    "namespace_of_functions": {
+      "args": "run --quiet namespace_of_functions.ts",
+      "output": "Recorded isolate[\"./vendor/lazy/\"] in ende.lock; it will run with: [WILDLINE]\nimported hello,later,twice\nlazy: loaded\nhello ns 8\n"
+    },
+    "dynamic_import_of_functions": {
+      "args": "run --quiet dynamic_of_functions.ts",
+      "output": "Recorded isolate[\"./vendor/lazy/\"] in ende.lock; it will run with: [WILDLINE]\nimported hello,later,twice\nlazy: loaded\nhello dynamic later dynamic\n"
+    },
+    // Calls that overlap the start share it: the entry loads once.
+    "concurrent_first_calls": {
+      "args": "run --quiet concurrent.ts",
+      "output": "Recorded isolate[\"./vendor/lazy/\"] in ende.lock; it will run with: [WILDLINE]\nimported\nslow: loaded\n1,2,1,2\n1\n"
+    },
+    // The worker is chained to the app's permissions when it starts: a
+    // revoke between the import and the first call applies, to the entry's
+    // own top-level code too.
+    "a_revoke_before_the_first_call_is_honoured": {
+      "args": "run --quiet --allow-read revoke.ts",
+      "output": "Recorded isolate[\"./vendor/reads/\"] in ende.lock; it will run with: [WILDLINE]\nimported\nrevoked\nreads: at load NotCapable\nNotCapable\n"
+    },
+    "without_a_revoke_it_reads": {
+      "args": "run --quiet --allow-read granted.ts",
+      "output": "Recorded isolate[\"./vendor/reads/\"] in ende.lock; it will run with: [WILDLINE]\nimported\nreads: at load alpha\nalpha\n"
+    },
+    // With "sync", the first call blocks while the worker starts and the
+    // entry loads.
+    "sync_and_lazy": {
+      "args": "run --quiet sync.ts",
+      "output": "Recorded isolate[\"./vendor/lazy_sync/\"] in ende.lock; it will run with: [WILDLINE]\nimported\nlazy_sync: loaded\n3 false\n7\n"
+    },
+    "sync_and_lazy_load_error": {
+      "args": "run --quiet sync_load_error.ts",
+      "output": "sync_and_lazy_load_error.out"
+    },
+    // A lazy rule imported from inside another lazy rule's sandbox starts
+    // when the outer's code first calls it (its pin is checked when the
+    // outer loads, which is at the outer's first call).
+    "nesting": {
+      "args": "run --quiet nested.ts",
+      "output": "nested.out"
+    },
+    // "lazy" isn't a permission, so it isn't pinned: turning it off needs no
+    // approval, even with --frozen, and leaves ende.lock as it was.
+    "lazy_is_not_pinned": {
+      "steps": [
+        {
+          "args": "run --quiet toggle.ts",
+          "output": "Recorded [WILDLINE]\nimported\nlazy: loaded\nhello pin\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write toggle_lazy.ts save",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --frozen toggle.ts",
+          "output": "lazy: loaded\nimported\nhello pin\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read toggle_lazy.ts compare",
+          "output": "ende.lock unchanged\n"
+        }
+      ]
+    }
+  }
+}

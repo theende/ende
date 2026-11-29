@@ -1,0 +1,5 @@
+Recorded isolate["./vendor/broken/"] in ende.lock; it will run with: [WILDLINE]
+imported
+call 0: Error: broken at load
+call 1: Error: broken at load
+call 2: Error: broken at load

@@ -1,0 +1,5 @@
+console.log("lazy_sync: loaded");
+
+export function add(a: number, b: number): number {
+  return a + b;
+}

@@ -184,6 +184,7 @@ impl LspScopedResolver {
       resolved,
       manifest,
       rules.is_sync(rule),
+      rules.is_lazy(rule),
     )?;
     crate::isolate::types::data_stub(&stub)
   }

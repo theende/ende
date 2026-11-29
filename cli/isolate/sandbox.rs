@@ -400,6 +400,7 @@ impl SandboxRegistry {
       }
     }
     let exports = module_exports(graph, &target);
+    let lazy = self.config.rules[id.0].lazy;
     let mut named = Vec::new();
     for name in &requested.names {
       match exports.names.get(name) {
@@ -407,12 +408,58 @@ impl SandboxRegistry {
           if let Some(what) = unsupported_export(name, kind) {
             return Err(cannot_import(rule, &target, name, what));
           }
+          if lazy && let Some(what) = lazy_refused(kind) {
+            return Err(JsErrorBox::type_error(lazy_refusal_message(
+              rule,
+              target.as_str(),
+              name,
+              what,
+              false,
+            )));
+          }
           named.push(name.clone());
         }
         // V8 reports the missing export at the import.
         None if exports.complete => {}
-        // An `export *` the source doesn't show: the sandbox decides.
+        // An `export *` the source doesn't show: the sandbox decides, which
+        // a lazy rule can't wait for.
+        None if lazy => {
+          return Err(JsErrorBox::type_error(lazy_refusal_message(
+            rule,
+            target.as_str(),
+            name,
+            LAZY_UNREAD,
+            false,
+          )));
+        }
         None => named.push(name.clone()),
+      }
+    }
+    if lazy && requested.all {
+      // A namespace or dynamic import takes every export, so every one
+      // must be a function, and the list must be all there is.
+      for (name, kind) in &exports.names {
+        if let Some(what) = lazy_refused(kind).or_else(|| {
+          // A `then` or a `let` the namespace leaves out when not lazy.
+          unsupported_export(name, kind)
+        }) {
+          return Err(JsErrorBox::type_error(lazy_refusal_message(
+            rule,
+            target.as_str(),
+            name,
+            what,
+            true,
+          )));
+        }
+      }
+      if !exports.complete {
+        return Err(JsErrorBox::type_error(lazy_refusal_message(
+          rule,
+          target.as_str(),
+          "*",
+          LAZY_UNREAD,
+          true,
+        )));
       }
     }
     let implicit = if requested.all {
@@ -430,7 +477,9 @@ impl SandboxRegistry {
     };
     self.check_entry(id, entry, &target)?;
     let sync = self.config.rules[id.0].sync;
-    Ok(proxy_module_code(rule, &target, &named, &implicit, sync))
+    Ok(proxy_module_code(
+      rule, &target, &named, &implicit, sync, lazy,
+    ))
   }
 
   /// Prepares sandbox `id` when the app first imports it: reads the
@@ -1628,6 +1677,51 @@ pub(super) fn unsupported_export(
 const THEN_EXPORT: &str =
   "a then export, which would make the module look like a promise";
 
+/// Why an export of kind `kind` can't be imported from a `"lazy": true`
+/// rule, if it can't: the worker starts at the first call, so each binding
+/// must be a function the proxy can stand in for before the sandbox runs.
+/// (Ende only.)
+pub(super) fn lazy_refused(
+  kind: &super::exports::ExportKind,
+) -> Option<&'static str> {
+  use super::exports::ExportKind;
+  match kind {
+    ExportKind::Function => None,
+    ExportKind::Class => Some("a class"),
+    ExportKind::Value => Some("a constant"),
+    ExportKind::Mutable => Some("a let or var binding"),
+    ExportKind::Unknown => {
+      Some("an export whose kind shows only when the sandbox runs")
+    }
+  }
+}
+
+/// `what` for an export the source doesn't show (an `export *` of a module
+/// whose exports couldn't be read).
+const LAZY_UNREAD: &str =
+  "an export the source doesn't show, which could be anything";
+
+/// Why `name` can't be imported from `entry`, a module of the sandbox of
+/// `isolate[rule]`, which has `"lazy": true`: it is `what`. `all`: the
+/// import is a namespace or dynamic one, which takes every export. Shared by
+/// running, `ende check` and the editor. (Ende only.)
+pub(super) fn lazy_refusal_message(
+  rule: &str,
+  entry: &str,
+  name: &str,
+  what: &str,
+  all: bool,
+) -> String {
+  let all = if all {
+    ". A namespace or dynamic import takes every export of the entry, and with \"lazy\" every one must be a function"
+  } else {
+    ""
+  };
+  format!(
+    "Cannot import \"{name}\" from \"{entry}\": it is {what}, and isolate[\"{rule}\"] has \"lazy\": true, which starts its worker at the first call and so can only give functions{all}. Drop \"lazy\" from the rule or import only functions from it"
+  )
+}
+
 /// The scheme of the module a sandbox's harness loads an entry through:
 /// it re-exports the entry's namespace as `ns`, so a `then` export in the
 /// entry can't make the import look like a promise and hang it.
@@ -1767,16 +1861,18 @@ fn js_string(value: &str) -> String {
 
 /// The proxy module: starts the sandbox (once), then binds each export.
 /// `sync`: the rule's `"sync"`, so its calls block and return values.
+/// `lazy`: the rule's `"lazy"`, so the worker starts at the first call.
 fn proxy_module_code(
   rule: &str,
   entry: &ModuleSpecifier,
   named: &[String],
   implicit: &[String],
   sync: bool,
+  lazy: bool,
 ) -> String {
   let list = |names: &[String]| serde_json::to_string(names).unwrap();
   let mut code = format!(
-    "const {{ start }} = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start({}, {}, {}, {}, {sync});\n",
+    "const {{ start }} = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start({}, {}, {}, {}, {sync}, {lazy});\n",
     js_string(rule),
     js_string(entry.as_str()),
     list(named),
@@ -1936,12 +2032,13 @@ mod test {
       &["default".to_string()],
       &["parse".to_string()],
       false,
+      false,
     );
     assert_eq!(
       code,
-      "const { start } = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start(\"./vendor/a/\", \"file:///app/vendor/a/mod.ts\", [\"default\"], [\"parse\"], false);\nconst b0 = bindings[0];\nexport { b0 as \"default\" };\nconst b1 = bindings[1];\nexport { b1 as \"parse\" };\n"
+      "const { start } = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start(\"./vendor/a/\", \"file:///app/vendor/a/mod.ts\", [\"default\"], [\"parse\"], false, false);\nconst b0 = bindings[0];\nexport { b0 as \"default\" };\nconst b1 = bindings[1];\nexport { b1 as \"parse\" };\n"
     );
-    let code = proxy_module_code("./vendor/a/", &entry, &[], &[], true);
-    assert!(code.contains("[], [], true);\n"), "{code}");
+    let code = proxy_module_code("./vendor/a/", &entry, &[], &[], true, true);
+    assert!(code.contains("[], [], true, true);\n"), "{code}");
   }
 }

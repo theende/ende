@@ -2,6 +2,7 @@
   "isolate": {
     "./vendor/pkg/": { "permissions": [] },
     "./vendor/syncpkg/": { "permissions": [], "sync": true },
+    "./vendor/lazypkg/": { "permissions": [], "lazy": true },
     "jsr:@endetest/multiple-exports": { "permissions": [] },
     "https://localhost:5545/run/extension_lockfile/": { "permissions": [] }
   }

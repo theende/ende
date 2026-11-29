@@ -60,6 +60,17 @@
       "output": "let_import.out",
       "exitCode": 1
     },
+    // A lazy rule only gives functions: a constant or a class is an error at
+    // the import, as when the app runs; a function is fine.
+    "lazy_const_import": {
+      "args": "check --quiet lazy_const.ts",
+      "output": "lazy_const_import.out",
+      "exitCode": 1
+    },
+    "lazy_function_import": {
+      "args": "check --quiet lazy_ok.ts",
+      "output": ""
+    },
     // Used only as a type, it is fine: running accepts it too.
     "class_used_as_a_type": {
       "args": "check --quiet type_only_class.ts",

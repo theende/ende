@@ -1,0 +1,5 @@
+Recorded isolate["./vendor/lazy/"] in ende.lock; it will run with: [WILDLINE]
+imported
+toClass: TypeError: Cannot call "toClass" of "[WILDLINE]/vendor/lazy/reassigned.ts": isolate["./vendor/lazy/"] has "lazy": true, which only gives functions, and this export turned out not to be one when the sandbox loaded
+toObject: TypeError: Cannot call "toObject" of "[WILDLINE]/vendor/lazy/reassigned.ts": isolate["./vendor/lazy/"] has "lazy": true, which only gives functions, and this export turned out not to be one when the sandbox loaded
+toNumber: TypeError: Cannot call "toNumber" of "[WILDLINE]/vendor/lazy/reassigned.ts": isolate["./vendor/lazy/"] has "lazy": true, which only gives functions, and this export turned out not to be one when the sandbox loaded

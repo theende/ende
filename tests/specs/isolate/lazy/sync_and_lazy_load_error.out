@@ -1,0 +1,4 @@
+Recorded isolate["./vendor/lazy_sync/"] in ende.lock; it will run with: [WILDLINE]
+imported
+call 0: Error: sync broken at load
+call 1: Error: sync broken at load

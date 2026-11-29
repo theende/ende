@@ -1,0 +1,13 @@
+{
+  "tempDir": true,
+  "timeout": 120,
+  "tests": {
+    // A large nested value is sent as fast as it can be, but a function or
+    // an instance with methods deep inside it, in the last item or the
+    // middle, still crosses as a handle, both ways.
+    "a_function_deep_inside_a_large_value": {
+      "args": "run --quiet main.ts",
+      "output": "main.out"
+    }
+  }
+}

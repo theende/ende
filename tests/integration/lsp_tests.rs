@@ -1220,6 +1220,109 @@ fn lsp_isolate_config_error() {
 }
 
 #[test(timeout = 300)]
+fn lsp_isolate_lazy_config_error() {
+  // A `"lazy"` that isn't a boolean is reported on ende.json, as `ende run`
+  // and `ende check` report it.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let config = "{\n  \"isolate\": {\n    \"./vendor/s/\": { \"permissions\": [], \"lazy\": \"yes\" }\n  }\n}\n";
+  temp_dir.write("ende.json", config);
+  temp_dir.write("vendor/s/mod.ts", "export const x = 1;\n");
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&temp_dir.url().join("ende.json").unwrap()).unwrap();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "json",
+      "version": 1,
+      "text": config,
+    }
+  }));
+  assert_eq!(
+    json!(diagnostics.all()),
+    json!([{
+      "range": {
+        "start": { "line": 1, "character": 2 },
+        "end": { "line": 1, "character": 11 },
+      },
+      "severity": 1,
+      "code": "isolate-config",
+      "source": "ende",
+      "message": "isolate[\"./vendor/s/\"].lazy must be true or false.",
+    }])
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_isolate_lazy_only_functions() {
+  // A lazy rule only gives functions: a constant imported by value is an
+  // error at the import, a function is fine.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "isolate": { "./vendor/pkg/": { "permissions": [], "lazy": true } } }"#,
+  );
+  temp_dir.write(
+    "vendor/pkg/mod.ts",
+    "export function shout(text: string): string {\n  \
+       return text.toUpperCase();\n}\nexport const limit = 3;\n",
+  );
+  let main_url = temp_dir.url().join("main.ts").unwrap();
+  let main_text = "import { limit, shout } from \"./vendor/pkg/mod.ts\";\n\
+    console.log(limit, await shout(\"a\"));\n";
+  temp_dir.write("main.ts", main_text);
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&main_url).unwrap();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": main_text,
+    }
+  }));
+  let diagnostics = client.read_diagnostics();
+  let messages = diagnostics
+    .all()
+    .iter()
+    .map(|d| {
+      format!(
+        "{}:{}: {}",
+        d.range.start.line, d.range.start.character, d.message
+      )
+    })
+    .collect::<Vec<_>>();
+  assert!(
+    messages
+      .iter()
+      .any(|m| m.starts_with("0:9: Cannot import \"limit\"")
+        && m.contains(
+          "it is a constant, and isolate[\"./vendor/pkg/\"] has \"lazy\": true"
+        )),
+    "{messages:#?}"
+  );
+  // And TypeScript's own, as for a `let`: the stub exports it as a type.
+  assert_eq!(messages.len(), 2, "{messages:#?}");
+  assert!(
+    messages
+      .iter()
+      .any(|m| m.starts_with("1:12:") && m.contains("export type")),
+    "{messages:#?}"
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
 fn lsp_isolate_overlapping_rules() {
   // A folder rule inside another holds its own folder, whichever is written
   // first: the app's import of it hovers with its grant, and the outer

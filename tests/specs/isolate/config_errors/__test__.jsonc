@@ -13,9 +13,19 @@
       "output": "error: isolate[\"./vendor/s/\"].sync must be true or false.\n",
       "exitCode": 1
     },
+    "bad_lazy_check": {
+      "args": "check --quiet --config bad_lazy.json main.ts",
+      "output": "error: isolate[\"./vendor/s/\"].lazy must be true or false.\n",
+      "exitCode": 1
+    },
+    "bad_lazy_run": {
+      "args": "run --quiet --config bad_lazy.json main.ts",
+      "output": "error: isolate[\"./vendor/s/\"].lazy must be true or false.\n",
+      "exitCode": 1
+    },
     "unknown_field_check": {
       "args": "check --quiet --config unknown_field.json main.ts",
-      "output": "error: Unknown field \"sinc\" in isolate[\"./vendor/s/\"]. Expected \"permissions\" or \"sync\".\n",
+      "output": "error: Unknown field \"sinc\" in isolate[\"./vendor/s/\"]. Expected \"permissions\", \"sync\" or \"lazy\".\n",
       "exitCode": 1
     },
     "bad_permissions_check": {

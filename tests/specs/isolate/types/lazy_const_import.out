@@ -1,0 +1,3 @@
+[WILDCARD]TS2305 [ERROR]: Cannot import "limit" from "[WILDLINE]/vendor/lazypkg/mod.ts": it is a constant, and isolate["./vendor/lazypkg/"] has "lazy": true, which starts its worker at the first call and so can only give functions. Drop "lazy" from the rule or import only functions from it. Only its type can be used outside the sandbox.[WILDCARD]
+    at [WILDLINE]lazy_const.ts:1:10
+[WILDCARD]

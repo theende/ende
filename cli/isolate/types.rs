@@ -95,6 +95,12 @@ pub struct StubInfo {
   pub module: String,
   /// The exports that can't cross, with why.
   pub unsupported: BTreeMap<String, String>,
+  /// For a rule with `"lazy": true`, the other exports that aren't
+  /// functions, with what each is: the rule can only give functions, so
+  /// importing one by value is an error at the import (see
+  /// [`unsupported_imports`]). (Ende only.)
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub lazy: BTreeMap<String, String>,
   /// The `permissions` of the module's manifest, if it declares one: the
   /// editor's hover intersects every entry's (see
   /// [`SandboxRules::runs_with`]).
@@ -145,7 +151,7 @@ pub fn stub_source(
   );
   let mut index = 0;
   for (name, kind) in &exports.names {
-    if info.unsupported.contains_key(name) {
+    if info.unsupported.contains_key(name) || info.lazy.contains_key(name) {
       // Only its type crosses: a type-only use works, as when the app runs
       // (TypeScript drops the import), and a use as a value is an error
       // (see `unsupported_imports`).
@@ -259,16 +265,36 @@ fn unsupported_exports(exports: &ModuleExports) -> BTreeMap<String, String> {
     .collect()
 }
 
+/// What each export of a `"lazy": true` rule that isn't a function is, if
+/// it can cross at all (the rest are in [`unsupported_exports`]).
+fn lazy_exports(exports: &ModuleExports) -> BTreeMap<String, String> {
+  exports
+    .names
+    .iter()
+    .filter(|(name, kind)| {
+      super::sandbox::unsupported_export(name, kind).is_none()
+    })
+    .filter_map(|(name, kind)| {
+      Some((
+        name.clone(),
+        super::sandbox::lazy_refused(kind)?.to_string(),
+      ))
+    })
+    .collect()
+}
+
 /// The stub of `entry` (an import's resolved specifier) whose module and
 /// its re-exports `source` holds; `manifest` is what its manifest asks for,
-/// for the editor; `sync` is the rule's `"sync"`. `None` if the module
-/// isn't a loaded JavaScript, TypeScript or JSON module.
+/// for the editor; `sync` and `lazy` are the rule's `"sync"` and `"lazy"`.
+/// `None` if the module isn't a loaded JavaScript, TypeScript or JSON
+/// module.
 pub fn stub_for(
   source: &dyn super::exports::ExportsSource,
   rule: &str,
   entry: &ModuleSpecifier,
   manifest: Result<Option<serde_json::Value>, String>,
   sync: bool,
+  lazy: bool,
 ) -> Option<String> {
   match source.module(entry)? {
     super::exports::SourceModule::Json => {
@@ -280,6 +306,11 @@ pub fn stub_for(
         rule: rule.to_string(),
         module: specifier.to_string(),
         unsupported: unsupported_exports(&exports),
+        lazy: if lazy {
+          lazy_exports(&exports)
+        } else {
+          BTreeMap::new()
+        },
         manifest: manifest.clone().ok().flatten(),
         manifest_error: manifest.err(),
       };
@@ -401,6 +432,11 @@ impl SandboxRules {
   /// Whether `rule`'s calls are sync (`"sync": true`).
   pub fn is_sync(&self, rule: &str) -> bool {
     self.config.rules.get(rule).is_some_and(|rule| rule.sync)
+  }
+
+  /// Whether `rule` starts its worker at the first call (`"lazy": true`).
+  pub fn is_lazy(&self, rule: &str) -> bool {
+    self.config.rules.get(rule).is_some_and(|rule| rule.lazy)
   }
 
   /// The `permissions` of the manifest `module` (in the sandbox of `rule`,
@@ -604,7 +640,9 @@ impl IsolateTypes {
         continue;
       };
       let sync = self.rules.is_sync(rule);
-      let Some(text) = stub_for(graph, rule, &entry, Ok(None), sync) else {
+      let lazy = self.rules.is_lazy(rule);
+      let Some(text) = stub_for(graph, rule, &entry, Ok(None), sync, lazy)
+      else {
         continue;
       };
       self.stubs.borrow_mut().insert(stub.clone(), text);
@@ -790,7 +828,8 @@ pub fn unsupported_imports(
     let Some(info) = info else {
       continue;
     };
-    let Some(what) = info.unsupported.get(&import.name) else {
+    let lazy = info.lazy.get(&import.name);
+    let Some(what) = info.unsupported.get(&import.name).or(lazy) else {
       continue;
     };
     if let Some(runs) = &runs
@@ -800,17 +839,27 @@ pub fn unsupported_imports(
     {
       continue;
     }
+    let message = if info.unsupported.contains_key(&import.name) {
+      super::sandbox::cannot_import_message(
+        &info.rule,
+        &info.module,
+        &import.name,
+        what,
+      )
+    } else {
+      super::sandbox::lazy_refusal_message(
+        &info.rule,
+        &info.module,
+        &import.name,
+        what,
+        false,
+      )
+    };
     found.push(UnsupportedImport {
       start: import.start,
       end: import.end,
       message: format!(
-        "{}. Only its type can be used outside the sandbox.",
-        super::sandbox::cannot_import_message(
-          &info.rule,
-          &info.module,
-          &import.name,
-          what
-        )
+        "{message}. Only its type can be used outside the sandbox."
       ),
     });
   }
@@ -920,6 +969,7 @@ mod test {
       rule: "./vendor/a/".to_string(),
       module: "file:///app/vendor/a/mod.ts".to_string(),
       unsupported: unsupported_exports(&exports),
+      lazy: BTreeMap::new(),
       manifest: Some(serde_json::json!(["read"])),
       manifest_error: None,
     };
@@ -965,6 +1015,62 @@ mod test {
   }
 
   #[test]
+  fn a_lazy_rule_flags_what_isnt_a_function() {
+    let exports = ModuleExports {
+      names: BTreeMap::from([
+        ("parse".to_string(), ExportKind::Function),
+        ("VERSION".to_string(), ExportKind::Value),
+        ("Widget".to_string(), ExportKind::Class),
+        ("counter".to_string(), ExportKind::Mutable),
+        ("other".to_string(), ExportKind::Unknown),
+      ]),
+      complete: true,
+    };
+    // A `let` is flagged as unsupported already, not twice.
+    assert_eq!(
+      lazy_exports(&exports),
+      BTreeMap::from([
+        ("VERSION".to_string(), "a constant".to_string()),
+        ("Widget".to_string(), "a class".to_string()),
+        (
+          "other".to_string(),
+          "an export whose kind shows only when the sandbox runs".to_string()
+        ),
+      ])
+    );
+    let info = StubInfo {
+      rule: "./vendor/a/".to_string(),
+      module: "file:///app/vendor/a/mod.ts".to_string(),
+      unsupported: unsupported_exports(&exports),
+      lazy: lazy_exports(&exports),
+      ..Default::default()
+    };
+    // A flagged export crosses only as a type, and the info round-trips.
+    let text =
+      stub_source(&info, "file:///app/vendor/a/mod.ts", &exports, false);
+    assert_eq!(stub_info(&text), Some(info.clone()));
+    assert!(text.contains("as parse }"));
+    for name in ["VERSION", "Widget", "other", "counter"] {
+      assert!(!text.contains(&format!("as {name} }}")), "{name}");
+    }
+    let found = unsupported_imports(
+      &ModuleSpecifier::parse("file:///app/main.ts").unwrap(),
+      MediaType::TypeScript,
+      "import { parse, Widget } from \"./vendor/a/mod.ts\";\nconsole.log(parse, Widget);\n",
+      &Default::default(),
+      &|_| Some(info.clone()),
+    );
+    assert_eq!(found.len(), 1);
+    assert!(
+      found[0].message.starts_with(
+        "Cannot import \"Widget\" from \"file:///app/vendor/a/mod.ts\": it is a class, and isolate[\"./vendor/a/\"] has \"lazy\": true"
+      ),
+      "{}",
+      found[0].message
+    );
+  }
+
+  #[test]
   fn unsupported_imports_name_the_export_and_the_rule() {
     let info = StubInfo {
       rule: "./vendor/a/".to_string(),
@@ -973,6 +1079,7 @@ mod test {
         "Counter".to_string(),
         "a let or var binding".to_string(),
       )]),
+      lazy: BTreeMap::new(),
       manifest: None,
       manifest_error: None,
     };

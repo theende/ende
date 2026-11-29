@@ -1,0 +1,13 @@
+{
+  "isolate": {
+    "./vendor/lazy/": { "permissions": [], "lazy": true },
+    "./vendor/lazy_sync/": { "permissions": [], "lazy": true, "sync": true },
+    "./vendor/reads/": { "permissions": { "read": ["./data"] }, "lazy": true },
+    "./vendor/broken/": { "permissions": [], "lazy": true },
+    "./vendor/mixed/": { "permissions": [], "lazy": true },
+    "./vendor/outer/": { "permissions": [], "lazy": true },
+    "./vendor/inner/": { "permissions": [], "lazy": true },
+    "./vendor/eager/": { "permissions": [] },
+    "./vendor/forged/": { "permissions": [], "lazy": true, "sync": true }
+  }
+}

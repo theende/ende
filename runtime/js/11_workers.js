@@ -46,6 +46,7 @@ const {
   ReferenceError,
   ReflectApply,
   ReflectConstruct,
+  ReflectHas,
   RegExpPrototypeTest,
   SafeFinalizationRegistry,
   SafeMap,
@@ -619,27 +620,57 @@ function sharedMemoryError(path, what) {
 
 // [path, what] of the first value in `value` that shares memory (see
 // `sharedMemory`), through arrays, objects' own data, Maps and Sets: what
-// structured clone copies.
-function sharedMemoryIn(value, path, seen = new SafeSet()) {
+// structured clone copies. The path is only built for the one found, as
+// `trail`, the steps from `value` to it, innermost first (Ende only: it
+// was built for every property of a large value).
+function sharedMemoryIn(value, path) {
+  const trail = [];
+  const what = findSharedMemory(value, new SafeSet(), trail);
+  if (what === undefined) return undefined;
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const step = trail[i];
+    path = step.index === undefined
+      ? (ArrayIsArray(step.parent)
+        ? `${path}[${step.key}]`
+        : childPath(path, step.key))
+      : `${path}${step.index}`;
+  }
+  return [path, what];
+}
+
+function findSharedMemory(value, seen, trail) {
   if (value === null || typeof value !== "object") return undefined;
   const what = sharedMemory(value);
-  if (what !== undefined) return [path, what];
+  if (what !== undefined) return what;
   if (SetPrototypeHas(seen, value)) return undefined;
   SetPrototypeAdd(seen, value);
   let found;
   if (core.isMap(value)) {
     let i = 0;
     MapPrototypeForEach(value, (item, key) => {
-      const at = `${path}.entries()[${i++}]`;
-      found ??= sharedMemoryIn(key, `${at}[0]`, seen) ??
-        sharedMemoryIn(item, `${at}[1]`, seen);
+      const at = `.entries()[${i++}]`;
+      if (found === undefined) {
+        found = findSharedMemory(key, seen, trail);
+        if (found !== undefined) {
+          ArrayPrototypePush(trail, { index: `${at}[0]` });
+          return;
+        }
+        found = findSharedMemory(item, seen, trail);
+        if (found !== undefined) {
+          ArrayPrototypePush(trail, { index: `${at}[1]` });
+        }
+      }
     });
     return found;
   }
   if (core.isSet(value)) {
     let i = 0;
     SetPrototypeForEach(value, (item) => {
-      found ??= sharedMemoryIn(item, `${path}.values()[${i++}]`, seen);
+      const at = `.values()[${i++}]`;
+      if (found === undefined) {
+        found = findSharedMemory(item, seen, trail);
+        if (found !== undefined) ArrayPrototypePush(trail, { index: at });
+      }
     });
     return found;
   }
@@ -650,12 +681,11 @@ function sharedMemoryIn(value, path, seen = new SafeSet()) {
     if (descriptor === undefined || !ObjectHasOwn(descriptor, "value")) {
       continue;
     }
-    found = sharedMemoryIn(
-      descriptor.value,
-      ArrayIsArray(value) ? `${path}[${keys[i]}]` : childPath(path, keys[i]),
-      seen,
-    );
-    if (found !== undefined) return found;
+    found = findSharedMemory(descriptor.value, seen, trail);
+    if (found !== undefined) {
+      ArrayPrototypePush(trail, { parent: value, key: keys[i] });
+      return found;
+    }
   }
   return undefined;
 }
@@ -906,6 +936,25 @@ function isLeaf(value) {
 // are the `NOT_METHODS`.
 function methodsOf(target, stop) {
   const methods = new SafeMap();
+  // The common case, a plain or null-prototype object: its own properties are all
+  // there is, so nothing can shadow anything (Ende only: it saves a Set and
+  // a lookup per property on large values).
+  const prototype = ObjectGetPrototypeOf(target);
+  if (target !== stop && (prototype === stop || prototype === null)) {
+    const names = ObjectGetOwnPropertyNames(target);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (SetPrototypeHas(NOT_METHODS, name)) continue;
+      const descriptor = ObjectGetOwnPropertyDescriptor(target, name);
+      if (
+        descriptor !== undefined && ObjectHasOwn(descriptor, "value") &&
+        typeof descriptor.value === "function"
+      ) {
+        MapPrototypeSet(methods, name, descriptor.value);
+      }
+    }
+    return methods;
+  }
   const seen = new SafeSet();
   for (
     let object = target;
@@ -1107,12 +1156,17 @@ function refusal(path, what) {
 }
 
 // The tree `value` is sent as:
-// - ["v", leaf]: structured-cloned (primitives and `isLeaf` values);
+// - a primitive: as it is (a leaner form of ["v", primitive], which
+//   `decode` still takes);
+// - ["v", leaf]: structured-cloned (`isLeaf` values);
 // - ["a", items]: an array, item by item (holes and other properties are
 //   left out);
-// - ["o", props, handle?]: an object's own enumerable data, as
-//   [key, tree] pairs (a getter is read, as structured clone reads it), and,
-//   if it has methods, the handle they are called through;
+// - ["p", props, handle?]: an object's own enumerable data, as a flat list
+//   [key, tree, key, tree, ...] (a getter is read, as structured clone reads
+//   it), and, if it has methods, the handle they are called through. (The
+//   same with [key, tree] pairs is ["o", props, handle?], which `decode`
+//   still takes: one array per property, and one per primitive, made a
+//   large value several times its size to serialize. Ende only.)
 // - ["h", handle]: a function or a class;
 // - ["e", { name, message, isDOMException }, cause?]: an error sent down
 //   (see `describeGoingDown`);
@@ -1126,7 +1180,7 @@ function encode(connection, value, refs, transfer, exported, path) {
   if (typeof value === "function") {
     return ["h", exportHandle(connection, value, exported, undefined, path)];
   }
-  if (value === null || typeof value !== "object") return ["v", value];
+  if (value === null || typeof value !== "object") return value;
   const index = MapPrototypeGet(refs, value);
   if (index !== undefined) return ["r", index];
   if (isLeaf(value)) {
@@ -1219,13 +1273,14 @@ function encode(connection, value, refs, transfer, exported, path) {
     if (SetPrototypeHas(NOT_METHODS, key) && typeof item === "function") {
       continue;
     }
-    ArrayPrototypePush(props, [
+    ArrayPrototypePush(
+      props,
       key,
       encode(connection, item, refs, transfer, exported, childPath(path, key)),
-    ]);
+    );
   }
-  if (methods.size === 0) return ["o", props];
-  return ["o", props, exportHandle(connection, value, exported, methods)];
+  if (methods.size === 0) return ["p", props];
+  return ["p", props, exportHandle(connection, value, exported, methods)];
 }
 
 // Adds `target` to the exports (once: the same target keeps its id while
@@ -1296,11 +1351,38 @@ function decodeValue(connection, data) {
     : own(data, "value");
 }
 
+// An own data property of `object`, a fresh plain object: defined, so
+// `__proto__` is an own property, never a prototype. A key nothing in its
+// prototype chain has is created by plain assignment, which gives the same
+// property without going through the slow define path (Ende only); any
+// other key (an inherited setter, `__proto__`) is defined.
+function defineData(object, key, value) {
+  if (ReflectHas(object, key)) {
+    ObjectDefineProperty(object, key, {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    object[key] = value;
+  }
+}
+
 // Builds what a tree from `encode` stands for, in this realm: data is
 // copied into fresh objects (keys are defined, so `__proto__` is an own
 // property, never a prototype), and every handle becomes a stand-in.
 function decode(connection, node, refs) {
-  if (!ArrayIsArray(node)) throw invalidMessage(connection);
+  if (!ArrayIsArray(node)) {
+    // A primitive stands for itself; anything else isn't a node.
+    if (
+      node !== null && (typeof node === "object" || typeof node === "function")
+    ) {
+      throw invalidMessage(connection);
+    }
+    return node;
+  }
   switch (node[0]) {
     case "v":
       return node[1];
@@ -1321,29 +1403,32 @@ function decode(connection, node, refs) {
       }
       return array;
     }
-    case "o": {
+    case "o":
+    case "p": {
       const props = node[1];
       if (!ArrayIsArray(props)) throw invalidMessage(connection);
+      const pairs = node[0] === "o";
+      if (!pairs && props.length % 2 !== 0) throw invalidMessage(connection);
       const object = {};
       ArrayPrototypePush(refs, object);
-      for (let i = 0; i < props.length; i++) {
-        const prop = props[i];
-        if (!ArrayIsArray(prop) || typeof prop[0] !== "string") {
-          throw invalidMessage(connection);
+      for (let i = 0; i < props.length; i += pairs ? 1 : 2) {
+        let key;
+        let item;
+        if (pairs) {
+          const prop = props[i];
+          if (!ArrayIsArray(prop)) throw invalidMessage(connection);
+          key = prop[0];
+          item = prop[1];
+        } else {
+          key = props[i];
+          item = props[i + 1];
         }
-        const value = decode(connection, prop[1], refs);
-        if (
-          SetPrototypeHas(NOT_METHODS, prop[0]) && typeof value === "function"
-        ) {
+        if (typeof key !== "string") throw invalidMessage(connection);
+        const value = decode(connection, item, refs);
+        if (SetPrototypeHas(NOT_METHODS, key) && typeof value === "function") {
           continue;
         }
-        ObjectDefineProperty(object, prop[0], {
-          __proto__: null,
-          value,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
+        defineData(object, key, value);
       }
       if (node.length > 2) {
         const handle = handleOf(connection, node[2]);
@@ -1649,22 +1734,30 @@ function requestSync(connection, message, value) {
     if (data === null || typeof data !== "object") continue;
     if (own(data, "reply") === id) {
       settleReply(connection, call, data);
-    } else if (ObjectHasOwn(data, "call")) {
-      // Refused, if it can be answered at all (see `receive`).
-      if (NumberIsSafeInteger(own(data, "id"))) {
-        replyError(connection, data.id, reentrantCall(connection));
-      }
     } else {
-      // Not this call's reply: an error handling it isn't this call's.
-      try {
-        connection.onMessage(data);
-      } catch {
-        // Ignored, as the message event would drop it.
-      }
+      handleWhileWaiting(connection, data);
     }
   }
   if (failed) throw result;
   return result;
+}
+
+// A message that comes while this thread waits for something else: a call
+// into this side is refused, if it can be answered at all (see `receive`);
+// anything else is handled as the message event handles it, and an error in
+// that isn't the wait's.
+function handleWhileWaiting(connection, data) {
+  if (ObjectHasOwn(data, "call")) {
+    if (NumberIsSafeInteger(own(data, "id"))) {
+      replyError(connection, data.id, reentrantCall(connection));
+    }
+  } else {
+    try {
+      connection.onMessage(data);
+    } catch {
+      // Ignored, as the message event would drop it.
+    }
+  }
 }
 
 // What a call into this side gets while this thread waits for a sync call
@@ -1977,21 +2070,26 @@ function sandboxEntry(sandbox, entry) {
   if (exports === undefined) {
     exports = (async () => {
       await sandbox.ready;
-      const list = await request(sandbox, { load: entry }, undefined);
-      const map = new SafeMap();
-      for (let i = 0; i < list.length; i++) {
-        const { 0: name, 1: kind, 2: payload } = list[i];
-        MapPrototypeSet(map, name, {
-          kind,
-          value: kind === "value" ? payload : undefined,
-          what: kind === "unsupported" ? String(payload) : undefined,
-        });
-      }
-      return map;
+      return exportMap(await request(sandbox, { load: entry }, undefined));
     })();
     MapPrototypeSet(sandbox.entries, entry, exports);
   }
   return exports;
+}
+
+function exportMap(list) {
+  const map = new SafeMap();
+  for (let i = 0; i < list.length; i++) {
+    const { 0: name, 1: kind, 2: payload } = list[i];
+    MapPrototypeSet(map, name, {
+      kind,
+      value: kind === "value" ? payload : undefined,
+      what: kind === "unsupported"
+        ? stringOr(payload, "an export that can't cross")
+        : undefined,
+    });
+  }
+  return map;
 }
 
 function unsupportedExport(rule, entry, name, what) {
@@ -2007,7 +2105,8 @@ function unsupportedExport(rule, entry, name, what) {
 // hand over is an error at the import, naming it. Every importer gets the
 // same stand-ins. `sync` is the rule's `"sync"`. Either way the import waits
 // for the worker to start and the entry to load, so no call comes first.
-async function startSandbox(rule, entry, named, implicit, sync) {
+async function startSandbox(rule, entry, named, implicit, sync, lazy) {
+  if (lazy === true) return lazyBindings(rule, entry, named, implicit, sync);
   const sandbox = sandboxWorker(rule, sync);
   const exports = await sandboxEntry(sandbox, entry);
   const bindings = [];
@@ -2037,6 +2136,140 @@ async function startSandbox(rule, entry, named, implicit, sync) {
     ArrayPrototypePush(bindings, info.value);
   }
   return bindings;
+}
+
+// --- Lazy start (a rule with `"lazy": true`; Ende only) ---
+//
+// The import binds each export to a stand-in function and starts nothing;
+// the first call starts the worker, loads the entry and calls the export it
+// finds there. Rust only allows this when every binding the importer takes
+// is a function (`proxy_module`), so a stand-in can be made before the
+// sandbox runs. Permissions, pins and the grant are decided as for any
+// sandbox (the worker is chained to the app's permissions when it starts,
+// so the app's revokes before the first call apply); only the worker start
+// and the entry load move.
+
+/** rule + entry -> { rule, entry, sync, stubs, exports, loaded, failure } */
+const lazyEntries = new SafeMap();
+
+function lazyEntry(rule, entry, sync) {
+  const key = `${rule}\u0000${entry}`;
+  let lazy = MapPrototypeGet(lazyEntries, key);
+  if (lazy === undefined) {
+    lazy = {
+      rule,
+      entry,
+      sync,
+      /** name -> the stand-in function every importer gets */
+      stubs: new SafeMap(),
+      /** async: Promise of the entry's exports, once started */
+      exports: undefined,
+      /** sync: the entry's exports, once loaded */
+      loaded: undefined,
+      /** sync: why the start or the load failed, for every later call */
+      failure: undefined,
+    };
+    MapPrototypeSet(lazyEntries, key, lazy);
+  }
+  return lazy;
+}
+
+function lazyBindings(rule, entry, named, implicit, sync) {
+  const lazy = lazyEntry(rule, entry, sync);
+  const bindings = [];
+  for (let i = 0; i < named.length; i++) {
+    ArrayPrototypePush(bindings, lazyStub(lazy, named[i]));
+  }
+  for (let i = 0; i < implicit.length; i++) {
+    ArrayPrototypePush(bindings, lazyStub(lazy, implicit[i]));
+  }
+  return bindings;
+}
+
+// The stand-in of export `name`: one per export, so every importer gets the
+// same function. It is named after the export and has length 0 (the real
+// function's name and length aren't known before the sandbox loads). It
+// counts as the app's own code, like the other stand-ins: it only calls
+// into the sandbox.
+function lazyStub(lazy, name) {
+  let stub = MapPrototypeGet(lazy.stubs, name);
+  if (stub === undefined) {
+    stub = (...args) => lazyCall(lazy, name, args);
+    ObjectDefineProperty(stub, "name", {
+      __proto__: null,
+      value: name,
+      configurable: true,
+    });
+    standInMethods.add(stub);
+    MapPrototypeSet(lazy.stubs, name, stub);
+  }
+  return stub;
+}
+
+function lazyCall(lazy, name, args) {
+  if (lazy.sync) {
+    const exports = lazyLoadSync(lazy);
+    return ReflectApply(lazyFunction(lazy, exports, name), undefined, args);
+  }
+  // The arguments are sent once the sandbox is up, a tick after the call.
+  if (lazy.exports === undefined) {
+    lazy.exports = (async () => {
+      const sandbox = sandboxWorker(lazy.rule, false);
+      return await sandboxEntry(sandbox, lazy.entry);
+    })();
+  }
+  return PromisePrototypeThen(
+    lazy.exports,
+    (exports) =>
+      ReflectApply(lazyFunction(lazy, exports, name), undefined, args),
+  );
+}
+
+// Starts the worker and loads the entry, blocking this thread, as a sync
+// call does (the messages are the same ones, see `requestSync`). A failure
+// is kept, so every later call fails with it.
+function lazyLoadSync(lazy) {
+  if (lazy.failure !== undefined) throw lazy.failure;
+  if (lazy.loaded !== undefined) return lazy.loaded;
+  try {
+    const sandbox = sandboxWorker(lazy.rule, true);
+    // Nothing awaits `ready` here: a worker that fails to start mustn't
+    // leave a rejection nobody handles.
+    PromisePrototypeThen(sandbox.ready, undefined, () => {});
+    while (!sandbox.started) {
+      const data = sandbox.waitForMessage();
+      if (sandbox.failure !== undefined) throw sandbox.failure;
+      if (data !== null && typeof data === "object") {
+        handleWhileWaiting(sandbox, data);
+      }
+    }
+    lazy.loaded = exportMap(
+      requestSync(sandbox, { load: lazy.entry }, undefined),
+    );
+    return lazy.loaded;
+  } catch (error) {
+    lazy.failure = error;
+    throw error;
+  }
+}
+
+// The function export `name` really is, from the sandbox's `exports`.
+function lazyFunction(lazy, exports, name) {
+  const info = MapPrototypeGet(exports, name);
+  if (info === undefined) {
+    throw new SyntaxError(
+      `The requested module "${lazy.entry}" does not provide an export named "${name}"`,
+    );
+  }
+  if (info.kind === "unsupported") {
+    throw unsupportedExport(lazy.rule, lazy.entry, name, info.what);
+  }
+  if (handleOwners.get(info.value)?.kind !== "function") {
+    throw new TypeError(
+      `Cannot call "${name}" of "${lazy.entry}": isolate["${lazy.rule}"] has "lazy": true, which only gives functions, and this export turned out not to be one when the sandbox loaded`,
+    );
+  }
+  return info.value;
 }
 
 // --- The sandbox's side ---

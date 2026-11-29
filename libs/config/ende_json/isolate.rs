@@ -32,6 +32,9 @@
 //! `"sync": true` makes the importer's calls into the sandbox block until
 //! they return, so they return values instead of promises. It isn't a
 //! permission, so it isn't pinned in the lockfile.
+//!
+//! `"lazy": true` starts the sandbox's worker at the first call into it
+//! instead of at the import. Same: not a permission, not pinned.
 
 use deno_error::JsError;
 use indexmap::IndexMap;
@@ -62,6 +65,9 @@ pub struct IsolateRule {
   pub permissions_json: Value,
   /// `"sync": true`: calls into the sandbox block and return values.
   pub sync: bool,
+  /// `"lazy": true`: the worker starts at the first call, not at the import.
+  /// (Ende only.)
+  pub lazy: bool,
 }
 
 /// Which modules a rule matches. Modules are matched by their resolved
@@ -179,11 +185,13 @@ pub enum IsolateConfigError {
   #[error("isolate[\"{matcher}\"] must be an object with \"permissions\".")]
   EntryNotAnObject { matcher: String },
   #[error(
-    "Unknown field \"{field}\" in isolate[\"{matcher}\"]. Expected \"permissions\" or \"sync\"."
+    "Unknown field \"{field}\" in isolate[\"{matcher}\"]. Expected \"permissions\", \"sync\" or \"lazy\"."
   )]
   UnknownField { matcher: String, field: String },
   #[error("isolate[\"{matcher}\"].sync must be true or false.")]
   InvalidSync { matcher: String },
+  #[error("isolate[\"{matcher}\"].lazy must be true or false.")]
+  InvalidLazy { matcher: String },
   #[error(
     "isolate[\"{matcher}\"].permissions is required. Use [] to grant no permissions."
   )]
@@ -253,7 +261,7 @@ fn parse_rule(
   };
   if let Some(field) = entry
     .keys()
-    .find(|field| *field != "permissions" && *field != "sync")
+    .find(|field| !matches!(field.as_str(), "permissions" | "sync" | "lazy"))
   {
     return Err(IsolateConfigError::UnknownField {
       matcher: matcher.to_string(),
@@ -265,6 +273,15 @@ fn parse_rule(
     Some(Value::Bool(sync)) => sync,
     Some(_) => {
       return Err(IsolateConfigError::InvalidSync {
+        matcher: matcher.to_string(),
+      });
+    }
+  };
+  let lazy = match entry.remove("lazy") {
+    None => false,
+    Some(Value::Bool(lazy)) => lazy,
+    Some(_) => {
+      return Err(IsolateConfigError::InvalidLazy {
         matcher: matcher.to_string(),
       });
     }
@@ -296,6 +313,7 @@ fn parse_rule(
     permissions,
     permissions_json,
     sync,
+    lazy,
   })
 }
 
@@ -628,6 +646,30 @@ mod test {
   }
 
   #[test]
+  fn lazy_is_a_boolean_off_by_default() {
+    let config = parse(json!({
+      "jsr:@std/csv": { "permissions": [] },
+      "./vendor/a/": { "permissions": [], "lazy": true },
+      "./vendor/b/": { "permissions": [], "lazy": false },
+    }))
+    .unwrap();
+    let lazy = config
+      .rules
+      .values()
+      .map(|rule| rule.lazy)
+      .collect::<Vec<_>>();
+    assert_eq!(lazy, vec![false, true, false]);
+    for value in [json!("true"), json!(1), json!(null)] {
+      assert_eq!(
+        parse(json!({ "./vendor/a/": { "permissions": [], "lazy": value } }))
+          .unwrap_err()
+          .to_string(),
+        "isolate[\"./vendor/a/\"].lazy must be true or false."
+      );
+    }
+  }
+
+  #[test]
   fn matches_specifier() {
     let jsr = IsolateMatcher::JsrPackage("@std/csv".to_string());
     for specifier in
@@ -719,5 +761,7 @@ mod test {
     );
     assert_eq!(rule["properties"]["sync"]["type"], json!("boolean"));
     assert_eq!(rule["properties"]["sync"]["default"], json!(false));
+    assert_eq!(rule["properties"]["lazy"]["type"], json!("boolean"));
+    assert_eq!(rule["properties"]["lazy"]["default"], json!(false));
   }
 }

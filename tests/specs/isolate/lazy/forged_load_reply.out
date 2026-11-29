@@ -1,0 +1,2 @@
+[WILDCARD]first threw SyntaxError The requested module "[WILDLINE]/vendor/forged/mod.ts" does not provide an export named "f"
+again threw SyntaxError The requested module "[WILDLINE]/vendor/forged/mod.ts" does not provide an export named "f"

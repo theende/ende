@@ -1,0 +1,6 @@
+Recorded isolate["./vendor/outer/"] in ende.lock; it will run with: [WILDLINE]
+imported
+Recorded isolate["./vendor/inner/"] in ende.lock; it will run with: [WILDLINE]
+outer: loaded
+inner: loaded
+outer(ABC)

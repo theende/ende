@@ -169,6 +169,11 @@
           "type": "boolean",
           "default": false,
           "description": "Make calls into the sandbox block until they return, so its functions, `new`, statics and the methods of what they return give values instead of promises. The sandbox's permissions are the same either way, and turning this on or off needs no new approval. While the app waits, a callback the sandbox calls into the app fails, and nothing else in the app runs; a sandbox that never answers keeps the app waiting."
+        },
+        "lazy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start the sandbox's worker at the first call into it instead of at the import, so a package that is imported and never called costs nothing. Only allowed when everything the importer takes from the package is a function: a class, a constant, or a namespace or dynamic import of a package with any other export is an error at the import. The package's top-level code runs at the first call, so its output and its load errors (a syntax error, a missing module) surface there, as a rejection of that call and every later one, not at the import; with `\"sync\": true` the first call blocks while the worker starts. The sandbox gets the app's permissions as they are when it starts, so a revoke before the first call applies. Turning this on or off needs no new approval. A lazy import is a stand-in function named after its export, with length 0 and no statics (a function export's own methods)."
         }
       }
     },
