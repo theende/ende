@@ -54,6 +54,12 @@ pub static ENV_VARS: &[EnvVar] = &[
     description: "Control if the transpiled sources should be cached.",
     example: None,
   },
+  // (Ende only.)
+  EnvVar {
+    name: "ENDE_HTTP_TIMEOUT",
+    description: "Seconds to wait on a server when fetching modules and packages:\nto connect, and for each piece of data. 0 waits forever. Defaults to 30\nseconds to connect and 60 for data. --http-timeout takes precedence.",
+    example: None,
+  },
   EnvVar {
     name: "ENDE_NO_COLOR",
     description: "Set to disable color (alternative to passing --no-color).",

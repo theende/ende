@@ -255,6 +255,30 @@ impl DisplayTreeNode {
   }
 }
 
+/// (Ende only.) `url` without what may be secret in it (user name, password,
+/// query and fragment), for messages.
+pub fn redacted_url(url: &url::Url) -> url::Url {
+  let mut url = url.clone();
+  let _ = url.set_username("");
+  let _ = url.set_password(None);
+  url.set_query(None);
+  url.set_fragment(None);
+  url
+}
+
+/// (Ende only.) Like [`redacted_url`], for a URL as text; text that isn't
+/// a URL loses everything from a `?` on.
+pub fn redacted_url_text(text: &str) -> String {
+  match url::Url::parse(text) {
+    Ok(url) => redacted_url(&url).to_string(),
+    Err(_) => text
+      .split(['?', '#'])
+      .next()
+      .unwrap_or_default()
+      .to_string(),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

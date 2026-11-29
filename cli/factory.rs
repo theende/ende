@@ -64,6 +64,7 @@ use crate::graph_util::FileWatcherReporter;
 use crate::graph_util::ModuleGraphBuilder;
 use crate::graph_util::ModuleGraphCreator;
 use crate::http_util::HttpClientProvider;
+use crate::http_util::HttpTimeouts;
 use crate::module_loader::CliEmitter;
 use crate::module_loader::CliModuleLoaderFactory;
 use crate::module_loader::EszipModuleLoader;
@@ -435,10 +436,14 @@ impl CliFactory {
 
   pub fn http_client_provider(&self) -> &Arc<HttpClientProvider> {
     self.services.http_client_provider.get_or_init(|| {
-      Arc::new(HttpClientProvider::new(
-        Some(self.root_cert_store_provider().clone()),
-        self.flags.unsafely_ignore_certificate_errors.clone(),
-      ))
+      Arc::new(
+        HttpClientProvider::new(
+          Some(self.root_cert_store_provider().clone()),
+          self.flags.unsafely_ignore_certificate_errors.clone(),
+        )
+        // (Ende only.)
+        .with_timeouts(HttpTimeouts::from_seconds(self.flags.http_timeout)),
+      )
     })
   }
 
@@ -503,6 +508,8 @@ impl CliFactory {
             Some(self.root_cert_store_provider().clone()),
             self.flags.unsafely_ignore_certificate_errors.clone(),
           )
+          // (Ende only.)
+          .with_timeouts(HttpTimeouts::from_seconds(self.flags.http_timeout))
           .with_import_permissions(permissions),
         ))
       })

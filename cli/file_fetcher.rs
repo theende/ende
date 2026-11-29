@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use deno_ast::MediaType;
+use deno_error::JsErrorClass;
 use ende_cache_dir::GlobalOrLocalHttpCache;
 use ende_cache_dir::file_fetcher::BlobData;
 use ende_cache_dir::file_fetcher::CacheSetting;
@@ -186,6 +187,10 @@ impl ende_cache_dir::file_fetcher::HttpClient for HttpClientAdapter {
         Err(crate::http_util::SendError::InvalidUri(err)) => {
           return Err(SendError::Failed(err.into()));
         }
+        // (Ende only.) A server that was silent once gets no second wait.
+        Err(crate::http_util::SendError::Timeout(err)) => {
+          return Err(SendError::Failed(err.into()));
+        }
       };
       if response.status() == StatusCode::NOT_MODIFIED {
         return Ok(SendResponse::NotModified);
@@ -228,6 +233,10 @@ impl ende_cache_dir::file_fetcher::HttpClient for HttpClientAdapter {
         match body_result {
           Ok((headers, body)) => {
             return Ok(SendResponse::Success(headers, body));
+          }
+          // (Ende only.) Nor does one that went quiet mid-body.
+          Err(err) if err.get_class() == "TimedOut" => {
+            return Err(SendError::Failed(err.into()));
           }
           Err(err) => {
             handle_request_or_server_error(&mut retried, url, err.to_string())

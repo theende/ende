@@ -65,6 +65,9 @@ thiserror.workspace = true
 twox-hash.workspace = true
 url.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
-sys_traits = { workspace = true, features = ["getrandom", "memory", "real", "serde_json"] }
+sys_traits = { workspace = true, features = ["getrandom", "libc", "memory", "real", "serde_json", "winapi"] }
 test_util.workspace = true

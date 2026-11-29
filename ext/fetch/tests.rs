@@ -182,6 +182,7 @@ async fn run_test_client_with_resolver(
       local_address: None,
       client_builder_hook: None,
       http2_max_header_list_size: None,
+      connect_timeout: None,
     },
   )
   .unwrap();
@@ -286,6 +287,7 @@ async fn test_import_client_denies_host_resolving_to_denied_ip() {
       local_address: None,
       client_builder_hook: None,
       http2_max_header_list_size: None,
+      connect_timeout: None,
     },
   )
   .unwrap();
@@ -342,6 +344,7 @@ async fn test_http_proxy_denies_destination_resolving_to_denied_ip() {
       local_address: None,
       client_builder_hook: None,
       http2_max_header_list_size: None,
+      connect_timeout: None,
     },
   )
   .unwrap();
@@ -861,6 +864,7 @@ fn create_http_test_client() -> crate::Client {
       permissions: None,
       resolved_deny_check_kind: Default::default(),
       deny_addresses: vec![],
+      connect_timeout: None,
     },
   )
   .unwrap()

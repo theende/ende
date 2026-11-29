@@ -3634,6 +3634,7 @@ dependencies = [
  "import_map",
  "indexmap",
  "jsonc-parser",
+ "libc",
  "log",
  "once_cell",
  "parking_lot",

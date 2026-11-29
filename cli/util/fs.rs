@@ -50,6 +50,217 @@ pub fn create_file(file_path: &Path) -> std::io::Result<std::fs::File> {
   }
 }
 
+/// (Ende only.) Replaces a file the user owns, such as ende.json, atomically:
+/// the data goes to a new temporary file in the same folder (created with
+/// `create_new`, so nothing there is ever reused), which then replaces the
+/// file, so a crash or a reader never sees half of it.
+///
+/// A symlink is followed: its target is replaced and the symlink stays. On
+/// Unix the file keeps its permission bits (a new file gets 0o644 less the
+/// umask), and, when Ende runs as root, its owner and group; setuid and
+/// setgid are kept only while the owner and group are. On Windows the file
+/// is replaced with `ReplaceFileW`, which keeps its attributes and ACL.
+pub fn atomic_write_user_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+  write_user_file(path, data, false)
+}
+
+/// (Ende only.) [`atomic_write_user_file`] for `ende fmt`, which writes in
+/// place where replacing the file would break something: a file with more
+/// than one hard link (Unix), or in a folder it can't create files in.
+pub fn write_formatted_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+  write_user_file(path, data, true)
+}
+
+fn write_user_file(
+  path: &Path,
+  data: &[u8],
+  in_place_fallback: bool,
+) -> std::io::Result<()> {
+  use std::io::Write;
+
+  let path = if path.is_symlink() {
+    canonicalize_path(path)?
+  } else {
+    path.to_path_buf()
+  };
+  let metadata = std::fs::metadata(&path).ok();
+  #[cfg(unix)]
+  if in_place_fallback
+    && let Some(metadata) = &metadata
+    && std::os::unix::fs::MetadataExt::nlink(metadata) > 1
+  {
+    return std::fs::write(&path, data);
+  }
+  let mut options = std::fs::OpenOptions::new();
+  options.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+    options.mode(
+      metadata
+        .as_ref()
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o644),
+    );
+  }
+  // Each attempt gets a new temporary name.
+  let created = with_retries(|| {
+    let temp_path = deno_path_util::get_atomic_path(&CliSys::default(), &path);
+    match options.open(&temp_path) {
+      Ok(file) => Ok(Some((temp_path, file))),
+      // A folder that can't be written won't become writable by waiting.
+      Err(err)
+        if in_place_fallback
+          && metadata.is_some()
+          && matches!(
+            err.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+          ) =>
+      {
+        Ok(None)
+      }
+      Err(err) => Err(err),
+    }
+  })
+  .map_err(|err| add_file_context_to_err(&path, err))?;
+  let Some((temp_path, mut file)) = created else {
+    return std::fs::write(&path, data);
+  };
+  let result = (|| {
+    file.write_all(data)?;
+    #[cfg(unix)]
+    if let Some(metadata) = &metadata {
+      restore_unix_owner_and_mode(&file, metadata)?;
+    }
+    drop(file);
+    with_retries_unless(|| replace_file(&temp_path, &path), keeps_temp_file)
+  })();
+  match result {
+    Ok(()) => Ok(()),
+    // The file may be gone already, and the new content is only in the
+    // temporary file: keep it, and say where it is.
+    Err(err) if keeps_temp_file(&err) => Err(Error::new(
+      err.kind(),
+      format!(
+        "{err:#} (for '{}'; the new content is in '{}')",
+        path.display(),
+        temp_path.display()
+      ),
+    )),
+    Err(err) => {
+      let _ = std::fs::remove_file(&temp_path);
+      Err(add_file_context_to_err(&path, err))
+    }
+  }
+}
+
+/// Whether a failed replace may have left the new content only in the
+/// temporary file: `ReplaceFileW`'s `ERROR_UNABLE_TO_MOVE_REPLACEMENT` and
+/// `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`, after which the replaced file may
+/// already be gone or renamed.
+fn keeps_temp_file(err: &Error) -> bool {
+  cfg!(windows) && matches!(err.raw_os_error(), Some(1176 | 1177))
+}
+
+/// Retries `f` up to five times, as `atomic_write_file_with_retries` does:
+/// on Windows, a file an antivirus, indexer or editor holds for a moment
+/// can't be created or replaced.
+fn with_retries<T>(
+  f: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+  with_retries_unless(f, |_| false)
+}
+
+/// [`with_retries`], except for errors `stop` says not to retry.
+fn with_retries_unless<T>(
+  mut f: impl FnMut() -> std::io::Result<T>,
+  stop: impl Fn(&Error) -> bool,
+) -> std::io::Result<T> {
+  let mut count = 0;
+  loop {
+    match f() {
+      Ok(value) => return Ok(value),
+      Err(err) => {
+        if count >= 5 || stop(&err) {
+          return Err(err);
+        }
+        count += 1;
+        let sleep_ms = std::cmp::min(50, 10 * count);
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+      }
+    }
+  }
+}
+
+/// Gives the new file the owner and group (when running as root) and the
+/// permission bits of the one it replaces; setuid and setgid only if the
+/// owner and group are the same.
+#[cfg(unix)]
+fn restore_unix_owner_and_mode(
+  file: &std::fs::File,
+  old: &std::fs::Metadata,
+) -> std::io::Result<()> {
+  use std::os::unix::fs::MetadataExt;
+  use std::os::unix::fs::PermissionsExt;
+
+  // SAFETY: libc call without arguments
+  if unsafe { libc::geteuid() } == 0 {
+    std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid()))?;
+  }
+  let new = file.metadata()?;
+  let same_owner = new.uid() == old.uid() && new.gid() == old.gid();
+  let bits = if same_owner { 0o7777 } else { 0o1777 };
+  file.set_permissions(std::fs::Permissions::from_mode(
+    old.permissions().mode() & bits,
+  ))
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+  std::fs::rename(from, to)
+}
+
+/// `ReplaceFileW` keeps the replaced file's attributes and ACL; a file that
+/// doesn't exist yet is renamed into place.
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+  use std::os::windows::ffi::OsStrExt;
+
+  use windows_sys::Win32::Storage::FileSystem::REPLACEFILE_IGNORE_MERGE_ERRORS;
+  use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+  if !to.exists() {
+    return std::fs::rename(from, to);
+  }
+  let wide = |path: &Path| {
+    path
+      .as_os_str()
+      .encode_wide()
+      .chain(std::iter::once(0))
+      .collect::<Vec<u16>>()
+  };
+  let to_wide = wide(to);
+  let from_wide = wide(from);
+  // SAFETY: both strings are NUL-terminated and outlive the call; the
+  // optional arguments are null.
+  let ok = unsafe {
+    ReplaceFileW(
+      to_wide.as_ptr(),
+      from_wide.as_ptr(),
+      std::ptr::null(),
+      REPLACEFILE_IGNORE_MERGE_ERRORS,
+      std::ptr::null(),
+      std::ptr::null(),
+    )
+  };
+  if ok == 0 {
+    Err(std::io::Error::last_os_error())
+  } else {
+    Ok(())
+  }
+}
+
 fn add_file_context_to_err(file_path: &Path, err: Error) -> Error {
   Error::new(
     err.kind(),
@@ -304,6 +515,91 @@ mod tests {
   use test_util::TempDir;
 
   use super::*;
+
+  fn entries(dir: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(dir)
+      .unwrap()
+      .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    names.sort();
+    names
+  }
+
+  // (Ende only.) The file is replaced, its mode kept, a symlink to it kept,
+  // and no temporary file is left.
+  #[cfg(unix)]
+  #[test]
+  fn atomic_write_user_file_replaces_through_a_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let dir = dir.path().as_path();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    let target = dir.join("real").join("ende.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+      .unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("ende.json")).unwrap();
+
+    atomic_write_user_file(&dir.join("ende.json"), b"{ \"a\": 1 }").unwrap();
+    assert!(dir.join("ende.json").is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "{ \"a\": 1 }");
+    assert_eq!(
+      std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+      0o600
+    );
+    assert_eq!(entries(&dir.join("real")), vec!["ende.json"]);
+  }
+
+  // (Ende only.) A replace that keeps failing gives up after the retries
+  // and leaves no temporary file.
+  #[test]
+  fn atomic_write_user_file_cleans_up_when_it_fails() {
+    let dir = TempDir::new();
+    let dir = dir.path().as_path();
+    // A folder can't be replaced by a file.
+    std::fs::create_dir(dir.join("ende.json")).unwrap();
+    std::fs::write(dir.join("ende.json").join("x"), "").unwrap();
+    assert!(atomic_write_user_file(&dir.join("ende.json"), b"{}").is_err());
+    assert_eq!(entries(dir), vec!["ende.json"]);
+  }
+
+  // (Ende only.) An error the caller says not to retry ends at once.
+  #[test]
+  fn with_retries_unless_stops_when_told() {
+    let mut calls = 0;
+    let result: std::io::Result<()> = with_retries_unless(
+      || {
+        calls += 1;
+        Err(std::io::Error::other("gone"))
+      },
+      |_| true,
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+  }
+
+  // (Ende only.) Retries until the operation works, at most five times.
+  #[test]
+  fn with_retries_retries_five_times() {
+    let mut calls = 0;
+    let result = with_retries(|| {
+      calls += 1;
+      if calls < 3 {
+        Err(std::io::Error::other("busy"))
+      } else {
+        Ok(calls)
+      }
+    });
+    assert_eq!(result.unwrap(), 3);
+    let mut calls = 0;
+    let result: std::io::Result<()> = with_retries(|| {
+      calls += 1;
+      Err(std::io::Error::other("busy"))
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, 6);
+  }
 
   #[test]
   fn test_collect_specifiers() {

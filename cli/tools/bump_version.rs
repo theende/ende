@@ -87,9 +87,11 @@ impl ConfigUpdater {
     }
 
     let new_text = self.cst.to_string();
-    std::fs::write(&self.path, new_text).with_context(|| {
-      format!("failed writing to '{}'", self.path.display())
-    })?;
+    // (Ende only.) Atomic, so a crash or a reader never sees half a file.
+    crate::util::fs::atomic_write_user_file(&self.path, new_text.as_bytes())
+      .with_context(|| {
+        format!("failed writing to '{}'", self.path.display())
+      })?;
     Ok(())
   }
 }
@@ -1051,7 +1053,8 @@ fn rewrite_import_map(
       .with_context(|| format!("Reading {}", file.display()))?;
     let rewritten = rewrite_jsr_refs_in_text(&original, updates);
     if rewritten != original && !version_flags.dry_run {
-      std::fs::write(&file, rewritten)
+      // (Ende only.) Atomic, so a crash or a reader never sees half a file.
+      crate::util::fs::atomic_write_user_file(&file, rewritten.as_bytes())
         .with_context(|| format!("Writing {}", file.display()))?;
     }
   }

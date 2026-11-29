@@ -3297,6 +3297,37 @@ fn log_level() {
   );
 }
 
+// (Ende only.)
+#[test]
+fn http_timeout() {
+  let r = flags_from_vec(svec!["ende", "run", "--http-timeout=5", "script.ts"]);
+  assert_eq!(
+    r.unwrap(),
+    Flags {
+      subcommand: EndeSubcommand::Run(RunFlags::new_default(
+        "script.ts".to_string(),
+      )),
+      http_timeout: Some(5),
+      code_cache_enabled: true,
+      ..Flags::default()
+    }
+  );
+  // A global flag: also before the subcommand, and with a space.
+  let r = flags_from_vec(svec![
+    "ende",
+    "--http-timeout",
+    "0",
+    "add",
+    "jsr:@std/path"
+  ]);
+  assert_eq!(r.unwrap().http_timeout, Some(0));
+  // After the script it belongs to the script.
+  let r = flags_from_vec(svec!["ende", "run", "script.ts", "--http-timeout=5"]);
+  assert_eq!(r.unwrap().http_timeout, None);
+  let r = flags_from_vec(svec!["ende", "run", "--http-timeout=soon", "a.ts"]);
+  assert!(r.is_err());
+}
+
 #[test]
 fn quiet() {
   let r = flags_from_vec(svec!["ende", "-q", "script.ts"]);

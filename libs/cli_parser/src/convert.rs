@@ -360,6 +360,7 @@ fn default_parse(
           && a.name != "log-level"
           && a.name != "quiet"
           && a.name != "no-color"
+          && a.name != "http-timeout"
           && a.name != "unstable"
       });
       if has_non_global_flags {
@@ -373,6 +374,7 @@ fn default_parse(
               && a.name != "log-level"
               && a.name != "quiet"
               && a.name != "no-color"
+              && a.name != "http-timeout"
               && a.name != "unstable"
           })
           .filter_map(|a| {
@@ -489,6 +491,10 @@ fn global_args_parse(result: &ParseResult, flags: &mut Flags) {
   // (Ende only.)
   if result.get_bool("no-color") {
     flags.no_color = true;
+  }
+  // (Ende only.)
+  if let Some(seconds) = result.get_one("http-timeout") {
+    flags.http_timeout = seconds.parse().ok();
   }
 }
 

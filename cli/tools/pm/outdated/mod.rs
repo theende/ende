@@ -482,7 +482,12 @@ async fn update(
   }
 
   if !to_update.is_empty() {
+    // (Ende only.) Take turns with `add` and the rest from here, after the
+    // picker: no command waits on a person while holding the lock. The
+    // config is read again below, and the install reads both files again.
+    let _lock = super::lock_workspace(&flags)?;
     let lockfile_only = cache_options.lockfile_only;
+    let mut updaters = Vec::new();
     if lockfile_only {
       // `--lockfile-only`: don't touch ende.json. Instead,
       // remove the existing lockfile entries for the deps so the
@@ -496,14 +501,28 @@ async fn update(
         deps.update_dep(pkg.dep_id, pkg.new_version_req.clone());
       }
 
-      deps.commit_changes()?;
+      let skipped;
+      (updaters, skipped) = deps.apply_changes()?;
+      to_update.retain(|pkg| !skipped.contains(&pkg.dep_id));
     }
 
-    let factory = super::install_after_modification(
-      flags,
-      Some(deps.jsr_fetch_resolver.clone()),
-      cache_options,
-    )
+    // (Ende only.) If writing or installing fails, or is interrupted, the
+    // config files are put back the way they were.
+    let backups = updaters
+      .iter()
+      .map(|updater| updater.backup("ende outdated --update"))
+      .collect::<Vec<_>>();
+    let factory = Box::pin(super::restore_config_on_failure(&backups, async {
+      for updater in &updaters {
+        updater.commit()?;
+      }
+      super::install_after_modification(
+        flags,
+        Some(deps.jsr_fetch_resolver.clone()),
+        cache_options,
+      )
+      .await
+    }))
     .await?;
 
     let mut updated_to_versions = HashSet::new();

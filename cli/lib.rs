@@ -979,6 +979,11 @@ fn resolve_flags_and_init(
     load_env_variables_from_env_files(&cwd, files, flags.log_level);
   }
 
+  // (Ende only.) After the env files, which may set it; the flag wins.
+  if flags.http_timeout.is_none() {
+    flags.http_timeout = crate::args::http_timeout_from_env()?;
+  }
+
   let sys = crate::sys::CliSys::default();
 
   flags.unstable_config.fill_with_env(&sys);

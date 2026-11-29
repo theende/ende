@@ -198,7 +198,7 @@ pub struct NpmPackageDist {
   pub integrity: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsrPackageInfo {
   pub integrity: String,
   /// List of package requirements found in the dependency.
@@ -742,6 +742,165 @@ impl LockfileContent {
     ours
   }
 
+  /// (Ende only.) Three-way merge for writing a lockfile that changed on
+  /// disk since this process read it: `base` is what this process read,
+  /// `ours` is what it has now, and `theirs` is what is on disk now (empty
+  /// when the file was deleted).
+  ///
+  /// Every entry this process added, changed or removed (`ours` against
+  /// `base`) is applied on top of `theirs`; every other entry is as in
+  /// `theirs`. When both changed the same entry, ours wins: this process
+  /// just resolved it. Entries are the keys of each section (a specifier, a
+  /// package version, a URL, a redirect, a link, a workspace member), and
+  /// each dependency in a workspace member's dependency list.
+  ///
+  /// Approval pins (`extensions`, `isolate`) fail closed instead: when both
+  /// sides changed the same pin, or one removed a pin the other changed, the
+  /// merge fails and nothing is written. A `yieldsTo` that names a rule
+  /// without a pin is dropped.
+  ///
+  /// Both sides changing the checksum of the same URL or package version,
+  /// to different values, is an error: the two processes saw different
+  /// content. A checksum only one side changed is that side's.
+  pub fn merge_changes(
+    base: &Self,
+    ours: Self,
+    mut theirs: Self,
+  ) -> Result<Self, MergeConflictError> {
+    // A checksum only one side changed (say, a module re-cached while a run
+    // that never touched it went on) is that side's; the merge below takes
+    // it.
+    fn conflict<T: PartialEq>(
+      base: Option<&T>,
+      ours: Option<&T>,
+      theirs: Option<&T>,
+    ) -> bool {
+      ours != base && theirs != base && ours != theirs
+    }
+    for (url, hash) in &ours.remote {
+      if conflict(base.remote.get(url), Some(hash), theirs.remote.get(url)) {
+        return Err(MergeConflictError::integrity(url.clone()));
+      }
+    }
+    for (nv, info) in &ours.packages.jsr {
+      let integrity = |content: &Self| {
+        content
+          .packages
+          .jsr
+          .get(nv)
+          .map(|info| info.integrity.clone())
+      };
+      if theirs.packages.jsr.contains_key(nv)
+        && conflict(
+          integrity(base).as_ref(),
+          Some(&info.integrity),
+          integrity(&theirs).as_ref(),
+        )
+      {
+        return Err(MergeConflictError::integrity(nv.to_string()));
+      }
+    }
+    for (id, info) in &ours.packages.npm {
+      let integrity = |content: &Self| {
+        content
+          .packages
+          .npm
+          .get(id)
+          .map(|info| info.integrity.clone())
+      };
+      if theirs.packages.npm.contains_key(id)
+        && conflict(
+          integrity(base).as_ref(),
+          Some(&info.integrity),
+          integrity(&theirs).as_ref(),
+        )
+      {
+        return Err(MergeConflictError::integrity(id.to_string()));
+      }
+    }
+
+    // Kept to repair specifiers whose package entry one side removed.
+    let ours_jsr = ours.packages.jsr.clone();
+    merge_hash_map(
+      &base.packages.specifiers,
+      ours.packages.specifiers,
+      &mut theirs.packages.specifiers,
+    );
+    merge_btree_map(
+      &base.packages.jsr,
+      ours.packages.jsr,
+      &mut theirs.packages.jsr,
+    );
+    merge_btree_map(
+      &base.packages.npm,
+      ours.packages.npm,
+      &mut theirs.packages.npm,
+    );
+    merge_btree_map(&base.redirects, ours.redirects, &mut theirs.redirects);
+    merge_btree_map(&base.remote, ours.remote, &mut theirs.remote);
+    merge_pins(&base.extensions, ours.extensions, &mut theirs.extensions)?;
+    merge_pins(&base.isolate, ours.isolate, &mut theirs.isolate)?;
+    let rules = theirs.isolate.keys().cloned().collect::<HashSet<_>>();
+    for pin in theirs.isolate.values_mut() {
+      pin
+        .yields_to
+        .retain(|yielded| rules.contains(&yielded.rule));
+    }
+
+    // A specifier never points at a package entry that is gone: put the
+    // entry back from whichever side still has it, or drop the specifier.
+    let mut dangling = Vec::new();
+    for (req, version) in &theirs.packages.specifiers {
+      if req.kind != PackageKind::Jsr {
+        continue;
+      }
+      let Ok(version) = Version::parse_standard(version) else {
+        continue;
+      };
+      let nv = PackageNv {
+        name: req.req.name.clone(),
+        version,
+      };
+      if !theirs.packages.jsr.contains_key(&nv) {
+        dangling.push((req.clone(), nv));
+      }
+    }
+    for (req, nv) in dangling {
+      match ours_jsr.get(&nv).or_else(|| base.packages.jsr.get(&nv)) {
+        Some(info) => {
+          theirs.packages.jsr.insert(nv, info.clone());
+        }
+        None => {
+          theirs.packages.specifiers.remove(&req);
+        }
+      }
+    }
+
+    let base_ws = &base.workspace;
+    let ours_ws = ours.workspace;
+    let theirs_ws = &mut theirs.workspace;
+    merge_member(&base_ws.root, ours_ws.root, &mut theirs_ws.root);
+    let empty = WorkspaceMemberConfigContent::default();
+    for name in base_ws.members.keys() {
+      if !ours_ws.members.contains_key(name) {
+        theirs_ws.members.remove(name);
+      }
+    }
+    for (name, member) in ours_ws.members {
+      let base_member = base_ws.members.get(&name).unwrap_or(&empty);
+      let theirs_member = theirs_ws.members.entry(name.clone()).or_default();
+      merge_member(base_member, member, theirs_member);
+      if theirs_member.is_empty() {
+        theirs_ws.members.remove(&name);
+      }
+    }
+    merge_hash_map(&base_ws.links, ours_ws.links, &mut theirs_ws.links);
+    if ours_ws.npm_overrides != base_ws.npm_overrides {
+      theirs_ws.npm_overrides = ours_ws.npm_overrides;
+    }
+    Ok(theirs)
+  }
+
   pub fn is_empty(&self) -> bool {
     self.packages.is_empty()
       && self.redirects.is_empty()
@@ -786,6 +945,150 @@ impl LockfileContent {
       retain_non_npm(&mut link.peer_dependencies);
     }
     self.workspace.npm_overrides = None;
+  }
+}
+
+/// (Ende only.) Why [`LockfileContent::merge_changes`] can't merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeConflictKind {
+  /// Both sides recorded a different checksum for the same URL or package
+  /// version.
+  Integrity,
+  /// Both sides changed the same approval pin differently, or one removed
+  /// a pin the other changed.
+  Approval,
+}
+
+/// (Ende only.) A conflict that keeps a lockfile from being merged; the
+/// write is refused. `key` is the URL, package version or pin.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{kind:?} conflict for {key}")]
+pub struct MergeConflictError {
+  pub kind: MergeConflictKind,
+  pub key: String,
+}
+
+impl MergeConflictError {
+  fn integrity(key: String) -> Self {
+    Self {
+      kind: MergeConflictKind::Integrity,
+      key,
+    }
+  }
+}
+
+/// (Ende only.) Merges approval pins, failing closed: a pin both sides
+/// changed differently, or one removed and the other changed, is a
+/// conflict. Dropping it instead would let the next run record what is
+/// current without asking.
+fn merge_pins<V: PartialEq>(
+  base: &BTreeMap<String, V>,
+  mut ours: BTreeMap<String, V>,
+  theirs: &mut BTreeMap<String, V>,
+) -> Result<(), MergeConflictError> {
+  let keys = base
+    .keys()
+    .chain(ours.keys())
+    .chain(theirs.keys())
+    .cloned()
+    .collect::<std::collections::BTreeSet<_>>();
+  for key in keys {
+    let b = base.get(&key);
+    let o = ours.remove(&key);
+    if o.as_ref() == b {
+      continue; // ours unchanged: theirs as is
+    }
+    let t = theirs.get(&key);
+    if t != b && t != o.as_ref() {
+      return Err(MergeConflictError {
+        kind: MergeConflictKind::Approval,
+        key,
+      });
+    }
+    // only ours changed it, or both the same way
+    match o {
+      Some(o) => {
+        theirs.insert(key, o);
+      }
+      None => {
+        theirs.remove(&key);
+      }
+    }
+  }
+  Ok(())
+}
+
+/// (Ende only.) Applies each entry `ours` changed from `base` to `theirs`.
+fn merge_btree_map<K: Ord + Clone, V: PartialEq>(
+  base: &BTreeMap<K, V>,
+  ours: BTreeMap<K, V>,
+  theirs: &mut BTreeMap<K, V>,
+) {
+  for key in base.keys() {
+    if !ours.contains_key(key) {
+      theirs.remove(key);
+    }
+  }
+  for (key, value) in ours {
+    if base.get(&key) != Some(&value) {
+      theirs.insert(key, value);
+    }
+  }
+}
+
+/// (Ende only.) Like [`merge_btree_map`].
+fn merge_hash_map<K: std::hash::Hash + Eq + Clone, V: PartialEq>(
+  base: &HashMap<K, V>,
+  ours: HashMap<K, V>,
+  theirs: &mut HashMap<K, V>,
+) {
+  for key in base.keys() {
+    if !ours.contains_key(key) {
+      theirs.remove(key);
+    }
+  }
+  for (key, value) in ours {
+    if base.get(&key) != Some(&value) {
+      theirs.insert(key, value);
+    }
+  }
+}
+
+/// (Ende only.) Applies the items `ours` added to or removed from `base` to
+/// `theirs`.
+fn merge_set<T: std::hash::Hash + Eq + Clone>(
+  base: &HashSet<T>,
+  ours: HashSet<T>,
+  theirs: &mut HashSet<T>,
+) {
+  for item in base.difference(&ours) {
+    theirs.remove(item);
+  }
+  for item in ours {
+    if !base.contains(&item) {
+      theirs.insert(item);
+    }
+  }
+}
+
+/// (Ende only.)
+fn merge_member(
+  base: &WorkspaceMemberConfigContent,
+  ours: WorkspaceMemberConfigContent,
+  theirs: &mut WorkspaceMemberConfigContent,
+) {
+  merge_set(
+    &base.dependencies,
+    ours.dependencies,
+    &mut theirs.dependencies,
+  );
+  merge_set(
+    &base.package_json.dependencies,
+    ours.package_json.dependencies,
+    &mut theirs.package_json.dependencies,
+  );
+  if ours.package_json.overrides != base.package_json.overrides {
+    theirs.package_json.overrides = ours.package_json.overrides;
   }
 }
 
@@ -1618,6 +1921,303 @@ mod tests {
       content: LOCKFILE_JSON,
       overwrite,
     })
+  }
+
+  // (Ende only.)
+  #[test]
+  fn merge_changes_applies_ours_on_top_of_theirs() {
+    fn content(json: &str) -> LockfileContent {
+      new_lockfile(NewLockfileOptions {
+        file_path: PathBuf::from("/ende.lock"),
+        content: json,
+        overwrite: false,
+      })
+      .unwrap()
+      .content
+    }
+    let base = content(
+      r#"{
+  "version": "5",
+  "specifiers": { "jsr:@x/a@1": "1.0.0", "jsr:@x/b@1": "1.0.0", "jsr:@x/c@1": "1.0.0" },
+  "jsr": { "@x/a@1.0.0": { "integrity": "a0" }, "@x/b@1.0.0": { "integrity": "b0" }, "@x/c@1.0.0": { "integrity": "c0" } },
+  "remote": { "https://x.test/u1": "h1" },
+  "workspace": { "dependencies": ["jsr:@x/a@1", "jsr:@x/b@1", "jsr:@x/c@1"] }
+}"#,
+    );
+    // This process: changed a, removed c, added d.
+    let ours = content(
+      r#"{
+  "version": "5",
+  "specifiers": { "jsr:@x/a@1": "1.1.0", "jsr:@x/b@1": "1.0.0", "jsr:@x/d@1": "1.0.0" },
+  "jsr": { "@x/a@1.1.0": { "integrity": "a1" }, "@x/b@1.0.0": { "integrity": "b0" }, "@x/d@1.0.0": { "integrity": "d0" } },
+  "remote": { "https://x.test/u1": "h1", "https://x.test/u2": "h2" },
+  "workspace": { "dependencies": ["jsr:@x/a@1", "jsr:@x/b@1", "jsr:@x/d@1"] }
+}"#,
+    );
+    // Another process meanwhile: changed a and b, added e, removed u1.
+    let theirs = content(
+      r#"{
+  "version": "5",
+  "specifiers": { "jsr:@x/a@1": "1.0.5", "jsr:@x/b@1": "1.2.0", "jsr:@x/c@1": "1.0.0", "jsr:@x/e@1": "1.0.0" },
+  "jsr": { "@x/a@1.0.5": { "integrity": "a5" }, "@x/b@1.2.0": { "integrity": "b2" }, "@x/c@1.0.0": { "integrity": "c0" }, "@x/e@1.0.0": { "integrity": "e0" } },
+  "workspace": { "dependencies": ["jsr:@x/a@1", "jsr:@x/b@1", "jsr:@x/c@1", "jsr:@x/e@1"] }
+}"#,
+    );
+    let merged = LockfileContent::merge_changes(&base, ours, theirs).unwrap();
+    let specifier = |name: &str| {
+      merged
+        .packages
+        .specifiers
+        .get(&JsrDepPackageReq::from_str(&format!("jsr:@x/{name}@1")).unwrap())
+        .map(|v| v.to_string())
+    };
+    // both changed a: ours wins
+    assert_eq!(specifier("a").as_deref(), Some("1.1.0"));
+    // only they changed b
+    assert_eq!(specifier("b").as_deref(), Some("1.2.0"));
+    // we removed c, which they didn't touch
+    assert_eq!(specifier("c"), None);
+    // each side's additions
+    assert_eq!(specifier("d").as_deref(), Some("1.0.0"));
+    assert_eq!(specifier("e").as_deref(), Some("1.0.0"));
+    let jsr = merged
+      .packages
+      .jsr
+      .keys()
+      .map(|nv| nv.to_string())
+      .collect::<Vec<_>>();
+    assert_eq!(
+      jsr,
+      vec![
+        "@x/a@1.0.5",
+        "@x/a@1.1.0",
+        "@x/b@1.2.0",
+        "@x/d@1.0.0",
+        "@x/e@1.0.0"
+      ]
+    );
+    // they removed u1, we added u2
+    assert_eq!(
+      merged.remote.keys().collect::<Vec<_>>(),
+      vec!["https://x.test/u2"]
+    );
+    let mut deps = merged
+      .workspace
+      .root
+      .dependencies
+      .iter()
+      .map(|d| d.to_string())
+      .collect::<Vec<_>>();
+    deps.sort();
+    assert_eq!(
+      deps,
+      vec!["jsr:@x/a@1", "jsr:@x/b@1", "jsr:@x/d@1", "jsr:@x/e@1"]
+    );
+  }
+
+  // (Ende only.)
+  fn merge_test_content(json: &str) -> LockfileContent {
+    new_lockfile(NewLockfileOptions {
+      file_path: PathBuf::from("/ende.lock"),
+      content: json,
+      overwrite: false,
+    })
+    .unwrap()
+    .content
+  }
+
+  // (Ende only.) This process recorded that K2 yields to K1 while another
+  // removed K1's pin (and with it what yields to K1). Keeping either side's
+  // K2 would leave a yield the other side's approvals don't back, and
+  // dropping K2 would let the next run record whatever is current without
+  // asking, so the write is refused.
+  #[test]
+  fn merge_changes_refuses_a_pin_both_sides_changed() {
+    let base = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K1": { "grant": ["read"] },
+        "K2": { "grant": ["net"] }
+      } }"#,
+    );
+    let ours = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K1": { "grant": ["read"] },
+        "K2": { "grant": ["net"], "yieldsTo": [{ "rule": "K1", "grant": ["read"] }] }
+      } }"#,
+    );
+    let theirs = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K2": { "grant": ["env"] }
+      } }"#,
+    );
+    let err = LockfileContent::merge_changes(&base, ours, theirs).unwrap_err();
+    assert_eq!(err.key, "K2");
+    assert_eq!(err.kind, MergeConflictKind::Approval);
+  }
+
+  // (Ende only.) Only this process changed K2 (to yield to K1), but the
+  // other removed K1: the yield to a rule without a pin goes.
+  #[test]
+  fn merge_changes_drops_a_yield_to_a_removed_rule() {
+    let base = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K1": { "grant": ["read"] },
+        "K2": { "grant": ["net"] }
+      } }"#,
+    );
+    let ours = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K1": { "grant": ["read"] },
+        "K2": { "grant": ["net"], "yieldsTo": [{ "rule": "K1", "grant": ["read"] }] }
+      } }"#,
+    );
+    let theirs = merge_test_content(
+      r#"{ "version": "5", "isolate": {
+        "K2": { "grant": ["net"] }
+      } }"#,
+    );
+    let merged = LockfileContent::merge_changes(&base, ours, theirs).unwrap();
+    assert_eq!(merged.isolate.keys().collect::<Vec<_>>(), vec!["K2"]);
+    assert!(merged.isolate["K2"].yields_to.is_empty());
+  }
+
+  // (Ende only.) A pin another process revoked isn't brought back: one this
+  // process left alone stays revoked, and one it changed refuses the write.
+  #[test]
+  fn merge_changes_does_not_bring_back_a_removed_pin() {
+    let pin = |grant: &str| {
+      format!(
+        r#"{{ "source": "./ext/a.ts", "manifest": [], "grant": {grant} }}"#
+      )
+    };
+    let base = merge_test_content(&format!(
+      r#"{{ "version": "5", "extensions": {{ "a": {}, "b": {} }} }}"#,
+      pin("[]"),
+      pin("[]")
+    ));
+    // unchanged a, changed b
+    let ours = merge_test_content(&format!(
+      r#"{{ "version": "5", "extensions": {{ "a": {}, "b": {} }} }}"#,
+      pin("[]"),
+      pin(r#"["env"]"#)
+    ));
+    let theirs = merge_test_content(r#"{ "version": "5" }"#);
+    let err = LockfileContent::merge_changes(&base, ours, theirs).unwrap_err();
+    assert_eq!(err.key, "b");
+    assert_eq!(err.kind, MergeConflictKind::Approval);
+
+    // Only a, left alone here: it stays revoked.
+    let ours = merge_test_content(&format!(
+      r#"{{ "version": "5", "extensions": {{ "a": {} }} }}"#,
+      pin("[]")
+    ));
+    let base = merge_test_content(&format!(
+      r#"{{ "version": "5", "extensions": {{ "a": {} }} }}"#,
+      pin("[]")
+    ));
+    let theirs = merge_test_content(r#"{ "version": "5" }"#);
+    let merged = LockfileContent::merge_changes(&base, ours, theirs).unwrap();
+    assert!(merged.extensions.is_empty(), "{:?}", merged.extensions);
+  }
+
+  // (Ende only.)
+  #[test]
+  fn merge_changes_refuses_two_checksums_for_one_url() {
+    let base = merge_test_content(
+      r#"{ "version": "5", "remote": { "https://x.test/u": "h1" } }"#,
+    );
+    let ours = merge_test_content(
+      r#"{ "version": "5", "remote": { "https://x.test/u": "h2" } }"#,
+    );
+    let theirs = merge_test_content(
+      r#"{ "version": "5", "remote": { "https://x.test/u": "h3" } }"#,
+    );
+    let err = LockfileContent::merge_changes(&base, ours, theirs).unwrap_err();
+    assert_eq!(err.key, "https://x.test/u");
+    assert_eq!(err.kind, MergeConflictKind::Integrity);
+
+    let base = merge_test_content(r#"{ "version": "5" }"#);
+    let ours = merge_test_content(
+      r#"{ "version": "5", "jsr": { "@x/a@1.0.0": { "integrity": "a" } } }"#,
+    );
+    let theirs = merge_test_content(
+      r#"{ "version": "5", "jsr": { "@x/a@1.0.0": { "integrity": "b" } } }"#,
+    );
+    let err = LockfileContent::merge_changes(&base, ours, theirs).unwrap_err();
+    assert_eq!(err.key, "@x/a@1.0.0");
+  }
+
+  // (Ende only.) A checksum only one side changed is that side's, and both
+  // sides changing it the same way is no conflict.
+  #[test]
+  fn merge_changes_takes_a_one_sided_checksum_change() {
+    let remote = |hash: &str| {
+      merge_test_content(&format!(
+        r#"{{ "version": "5", "remote": {{ "https://x.test/u": "{hash}" }} }}"#
+      ))
+    };
+    let merged_hash = |base: &str, ours: &str, theirs: &str| {
+      LockfileContent::merge_changes(
+        &remote(base),
+        remote(ours),
+        remote(theirs),
+      )
+      .unwrap()
+      .remote["https://x.test/u"]
+        .clone()
+    };
+    // re-cached elsewhere while this process didn't touch it
+    assert_eq!(merged_hash("h1", "h1", "h2"), "h2");
+    // re-cached here
+    assert_eq!(merged_hash("h1", "h2", "h1"), "h2");
+    // both, the same way
+    assert_eq!(merged_hash("h1", "h2", "h2"), "h2");
+  }
+
+  // (Ende only.) This process dropped @x/a while another added a specifier
+  // for the same version: the package entry stays.
+  #[test]
+  fn merge_changes_keeps_the_package_a_specifier_points_at() {
+    let base = merge_test_content(
+      r#"{ "version": "5",
+        "specifiers": { "jsr:@x/a@1": "1.0.0" },
+        "jsr": { "@x/a@1.0.0": { "integrity": "a" } } }"#,
+    );
+    let ours = merge_test_content(r#"{ "version": "5" }"#);
+    let theirs = merge_test_content(
+      r#"{ "version": "5",
+        "specifiers": { "jsr:@x/a@1": "1.0.0", "jsr:@x/a@1.0": "1.0.0" },
+        "jsr": { "@x/a@1.0.0": { "integrity": "a" } } }"#,
+    );
+    let merged = LockfileContent::merge_changes(&base, ours, theirs).unwrap();
+    let specifiers = merged
+      .packages
+      .specifiers
+      .keys()
+      .map(|k| k.to_string())
+      .collect::<Vec<_>>();
+    assert_eq!(specifiers, vec!["jsr:@x/a@1.0"]);
+    assert!(
+      merged
+        .packages
+        .jsr
+        .keys()
+        .any(|nv| nv.to_string() == "@x/a@1.0.0")
+    );
+  }
+
+  // (Ende only.) With nothing changed on disk, the merge gives ours as is.
+  #[test]
+  fn merge_changes_with_unchanged_disk_is_ours() {
+    let lockfile = setup(false).unwrap();
+    let base = lockfile.content.clone();
+    let mut ours = lockfile.clone();
+    ours.insert_remote("https://x.test/new".to_string(), "h".to_string());
+    let expected = ours.as_json_string();
+    ours.content =
+      LockfileContent::merge_changes(&base, ours.content.clone(), base.clone())
+        .unwrap();
+    assert_eq!(ours.as_json_string(), expected);
   }
 
   #[test]

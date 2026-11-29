@@ -1636,6 +1636,23 @@ fn resolve_import_map_specifier(
   }
 }
 
+/// (Ende only.) `ENDE_HTTP_TIMEOUT`: seconds to wait on a server, 0 for no
+/// limit. `None` when it isn't set.
+pub fn http_timeout_from_env() -> Result<Option<u64>, AnyError> {
+  match ende_env::var("ENDE_HTTP_TIMEOUT") {
+    Ok(value) => parse_http_timeout_env(&value).map(Some),
+    Err(_) => Ok(None),
+  }
+}
+
+fn parse_http_timeout_env(value: &str) -> Result<u64, AnyError> {
+  value.trim().parse::<u64>().map_err(|_| {
+    ende_core::anyhow::anyhow!(
+      "ENDE_HTTP_TIMEOUT must be a number of seconds (0 for no timeout), not \"{value}\""
+    )
+  })
+}
+
 /// Resolves the no_prompt value based on the cli flags and environment.
 pub fn resolve_no_prompt(flags: &PermissionFlags) -> bool {
   flags.no_prompt || has_flag_env_var(&CliSys::default(), "ENDE_NO_PROMPT")
@@ -1996,6 +2013,21 @@ fn augment_permissions_with_serve_flags(
 
 #[cfg(test)]
 mod test {
+  #[test]
+  fn http_timeout_env_is_whole_seconds() {
+    assert_eq!(super::parse_http_timeout_env("0").unwrap(), 0);
+    assert_eq!(super::parse_http_timeout_env(" 45 ").unwrap(), 45);
+    for bad in ["", "soon", "-1", "1.5"] {
+      let err = super::parse_http_timeout_env(bad).unwrap_err();
+      assert_eq!(
+        err.to_string(),
+        format!(
+          "ENDE_HTTP_TIMEOUT must be a number of seconds (0 for no timeout), not \"{bad}\""
+        )
+      );
+    }
+  }
+
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn the_executable_and_the_repository_are_protected() {

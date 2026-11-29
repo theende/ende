@@ -1,0 +1,23 @@
+// (Ende only.) ende.json is written atomically (a temporary file renamed over
+// it). When ende.json is a symlink, the write goes to the target, the symlink
+// stays, and the target keeps its permissions.
+{
+  "tempDir": true,
+  "steps": [
+    {
+      "if": "unix",
+      "args": "run -A setup.js",
+      "output": ""
+    },
+    {
+      "if": "unix",
+      "args": "add jsr:@endetest/add@1",
+      "output": "[WILDCARD]"
+    },
+    {
+      "if": "unix",
+      "args": "run --no-config --no-lock -A verify.js",
+      "output": "verify.out"
+    }
+  ]
+}

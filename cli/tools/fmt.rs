@@ -1994,7 +1994,12 @@ fn write_file_contents(
   file_path: &Path,
   file_contents: &str,
 ) -> Result<(), AnyError> {
-  Ok(fs::write(file_path, file_contents)?)
+  // (Ende only.) Atomic where it can be, so a crash mid-format never leaves
+  // half a file; symlinks and permissions are kept.
+  Ok(crate::util::fs::write_formatted_file(
+    file_path,
+    file_contents.as_bytes(),
+  )?)
 }
 
 pub async fn run_parallelized<F>(

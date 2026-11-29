@@ -282,7 +282,23 @@ impl<TSys: WorkspaceFactorySys> WorkspaceFactory<TSys> {
           maybe_external_import_map.as_ref().map(|v| &v.value),
         )
         .await?
-        .map(ende_maybe_sync::new_rc);
+        .map(|mut lockfile| {
+          // (Ende only.) Writes take turns with the other commands that
+          // write the same lockfile.
+          lockfile.set_write_lock(match self.ende_dir() {
+            Ok(ende_dir) => crate::lockfile::LockfileWriteLock::Path(
+              crate::workspace_lock::lockfile_lock_path(
+                self.sys(),
+                &ende_dir.root,
+                &lockfile.filename,
+              ),
+            ),
+            Err(err) => crate::lockfile::LockfileWriteLock::Unavailable(
+              format!("The Ende folder for its lock isn't available ({err})"),
+            ),
+          });
+          ende_maybe_sync::new_rc(lockfile)
+        });
 
         Ok(maybe_lock_file)
       })

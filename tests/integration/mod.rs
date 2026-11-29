@@ -35,6 +35,8 @@ mod ffi;
 mod flags;
 #[path = "fmt_tests.rs"]
 mod fmt;
+#[path = "http_timeout_tests.rs"]
+mod http_timeout;
 #[path = "init_tests.rs"]
 mod init;
 #[path = "install_tests.rs"]

@@ -1,0 +1,32 @@
+// (Ende only.) When `add` or `remove` fails, here because ende.lock is
+// corrupt, ende.jsonc is left exactly as it was, byte for byte.
+{
+  "tempDir": true,
+  "steps": [
+    {
+      "args": [
+        "eval",
+        "Deno.writeTextFileSync('ende.lock', '{ not json')"
+      ],
+      "output": ""
+    },
+    {
+      "args": "add jsr:@endetest/add",
+      "output": "add.out",
+      "exitCode": 1
+    },
+    {
+      "args": "run --no-lock -R check.ts",
+      "output": "unchanged\n"
+    },
+    {
+      "args": "remove @endetest/subtract",
+      "output": "remove.out",
+      "exitCode": 1
+    },
+    {
+      "args": "run --no-lock -R check.ts",
+      "output": "unchanged\n"
+    }
+  ]
+}

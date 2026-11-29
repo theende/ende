@@ -11,6 +11,7 @@ use deno_path_util::fs::atomic_write_file_with_retries;
 use deno_semver::package::PackageNv;
 use ende_config::workspace::Workspace;
 use ende_lockfile::Lockfile;
+use ende_lockfile::LockfileContent;
 use ende_lockfile::WorkspaceMemberConfig;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -86,15 +87,44 @@ pub enum LockfileWriteError {
   #[class(inherit)]
   #[error("Failed writing lockfile")]
   Io(#[source] std::io::Error),
+  /// (Ende only.)
+  #[class(generic)]
+  #[error("Not writing '{}': {reason}", .path.display())]
+  Refused { path: PathBuf, reason: String },
+}
+
+/// (Ende only.) The lock taken around a lockfile write.
+#[derive(Debug, Clone)]
+pub enum LockfileWriteLock {
+  /// None is used (no Ende folder, e.g. in memory).
+  None,
+  /// The lock file (see [`crate::workspace_lock::lockfile_lock_path`]).
+  Path(PathBuf),
+  /// There should be one, but the Ende folder isn't known: why.
+  Unavailable(String),
 }
 
 #[allow(clippy::disallowed_types, reason = "definition")]
 pub type LockfileLockRc<TSys> = ende_maybe_sync::MaybeArc<LockfileLock<TSys>>;
 
+/// (Ende only.) The lockfile as this process last read or wrote it.
+#[derive(Debug, Default)]
+struct LockfileBase {
+  /// The file's text, or `None` if there was no file.
+  text: Option<String>,
+  content: LockfileContent,
+}
+
 #[derive(Debug)]
 pub struct LockfileLock<TSys: LockfileSys> {
   sys: TSys,
   lockfile: Mutex<Lockfile>,
+  /// (Ende only.) What a write merges this process's changes against when
+  /// the file changed on disk in the meantime.
+  base: Mutex<LockfileBase>,
+  /// (Ende only.) The lock taken around each write (see
+  /// [`crate::workspace_lock`]).
+  write_lock: LockfileWriteLock,
   pub filename: PathBuf,
   frozen: bool,
   /// (Ende only.) Whether the config freezes it (`"lock": {"frozen": true}`),
@@ -159,7 +189,15 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
     self.lockfile.lock().overwrite
   }
 
-  pub fn write_if_changed(&self) -> Result<(), LockfileWriteError> {
+  /// (Ende only.) Sets the lock taken around each write.
+  pub fn set_write_lock(&mut self, lock: LockfileWriteLock) {
+    self.write_lock = lock;
+  }
+
+  pub fn write_if_changed(&self) -> Result<(), LockfileWriteError>
+  where
+    <TSys as sys_traits::BaseFsOpen>::File: Send,
+  {
     if self.skip_write {
       return Ok(());
     }
@@ -168,9 +206,9 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       .error_if_changed()
       .map_err(LockfileWriteError::Changed)?;
     let mut lockfile = self.lockfile.lock();
-    let Some(bytes) = lockfile.resolve_write_bytes() else {
+    if !lockfile.has_content_changed && !lockfile.overwrite {
       return Ok(()); // nothing to do
-    };
+    }
     // If the lockfile path is a symlink, resolve it to its target so the
     // atomic write below replaces the target file rather than clobbering the
     // symlink with a freshly created regular file. This matches how the
@@ -183,12 +221,94 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
     } else {
       lockfile.filename.clone()
     };
+    // (Ende only.) Another process may have written the file since this one
+    // read it. Take turns with it, and keep what it wrote: this process's
+    // changes are merged into the file as it is now. The lock is held only
+    // for this read, merge and write. Without the lock (a locks folder that
+    // can't be written, say) the merge still happens, unprotected.
+    let _write_lock = match &self.write_lock {
+      LockfileWriteLock::None => None,
+      LockfileWriteLock::Path(path) => {
+        match crate::workspace_lock::lock_workspace(
+          &self.sys,
+          path.clone(),
+          || {
+            log::info!(
+              "Waiting for another ende command to finish writing {}",
+              write_path.display()
+            );
+          },
+        ) {
+          Ok(lock) => Some(lock),
+          Err(err) => {
+            warn_unlocked_once(&write_path, &err.to_string());
+            None
+          }
+        }
+      }
+      LockfileWriteLock::Unavailable(reason) => {
+        warn_unlocked_once(&write_path, reason);
+        None
+      }
+    };
+    let mut base = self.base.lock();
+    if !lockfile.overwrite {
+      let on_disk = match self.sys.fs_read_to_string(&write_path) {
+        Ok(text) => Some(text.into_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(LockfileWriteError::Io(err)),
+      };
+      let theirs = match &on_disk {
+        Some(text) if base.text.as_deref() == Some(text.as_str()) => None,
+        Some(text) => match read_on_disk(text) {
+          OnDisk::Current(theirs) => Some(*theirs),
+          // A format this version upgrades: replaced, as before.
+          OnDisk::Older => None,
+          // Only this process's own changes go back, as when deleted.
+          OnDisk::Emptied => Some(LockfileContent::default()),
+          OnDisk::Refuse(reason) => {
+            return Err(LockfileWriteError::Refused {
+              path: write_path,
+              reason,
+            });
+          }
+        },
+        // Deleted since it was read: only this process's own changes go
+        // back, not what it had read.
+        None if base.text.is_some() => Some(LockfileContent::default()),
+        None => None,
+      };
+      if let Some(theirs) = theirs {
+        let ours = std::mem::take(&mut lockfile.content);
+        match LockfileContent::merge_changes(
+          &base.content,
+          ours.clone(),
+          theirs,
+        ) {
+          Ok(merged) => lockfile.content = merged,
+          Err(err) => {
+            lockfile.content = ours;
+            return Err(LockfileWriteError::Refused {
+              path: write_path,
+              reason: conflict_reason(&err),
+            });
+          }
+        }
+      }
+    }
+    let Some(bytes) = lockfile.resolve_write_bytes() else {
+      return Ok(()); // nothing to do
+    };
     // do an atomic write to reduce the chance of multiple ende
     // processes corrupting the file
     const CACHE_PERM: u32 = 0o644;
     atomic_write_file_with_retries(&self.sys, &write_path, &bytes, CACHE_PERM)
       .map_err(LockfileWriteError::Io)?;
     lockfile.has_content_changed = false;
+    *base = LockfileBase {
+      text: String::from_utf8(bytes).ok(),
+      content: lockfile.content.clone(),
+    };
     Ok(())
   }
 
@@ -315,6 +435,7 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
     sys: TSys,
     opts: LockfileReadFromPathOptions,
   ) -> Result<LockfileLock<TSys>, AnyError> {
+    let mut base = LockfileBase::default();
     let lockfile = match sys.fs_read_to_string(&opts.file_path) {
       Ok(text) => {
         let mut lockfile = Lockfile::new(
@@ -330,6 +451,11 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
         // left as is (and `--frozen` passes) until something else causes a
         // write, which then omits them.
         lockfile.content.remove_npm_entries();
+        // (Ende only.)
+        base = LockfileBase {
+          text: Some(text.into_owned()),
+          content: lockfile.content.clone(),
+        };
         lockfile
       }
       Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -345,6 +471,8 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       sys,
       filename: lockfile.filename.clone(),
       lockfile: Mutex::new(lockfile),
+      base: Mutex::new(base),
+      write_lock: LockfileWriteLock::None,
       frozen: opts.frozen,
       config_frozen: false,
       skip_write: opts.skip_write,
@@ -448,6 +576,115 @@ impl<TSys: LockfileSys> deno_graph::source::Locker
   }
 }
 
+/// (Ende only.) What a lockfile write found on disk.
+enum OnDisk {
+  /// Written by this version (v5), read the way
+  /// [`LockfileLock::read_from_path`] reads it.
+  Current(Box<LockfileContent>),
+  /// An older format, which this version upgrades.
+  Older,
+  /// No version at all (`{}`, say): treated as deleted.
+  Emptied,
+  /// Something this version mustn't overwrite, and why.
+  Refuse(String),
+}
+
+fn read_on_disk(text: &str) -> OnDisk {
+  /// The sections of a v5 lockfile.
+  const KNOWN: &[&str] = &[
+    "version",
+    "specifiers",
+    "jsr",
+    "npm",
+    "redirects",
+    "remote",
+    "workspace",
+    "extensions",
+    "isolate",
+  ];
+  let value = match serde_json::from_str::<serde_json::Value>(text) {
+    Ok(serde_json::Value::Object(map)) => map,
+    _ => {
+      return OnDisk::Refuse(
+        "it changed on disk and isn't valid. Fix or remove it, then run again"
+          .into(),
+      );
+    }
+  };
+  match value.get("version") {
+    // Emptied (`{}`, or anything without a version): as good as deleted.
+    None => return OnDisk::Emptied,
+    Some(serde_json::Value::String(version))
+      if matches!(version.as_str(), "1" | "2" | "3" | "4") =>
+    {
+      return OnDisk::Older;
+    }
+    Some(serde_json::Value::String(version)) if version == "5" => {}
+    Some(serde_json::Value::String(version)) => {
+      return OnDisk::Refuse(format!(
+        "a newer version of Ende wrote it (lockfile version {version}), and this version can't merge into it. Upgrade Ende"
+      ));
+    }
+    // Every version is a string.
+    Some(_) => {
+      return OnDisk::Refuse(
+        "it changed on disk and isn't valid. Fix or remove it, then run again"
+          .into(),
+      );
+    }
+  }
+  let unknown = value
+    .keys()
+    .filter(|key| !KNOWN.contains(&key.as_str()))
+    .map(|key| key.as_str())
+    .collect::<Vec<_>>();
+  if !unknown.is_empty() {
+    return OnDisk::Refuse(format!(
+      "it has sections this version of Ende doesn't know ({}), so a newer version of Ende probably wrote it. Upgrade Ende",
+      unknown.join(", ")
+    ));
+  }
+  match LockfileContent::from_json(serde_json::Value::Object(value)) {
+    Ok(mut content) => {
+      content.remove_npm_entries();
+      OnDisk::Current(Box::new(content))
+    }
+    Err(err) => OnDisk::Refuse(format!(
+      "it changed on disk and can't be read ({err}). Fix or remove it, then run again"
+    )),
+  }
+}
+
+/// (Ende only.) Why a merge conflict refuses the write, and what to do.
+fn conflict_reason(err: &ende_lockfile::MergeConflictError) -> String {
+  match err.kind {
+    ende_lockfile::MergeConflictKind::Integrity => {
+      let key = crate::display::redacted_url_text(&err.key);
+      format!(
+        "another ende command recorded a different checksum for {key} than this one. Run the command again. If it keeps happening, the server is sending different content for {key}"
+      )
+    }
+    ende_lockfile::MergeConflictKind::Approval => format!(
+      "approvals for {} changed in another ende command while this one ran. Run the command again",
+      err.key
+    ),
+  }
+}
+
+/// (Ende only.) Says, once per process, that a lockfile write goes ahead
+/// without its lock.
+fn warn_unlocked_once(lockfile: &std::path::Path, reason: &str) {
+  static WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+  if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    log::warn!(
+      "{} {reason}. Writing {} without the lock, so a command running at the same time could undo this change. Set ENDE_DIR to a folder you can write to.",
+      deno_terminal::colors::yellow("Warning"),
+      lockfile.display()
+    );
+  }
+}
+
 /// npm packages aren't supported, so npm requirements never go in the
 /// lockfile.
 fn without_npm_reqs(
@@ -457,4 +694,62 @@ fn without_npm_reqs(
     .into_iter()
     .filter(|req| req.kind != deno_semver::package::PackageKind::Npm)
     .collect()
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  // (Ende only.) A conflict message names the key without secrets, and
+  // doesn't say to remove the lockfile.
+  #[test]
+  fn conflict_reasons_redact_and_say_to_run_again() {
+    let reason = conflict_reason(&ende_lockfile::MergeConflictError {
+      kind: ende_lockfile::MergeConflictKind::Integrity,
+      key: "https://u:p@x.test/mod.ts?token=s3cr3t".to_string(),
+    });
+    assert!(reason.contains("https://x.test/mod.ts"), "{reason}");
+    assert!(!reason.contains("s3cr3t") && !reason.contains("u:p"));
+    assert!(reason.contains("Run the command again"), "{reason}");
+    assert!(!reason.contains("remove"), "{reason}");
+    let reason = conflict_reason(&ende_lockfile::MergeConflictError {
+      kind: ende_lockfile::MergeConflictKind::Approval,
+      key: "K2".to_string(),
+    });
+    assert_eq!(
+      reason,
+      "approvals for K2 changed in another ende command while this one ran. Run the command again"
+    );
+  }
+
+  // (Ende only.) What a write does with what it finds on disk.
+  #[test]
+  fn read_on_disk_kinds() {
+    assert!(matches!(read_on_disk("{}"), OnDisk::Emptied));
+    assert!(matches!(
+      read_on_disk(r#"{ "remote": {} }"#),
+      OnDisk::Emptied
+    ));
+    assert!(matches!(
+      read_on_disk(r#"{ "version": "4" }"#),
+      OnDisk::Older
+    ));
+    assert!(matches!(
+      read_on_disk(r#"{ "version": "5" }"#),
+      OnDisk::Current(_)
+    ));
+    let OnDisk::Refuse(reason) = read_on_disk(r#"{ "version": "6" }"#) else {
+      panic!();
+    };
+    assert!(
+      reason.contains("newer version of Ende wrote it (lockfile version 6)")
+    );
+    assert!(!reason.contains("remove"));
+    for invalid in ["{ nope", r#"{ "version": 5 }"#] {
+      let OnDisk::Refuse(reason) = read_on_disk(invalid) else {
+        panic!("{invalid}");
+      };
+      assert!(reason.contains("Fix or remove it"), "{invalid}: {reason}");
+    }
+  }
 }

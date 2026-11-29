@@ -1,0 +1,4 @@
+error: Failed reading lockfile at '[WILDLINE]ende.lock'
+
+Caused by:
+    Failed parsing. Lockfile may be corrupt

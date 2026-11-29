@@ -35,6 +35,7 @@ use crate::factory::CliFactory;
 use crate::file_fetcher::CreateCliFileFetcherOptions;
 use crate::file_fetcher::create_cli_file_fetcher;
 use crate::jsr::JsrFetchResolver;
+use crate::util::progress_bar::ProgressBar;
 
 mod cache_deps;
 pub(crate) mod deps;
@@ -54,6 +55,12 @@ struct ConfigUpdater {
   root_object: CstObject,
   path: PathBuf,
   modified: bool,
+  /// (Ende only.) The text as it was read, to put back if the change fails.
+  original: String,
+  /// (Ende only.) Whether this command created the file.
+  created: bool,
+  /// (Ende only.) What this command last wrote to the file, if anything.
+  written: std::rc::Rc<std::cell::RefCell<Option<String>>>,
 }
 
 impl ConfigUpdater {
@@ -72,7 +79,28 @@ impl ConfigUpdater {
       root_object,
       path: config_file_path,
       modified: false,
+      original: config_file_contents,
+      created: false,
+      written: Default::default(),
     })
+  }
+
+  /// (Ende only.) Marks the file as created by this command, with the text
+  /// it was read with.
+  fn set_created(&mut self) {
+    self.created = true;
+    *self.written.borrow_mut() = Some(self.original.clone());
+  }
+
+  /// (Ende only.) What [`ConfigBackup::restore`] puts back; `command` names
+  /// the command in its messages.
+  fn backup(&self, command: &str) -> ConfigBackup {
+    ConfigBackup {
+      path: self.path.clone(),
+      original: (!self.created).then(|| self.original.clone()),
+      written: self.written.clone(),
+      command: command.to_string(),
+    }
   }
 
   fn display_path(&self) -> String {
@@ -168,11 +196,213 @@ impl ConfigUpdater {
     }
 
     let new_text = self.contents();
-    std::fs::write(&self.path, new_text).with_context(|| {
-      format!("failed writing to '{}'", self.path.display())
-    })?;
+    // (Ende only.) Atomic, so a crash or a reader never sees half a file.
+    crate::util::fs::atomic_write_user_file(&self.path, new_text.as_bytes())
+      .with_context(|| {
+        format!("failed writing to '{}'", self.path.display())
+      })?;
+    *self.written.borrow_mut() = Some(new_text);
     Ok(())
   }
+}
+
+/// (Ende only.) A config file as it was before `add`, `remove`, `link`,
+/// `unlink` or `outdated --update` changed it.
+struct ConfigBackup {
+  path: PathBuf,
+  /// `None` when the command created the file.
+  original: Option<String>,
+  /// What the command last wrote (shared with its [`ConfigUpdater`]).
+  written: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+  command: String,
+}
+
+/// (Ende only.) What [`ConfigBackup::restore`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Restored {
+  /// The command never wrote the file: nothing to put back.
+  NotWritten,
+  /// Put back (or removed, if the command created it).
+  Yes,
+  /// Changed by someone else since the command wrote it: left as is.
+  LeftAsIs,
+}
+
+impl ConfigBackup {
+  /// The file name, or the whole path when that is ambiguous.
+  fn file_name(&self) -> String {
+    self
+      .path
+      .file_name()
+      .map(|name| name.to_string_lossy().into_owned())
+      .unwrap_or_else(|| self.path.display().to_string())
+  }
+
+  /// Puts the file back the way it was, or removes it if the command
+  /// created it, but only while it still holds exactly what the command
+  /// wrote: an edit made meanwhile, by a person or another program, is
+  /// never undone. Safe to call more than once.
+  fn restore(&self) -> Result<Restored, AnyError> {
+    let Some(written) = self.written.borrow().clone() else {
+      return Ok(Restored::NotWritten);
+    };
+    let current = match std::fs::read_to_string(&self.path) {
+      Ok(text) => Some(text),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+      Err(err) => {
+        return Err(err).with_context(|| {
+          format!("failed reading '{}'", self.path.display())
+        });
+      }
+    };
+    if current.as_deref() != Some(written.as_str()) {
+      if current.as_deref() != self.original.as_deref() {
+        log::warn!(
+          "{} {} changed while `{}` ran; left as is.",
+          crate::colors::yellow("Warning"),
+          self.path.display(),
+          self.command
+        );
+      }
+      return Ok(Restored::LeftAsIs);
+    }
+    match &self.original {
+      Some(original) => {
+        crate::util::fs::atomic_write_user_file(&self.path, original.as_bytes())
+          .with_context(|| {
+            format!("failed restoring '{}'", self.path.display())
+          })?
+      }
+      None => std::fs::remove_file(&self.path).with_context(|| {
+        format!("failed removing '{}'", self.path.display())
+      })?,
+    }
+    *self.written.borrow_mut() = None;
+    Ok(Restored::Yes)
+  }
+}
+
+/// (Ende only.) Runs `work`, which changes the config file and then installs.
+/// When it fails, or Ctrl-C or SIGTERM stops it, the config file is put back
+/// the way it was (or removed, if `ende add` created it), so it never names
+/// packages that ende.lock and the cache don't have.
+///
+/// Writing ende.lock is the last thing `work` does (see
+/// `install_after_modification`), so it is the commit point: once it is
+/// written, `work` is done and nothing is put back. A signal after this
+/// returns (or before it starts) gets the default action, which ends the
+/// process with 128 + the signal: the signal thread of `ende_signals` runs
+/// it whenever no registered handler takes the signal.
+async fn restore_config_on_failure<T>(
+  backups: &[ConfigBackup],
+  work: impl std::future::Future<Output = Result<T, AnyError>>,
+) -> Result<T, AnyError> {
+  // Whether every file is now as it was before the command.
+  let restore_all = || -> Result<bool, AnyError> {
+    let mut first_err = None;
+    let mut all_restored = true;
+    for backup in backups {
+      match backup.restore() {
+        Ok(Restored::LeftAsIs) => all_restored = false,
+        Ok(_) => {}
+        Err(err) => {
+          first_err.get_or_insert(err);
+        }
+      }
+    }
+    first_err.map_or(Ok(all_restored), Err)
+  };
+  // Listening before anything is written, so no interrupt is missed.
+  let mut sigint = ende_signals::signal_stream(ende_signals::SIGINT)?;
+  #[cfg(unix)]
+  let mut sigterm = ende_signals::signal_stream(ende_signals::SIGTERM)?;
+  let interrupted = async {
+    #[cfg(unix)]
+    {
+      tokio::select! {
+        _ = sigint.recv() => ende_signals::SIGINT,
+        _ = sigterm.recv() => ende_signals::SIGTERM,
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      sigint.recv().await;
+      ende_signals::SIGINT
+    }
+  };
+  let result = tokio::select! {
+    // Work that finished (ende.lock written) is kept, even if a signal came
+    // in at the same time.
+    biased;
+    result = work => result,
+    signal = interrupted => {
+      let all_restored = restore_all()?;
+      let names = backups
+        .iter()
+        .map(|backup| backup.file_name())
+        .collect::<Vec<_>>();
+      #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+      if !all_restored {
+        eprintln!("Cancelled.");
+      } else if let [name] = names.as_slice() {
+        eprintln!("Cancelled. {name} was not changed.");
+      } else {
+        eprintln!("Cancelled. {} were not changed.", names.join(", "));
+      }
+      // 128 + the signal, as if it had not been caught.
+      ende_runtime::exit(128 + signal);
+    }
+  };
+  if result.is_err()
+    && let Err(err) = restore_all()
+  {
+    log::error!("{} {err:#}", crate::colors::red_bold("error:"));
+  }
+  result
+}
+
+/// (Ende only.) The workspace lock (see [`ende_resolver::workspace_lock`]),
+/// held while `add`, `remove`, `link`, `unlink` or `outdated --update` reads
+/// and rewrites the config file and ende.lock. Every ende.lock write also
+/// takes the lockfile's own lock, only around the write (after this one,
+/// never before).
+pub(crate) type ConfigLock = ende_resolver::workspace_lock::WorkspaceLock;
+
+/// (Ende only.) Takes [`ConfigLock`] for the workspace `flags` point at, for
+/// commands that write ende.lock or the config outside `add` and `remove`.
+/// Build the factory that reads the config and ende.lock after this
+/// returns, so it sees what the commands that held the lock before wrote.
+pub(crate) fn lock_workspace(
+  flags: &Arc<Flags>,
+) -> Result<ConfigLock, AnyError> {
+  lock_config(&CliFactory::from_flags(flags.clone()))
+}
+
+/// Fails closed: without the lock, the config could lose changes.
+fn lock_config(factory: &CliFactory) -> Result<ConfigLock, AnyError> {
+  const HINT: &str = "Ende keeps the lock that protects ende.json in its folder; set ENDE_DIR to a folder you can write to.";
+  let root = factory.cli_options()?.workspace().root_dir_path();
+  let ende_dir = factory.ende_dir().map_err(|err| {
+    ende_core::anyhow::anyhow!(
+      "Could not find the Ende folder for the lock ({err:#}). {HINT}"
+    )
+  })?;
+  let path = ende_resolver::workspace_lock::workspace_lock_path(
+    &factory.sys(),
+    &ende_dir.root,
+    &root,
+  );
+  ende_resolver::workspace_lock::lock_workspace(
+    &factory.sys(),
+    path.clone(),
+    || {
+      log::info!(
+        "Waiting for another ende command to finish changing the dependencies of {}",
+        root.display()
+      );
+    },
+  )
+  .map_err(|err| ende_core::anyhow::anyhow!("{err}. {HINT}"))
 }
 
 fn remove_prop_and_maybe_parent_prop(prop: CstObjectProp) {
@@ -187,16 +417,36 @@ fn remove_prop_and_maybe_parent_prop(prop: CstObjectProp) {
   }
 }
 
+/// Creates an empty ende.json, unless a command that held the lock before
+/// this one already did. Returns whether this call created it.
 fn create_ende_json(
   flags: &Arc<Flags>,
   options: &CliOptions,
-) -> Result<CliFactory, AnyError> {
+) -> Result<(CliFactory, bool), AnyError> {
+  use std::io::Write;
+
   let name = ende_config::ende_json::DEFAULT_CONFIG_FILE_NAME;
-  std::fs::write(options.initial_cwd().join(name), "{}\n")
-    .with_context(|| format!("Failed to create {name} file"))?;
-  log::info!("Created {name} configuration file.");
+  // (Ende only.) Never replace a file: one may have appeared since this
+  // command looked.
+  let created = match std::fs::OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .open(options.initial_cwd().join(name))
+  {
+    Ok(mut file) => {
+      file
+        .write_all(b"{}\n")
+        .with_context(|| format!("Failed to create {name} file"))?;
+      log::info!("Created {name} configuration file.");
+      true
+    }
+    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+    Err(err) => {
+      return Err(err).with_context(|| format!("Failed to create {name} file"));
+    }
+  };
   let factory = CliFactory::from_flags(flags.clone());
-  Ok(factory)
+  Ok((factory, created))
 }
 
 #[derive(Clone, Copy)]
@@ -217,16 +467,20 @@ impl std::fmt::Display for AddCommandName {
 
 /// Loads the ende.json in the current directory, creating one when it's
 /// missing.
+///
+/// (Ende only.) The file is read with [`ConfigLock`] held, so it includes
+/// the changes of any command that held the lock before.
 fn load_config(
   flags: &Arc<Flags>,
-) -> Result<(CliFactory, ConfigUpdater), AnyError> {
+) -> Result<(CliFactory, ConfigUpdater, ConfigLock), AnyError> {
   let cli_factory = CliFactory::from_flags(flags.clone());
+  let lock = lock_config(&cli_factory)?;
   let options = cli_factory.cli_options()?;
   if let Some(ende_json) = options.start_dir.member_ende_json() {
     let config = ConfigUpdater::new(url_to_file_path(&ende_json.specifier)?)?;
-    return Ok((cli_factory, config));
+    return Ok((cli_factory, config, lock));
   }
-  let factory = create_ende_json(flags, options)?;
+  let (factory, created) = create_ende_json(flags, options)?;
   let options = factory.cli_options()?.clone();
   let Some(ende_json) = options.start_dir.member_or_root_ende_json() else {
     bail!(
@@ -238,8 +492,11 @@ fn load_config(
         .display(),
     );
   };
-  let config = ConfigUpdater::new(url_to_file_path(&ende_json.specifier)?)?;
-  Ok((factory, config))
+  let mut config = ConfigUpdater::new(url_to_file_path(&ende_json.specifier)?)?;
+  if created {
+    config.set_created();
+  }
+  Ok((factory, config, lock))
 }
 
 pub async fn add(
@@ -247,7 +504,6 @@ pub async fn add(
   add_flags: AddFlags,
   cmd_name: AddCommandName,
 ) -> Result<(), AnyError> {
-  let save_exact = add_flags.save_exact;
   // error before creating an ende.json
   if let Some(npm_package) = add_flags
     .packages
@@ -256,7 +512,33 @@ pub async fn add(
   {
     return Err(super::npm_not_supported_error(npm_package));
   }
-  let (cli_factory, mut ende_json_config) = load_config(&flags)?;
+  let (cli_factory, mut ende_json_config, _lock) = load_config(&flags)?;
+  // (Ende only.)
+  let backup = ende_json_config.backup(&format!("ende {cmd_name}"));
+  restore_config_on_failure(
+    std::slice::from_ref(&backup),
+    Box::pin(add_to_config(
+      flags,
+      add_flags,
+      cmd_name,
+      cli_factory,
+      &mut ende_json_config,
+    )),
+  )
+  .await
+}
+
+async fn add_to_config(
+  flags: Arc<Flags>,
+  add_flags: AddFlags,
+  cmd_name: AddCommandName,
+  cli_factory: CliFactory,
+  ende_json_config: &mut ConfigUpdater,
+) -> Result<(), AnyError> {
+  let save_exact = add_flags.save_exact;
+  // (Ende only.) A lockfile that can't be read fails here, before anything
+  // is resolved or reported as added.
+  cli_factory.maybe_lockfile().await?;
 
   if ende_json_config.obj().get("importMap").is_some() {
     bail!(
@@ -282,7 +564,10 @@ pub async fn add(
       allow_remote: true,
       cache_setting: CacheSetting::ReloadAll,
       download_log_level: log::Level::Trace,
-      progress_bar: None,
+      // (Ende only.) On a terminal, show what is being fetched while the
+      // packages resolve. Elsewhere stay quiet, as before.
+      progress_bar: ProgressBar::are_supported()
+        .then(|| cli_factory.text_only_progress_bar().clone()),
     },
   );
 
@@ -487,6 +772,19 @@ async fn find_package_and_select_version_for_req(
 ) -> Result<PackageAndVersion, AnyError> {
   let req = &add_package_req.req;
   let prefixed_name = format!("jsr:{}", req.name);
+  // (Ende only.) Fetch the package's metadata first, so a registry that
+  // can't be reached is reported as that, not as a missing package. The
+  // result is cached for the lookups below.
+  if let Err(err) = jsr_resolver.package_info_with_reason(&req.name).await
+    && !err.not_found
+  {
+    bail!(
+      "Could not look up {} in {}: {}",
+      prefixed_name,
+      err.registry_url,
+      err.reason
+    );
+  }
   // JSR has no dist-tags, so a tag can't go through req_to_nv
   // (VersionReq::matches panics on a tag). "@latest" is conventionally
   // understood as "the newest version", so resolve it to the latest
@@ -649,8 +947,24 @@ pub async fn remove(
     log::info!("No packages were removed");
     return Ok(());
   };
+  // (Ende only.) Read with the lock held; see `load_config`. A lockfile that
+  // can't be read fails before anything is reported as removed.
+  let _lock = lock_config(&cli_factory)?;
+  cli_factory.maybe_lockfile().await?;
   let mut config = ConfigUpdater::new(url_to_file_path(&ende_json.specifier)?)?;
+  let backup = config.backup("ende remove");
+  restore_config_on_failure(
+    std::slice::from_ref(&backup),
+    remove_from_config(flags, remove_flags, &mut config),
+  )
+  .await
+}
 
+async fn remove_from_config(
+  flags: Arc<Flags>,
+  remove_flags: RemoveFlags,
+  config: &mut ConfigUpdater,
+) -> Result<(), AnyError> {
   let mut removed_packages = vec![];
 
   for package in &remove_flags.packages {
@@ -796,7 +1110,7 @@ fn resolve_link_path(cwd: &Path, raw: &str) -> PathBuf {
 fn load_ende_config_for_link(
   flags: &Arc<Flags>,
   create_if_missing: bool,
-) -> Result<(CliFactory, ConfigUpdater), AnyError> {
+) -> Result<(CliFactory, ConfigUpdater, ConfigLock), AnyError> {
   if create_if_missing {
     // For `link`, force creation of ende.json if missing; the `"links"` field
     // lives there. We achieve this by claiming jsr specifiers are present,
@@ -808,6 +1122,8 @@ fn load_ende_config_for_link(
   // nothing to unlink. Load only an existing config so a failed unlink can't
   // leave an empty ende.json behind.
   let cli_factory = CliFactory::from_flags(flags.clone());
+  // (Ende only.) Read with the lock held; see `load_config`.
+  let lock = lock_config(&cli_factory)?;
   let options = cli_factory.cli_options()?;
   let ende_json_config = match options.start_dir.member_ende_json() {
     Some(ende_json) => {
@@ -815,14 +1131,14 @@ fn load_ende_config_for_link(
     }
     None => bail!("No ende.json found; there are no linked packages to unlink"),
   };
-  Ok((cli_factory, ende_json_config))
+  Ok((cli_factory, ende_json_config, lock))
 }
 
 pub async fn link(
   flags: Arc<Flags>,
   link_flags: LinkFlags,
 ) -> Result<(), AnyError> {
-  let (cli_factory, mut ende_json_config) =
+  let (cli_factory, mut ende_json_config, _lock) =
     load_ende_config_for_link(&flags, true)?;
   let cwd = cli_factory.cli_options()?.initial_cwd().to_path_buf();
   let config_dir = ende_json_config
@@ -895,15 +1211,21 @@ pub async fn link(
 
   if changed {
     ende_json_config.modified = true;
-    ende_json_config.commit()?;
-    install_after_modification(
-      flags,
-      None,
-      CacheTopLevelDepsOptions {
-        lockfile_only: link_flags.lockfile_only,
-        additional_roots: vec![],
-      },
-    )
+    // (Ende only.)
+    let backup = ende_json_config.backup("ende link");
+    restore_config_on_failure(std::slice::from_ref(&backup), async {
+      ende_json_config.commit()?;
+      install_after_modification(
+        flags,
+        None,
+        CacheTopLevelDepsOptions {
+          lockfile_only: link_flags.lockfile_only,
+          additional_roots: vec![],
+        },
+      )
+      .await?;
+      Ok(())
+    })
     .await?;
   }
 
@@ -914,7 +1236,7 @@ pub async fn unlink(
   flags: Arc<Flags>,
   unlink_flags: UnlinkFlags,
 ) -> Result<(), AnyError> {
-  let (cli_factory, mut ende_json_config) =
+  let (cli_factory, mut ende_json_config, _lock) =
     load_ende_config_for_link(&flags, false)?;
   // Resolve path arguments relative to the cwd, matching how `link()` resolves
   // them, so `ende unlink ../pkg` finds an entry created by `ende link ../pkg`
@@ -1000,19 +1322,22 @@ pub async fn unlink(
   }
 
   ende_json_config.modified = true;
-  ende_json_config.commit()?;
-
-  install_after_modification(
-    flags,
-    None,
-    CacheTopLevelDepsOptions {
-      lockfile_only: unlink_flags.lockfile_only,
-      additional_roots: vec![],
-    },
-  )
-  .await?;
-
-  Ok(())
+  // (Ende only.)
+  let backup = ende_json_config.backup("ende unlink");
+  restore_config_on_failure(std::slice::from_ref(&backup), async {
+    ende_json_config.commit()?;
+    install_after_modification(
+      flags,
+      None,
+      CacheTopLevelDepsOptions {
+        lockfile_only: unlink_flags.lockfile_only,
+        additional_roots: vec![],
+      },
+    )
+    .await?;
+    Ok(())
+  })
+  .await
 }
 
 #[cfg(test)]

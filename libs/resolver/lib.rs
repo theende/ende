@@ -34,6 +34,7 @@ pub mod lockfile;
 #[cfg(all(feature = "sync", feature = "deno_ast"))]
 mod rt;
 pub mod workspace;
+pub mod workspace_lock;
 
 /// A specifier for something Ende doesn't support: Node built-in modules,
 /// npm packages and CommonJS modules.

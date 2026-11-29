@@ -1,0 +1,23 @@
+// (Ende only.) `ende fmt` writes atomically, except where that would break
+// something: a file with more than one hard link, or in a folder it can't
+// create files in, is written in place.
+{
+  "tempDir": true,
+  "steps": [
+    {
+      "if": "unix",
+      "args": "run -A setup.js",
+      "output": ""
+    },
+    {
+      "if": "unix",
+      "args": "fmt a.ts ro/c.ts",
+      "output": "[WILDCARD]Checked 2 files\n"
+    },
+    {
+      "if": "unix",
+      "args": "run -A verify.js",
+      "output": "verify.out"
+    }
+  ]
+}

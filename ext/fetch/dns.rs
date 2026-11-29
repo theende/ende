@@ -188,6 +188,7 @@ pub struct PermissionedHttpConnector {
   permissions: Option<PermissionsContainer>,
   deny_check_kind: ResolvedDenyCheckKind,
   deny_addresses: Arc<[IpNet]>,
+  connect_timeout: Option<std::time::Duration>,
 }
 
 impl PermissionedHttpConnector {
@@ -204,7 +205,18 @@ impl PermissionedHttpConnector {
       permissions,
       deny_check_kind,
       deny_addresses: deny_addresses.into(),
+      connect_timeout: None,
     }
+  }
+
+  /// (Ende only.) Fails a connection that takes longer than `timeout` to
+  /// open. `None` leaves it to the OS.
+  pub fn with_connect_timeout(
+    mut self,
+    timeout: Option<std::time::Duration>,
+  ) -> Self {
+    self.connect_timeout = timeout;
+    self
   }
 
   /// Whether connections have to be checked address by address at all.
@@ -224,6 +236,7 @@ impl PermissionedHttpConnector {
     let mut connector = HttpConnector::new_with_resolver(resolver);
     connector.enforce_http(false);
     connector.set_local_address(self.local_address);
+    connector.set_connect_timeout(self.connect_timeout);
     connector
   }
 }

@@ -1,8 +1,13 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
+use std::time::Duration;
 
 use boxed_error::Boxed;
+use bytes::Bytes;
 use deno_error::JsError;
 use deno_error::JsErrorBox;
 use ende_cache_dir::file_fetcher::RedirectHeaderParseError;
@@ -37,12 +42,218 @@ pub enum SendError {
   Send(#[from] ende_fetch::ClientSendError),
   #[error(transparent)]
   InvalidUri(#[from] http::uri::InvalidUri),
+  /// (Ende only.)
+  #[error(transparent)]
+  Timeout(#[from] HttpTimeoutError),
+}
+
+/// (Ende only.) How long a request for a module or a package may wait on the
+/// server. Neither limit caps a whole download: a large file that keeps
+/// arriving is never cut off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HttpTimeouts {
+  /// Opening the connection.
+  pub connect: Option<Duration>,
+  /// Hearing nothing from the server: from sending the request until the
+  /// response starts, and between any two pieces of the body.
+  pub read_idle: Option<Duration>,
+}
+
+impl HttpTimeouts {
+  pub const DEFAULT: Self = Self {
+    connect: Some(Duration::from_secs(30)),
+    read_idle: Some(Duration::from_secs(60)),
+  };
+
+  /// The longest limit; anything longer is this.
+  const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+  /// From `--http-timeout` or `ENDE_HTTP_TIMEOUT`: `None` (neither given)
+  /// is the default, 0 is no limit, and any other number of seconds (at
+  /// most a year) is the limit for both.
+  pub fn from_seconds(seconds: Option<u64>) -> Self {
+    match seconds {
+      None => Self::DEFAULT,
+      Some(0) => Self::default(),
+      Some(seconds) => {
+        let limit = Duration::from_secs(seconds.min(Self::MAX_SECONDS));
+        Self {
+          connect: Some(limit),
+          read_idle: Some(limit),
+        }
+      }
+    }
+  }
+}
+
+pub use ende_resolver::display::redacted_url;
+pub use ende_resolver::display::redacted_url_text;
+
+/// (Ende only.) A server took longer than the [`HttpTimeouts`] allow.
+#[derive(Debug, Error, JsError)]
+#[class("TimedOut")]
+#[error(
+  "{} {}s {} {}. Wait longer with --http-timeout=<seconds> or ENDE_HTTP_TIMEOUT (0 waits forever).",
+  .stage.as_str(),
+  .limit.as_secs(),
+  .stage.preposition(),
+  .url
+)]
+pub struct HttpTimeoutError {
+  stage: HttpTimeoutStage,
+  limit: Duration,
+  url: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HttpTimeoutStage {
+  Connect,
+  Response,
+  Body,
+}
+
+impl HttpTimeoutStage {
+  fn as_str(&self) -> &'static str {
+    match self {
+      Self::Connect => "Could not connect within",
+      Self::Response => "No response within",
+      Self::Body => "No data within",
+    }
+  }
+
+  fn preposition(&self) -> &'static str {
+    match self {
+      Self::Connect => "to",
+      Self::Response => "from",
+      Self::Body => "while downloading",
+    }
+  }
+}
+
+/// (Ende only.) Sends `request`, failing with an [`HttpTimeoutError`] when
+/// the server is silent for longer than `timeouts` allow. The response body
+/// carries the idle limit with it.
+///
+/// The wait for the response is only limited for requests without a body:
+/// for an upload (`ende publish`), that wait includes sending the body,
+/// which may take long on a slow connection.
+async fn send_with_timeouts(
+  client: ende_fetch::Client,
+  request: http::Request<ende_fetch::ReqBody>,
+  timeouts: HttpTimeouts,
+) -> Result<http::Response<ResBody>, SendError> {
+  let url = redacted_url_text(&request.uri().to_string());
+  let response_limit = timeouts
+    .read_idle
+    .filter(|_| matches!(request.body(), ende_fetch::ReqBody::Empty(_)));
+  let send = client.send(request);
+  let result =
+    match response_limit {
+      Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+        HttpTimeoutError {
+          stage: HttpTimeoutStage::Response,
+          limit,
+          url: url.clone(),
+        }
+      })?,
+      None => send.await,
+    };
+  let response = result.map_err(|err| match timeouts.connect {
+    Some(limit) if err.is_connect_error() && is_timed_out(&err) => {
+      SendError::Timeout(HttpTimeoutError {
+        stage: HttpTimeoutStage::Connect,
+        limit,
+        url: url.clone(),
+      })
+    }
+    _ => SendError::Send(err),
+  })?;
+  // A limit too far off to compute is no limit.
+  let body_limit = timeouts
+    .read_idle
+    .filter(|limit| tokio::time::Instant::now().checked_add(*limit).is_some());
+  Ok(match body_limit {
+    Some(limit) => response.map(|body| {
+      http_body_util::BodyExt::boxed(IdleTimeoutBody {
+        inner: body,
+        limit,
+        sleep: Box::pin(tokio::time::sleep(limit)),
+        url,
+      })
+    }),
+    None => response,
+  })
+}
+
+/// Whether an `io::Error` with `TimedOut` caused `err` (the connector's
+/// connect timeout reports itself that way).
+fn is_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
+  let mut source = Some(err);
+  while let Some(err) = source {
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+      && io_err.kind() == std::io::ErrorKind::TimedOut
+    {
+      return true;
+    }
+    source = err.source();
+  }
+  false
+}
+
+/// (Ende only.) A response body that fails when no data arrives for
+/// `limit`.
+struct IdleTimeoutBody {
+  inner: ResBody,
+  limit: Duration,
+  sleep: Pin<Box<tokio::time::Sleep>>,
+  url: String,
+}
+
+impl http_body::Body for IdleTimeoutBody {
+  type Data = Bytes;
+  type Error = JsErrorBox;
+
+  fn poll_frame(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+  ) -> Poll<Option<Result<http_body::Frame<Bytes>, JsErrorBox>>> {
+    let this = &mut *self;
+    match Pin::new(&mut this.inner).poll_frame(cx) {
+      Poll::Ready(frame) => {
+        if let Some(deadline) =
+          tokio::time::Instant::now().checked_add(this.limit)
+        {
+          this.sleep.as_mut().reset(deadline);
+        }
+        Poll::Ready(frame)
+      }
+      Poll::Pending => match this.sleep.as_mut().poll(cx) {
+        Poll::Ready(()) => {
+          Poll::Ready(Some(Err(JsErrorBox::from_err(HttpTimeoutError {
+            stage: HttpTimeoutStage::Body,
+            limit: this.limit,
+            url: this.url.clone(),
+          }))))
+        }
+        Poll::Pending => Poll::Pending,
+      },
+    }
+  }
+
+  fn is_end_stream(&self) -> bool {
+    self.inner.is_end_stream()
+  }
+
+  fn size_hint(&self) -> http_body::SizeHint {
+    self.inner.size_hint()
+  }
 }
 
 pub struct HttpClientProvider {
   options: CreateHttpClientOptions,
   root_cert_store_provider: Option<Arc<dyn RootCertStoreProvider>>,
   client: OnceCell<ende_fetch::Client>,
+  timeouts: HttpTimeouts,
 }
 
 impl std::fmt::Debug for HttpClientProvider {
@@ -65,7 +276,16 @@ impl HttpClientProvider {
       },
       root_cert_store_provider,
       client: OnceCell::new(),
+      timeouts: HttpTimeouts::default(),
     }
+  }
+
+  /// (Ende only.) Limits how long requests wait on a server (none by
+  /// default).
+  pub fn with_timeouts(mut self, timeouts: HttpTimeouts) -> Self {
+    self.options.connect_timeout = timeouts.connect;
+    self.timeouts = timeouts;
+    self
   }
 
   /// Makes every connection this provider's clients open re-check the address
@@ -98,7 +318,10 @@ impl HttpClientProvider {
       )
       .map_err(JsErrorBox::from_err)
     })?;
-    Ok(HttpClient::new(client.clone()))
+    Ok(HttpClient {
+      client: client.clone(),
+      timeouts: self.timeouts,
+    })
   }
 }
 
@@ -145,6 +368,10 @@ pub enum DownloadErrorKind {
   #[class("Http")]
   #[error("Received unhandled Not Modified response.")]
   UnhandledNotModified,
+  /// (Ende only.)
+  #[class(inherit)]
+  #[error(transparent)]
+  Timeout(HttpTimeoutError),
   #[class(inherit)]
   #[error(transparent)]
   Other(JsErrorBox),
@@ -182,13 +409,18 @@ impl HttpClientResponse {
 #[derive(Debug)]
 pub struct HttpClient {
   client: ende_fetch::Client,
+  timeouts: HttpTimeouts,
 }
 
 impl HttpClient {
   // DO NOT make this public. You should always be creating one of these from
   // the HttpClientProvider
+  #[cfg(test)]
   fn new(client: ende_fetch::Client) -> Self {
-    Self { client }
+    Self {
+      client,
+      timeouts: HttpTimeouts::default(),
+    }
   }
 
   pub fn get(&self, url: Url) -> Result<RequestBuilder, http::Error> {
@@ -197,6 +429,7 @@ impl HttpClient {
     *req.uri_mut() = url.as_str().parse()?;
     Ok(RequestBuilder {
       client: self.client.clone(),
+      timeouts: self.timeouts,
       req,
     })
   }
@@ -211,6 +444,7 @@ impl HttpClient {
     *req.uri_mut() = url.as_str().parse()?;
     Ok(RequestBuilder {
       client: self.client.clone(),
+      timeouts: self.timeouts,
       req,
     })
   }
@@ -242,12 +476,7 @@ impl HttpClient {
     *request.uri_mut() = http::Uri::try_from(url.as_str())?;
     *request.headers_mut() = headers;
 
-    self
-      .client
-      .clone()
-      .send(request)
-      .await
-      .map_err(SendError::Send)
+    send_with_timeouts(self.client.clone(), request, self.timeouts).await
   }
 
   pub async fn download_text(&self, url: Url) -> Result<String, AnyError> {
@@ -326,12 +555,10 @@ impl HttpClient {
   ) -> Result<(http::Response<ende_fetch::ResBody>, Url), DownloadError> {
     let mut req = self.get(url.clone())?.build();
     *req.headers_mut() = headers.clone();
-    let mut response = self
-      .client
-      .clone()
-      .send(req)
-      .await
-      .map_err(|e| DownloadErrorKind::Fetch(e).into_box())?;
+    let mut response =
+      send_with_timeouts(self.client.clone(), req, self.timeouts)
+        .await
+        .map_err(download_error_from_send)?;
     let status = response.status();
     if status.is_redirection() && status != http::StatusCode::NOT_MODIFIED {
       let mut redirect_headers = headers.clone();
@@ -344,12 +571,10 @@ impl HttpClient {
         }
         *req.headers_mut() = redirect_headers.clone();
 
-        let new_response = self
-          .client
-          .clone()
-          .send(req)
-          .await
-          .map_err(|e| DownloadErrorKind::Fetch(e).into_box())?;
+        let new_response =
+          send_with_timeouts(self.client.clone(), req, self.timeouts)
+            .await
+            .map_err(download_error_from_send)?;
         let status = new_response.status();
         if status.is_redirection() {
           response = new_response;
@@ -362,6 +587,16 @@ impl HttpClient {
     } else {
       Ok((response, url))
     }
+  }
+}
+
+fn download_error_from_send(err: SendError) -> DownloadError {
+  match err {
+    SendError::Send(err) => DownloadErrorKind::Fetch(err).into_box(),
+    SendError::InvalidUri(err) => {
+      DownloadErrorKind::HttpParse(http::Error::from(err)).into_box()
+    }
+    SendError::Timeout(err) => DownloadErrorKind::Timeout(err).into_box(),
   }
 }
 
@@ -448,6 +683,7 @@ where
 
 pub struct RequestBuilder {
   client: ende_fetch::Client,
+  timeouts: HttpTimeouts,
   req: http::Request<ende_fetch::ReqBody>,
 }
 
@@ -460,7 +696,9 @@ impl RequestBuilder {
   pub async fn send(
     self,
   ) -> Result<http::Response<ende_fetch::ResBody>, AnyError> {
-    self.client.send(self.req).await.map_err(Into::into)
+    send_with_timeouts(self.client, self.req, self.timeouts)
+      .await
+      .map_err(Into::into)
   }
 
   pub fn build(self) -> http::Request<ende_fetch::ReqBody> {
@@ -870,5 +1108,140 @@ mod test {
       &Url::parse("https://npm.pkg.github.com/package").unwrap(),
       &Url::parse("http://npm.pkg.github.com/package").unwrap(),
     ));
+  }
+
+  // (Ende only.) Answers each connection by running `respond` on it, after
+  // reading the request.
+  async fn local_server<F, Fut>(respond: F) -> Url
+  where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        tokio::spawn(respond(stream));
+      }
+    });
+    Url::parse(&format!("http://127.0.0.1:{port}/file")).unwrap()
+  }
+
+  fn client_with_timeouts(seconds: u64) -> HttpClient {
+    HttpClientProvider::new(None, None)
+      .with_timeouts(HttpTimeouts::from_seconds(Some(seconds)))
+      .get_or_create()
+      .unwrap()
+  }
+
+  #[test]
+  fn redacted_url_drops_secrets() {
+    let url =
+      Url::parse("https://user:pass@jsr.test:8443/@x/a/meta.json?token=t#f")
+        .unwrap();
+    assert_eq!(
+      redacted_url(&url).as_str(),
+      "https://jsr.test:8443/@x/a/meta.json"
+    );
+    assert_eq!(
+      redacted_url_text("http://u:p@127.0.0.1:1/mod.ts?k=v"),
+      "http://127.0.0.1:1/mod.ts"
+    );
+    assert_eq!(redacted_url_text("not a url?k=v"), "not a url");
+  }
+
+  #[test]
+  fn http_timeouts_from_seconds() {
+    assert_eq!(HttpTimeouts::from_seconds(None), HttpTimeouts::DEFAULT);
+    assert_eq!(
+      HttpTimeouts::DEFAULT,
+      HttpTimeouts {
+        connect: Some(Duration::from_secs(30)),
+        read_idle: Some(Duration::from_secs(60)),
+      }
+    );
+    assert_eq!(
+      HttpTimeouts::from_seconds(Some(0)),
+      HttpTimeouts {
+        connect: None,
+        read_idle: None,
+      }
+    );
+    assert_eq!(
+      HttpTimeouts::from_seconds(Some(u64::MAX)),
+      HttpTimeouts {
+        connect: Some(Duration::from_secs(365 * 24 * 60 * 60)),
+        read_idle: Some(Duration::from_secs(365 * 24 * 60 * 60)),
+      }
+    );
+    assert_eq!(
+      HttpTimeouts::from_seconds(Some(5)),
+      HttpTimeouts {
+        connect: Some(Duration::from_secs(5)),
+        read_idle: Some(Duration::from_secs(5)),
+      }
+    );
+  }
+
+  #[tokio::test]
+  async fn times_out_waiting_for_the_response() {
+    let url = local_server(|stream| async move {
+      // never answer
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      drop(stream);
+    })
+    .await;
+    let err = client_with_timeouts(1)
+      .download(url.clone())
+      .await
+      .unwrap_err();
+    assert!(
+      matches!(err.as_kind(), DownloadErrorKind::Timeout(_)),
+      "{err:?}"
+    );
+    assert_eq!(
+      err.to_string(),
+      format!(
+        "No response within 1s from {url}. Wait longer with --http-timeout=<seconds> or ENDE_HTTP_TIMEOUT (0 waits forever)."
+      )
+    );
+  }
+
+  #[tokio::test]
+  async fn times_out_when_the_body_stops() {
+    let url = local_server(|mut stream| async move {
+      stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhalf")
+        .await
+        .unwrap();
+      tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    let err = client_with_timeouts(1)
+      .download(url.clone())
+      .await
+      .unwrap_err();
+    let expected = format!("No data within 1s while downloading {url}.");
+    assert!(err.to_string().contains(&expected), "{err}");
+  }
+
+  // The idle limit is per piece of data, not for the whole download.
+  #[tokio::test]
+  async fn a_slow_but_steady_body_is_not_cut_off() {
+    let url = local_server(|mut stream| async move {
+      stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+        .await
+        .unwrap();
+      for byte in b"hello" {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stream.write_all(&[*byte]).await.unwrap();
+      }
+    })
+    .await;
+    let body = client_with_timeouts(1).download(url).await.unwrap();
+    assert_eq!(body, b"hello");
   }
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use deno_error::JsErrorClass;
 use deno_graph::JsrPackageReqNotFoundError;
 use deno_graph::packages::JsrPackageInfo;
 use deno_graph::packages::JsrPackageVersionInfo;
@@ -25,6 +26,9 @@ pub struct PackageInfoLoadError {
   pub registry_url: String,
   /// A human readable description of what went wrong.
   pub reason: String,
+  /// (Ende only.) Whether the registry answered that there is no such
+  /// package, as opposed to failing to answer.
+  pub not_found: bool,
 }
 
 /// This is similar to a subset of `JsrCacheResolver` which fetches rather than
@@ -160,35 +164,45 @@ impl JsrFetchResolver {
     if let Some(info) = self.info_by_name.get(name) {
       return info.value().clone();
     }
-    let result =
-      self
-        .fetch_package_info(name)
-        .await
-        .map(Arc::new)
-        .map_err(|reason| {
-          Arc::new(PackageInfoLoadError {
-            registry_url: jsr_url().to_string(),
-            reason,
-          })
-        });
+    let result = self.fetch_package_info(name).await.map(Arc::new).map_err(
+      |(reason, not_found)| {
+        Arc::new(PackageInfoLoadError {
+          // (Ende only.) Without secrets: this goes into messages.
+          registry_url: crate::http_util::redacted_url(jsr_url()).to_string(),
+          reason,
+          not_found,
+        })
+      },
+    );
     self.info_by_name.insert(name.to_string(), result.clone());
     result
   }
 
+  /// Fails with the reason, and whether the registry said there is no such
+  /// package.
   async fn fetch_package_info(
     &self,
     name: &str,
-  ) -> Result<JsrPackageInfo, String> {
+  ) -> Result<JsrPackageInfo, (String, bool)> {
     let meta_url = self
       .meta_url(name)
-      .ok_or_else(|| format!("invalid package name: {name}"))?;
+      .ok_or_else(|| (format!("invalid package name: {name}"), false))?;
     let file = self
       .file_fetcher
       .fetch_bypass_permissions(&meta_url)
       .await
-      .map_err(|e| format!("{e:#}"))?;
+      .map_err(|e| {
+        // (Ende only.) The URL appears in the message without secrets.
+        let redacted = crate::http_util::redacted_url(&meta_url).to_string();
+        let mut reason = describe_fetch_error(&e);
+        for form in [meta_url.as_str().to_string(), meta_url_as_uri(&meta_url)]
+        {
+          reason = reason.replace(&form, &redacted);
+        }
+        (reason, e.get_class() == "NotFound")
+      })?;
     serde_json::from_slice::<JsrPackageInfo>(&file.source)
-      .map_err(|e| format!("failed to parse package metadata: {e}"))
+      .map_err(|e| (format!("failed to parse package metadata: {e}"), false))
   }
 
   pub async fn package_version_info(
@@ -212,6 +226,26 @@ impl JsrFetchResolver {
     let info = fetch_package_version_info().await.map(Arc::new);
     self.info_by_nv.insert(nv.clone(), info.clone());
     info
+  }
+}
+
+/// (Ende only.) How the HTTP client spells `url` in its errors.
+fn meta_url_as_uri(url: &ende_core::url::Url) -> String {
+  url
+    .as_str()
+    .parse::<http::Uri>()
+    .map(|uri| uri.to_string())
+    .unwrap_or_else(|_| url.to_string())
+}
+
+/// (Ende only.) The error with its cause, which says what went wrong
+/// ("Import '…' failed" alone doesn't).
+fn describe_fetch_error(err: &(dyn std::error::Error + 'static)) -> String {
+  match err.source() {
+    Some(source) => {
+      format!("{}: {source}", err.to_string().trim_end_matches('.'))
+    }
+    None => err.to_string(),
   }
 }
 

@@ -820,6 +820,9 @@ pub struct Flags {
   pub log_level: Option<Level>,
   /// (Ende only.) `--no-color`.
   pub no_color: bool,
+  /// (Ende only.) `--http-timeout`, in seconds (0 for no limit), or
+  /// `ENDE_HTTP_TIMEOUT` when the flag isn't given.
+  pub http_timeout: Option<u64>,
   pub minimum_dependency_age: Option<NewestDependencyDate>,
   pub no_remote: bool,
   pub no_lock: bool,

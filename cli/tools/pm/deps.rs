@@ -660,38 +660,61 @@ impl DepManager {
       .push(Change::Update(dep_id, new_version_req));
   }
 
-  pub fn commit_changes(&mut self) -> Result<(), AnyError> {
+  /// Applies the pending changes to the config files they belong to, and
+  /// returns them unwritten, with the dependencies that were skipped.
+  ///
+  /// (Ende only.) Writing is the caller's, so it can keep a backup of each
+  /// file first. The files are read again here, so a change is applied to
+  /// them as they are now: a dependency that is no longer there, or whose
+  /// requirement changed since this `DepManager` read it, is skipped with a
+  /// warning.
+  pub(super) fn apply_changes(
+    &mut self,
+  ) -> Result<(Vec<ConfigUpdater>, Vec<DepId>), AnyError> {
     let changes = std::mem::take(&mut self.pending_changes);
     let mut config_updaters = HashMap::new();
+    let mut skipped = Vec::new();
     for change in changes {
       match change {
         Change::Update(dep_id, version_req) => {
           // TODO: move most of this to ConfigUpdater
           let dep = &mut self.deps[dep_id.0];
-          dep.req.version_req = version_req.clone();
-          let DepLocation {
-            ende_json,
-            key_path,
-            ..
-          } = &dep.location;
+          let DepLocation { key_path, .. } = &dep.location;
+          let file_path = dep.location.file_path().into_owned();
           let updater =
             get_or_create_updater(&mut config_updaters, &dep.location)?;
 
           let Some(property) = updater.get_property_for_mutation(key_path)
           else {
             log::warn!(
-              "failed to find property at path {key_path:?} for file {}",
-              ende_json.specifier
+              "{} Skipped {}: it is no longer in {}.",
+              crate::colors::yellow("Warning"),
+              dep.alias_or_name(),
+              file_path.display()
             );
+            skipped.push(dep_id);
             continue;
           };
           let Some(string_value) = cst_string_literal(&property) else {
+            skipped.push(dep_id);
             continue;
           };
-          let mut req_reference =
-            JsrPackageReqReference::from_str(&string_value)
-              .unwrap()
-              .into_inner();
+          let req_reference = JsrPackageReqReference::from_str(&string_value)
+            .ok()
+            .map(|r| r.into_inner())
+            .filter(|r| r.req == dep.req);
+          let Some(mut req_reference) = req_reference else {
+            log::warn!(
+              "{} Skipped {}: {} changed it to \"{}\" since it was read.",
+              crate::colors::yellow("Warning"),
+              dep.alias_or_name(),
+              file_path.display(),
+              string_value
+            );
+            skipped.push(dep_id);
+            continue;
+          };
+          dep.req.version_req = version_req.clone();
           req_reference.req.version_req = version_req;
           let mut new_value = format!("jsr:{}", req_reference);
           if string_value.ends_with('/') && !new_value.ends_with('/') {
@@ -709,11 +732,7 @@ impl DepManager {
       }
     }
 
-    for (_, updater) in config_updaters {
-      updater.commit()?;
-    }
-
-    Ok(())
+    Ok((config_updaters.into_values().collect(), skipped))
   }
 
   /// Removes the lockfile specifier entries for the given dependencies and

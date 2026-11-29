@@ -674,10 +674,22 @@ impl LanguageServer {
   }
 }
 
+/// (Ende only.) The same limits on waiting for a server as the CLI's:
+/// `ENDE_HTTP_TIMEOUT`, or the defaults.
+fn lsp_http_timeouts() -> crate::http_util::HttpTimeouts {
+  let seconds = crate::args::http_timeout_from_env().unwrap_or_else(|err| {
+    lsp_warn!("{err:#}; using the default HTTP timeouts.");
+    None
+  });
+  crate::http_util::HttpTimeouts::from_seconds(seconds)
+}
+
 impl Inner {
   fn new(client: Client, performance: Arc<Performance>) -> Self {
     let cache = LspCache::default();
-    let http_client_provider = Arc::new(HttpClientProvider::new(None, None));
+    let http_client_provider = Arc::new(
+      HttpClientProvider::new(None, None).with_timeouts(lsp_http_timeouts()),
+    );
     let module_registry = ModuleRegistry::new(
       cache.ende_dir().registries_folder_path(),
       http_client_provider.clone(),
@@ -880,12 +892,15 @@ impl Inner {
     .unwrap_or_else(|_| RootCertStore::empty());
     let root_cert_store_provider =
       Arc::new(LspRootCertStoreProvider(root_cert_store));
-    self.http_client_provider = Arc::new(HttpClientProvider::new(
-      Some(root_cert_store_provider),
-      workspace_settings
-        .unsafely_ignore_certificate_errors
-        .clone(),
-    ));
+    self.http_client_provider = Arc::new(
+      HttpClientProvider::new(
+        Some(root_cert_store_provider),
+        workspace_settings
+          .unsafely_ignore_certificate_errors
+          .clone(),
+      )
+      .with_timeouts(lsp_http_timeouts()),
+    );
     self.module_registry = ModuleRegistry::new(
       ende_dir.registries_folder_path(),
       self.http_client_provider.clone(),

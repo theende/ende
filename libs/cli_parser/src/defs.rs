@@ -2545,6 +2545,15 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
     .set_true()
     .global()
 .help("Turn off colored output (also set by ENDE_NO_COLOR, NO_COLOR or FORCE_COLOR=0)"),
+  // (Ende only.)
+  ArgDef::new("http-timeout")
+    .long("http-timeout")
+    .action(ArgAction::Set)
+    .num_args(NumArgs::Exact(1))
+    .value_parser(ValueParser::U64)
+    .value_name("SECONDS")
+    .global()
+.help("How long to wait on a server when fetching modules and packages: to connect, and for each piece of data (not the whole download). 0 waits forever. Defaults to 30 seconds to connect and 60 for data (also set by ENDE_HTTP_TIMEOUT)"),
 ];
 
 pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {

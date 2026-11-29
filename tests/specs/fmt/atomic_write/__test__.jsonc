@@ -1,0 +1,23 @@
+// (Ende only.) `ende fmt` writes a formatted file atomically (a temporary
+// file renamed over it), keeps its permissions, and leaves formatted files
+// alone.
+{
+  "tempDir": true,
+  "steps": [
+    {
+      "if": "unix",
+      "args": "run -A setup.js",
+      "output": ""
+    },
+    {
+      "if": "unix",
+      "args": "fmt a.ts b.ts",
+      "output": "[WILDCARD]Checked 2 files\n"
+    },
+    {
+      "if": "unix",
+      "args": "run -A verify.js",
+      "output": "verify.out"
+    }
+  ]
+}

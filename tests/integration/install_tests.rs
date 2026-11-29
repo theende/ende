@@ -628,6 +628,45 @@ fn assert_pty_exit_code(pty: &mut Pty, expected: i32) {
   }
 }
 
+// (Ende only.) No command holds the workspace lock while it waits for a
+// person: an `ende check` that writes ende.lock finishes while `ende install`
+// sits at its approval question, and what each recorded is kept.
+#[test(flaky)]
+fn lockfile_write_does_not_wait_for_an_install_at_its_prompt() {
+  let context = TestContextBuilder::new()
+    .use_http_server()
+    .use_temp_cwd()
+    .build();
+  extension_project_with_changed_grant(&context);
+  context.temp_dir().write(
+    "remote.ts",
+    "import \"http://localhost:4545/subdir/print_hello.ts\";\n",
+  );
+
+  context.new_command().arg("install").with_pty(|mut pty| {
+    pty.expect("Approve these extension changes?");
+    let check = context
+      .new_command()
+      .args("check --allow-import remote.ts")
+      .spawn_with_piped_output();
+    let output = check
+      .wait_with_output_and_timeout(std::time::Duration::from_secs(60))
+      .expect("ende check waited for the install");
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    pty.write_raw("y\r\n");
+    assert_pty_exit_code(&mut pty, 0);
+  });
+  let lock = context.temp_dir().read_to_string("ende.lock");
+  assert_contains!(lock, "http://localhost:4545/subdir/print_hello.ts");
+  assert_contains!(lock, "\"env\"");
+  let output = context.new_command().args("run --quiet main.ts").run();
+  output.assert_matches_text("1\n");
+}
+
 // (Ende only.) --quiet hides logs, not questions: the approval still asks.
 #[test(flaky)]
 fn install_asks_even_with_quiet() {
