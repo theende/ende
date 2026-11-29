@@ -1558,6 +1558,57 @@ fn diagnose_import_map_entry_value(
   diagnostics.push(diagnostic.to_lsp_diagnostic(&range));
 }
 
+/// An error in the `isolate` section of `document`, an ende.json the editor
+/// uses, as `ende run` and `ende check` report it: until it is fixed, the
+/// editor types sandboxed imports as if they weren't sandboxed. (Ende only.)
+pub(crate) fn generate_config_file_diagnostics(
+  document: &Arc<OpenDocument>,
+  snapshot: &StateSnapshot,
+) -> Vec<lsp::Diagnostic> {
+  let specifier = uri_to_url(&document.uri);
+  let Some((scope, ConfigWatchedFileType::EndeJson)) =
+    snapshot.config.tree.watched_file_type(&specifier)
+  else {
+    return Vec::new();
+  };
+  let Some(data) = snapshot.config.tree.data_by_scope().get(scope) else {
+    return Vec::new();
+  };
+  let Err(error) = data.member_dir.workspace.to_isolate_config() else {
+    return Vec::new();
+  };
+  // At the `"isolate"` key, where the editor's text has it.
+  let text = document.text.as_ref();
+  let range = text
+    .find("\"isolate\"")
+    .map(|offset| {
+      let before = &text[..offset];
+      let line = before.matches('\n').count() as u32;
+      let character = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count() as u32;
+      lsp::Range {
+        start: lsp::Position { line, character },
+        end: lsp::Position {
+          line,
+          character: character + "\"isolate\"".len() as u32,
+        },
+      }
+    })
+    .unwrap_or_default();
+  vec![lsp::Diagnostic {
+    range,
+    severity: Some(lsp::DiagnosticSeverity::ERROR),
+    code: Some(lsp::NumberOrString::String("isolate-config".to_string())),
+    source: Some(DiagnosticSource::Ende.as_lsp_source().to_string()),
+    message: error.to_string(),
+    ..Default::default()
+  }]
+}
+
 pub(crate) fn generate_import_map_diagnostics(
   document: &Arc<OpenDocument>,
   snapshot: &StateSnapshot,
@@ -1648,6 +1699,8 @@ async fn generate_document_diagnostics(
 ) -> Result<Vec<lsp::Diagnostic>, AnyError> {
   let mut import_map_diagnostics =
     generate_import_map_diagnostics(document, snapshot);
+  import_map_diagnostics
+    .extend(generate_config_file_diagnostics(document, snapshot));
   if !document.is_diagnosable() {
     return Ok(import_map_diagnostics);
   }

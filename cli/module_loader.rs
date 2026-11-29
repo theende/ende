@@ -1336,6 +1336,11 @@ impl<TGraphContainer: ModuleGraphContainer>
       }
       return Ok(specifier);
     }
+    // A module two rules claim, neither inside the other, runs nowhere:
+    // the same refusal wherever it is imported or started from.
+    if let Some(error) = sandboxes.ambiguity_error(graph, &specifier) {
+      return Err(error);
+    }
     let id = match (self.sandbox, sandboxes.sandbox_of(graph, &specifier)) {
       (_, None) => return Ok(specifier),
       (Some(own), Some(id)) if id == own => return Ok(specifier),
@@ -1460,6 +1465,9 @@ impl<TGraphContainer: ModuleGraphContainer>
         graph.get(graph.resolve(specifier)),
         Some(deno_graph::Module::Json(_))
       ) || matches!(requested_module_type, RequestedModuleType::Json);
+    if let Some(error) = sandboxes.ambiguity_error(&graph, specifier) {
+      return Err(error);
+    }
     let target = sandboxes
       .sandbox_of(&graph, specifier)
       .or_else(|| sandboxes.sandbox_of(&main_graph, specifier));
@@ -2012,6 +2020,11 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
             return Err(JsErrorBox::from_err(err));
           }
         }
+      }
+
+      // A module two rules claim, neither inside the other, runs nowhere.
+      if let Some(sandboxes) = &inner.shared.sandboxes {
+        sandboxes.check_unambiguous(&graph_container.graph())?;
       }
 
       // What the pins approved stays where it was approved: a package

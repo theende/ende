@@ -16,6 +16,8 @@
 //!   its data as it is;
 //! - a class's type as its instances' handles (`__Remote` of the
 //!   instance), so `const w: Widget = await new Widget()` checks;
+//! - for a rule with `"sync": true`, the same without the `Promise`s: its
+//!   calls, `new`, statics and handles' methods return what crosses back;
 //! - exports that can't cross (a `let`/`var` binding, `then`) only as
 //!   types, through `export type *`, so a type-only use still works.
 //!   Importing one by value is an error at the import (see
@@ -114,25 +116,32 @@ pub fn stub_info(text: &str) -> Option<StubInfo> {
 
 /// The stub's TypeScript. `import` is the entry as the app's import
 /// resolved it, which the stub imports for types; `exports` are its
-/// exports, as its source shows them.
+/// exports, as its source shows them; `sync` is the rule's `"sync"`.
 pub fn stub_source(
   info: &StubInfo,
   import: &str,
   exports: &ModuleExports,
+  sync: bool,
 ) -> String {
   let import = serde_json::to_string(import).unwrap();
+  let results = if sync {
+    "its rule is sync, so every\n// call blocks and returns what crosses back"
+  } else {
+    "every\n// result is a Promise"
+  };
   let mut text = format!(
     "{INFO_PREFIX}{}\n\
      // Types of a module in the sandbox of isolate[{}] as its proxy\n\
-     // presents them: every call crosses to the sandbox's worker, so every\n\
-     // result is a Promise, and functions and objects with methods cross\n\
-     // as handles, whose calls are async too.\n\
+     // presents them: every call crosses to the sandbox's worker; {results}.\n\
+     // Functions and objects with methods cross as handles, whose calls\n\
+     // are the same.\n\
      import {import};\n\
      import type * as __entry from {import};\n\
      export type * from {import};\n\
-     {REMOTE_TYPES}",
+     {}",
     serde_json::to_string(info).unwrap(),
     serde_json::to_string(&info.rule).unwrap(),
+    remote_types(sync),
   );
   let mut index = 0;
   for (name, kind) in &exports.names {
@@ -173,7 +182,8 @@ pub fn stub_source(
 
 /// How values look once they cross (see `runtime/js/11_workers.js`):
 /// `__Proxied` is a function or class handle, whose calls, `new` and
-/// statics resolve to `Promise`s of what crosses back; `__Remote` is any
+/// statics resolve to `Promise`s of what crosses back (or return it, for a
+/// sync rule: see [`remote_types`]); `__Remote` is any
 /// value that crosses: functions and classes as handles, an object's
 /// methods as async methods (never `then`) and its data as it is, and
 /// built-in data as it is. TypeScript can't tell a class's instance from a
@@ -195,6 +205,18 @@ type __Proxied<T> = T extends abstract new (...args: infer A) => infer I
     : ((...args: A) => Promise<__Remote<Awaited<R>>>) & __Statics<T>
   : T;
 ";
+
+/// [`REMOTE_TYPES`], or for a sync rule the same without the `Promise`s.
+/// Written out rather than through an alias, which TypeScript would show
+/// in hovers and errors.
+fn remote_types(sync: bool) -> String {
+  if !sync {
+    return REMOTE_TYPES.to_string();
+  }
+  REMOTE_TYPES
+    .replace("Promise<__Remote<I>>", "__Remote<I>")
+    .replace("Promise<__Remote<Awaited<R>>>", "__Remote<Awaited<R>>")
+}
 
 /// The stub before the module's exports are known: it only brings the
 /// module into the graph. Each stub imports its module as code too, so a
@@ -239,13 +261,14 @@ fn unsupported_exports(exports: &ModuleExports) -> BTreeMap<String, String> {
 
 /// The stub of `entry` (an import's resolved specifier) whose module and
 /// its re-exports `source` holds; `manifest` is what its manifest asks for,
-/// for the editor. `None` if the module isn't a loaded JavaScript,
-/// TypeScript or JSON module.
+/// for the editor; `sync` is the rule's `"sync"`. `None` if the module
+/// isn't a loaded JavaScript, TypeScript or JSON module.
 pub fn stub_for(
   source: &dyn super::exports::ExportsSource,
   rule: &str,
   entry: &ModuleSpecifier,
   manifest: Result<Option<serde_json::Value>, String>,
+  sync: bool,
 ) -> Option<String> {
   match source.module(entry)? {
     super::exports::SourceModule::Json => {
@@ -260,7 +283,7 @@ pub fn stub_for(
         manifest: manifest.clone().ok().flatten(),
         manifest_error: manifest.err(),
       };
-      Some(stub_source(&info, entry.as_str(), &exports))
+      Some(stub_source(&info, entry.as_str(), &exports, sync))
     }
   }
 }
@@ -349,13 +372,35 @@ impl SandboxRules {
     target: Option<&ModuleSpecifier>,
   ) -> bool {
     let from = self.rule_of(referrer);
-    let crosses = |module: &ModuleSpecifier| {
-      self.rule_of(module).is_some_and(|to| Some(to) != from)
+    let names = match target {
+      Some(target) => vec![target, resolved],
+      None => vec![resolved],
     };
     referrer.scheme() != TYPES_SCHEME
       && referrer.scheme() != "data"
       && (is_code(resolved) || target.is_some_and(is_code))
-      && (crosses(resolved) || target.is_some_and(crosses))
+      && self
+        .rule_of_names(&names)
+        .is_some_and(|to| Some(to) != from)
+  }
+
+  /// The matcher of the rule that holds the module named by all of
+  /// `names` (its URL and those that redirect to it), as running would
+  /// put it.
+  pub fn rule_of_names(&self, names: &[&ModuleSpecifier]) -> Option<&str> {
+    let id = self
+      .classifier
+      .sandbox_of_names(names, &|url| paths_of(url, &self.sys))?;
+    self
+      .config
+      .rules
+      .get_index(id.0)
+      .map(|(matcher, _)| matcher.as_str())
+  }
+
+  /// Whether `rule`'s calls are sync (`"sync": true`).
+  pub fn is_sync(&self, rule: &str) -> bool {
+    self.config.rules.get(rule).is_some_and(|rule| rule.sync)
   }
 
   /// The `permissions` of the manifest `module` (in the sandbox of `rule`,
@@ -467,10 +512,6 @@ impl IsolateTypes {
     })
   }
 
-  fn rule_of(&self, specifier: &ModuleSpecifier) -> Option<&str> {
-    self.rules.rule_of(specifier)
-  }
-
   /// A resolver that sends an import from outside every sandbox into a
   /// module a sandbox holds to its stub, and everything else to `inner`.
   pub fn resolver<'a>(
@@ -493,13 +534,20 @@ impl IsolateTypes {
     graph: &ModuleGraph,
   ) -> Vec<ModuleSpecifier> {
     let mut found = HashMap::new();
+    // Each redirect's module, by the rule all its names put it under.
+    let mut rule_of_target = HashMap::new();
     for from in graph.redirects.keys() {
       let target = graph.resolve(from);
-      if self.rules.rule_of(target).is_some()
-        && self.rules.rule_of(from) != self.rules.rule_of(target)
-        && is_code(target)
-      {
+      let mut names = vec![target, from];
+      for other in graph.redirects.keys() {
+        if graph.resolve(other) == target && !names.contains(&other) {
+          names.push(other);
+        }
+      }
+      let to = self.rules.rule_of_names(&names);
+      if to.is_some() && self.rules.rule_of(from) != to && is_code(target) {
         found.insert(from.clone(), target.clone());
+        rule_of_target.insert(target.clone(), to);
       }
     }
     if found.is_empty() {
@@ -518,7 +566,9 @@ impl IsolateTypes {
         dependency
           .get_code()
           .and_then(|code| found.get(code))
-          .is_some_and(|target| self.rules.rule_of(target) != own)
+          .is_some_and(|target| {
+            rule_of_target.get(target).copied().flatten() != own
+          })
       }) {
         importers.push(module.specifier.clone());
       }
@@ -544,11 +594,17 @@ impl IsolateTypes {
         continue;
       };
       let target = graph.resolve(&entry).clone();
-      let Some(rule) = self.rule_of(&target).or_else(|| self.rule_of(&entry))
-      else {
+      let mut names = vec![&target, &entry];
+      for from in graph.redirects.keys() {
+        if graph.resolve(from) == &target && !names.contains(&from) {
+          names.push(from);
+        }
+      }
+      let Some(rule) = self.rules.rule_of_names(&names) else {
         continue;
       };
-      let Some(text) = stub_for(graph, rule, &entry, Ok(None)) else {
+      let sync = self.rules.is_sync(rule);
+      let Some(text) = stub_for(graph, rule, &entry, Ok(None), sync) else {
         continue;
       };
       self.stubs.borrow_mut().insert(stub.clone(), text);
@@ -875,8 +931,9 @@ mod test {
           .to_string()
       )])
     );
-    let text = stub_source(&info, "file:///app/vendor/a/mod.ts", &exports);
-    assert_eq!(stub_info(&text), Some(info));
+    let text =
+      stub_source(&info, "file:///app/vendor/a/mod.ts", &exports, false);
+    assert_eq!(stub_info(&text), Some(info.clone()));
     assert!(text.contains(
       "import \"file:///app/vendor/a/mod.ts\";\nimport type * as __entry from \"file:///app/vendor/a/mod.ts\";\nexport type * from \"file:///app/vendor/a/mod.ts\";"
     ));
@@ -898,6 +955,13 @@ mod test {
     assert!(text.contains(
       "export type { counter } from \"file:///app/vendor/a/mod.ts\";"
     ));
+    // A sync rule's calls return what crosses back, not a Promise.
+    let sync =
+      stub_source(&info, "file:///app/vendor/a/mod.ts", &exports, true);
+    assert!(text.contains("=> Promise<__Remote<I>>"));
+    assert!(!sync.contains("Promise<"), "{sync}");
+    assert!(sync.contains("(new (...args: A) => __Remote<I>)"));
+    assert!(sync.contains("(...args: A) => __Remote<Awaited<R>>"));
   }
 
   #[test]

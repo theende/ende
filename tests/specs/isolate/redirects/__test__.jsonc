@@ -1,0 +1,45 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A module runs under the narrowest of the rules matching any URL it was
+    // imported by or redirected to, whatever their order: a CDN's
+    // unversioned URL redirecting to a versioned one keeps the exact rule's
+    // grant...
+    "an_exact_rule_on_a_redirect_wins": {
+      "args": "run --quiet --cert RootCA.pem --allow-read --allow-import=localhost:5545 main_pkg.ts",
+      "output": "Recorded isolate[\"https://localhost:5545/isolate/pkg\"] in ende.lock; it will run with: no permissions\npkg: denied: NotCapable\n"
+    },
+    // ...so does a redirect out of a strict prefix into the broad one...
+    "a_strict_prefix_on_a_redirect_wins": {
+      "args": "run --quiet --cert RootCA.pem --allow-read --allow-import=localhost:5545 main_strict.ts",
+      "output": "Recorded isolate[\"https://localhost:5545/isolate/strict/\"] in ende.lock; it will run with: import localhost:5545\nstrict/mod.ts: denied: NotCapable\n"
+    },
+    // ...and one from the broad prefix into the strict one.
+    "a_redirect_into_a_strict_prefix": {
+      "args": "run --quiet --cert RootCA.pem --allow-read --allow-import=localhost:5545 main_wide.ts",
+      "output": "Recorded isolate[\"https://localhost:5545/isolate/strict/\"] in ende.lock; it will run with: import localhost:5545\nwide/mod.ts: denied: NotCapable\n"
+    },
+    // The same inside a sandbox: a computed import from the broad sandbox
+    // through the strict prefix's redirect runs nested under the strict
+    // rule, whose worker knows the redirect too.
+    "a_nested_import_through_a_redirect": {
+      "args": "run --quiet --cert RootCA.pem --allow-read --allow-import=localhost:5545 main_nested.ts",
+      "output": "[WILDCARD]own: READ x\nRecorded isolate[\"https://localhost:5545/isolate/strict/\"] in ende.lock; [WILDLINE]\nvia strict/: denied: NotCapable\n"
+    },
+    "audit": {
+      "args": "audit --quiet --cert RootCA.pem --allow-import=localhost:5545 main_pkg.ts",
+      "output": "audit.out"
+    },
+    // Two rules along a redirect, neither inside the other: refused.
+    "unrelated_rules_along_a_redirect_are_refused": {
+      "args": "run --quiet --config ambiguous.json --cert RootCA.pem --allow-import=localhost:5545 main_ambiguous.ts",
+      "output": "ambiguous.out",
+      "exitCode": 1
+    },
+    "unrelated_rules_along_a_redirect_in_audit": {
+      "args": "audit --quiet --config ambiguous.json --cert RootCA.pem --allow-import=localhost:5545 main_ambiguous.ts",
+      "output": "ambiguous.out",
+      "exitCode": 1
+    }
+  }
+}

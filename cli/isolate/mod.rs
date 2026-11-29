@@ -312,22 +312,73 @@ pub struct SandboxId(pub usize);
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Classification {
   /// The modules some rule matches. A module matched by several rules
-  /// belongs to the first one written. Every other module runs in the app.
+  /// belongs to the one inside every other (see `Classifier::choose`).
+  /// Every other module runs in the app.
   pub sandboxes: BTreeMap<ModuleSpecifier, SandboxId>,
   /// Rules that match no module of the graph, in declaration order.
   pub unmatched: Vec<SandboxId>,
+  /// Modules two rules match without one lying inside the other, with the
+  /// two: running or auditing a graph that holds one is an error. (They are
+  /// in `sandboxes` too, under the first, for typing.)
+  pub ambiguous: BTreeMap<ModuleSpecifier, (SandboxId, SandboxId)>,
+  /// Of the rules in `unmatched`, those that do match modules, each of
+  /// which a narrower rule takes: one such module, with that rule.
+  pub taken: BTreeMap<SandboxId, (ModuleSpecifier, SandboxId)>,
 }
 
 impl Classification {
-  /// A warning for each rule that matches nothing.
+  /// The error for the first ambiguous module, if any.
+  pub fn ambiguity_error(&self, config: &IsolateConfig) -> Option<String> {
+    let (module, (first, second)) = self.ambiguous.iter().next()?;
+    let matcher = |id: &SandboxId| {
+      config
+        .rules
+        .get_index(id.0)
+        .map(|(matcher, _)| matcher.as_str())
+        .unwrap_or_default()
+    };
+    Some(ambiguous_rule_message(
+      module,
+      matcher(first),
+      matcher(second),
+    ))
+  }
+
+  /// A warning for each rule that sandboxes nothing: it matches no
+  /// module, or narrower rules take every module it matches.
   pub fn warnings(&self, config: &IsolateConfig) -> Vec<String> {
+    let matcher = |id: &SandboxId| {
+      config
+        .rules
+        .get_index(id.0)
+        .map(|(matcher, _)| matcher.as_str())
+    };
     self
       .unmatched
       .iter()
-      .filter_map(|id| config.rules.get_index(id.0))
-      .map(|(matcher, _)| unmatched_rule_warning(matcher))
+      .filter_map(|id| {
+        let own = matcher(id)?;
+        Some(match self.taken.get(id) {
+          Some((module, winner)) => {
+            taken_rule_warning(own, module, matcher(winner)?)
+          }
+          None => unmatched_rule_warning(own),
+        })
+      })
       .collect()
   }
+}
+
+/// The warning for rule `matcher`, whose every module a narrower rule
+/// takes: `module` is one, which `winner` takes.
+pub fn taken_rule_warning(
+  matcher: &str,
+  module: &ModuleSpecifier,
+  winner: &str,
+) -> String {
+  format!(
+    "isolate[\"{matcher}\"] matches modules in the graph, but a narrower rule takes each of them ({module} runs under isolate[\"{winner}\"]), so it sandboxes nothing."
+  )
 }
 
 pub fn unmatched_rule_warning(matcher: &str) -> String {
@@ -337,12 +388,15 @@ pub fn unmatched_rule_warning(matcher: &str) -> String {
 }
 
 /// Puts each module of `graph`, including those that failed to load, under
-/// the first rule of `config` that matches it.
+/// the most specific rule of `config` that matches it.
 ///
 /// - A module is matched by its final specifier and by every specifier that
 ///   redirects to it, through any number of hops, so a redirect out of a
-///   sandboxed URL prefix doesn't take its module out of the sandbox. The
-///   lowest-numbered rule matching any of these names wins.
+///   sandboxed URL prefix doesn't take its module out of the sandbox. Of all
+///   the rules matching any of these names (or paths), the one that lies
+///   inside every other wins, whatever order they are written in (see
+///   [`Rule::narrower_than`]); if none does, the module is ambiguous
+///   (`Classification::ambiguous`), and running or auditing it is an error.
 /// - `jsr:@scope/name` matches the package's modules on the registry at
 ///   `jsr_url`, whatever their version.
 /// - A local folder matches a module when the module's path, as the graph
@@ -374,21 +428,63 @@ pub fn classify(
     }
   }
   let mut sandboxes = BTreeMap::new();
+  let mut ambiguous = BTreeMap::new();
+  // For each rule that matches a module another rule takes, one of them.
+  let mut lost = BTreeMap::new();
   for (specifier, names) in names {
-    if let Some(id) =
-      classifier.first_match(names.into_iter(), &|url| paths_of(url, sys))
-    {
-      sandboxes.insert(specifier.clone(), id);
+    let matching =
+      classifier.matching(names.into_iter(), &|url| paths_of(url, sys));
+    match classifier.choose_among(&matching) {
+      Choice::None => {}
+      Choice::Rule(id) => {
+        sandboxes.insert(specifier.clone(), id);
+        for other in matching.iter().filter(|other| **other != id.0) {
+          lost
+            .entry(SandboxId(*other))
+            .or_insert_with(|| (specifier.clone(), id));
+        }
+      }
+      Choice::Ambiguous(first, second) => {
+        sandboxes.insert(specifier.clone(), first);
+        ambiguous.insert(specifier.clone(), (first, second));
+      }
     }
   }
   let unmatched = (0..classifier.rules.len())
     .map(SandboxId)
-    .filter(|id| !sandboxes.values().any(|matched| matched == id))
-    .collect();
+    .filter(|id| {
+      !sandboxes.values().any(|matched| matched == id)
+        && !ambiguous.values().any(|(_, second)| second == id)
+    })
+    .collect::<Vec<_>>();
+  lost.retain(|id, _| unmatched.contains(id));
   Classification {
     sandboxes,
     unmatched,
+    ambiguous,
+    taken: lost,
   }
+}
+
+/// Which rule a module's names and paths put it under.
+enum Choice {
+  None,
+  Rule(SandboxId),
+  /// Two of the rules that match it, neither inside the other: the lower
+  /// one first.
+  Ambiguous(SandboxId, SandboxId),
+}
+
+/// The error for `module`, which rules `first` and `second` both match
+/// without one lying inside the other (see [`Rule::narrower_than`]).
+pub fn ambiguous_rule_message(
+  module: &ModuleSpecifier,
+  first: &str,
+  second: &str,
+) -> String {
+  format!(
+    "{module} is matched by both isolate[\"{first}\"] and isolate[\"{second}\"] (through a redirect or a symlink), and neither rule's folder or URL lies inside the other's, so Ende can't tell which sandbox runs it. Change the rules so that only one matches it, or so that one lies inside the other"
+  )
 }
 
 /// The rules of an `isolate` config, ready to match modules one by one.
@@ -413,17 +509,59 @@ impl Classifier {
     }
   }
 
-  /// The sandbox of the module `specifier` resolves to in `graph`, as
-  /// [`classify`] puts it: matched by its final specifier or by any that
-  /// redirects to it. A module not in the graph (yet) is matched by
-  /// `specifier` alone. `paths` gives a `file:` URL's paths, as written and
-  /// with symlinks resolved (see [`paths_of`]).
-  pub fn sandbox_of(
+  /// The sandbox of the module `specifier` resolves to in `graphs`, as
+  /// [`classify`] puts it, with every name each graph gives it: its final
+  /// specifier and every one that redirects to it. A module not in the
+  /// graphs (yet) is matched by `specifier` alone. `paths` gives a `file:`
+  /// URL's paths, as written and with symlinks resolved (see [`paths_of`]).
+  #[cfg(test)]
+  pub fn sandbox_of_in(
     &self,
-    graph: &ModuleGraph,
+    graphs: &[&ModuleGraph],
     specifier: &ModuleSpecifier,
     paths: &dyn Fn(&Url) -> Vec<PathBuf>,
   ) -> Option<SandboxId> {
+    let mut names = Vec::new();
+    for graph in graphs {
+      for name in Self::names_of(graph, specifier) {
+        if !names.contains(&name) {
+          names.push(name);
+        }
+      }
+    }
+    self.first_match(names.into_iter(), paths)
+  }
+
+  /// The rule `names`, the names of one module, put it under (see
+  /// [`Self::choose`]).
+  pub fn sandbox_of_names(
+    &self,
+    names: &[&ModuleSpecifier],
+    paths: &dyn Fn(&Url) -> Vec<PathBuf>,
+  ) -> Option<SandboxId> {
+    self.first_match(names.iter().copied(), paths)
+  }
+
+  /// The two rules that make the module named by `names` ambiguous, if
+  /// they do (see [`Self::choose`]).
+  pub fn ambiguity_of_names(
+    &self,
+    names: &[&ModuleSpecifier],
+    paths: &dyn Fn(&Url) -> Vec<PathBuf>,
+  ) -> Option<(SandboxId, SandboxId)> {
+    match self.choose(names.iter().copied(), paths) {
+      Choice::Ambiguous(first, second) => Some((first, second)),
+      Choice::None | Choice::Rule(_) => None,
+    }
+  }
+
+  /// Every name of the module `specifier` resolves to in `graph`: its
+  /// final specifier, `specifier`, and every specifier that redirects to
+  /// it.
+  pub(crate) fn names_of<'a>(
+    graph: &'a ModuleGraph,
+    specifier: &'a ModuleSpecifier,
+  ) -> Vec<&'a ModuleSpecifier> {
     let target = graph.resolve(specifier);
     let mut names = vec![target];
     if target != specifier {
@@ -434,7 +572,7 @@ impl Classifier {
         names.push(from);
       }
     }
-    self.first_match(names.into_iter(), paths)
+    names
   }
 
   /// The rule that matches `specifier` by itself, without a graph to
@@ -448,12 +586,43 @@ impl Classifier {
     self.first_match(std::iter::once(specifier), paths)
   }
 
-  /// The lowest-numbered rule that matches any of `names`.
+  /// The rule `names` put a module under (see [`Self::choose`]). An
+  /// ambiguous module gets the lower of two rules that make it so, only so
+  /// that the type checker and the editor can type it: running and auditing
+  /// it are errors (see `SandboxRegistry::check_unambiguous`).
   fn first_match<'a>(
     &self,
     names: impl Iterator<Item = &'a ModuleSpecifier>,
     paths: &dyn Fn(&Url) -> Vec<PathBuf>,
   ) -> Option<SandboxId> {
+    match self.choose(names, paths) {
+      Choice::None => None,
+      Choice::Rule(id) | Choice::Ambiguous(id, _) => Some(id),
+    }
+  }
+
+  /// Of the rules that match any of `names` (a module's final specifier
+  /// and those that redirect to it) or their paths, the one that lies
+  /// inside every other ([`Rule::narrower_than`]), whatever order they are
+  /// written in. A redirect from a narrower rule's URL keeps its module in
+  /// that rule, and a broad rule never wins over a narrower one that also
+  /// matches. If no rule lies inside every other (two unrelated prefixes
+  /// along a redirect, two folders reached through a symlink, two rules for
+  /// the same folder or URL), the module is ambiguous.
+  fn choose<'a>(
+    &self,
+    names: impl Iterator<Item = &'a ModuleSpecifier>,
+    paths: &dyn Fn(&Url) -> Vec<PathBuf>,
+  ) -> Choice {
+    self.choose_among(&self.matching(names, paths))
+  }
+
+  /// The rules (by index) that match any of `names` or their paths.
+  fn matching<'a>(
+    &self,
+    names: impl Iterator<Item = &'a ModuleSpecifier>,
+    paths: &dyn Fn(&Url) -> Vec<PathBuf>,
+  ) -> Vec<usize> {
     let names = names
       .map(|name| {
         let name_paths = if self.has_folder_rules() {
@@ -464,15 +633,40 @@ impl Classifier {
         (name, name_paths)
       })
       .collect::<Vec<_>>();
-    self
-      .rules
-      .iter()
-      .position(|rule| {
-        names
-          .iter()
-          .any(|(name, paths)| rule.matches(name, paths, &self.jsr_url))
+    (0..self.rules.len())
+      .filter(|index| {
+        names.iter().any(|(name, paths)| {
+          self.rules[*index].matches(name, paths, &self.jsr_url)
+        })
       })
-      .map(SandboxId)
+      .collect()
+  }
+
+  /// Of `matching` (see [`Self::matching`]), the rule that lies inside
+  /// every other (see [`Self::choose`]).
+  fn choose_among(&self, matching: &[usize]) -> Choice {
+    let narrowest = matching.iter().find(|index| {
+      matching.iter().all(|other| {
+        other == *index
+          || self.rules[**index]
+            .narrower_than(&self.rules[*other], &self.jsr_url)
+      })
+    });
+    match (narrowest, matching) {
+      (Some(index), _) => Choice::Rule(SandboxId(*index)),
+      (None, []) => Choice::None,
+      (None, [first, rest @ ..]) => {
+        // One rule the first isn't inside, to name.
+        let second = rest
+          .iter()
+          .find(|other| {
+            !self.rules[*first]
+              .narrower_than(&self.rules[**other], &self.jsr_url)
+          })
+          .unwrap_or(&rest[0]);
+        Choice::Ambiguous(SandboxId(*first), SandboxId(*second))
+      }
+    }
   }
 
   fn has_folder_rules(&self) -> bool {
@@ -639,6 +833,60 @@ impl Rule {
     Self {
       matcher: matcher.clone(),
       folder_paths,
+    }
+  }
+
+  /// Whether this rule lies strictly inside `other`, so that it wins a
+  /// module both match. A folder lies inside another when its folder as
+  /// written is inside the other's as written, or its folder with symlinks
+  /// resolved is inside the other's resolved (and not the other way round
+  /// either way). A URL rule lies inside a URL prefix it starts with (an
+  /// exact URL or a longer prefix); a jsr package counts as the prefix of
+  /// its folder on the registry. Equal ones (one folder or URL named twice,
+  /// a jsr package and a prefix of exactly its registry folder) lie inside
+  /// neither, nor do a folder and a URL rule.
+  fn narrower_than(&self, other: &Rule, jsr_url: &Url) -> bool {
+    fn inside(path: &Path, folder: &Path) -> bool {
+      path != folder && path.starts_with(folder)
+    }
+    match (self.url_scope(jsr_url), other.url_scope(jsr_url)) {
+      (Some((own, _)), Some((outer, outer_is_prefix))) => {
+        outer_is_prefix && own != outer && own.starts_with(&outer)
+      }
+      (None, None) => {
+        let (Some(written), Some(real), Some(other_written), Some(other_real)) = (
+          self.folder_paths.first(),
+          self.folder_paths.last(),
+          other.folder_paths.first(),
+          other.folder_paths.last(),
+        ) else {
+          return false;
+        };
+        (inside(written, other_written) || inside(real, other_real))
+          && !(inside(other_written, written) || inside(other_real, real))
+      }
+      _ => false,
+    }
+  }
+
+  /// For a URL or jsr rule: what it matches as a URL, normalized, and
+  /// whether that is a prefix. `None` for a folder.
+  fn url_scope(&self, jsr_url: &Url) -> Option<(String, bool)> {
+    match &self.matcher {
+      IsolateMatcher::Folder(_) => None,
+      IsolateMatcher::UrlPrefix(prefix) => {
+        Some((normalized_for_match(prefix).to_string(), true))
+      }
+      IsolateMatcher::Url(url) => {
+        Some((normalized_for_match(url).to_string(), false))
+      }
+      IsolateMatcher::JsrPackage(name) => Some((
+        jsr_url
+          .join(&format!("{name}/"))
+          .map(|folder| normalized_for_match(&folder).to_string())
+          .unwrap_or_default(),
+        true,
+      )),
     }
   }
 
@@ -1020,8 +1268,9 @@ mod test {
           "https://final.test/d.js".to_string(),
           "https://cdn.example.com/lib/".to_string()
         ),
-        // Matched by both rules, through its redirect and its own URL: the
-        // first rule written wins.
+        // Matched by both rules, through its redirect and its own URL,
+        // neither inside the other: ambiguous (see below), listed under the
+        // first only for typing.
         (
           "https://other.test/b.js".to_string(),
           "https://other.test/".to_string()
@@ -1031,6 +1280,14 @@ mod test {
           "https://other.test/".to_string()
         ),
       ]
+    );
+    assert_eq!(
+      classification
+        .ambiguous
+        .keys()
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>(),
+      vec!["https://other.test/b.js"]
     );
     // Without the other.test rule, b.js stays in the lib/ sandbox.
     let rules = config(
@@ -1096,9 +1353,11 @@ mod test {
     let sys = CliSys::default();
     let classifier = Classifier::new(&config, &jsr_url(), &sys);
     let sandbox_of = |specifier: &str| {
-      classifier.sandbox_of(&graph, &Url::parse(specifier).unwrap(), &|url| {
-        paths_of(url, &sys)
-      })
+      classifier.sandbox_of_in(
+        &[&graph],
+        &Url::parse(specifier).unwrap(),
+        &|url| paths_of(url, &sys),
+      )
     };
     // By the URL that redirects to it, and by its final URL.
     assert_eq!(sandbox_of("https://short.test/c.js"), Some(SandboxId(0)));
@@ -1130,8 +1389,11 @@ mod test {
     let classifier = Classifier::new(&config, &jsr_url(), &sys);
     let graph = ModuleGraph::new(GraphKind::CodeOnly);
     let sandbox_of = |specifier: &str| {
-      classifier
-        .sandbox_of(&graph, &Url::parse(specifier).unwrap(), &|_| Vec::new())
+      classifier.sandbox_of_in(
+        &[&graph],
+        &Url::parse(specifier).unwrap(),
+        &|_| Vec::new(),
+      )
     };
     for (specifier, id) in [
       ("https://cdn.example.com/lib/a.ts", 0),
@@ -1160,34 +1422,242 @@ mod test {
   }
 
   #[tokio::test]
-  async fn first_matching_rule_wins() {
+  async fn the_most_specific_rule_wins_in_any_order() {
     let base = Url::parse("file:///app/ende.json").unwrap();
     let graph = graph(
       "file:///app/main.ts",
       &[
         (
           "file:///app/main.ts",
-          "import 'https://cdn.example.com/lib/a.ts';",
+          "import 'https://cdn.example.com/lib/a.ts';\nimport 'https://cdn.example.com/lib/deep/b.ts';\nimport 'https://cdn.example.com/lib/c.ts';\nimport './vendor/a/x.ts';\nimport './vendor/a/b/y.ts';\nimport 'https://registry.test/@std/csv/1.0.0/mod.ts';",
         ),
         ("https://cdn.example.com/lib/a.ts", ""),
+        ("https://cdn.example.com/lib/deep/b.ts", ""),
+        ("https://cdn.example.com/lib/c.ts", ""),
+        ("file:///app/vendor/a/x.ts", ""),
+        ("file:///app/vendor/a/b/y.ts", ""),
+        ("https://registry.test/@std/csv/1.0.0/mod.ts", ""),
       ],
       None,
     )
     .await;
-    let config = config(
+    let rules = [
+      ("https://cdn.example.com/lib/a.ts", "exact"),
+      ("https://cdn.example.com/lib/", "prefix"),
+      ("https://cdn.example.com/lib/deep/", "deeper prefix"),
+      ("./vendor/a/", "outer folder"),
+      ("./vendor/a/b/", "inner folder"),
+      ("https://registry.test/", "registry prefix"),
+      ("jsr:@std/csv", "package"),
+    ];
+    let expected = [
+      ("https://cdn.example.com/lib/a.ts", "exact"),
+      ("https://cdn.example.com/lib/c.ts", "prefix"),
+      ("https://cdn.example.com/lib/deep/b.ts", "deeper prefix"),
+      ("file:///app/vendor/a/x.ts", "outer folder"),
+      ("file:///app/vendor/a/b/y.ts", "inner folder"),
+      ("https://registry.test/@std/csv/1.0.0/mod.ts", "package"),
+    ];
+    // Declared in order and reversed: the same rule wins either way.
+    for reversed in [false, true] {
+      let mut ordered = rules.to_vec();
+      if reversed {
+        ordered.reverse();
+      }
+      let config = config(
+        ende_core::serde_json::Value::Object(
+          ordered
+            .iter()
+            .map(|(matcher, _)| {
+              (matcher.to_string(), json!({ "permissions": [] }))
+            })
+            .collect(),
+        ),
+        &base,
+      );
+      let classification =
+        classify(&graph, &config, &jsr_url(), &CliSys::default());
+      let found = classification
+        .sandboxes
+        .iter()
+        .map(|(module, id)| {
+          let matcher = config.rules.get_index(id.0).unwrap().0;
+          let name = rules.iter().find(|(m, _)| m == matcher).unwrap().1;
+          (module.to_string(), name)
+        })
+        .collect::<BTreeMap<_, _>>();
+      assert_eq!(
+        found,
+        expected
+          .iter()
+          .map(|(module, name)| (module.to_string(), *name))
+          .collect::<BTreeMap<_, _>>(),
+        "reversed: {reversed}"
+      );
+      // Each rule holds a module, so none is reported as matching nothing.
+      let unmatched = classification
+        .unmatched
+        .iter()
+        .map(|id| config.rules.get_index(id.0).unwrap().0.as_str())
+        .collect::<Vec<_>>();
+      assert_eq!(
+        unmatched,
+        vec!["https://registry.test/"],
+        "reversed: {reversed}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn a_narrower_rule_along_a_redirect_wins() {
+    let base = Url::parse("file:///app/ende.json").unwrap();
+    let redirect =
+      |to: &str| Source::<String, String>::Redirect(to.to_string());
+    let module = |specifier: &str| Source::Module {
+      specifier: specifier.to_string(),
+      maybe_headers: None,
+      content: String::new(),
+    };
+    let loader = MemoryLoader::new(
+      vec![
+        (
+          "file:///app/main.ts".to_string(),
+          Source::Module {
+            specifier: "file:///app/main.ts".to_string(),
+            maybe_headers: None,
+            content: "import 'https://cdn.test/pkg'; import 'https://cdn.test/strict/a.js'; import 'https://cdn.test/wide/b.js';".to_string(),
+          },
+        ),
+        // A CDN's unversioned URL redirecting to a versioned one.
+        (
+          "https://cdn.test/pkg".to_string(),
+          redirect("https://cdn.test/pkg@1.2.3/mod.js"),
+        ),
+        (
+          "https://cdn.test/pkg@1.2.3/mod.js".to_string(),
+          module("https://cdn.test/pkg@1.2.3/mod.js"),
+        ),
+        // Out of a strict prefix into the broad one, and the other way.
+        (
+          "https://cdn.test/strict/a.js".to_string(),
+          redirect("https://cdn.test/other/a.js"),
+        ),
+        (
+          "https://cdn.test/other/a.js".to_string(),
+          module("https://cdn.test/other/a.js"),
+        ),
+        (
+          "https://cdn.test/wide/b.js".to_string(),
+          redirect("https://cdn.test/strict/b.js"),
+        ),
+        (
+          "https://cdn.test/strict/b.js".to_string(),
+          module("https://cdn.test/strict/b.js"),
+        ),
+      ],
+      Vec::new(),
+    );
+    let analyzer = deno_graph::ast::CapturingModuleAnalyzer::default();
+    let mut graph = ModuleGraph::new(GraphKind::CodeOnly);
+    graph
+      .build(
+        vec![Url::parse("file:///app/main.ts").unwrap()],
+        Vec::new(),
+        &loader,
+        deno_graph::BuildOptions {
+          module_analyzer: &analyzer,
+          ..Default::default()
+        },
+      )
+      .await;
+    graph.valid().unwrap();
+    let rules = [
+      ("https://cdn.test/", json!({ "permissions": ["read"] })),
+      ("https://cdn.test/pkg", json!({ "permissions": [] })),
+      ("https://cdn.test/strict/", json!({ "permissions": [] })),
+    ];
+    for reversed in [false, true] {
+      let mut ordered = rules.to_vec();
+      if reversed {
+        ordered.reverse();
+      }
+      let config = config(
+        ende_core::serde_json::Value::Object(
+          ordered
+            .iter()
+            .map(|(matcher, rule)| (matcher.to_string(), rule.clone()))
+            .collect(),
+        ),
+        &base,
+      );
+      let classification =
+        classify(&graph, &config, &jsr_url(), &CliSys::default());
+      assert_eq!(
+        sandboxed(&classification, &config),
+        vec![
+          (
+            "https://cdn.test/other/a.js".to_string(),
+            "https://cdn.test/strict/".to_string()
+          ),
+          (
+            "https://cdn.test/pkg@1.2.3/mod.js".to_string(),
+            "https://cdn.test/pkg".to_string()
+          ),
+          (
+            "https://cdn.test/strict/b.js".to_string(),
+            "https://cdn.test/strict/".to_string()
+          ),
+        ],
+        "reversed: {reversed}"
+      );
+      assert!(classification.ambiguous.is_empty());
+      assert!(classification.unmatched.len() == 1, "reversed: {reversed}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_jsr_package_and_a_prefix_of_its_registry_folder_are_ambiguous() {
+    let base = Url::parse("file:///app/ende.json").unwrap();
+    let graph = graph(
+      "file:///app/main.ts",
+      &[
+        (
+          "file:///app/main.ts",
+          "import 'https://registry.test/@std/csv/1.0.0/mod.ts';",
+        ),
+        ("https://registry.test/@std/csv/1.0.0/mod.ts", ""),
+      ],
+      None,
+    )
+    .await;
+    let tied = config(
       json!({
-        "https://cdn.example.com/lib/a.ts": { "permissions": [] },
-        "https://cdn.example.com/lib/": { "permissions": ["net"] },
+        "jsr:@std/csv": { "permissions": [] },
+        "https://registry.test/@std/csv/": { "permissions": ["read"] },
       }),
       &base,
     );
     let classification =
-      classify(&graph, &config, &jsr_url(), &CliSys::default());
+      classify(&graph, &tied, &jsr_url(), &CliSys::default());
+    assert_eq!(
+      classification.ambiguity_error(&tied).unwrap(),
+      "https://registry.test/@std/csv/1.0.0/mod.ts is matched by both isolate[\"jsr:@std/csv\"] and isolate[\"https://registry.test/@std/csv/\"] (through a redirect or a symlink), and neither rule's folder or URL lies inside the other's, so Ende can't tell which sandbox runs it. Change the rules so that only one matches it, or so that one lies inside the other"
+    );
+    // A prefix around the registry folder is wider: the package wins.
+    let wider = config(
+      json!({
+        "https://registry.test/@std/": { "permissions": ["read"] },
+        "jsr:@std/csv": { "permissions": [] },
+      }),
+      &base,
+    );
+    let classification =
+      classify(&graph, &wider, &jsr_url(), &CliSys::default());
+    assert!(classification.ambiguous.is_empty());
     assert_eq!(
       classification.sandboxes.values().collect::<Vec<_>>(),
-      vec![&SandboxId(0)]
+      [&SandboxId(1)]
     );
-    assert_eq!(classification.unmatched, vec![SandboxId(1)]);
   }
 
   #[tokio::test]
@@ -1423,6 +1893,76 @@ mod test {
     std::os::unix::fs::symlink("../../outside.ts", real.join("out.ts"))
       .unwrap();
     (dir, root)
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn folders_are_ranked_by_containment_through_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CliSys::default().fs_canonicalize(dir.path()).unwrap();
+    // vendor/a/b is a link to real_b; vendor/x/m a link to ../y/m.
+    for folder in ["vendor/a", "real_b", "vendor/x", "vendor/y/m"] {
+      std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink("../../real_b", root.join("vendor/a/b"))
+      .unwrap();
+    std::os::unix::fs::symlink("../y/m", root.join("vendor/x/m")).unwrap();
+    for file in ["vendor/a/mod.ts", "real_b/mod.ts", "vendor/y/m/mod.ts"] {
+      std::fs::write(root.join(file), "").unwrap();
+    }
+    let url = |path: &str| {
+      deno_path_util::url_from_file_path(&root.join(path)).unwrap()
+    };
+    let base = url("ende.json");
+    let (main, a, b, m) = (
+      url("main.ts"),
+      url("vendor/a/mod.ts"),
+      url("vendor/a/b/mod.ts"),
+      url("vendor/x/m/mod.ts"),
+    );
+    let graph = graph(
+      main.as_str(),
+      &[
+        (
+          main.as_str(),
+          &format!("import '{a}'; import '{b}'; import '{m}';"),
+        ),
+        (a.as_str(), ""),
+        (b.as_str(), ""),
+        (m.as_str(), ""),
+      ],
+      None,
+    )
+    .await;
+    // The inner folder, written inside the outer one, wins though it really
+    // lies elsewhere, in either order.
+    for rules in [
+      json!({ "./vendor/a/": { "permissions": ["read"] }, "./vendor/a/b/": { "permissions": [] } }),
+      json!({ "./vendor/a/b/": { "permissions": [] }, "./vendor/a/": { "permissions": ["read"] } }),
+    ] {
+      let config = config(rules, &base);
+      let classification =
+        classify(&graph, &config, &jsr_url(), &CliSys::default());
+      let rule_of = |module: &Url| {
+        let id = classification.sandboxes.get(module).unwrap();
+        config.rules.get_index(id.0).unwrap().0.clone()
+      };
+      assert_eq!(rule_of(&a), "./vendor/a/");
+      assert_eq!(rule_of(&b), "./vendor/a/b/");
+      assert!(classification.ambiguous.is_empty());
+    }
+    // Matched by one folder by its path and by an unrelated one by its real
+    // path: ambiguous.
+    let config = config(
+      json!({ "./vendor/x/": { "permissions": [] }, "./vendor/y/": { "permissions": ["read"] } }),
+      &base,
+    );
+    let classification =
+      classify(&graph, &config, &jsr_url(), &CliSys::default());
+    assert_eq!(
+      classification.ambiguous.keys().collect::<Vec<_>>(),
+      vec![&m]
+    );
   }
 
   #[cfg(unix)]

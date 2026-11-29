@@ -1,0 +1,27 @@
+{
+  "tempDir": true,
+  "tests": {
+    // `ende check` reports an invalid `isolate` section as `ende run` does,
+    // instead of typing the import as if it weren't sandboxed.
+    "bad_sync_check": {
+      "args": "check --quiet --config bad_sync.json main.ts",
+      "output": "error: isolate[\"./vendor/s/\"].sync must be true or false.\n",
+      "exitCode": 1
+    },
+    "bad_sync_run": {
+      "args": "run --quiet --config bad_sync.json main.ts",
+      "output": "error: isolate[\"./vendor/s/\"].sync must be true or false.\n",
+      "exitCode": 1
+    },
+    "unknown_field_check": {
+      "args": "check --quiet --config unknown_field.json main.ts",
+      "output": "error: Unknown field \"sinc\" in isolate[\"./vendor/s/\"]. Expected \"permissions\" or \"sync\".\n",
+      "exitCode": 1
+    },
+    "bad_permissions_check": {
+      "args": "check --quiet --config bad_permissions.json main.ts",
+      "output": "error: Unknown permission \"fly\" in isolate[\"./vendor/s/\"].permissions. Expected one of: all, read, write, import, env, net, run, ffi, sys.\n",
+      "exitCode": 1
+    }
+  }
+}

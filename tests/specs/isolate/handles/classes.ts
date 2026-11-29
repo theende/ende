@@ -34,8 +34,11 @@ try {
 } catch (e) {
   console.log((e as Error).name, (e as Error).message, e instanceof RangeError);
 }
-// `then` is never proxied: a handle isn't a thenable.
-console.log(await new Thenable());
+// `then` is never proxied: a handle isn't a thenable, and `new` gives the
+// instance, never what its `then` resolves to.
+const instance = await new Thenable();
+// deno-lint-ignore no-explicit-any
+console.log(typeof (instance as any).then, await instance.ping());
 const { thenable } = await wrapped();
 console.log(
   // deno-lint-ignore no-explicit-any

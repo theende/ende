@@ -171,7 +171,7 @@ impl LspScopedResolver {
       return None;
     }
     let (module, text) = self.extension_source_text(resolved)?;
-    let rule = rules.rule_of(&module).or_else(|| rules.rule_of(resolved))?;
+    let rule = rules.rule_of_names(&[&module, resolved])?;
     let manifest = rules.manifest_of(
       rule,
       &module,
@@ -183,6 +183,7 @@ impl LspScopedResolver {
       rule,
       resolved,
       manifest,
+      rules.is_sync(rule),
     )?;
     crate::isolate::types::data_stub(&stub)
   }

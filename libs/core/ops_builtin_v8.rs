@@ -621,6 +621,10 @@ pub fn op_decode<'s, 'i>(
   }
 }
 
+/// Why a runtime that refuses shared memory (see
+/// `JsRuntime::refuse_shared_memory`) doesn't clone a SharedArrayBuffer.
+const SHARED_MEMORY_REFUSED: &str = "A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension";
+
 struct SerializeDeserialize<'a> {
   host_objects: Option<v8::Local<'a, v8::Array>>,
   error_callback: Option<v8::Local<'a, v8::Function>>,
@@ -679,6 +683,11 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
       return None;
     }
     let state = JsRuntime::state_from(scope);
+    if state.refuse_shared_memory.get() {
+      let message = v8::String::new(scope, SHARED_MEMORY_REFUSED)?;
+      self.throw_data_clone_error(scope, message);
+      return None;
+    }
     match &state.shared_array_buffer_store {
       Some(shared_array_buffer_store) => {
         let backing_store = shared_array_buffer.get_backing_store();
@@ -794,6 +803,16 @@ impl v8::ValueDeserializerImpl for SerializeDeserialize<'_> {
       return None;
     }
     let state = JsRuntime::state_from(scope);
+    if state.refuse_shared_memory.get() {
+      // Taken out of the store all the same, so it isn't kept alive there.
+      if let Some(store) = &state.shared_array_buffer_store {
+        store.take(transfer_id);
+      }
+      let message = v8::String::new(scope, SHARED_MEMORY_REFUSED)?;
+      let error = v8::Exception::type_error(scope, message);
+      scope.throw_exception(error);
+      return None;
+    }
     match &state.shared_array_buffer_store {
       Some(shared_array_buffer_store) => {
         let backing_store = shared_array_buffer_store.take(transfer_id)?;
@@ -1227,6 +1246,12 @@ pub fn op_structured_clone<'s, 'i>(
     .v8_string(scope)
     .unwrap();
   let non_serializable_brand = Some(v8::Symbol::for_key(scope, key));
+  // SharedArrayBuffers go from the serializer to the deserializer here,
+  // out-of-band, as for a BroadcastChannel: the clone stays in this thread,
+  // so it never goes through the store a runtime that refuses shared
+  // memory refuses it in (see `JsRuntime::refuse_shared_memory`). (Ende
+  // only.)
+  let shared = Rc::new(RefCell::new(Vec::new()));
 
   let serialize_deserialize = Box::new(SerializeDeserialize {
     host_objects: None,
@@ -1235,7 +1260,7 @@ pub fn op_structured_clone<'s, 'i>(
     host_object_brand,
     non_serializable_brand,
     deserializers: None,
-    broadcast_shared_array_buffers: None,
+    broadcast_shared_array_buffers: Some(shared.clone()),
   });
   let value_serializer = v8::ValueSerializer::new(scope, serialize_deserialize);
   value_serializer.write_header();
@@ -1263,7 +1288,7 @@ pub fn op_structured_clone<'s, 'i>(
     host_object_brand,
     deserializers,
     non_serializable_brand: None,
-    broadcast_shared_array_buffers: None,
+    broadcast_shared_array_buffers: Some(shared),
   });
   let value_deserializer =
     v8::ValueDeserializer::new(scope, serialize_deserialize, &vector);

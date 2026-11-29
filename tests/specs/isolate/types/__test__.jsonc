@@ -39,6 +39,21 @@
       "output": "TS2322 [ERROR]: Type 'Promise<string>' is not assignable to type 'string'.[WILDCARD]class_sync.ts:4:7[WILDCARD]",
       "exitCode": 1
     },
+    // A sync rule's exports are typed without Promises; classes and handles
+    // keep their shapes, with sync methods.
+    "sync_rule": {
+      "args": "check --quiet sync_rule.ts",
+      "output": ""
+    },
+    "sync_rule_runs": {
+      "args": "run --quiet --check sync_rule.ts",
+      "output": "Recorded [WILDLINE]\nA b C D e\n"
+    },
+    "sync_rule_result_used_as_a_promise": {
+      "args": "check --quiet sync_rule_as_promise.ts",
+      "output": "TS2322 [ERROR]: Type 'string' is not assignable to type 'Promise<string>'.[WILDCARD]sync_rule_as_promise.ts:3:7[WILDCARD]",
+      "exitCode": 1
+    },
     // A let binding is an error at the import, as when the app runs.
     "let_import": {
       "args": "check --quiet let_import.ts",

@@ -534,6 +534,14 @@ async fn main_server(
     (_, "/isolate/redirect_into_sandbox.ts") => {
       Ok(redirect_resp("/run/extension_lockfile/remote_ext.ts"))
     }
+    // Redirects between nested rules (tests/specs/isolate/redirects): a
+    // CDN-style unversioned URL to a versioned one, out of a strict prefix
+    // into the broad one, and from the broad one into the strict one.
+    (_, "/isolate/pkg") => Ok(redirect_resp("/isolate/pkg@1.2.3/reads.ts")),
+    (_, "/isolate/strict/mod.ts") => Ok(redirect_resp("/isolate/reads.ts")),
+    (_, "/isolate/wide/mod.ts") => {
+      Ok(redirect_resp("/isolate/strict/reads.ts"))
+    }
     (_, "/redirect_to_file.json") => {
       // A remote module that redirects to a local file, which must be refused.
       let path = testdata_path()

@@ -93,6 +93,11 @@ pub async fn audit(
   }
 
   let classification = isolate::classify(&graph, &config, jsr_url(), &sys);
+  // A module two rules claim, neither inside the other, runs nowhere, so
+  // there is nothing to report for it but that.
+  if let Some(message) = classification.ambiguity_error(&config) {
+    return Err(deno_error::JsErrorBox::type_error(message).into());
+  }
 
   // What each rule runs with: grant ∩ the manifests its entries in this
   // graph declare (see `crate::isolate`) ∩ the app.
@@ -224,8 +229,10 @@ pub async fn audit(
       entry.write_text(&mut output);
     }
     if !unmatched.is_empty() {
-      output
-        .push_str(&format!("{}\n", colors::bold("Rules that match nothing:")));
+      output.push_str(&format!(
+        "{}\n",
+        colors::bold("Rules that sandbox nothing:")
+      ));
       for warning in classification.warnings(&config) {
         output.push_str(&format!("  {warning}\n"));
       }

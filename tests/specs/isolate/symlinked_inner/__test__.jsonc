@@ -1,0 +1,64 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A folder rule written inside another wins though its folder is a link
+    // to elsewhere: rules are ranked by which folder lies inside which, as
+    // written or with symlinks resolved.
+    "a_linked_inner_folder_wins": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read main.ts",
+          "output": "[WILDCARD]app -> b: NotCapable: ./vendor/a/b/: Requires read access to \"data/x.txt\"[WILDCARD]\nb -> b: local\n"
+        }
+      ]
+    },
+    "a_linked_inner_folder_imported_from_the_outer_one": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read main2.ts",
+          "output": "[WILDCARD]app -> a -> b: nested: NotCapable: ./vendor/a/b/: Requires read access to \"data/x.txt\"[WILDCARD]"
+        }
+      ]
+    },
+    // A module one folder rule matches by its path and an unrelated one by
+    // its real path: refused, naming both.
+    "unrelated_folders_through_a_link_are_refused": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --config ambiguous.json main_ambiguous.ts",
+          "output": "ambiguous.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // The same refusal when an app worker starts from it.
+    "an_app_worker_gets_the_same_refusal": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read --config ambiguous.json worker_ambiguous.ts",
+          "output": "worker_ambiguous.out"
+        }
+      ]
+    }
+  }
+}

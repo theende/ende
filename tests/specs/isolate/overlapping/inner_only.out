@@ -1,0 +1,2 @@
+[WILDCARD]Warning isolate["./vendor/a/"] matches modules in the graph, but a narrower rule takes each of them (file:///[WILDCARD]/vendor/a/b/[WILDCARD].ts runs under isolate["./vendor/a/b/"]), so it sandboxes nothing.
+[WILDCARD]b -> b: local

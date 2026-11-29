@@ -1,0 +1,25 @@
+{
+  "version": "5",
+  "isolate": {
+    "./vendor/a/": {
+      "grant": {
+        "read": [
+          "./data"
+        ]
+      },
+      "runs": [
+        {
+          "grant": {
+            "read": [
+              "./data"
+            ]
+          }
+        }
+      ],
+      "manifests": {
+        "./vendor/a/b/mod.ts": null,
+        "./vendor/a/mod.ts": null
+      }
+    }
+  }
+}

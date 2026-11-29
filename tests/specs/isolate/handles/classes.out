@@ -7,5 +7,5 @@ getter undefined
 tally 2 5 0
 Class constructor Counter cannot be invoked without 'new'
 RangeError too far true
-resolved in the sandbox
+undefined pong
 undefined true pong

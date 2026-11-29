@@ -170,6 +170,10 @@ pub struct WorkerThread {
   /// For a sandbox's worker, its rule: a write root posted to it is checked
   /// first (see `op_host_post_message`).
   sandbox_rule: Option<String>,
+  /// For a sandbox's worker, the waker `op_host_recv_message` last waited
+  /// with, so that `op_host_recv_message_blocking`, which takes its place in
+  /// the channel while it blocks, can wake it to wait again.
+  recv_waker: Option<Rc<RefCell<Option<std::task::Waker>>>>,
 }
 
 impl WorkerThread {
@@ -207,6 +211,7 @@ ende_core::extension!(
     op_host_post_message_raw,
     op_host_recv_message,
     op_host_recv_message_sync,
+    op_host_recv_message_blocking,
   ],
   options = {
     create_web_worker_cb: Arc<CreateWebWorkerCb>,
@@ -662,6 +667,9 @@ fn spawn_worker(
     ctrl_closed: false,
     message_closed: false,
     termination_requested: false,
+    recv_waker: posted_roots_checked_for
+      .is_some()
+      .then(|| Rc::new(RefCell::new(None))),
     sandbox_rule: posted_roots_checked_for,
   };
 
@@ -777,23 +785,31 @@ async fn op_host_recv_message(
   state: Rc<RefCell<OpState>>,
   #[scoped] id: WorkerId,
 ) -> Result<Option<RecvMessageData>, MessagePortError> {
-  let (worker_handle, cancel_handle) = {
+  let (worker_handle, cancel_handle, recv_waker) = {
     let s = state.borrow();
     let workers_table = s.borrow::<WorkersTable>();
     let maybe_handle = workers_table.get(&id);
     if let Some(handle) = maybe_handle {
-      (handle.worker_handle.clone(), handle.cancel_handle.clone())
+      (
+        handle.worker_handle.clone(),
+        handle.cancel_handle.clone(),
+        handle.recv_waker.clone(),
+      )
     } else {
       // If handle was not found it means worker has already shutdown
       return Ok(None);
     }
   };
 
-  let ret = worker_handle
-    .port
-    .recv(state.clone())
-    .or_cancel(cancel_handle)
-    .await;
+  let mut recv = std::pin::pin!(worker_handle.port.recv(state.clone()));
+  let ret = std::future::poll_fn(|cx| {
+    if let Some(slot) = &recv_waker {
+      *slot.borrow_mut() = Some(cx.waker().clone());
+    }
+    recv.as_mut().poll(cx)
+  })
+  .or_cancel(cancel_handle)
+  .await;
   match ret {
     Ok(Ok(ret)) => {
       if ret.is_none() {
@@ -822,6 +838,75 @@ fn op_host_recv_message_sync(
     }
   };
   worker_handle.port.try_recv_sync(state)
+}
+
+/// Waits for the next message from sandbox worker `id`, blocking this
+/// thread, for a call into a sandbox whose rule is `"sync": true` (see
+/// `requestSync` in `runtime/js/11_workers.js`). `None` once the worker is
+/// gone: its side of the channel closes when it stops, so a worker that
+/// exits or fails wakes this instead of leaving it blocked. The messages it
+/// takes are the ones `op_host_recv_message` would get; that op waits on the
+/// same channel, so it is woken afterwards to wait again. (Ende only.)
+#[op2]
+#[serde]
+fn op_host_recv_message_blocking(
+  state: &mut OpState,
+  #[scoped] id: WorkerId,
+) -> Result<Option<JsMessageData>, MessagePortError> {
+  let (worker_handle, recv_waker) = {
+    let workers_table = state.borrow::<WorkersTable>();
+    match workers_table.get(&id) {
+      Some(handle) => (handle.worker_handle.clone(), handle.recv_waker.clone()),
+      None => return Ok(None),
+    }
+  };
+  let Some(recv_waker) = recv_waker else {
+    return Err(MessagePortError::Generic(JsErrorBox::type_error(
+      "Only a sandbox's worker is waited for this way",
+    )));
+  };
+  let received = recv_blocking(&worker_handle.port.rx);
+  // Polling put this thread's waker in the channel in place of the
+  // event loop's, so wake that one: its receive polls again, and waits.
+  if let Some(waker) = recv_waker.borrow_mut().take() {
+    waker.wake();
+  }
+  Ok(received.map(|(data, transferables)| JsMessageData {
+    data,
+    transferables: ende_web::serialize_transferables(state, transferables),
+  }))
+}
+
+/// The next message of `rx`, blocking this thread until one comes; `None`
+/// once every sender is gone.
+fn recv_blocking<T>(
+  rx: &RefCell<tokio::sync::mpsc::UnboundedReceiver<T>>,
+) -> Option<T> {
+  let waker =
+    std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+  let mut cx = std::task::Context::from_waker(&waker);
+  // Unconstrained: this runs inside the event loop's task, and a channel
+  // polled as that task answers `Pending` (and wakes at once) when its
+  // tokio budget is spent, which can't be renewed while this blocks, so the
+  // loop below would spin forever.
+  let recv = std::future::poll_fn(|cx| rx.borrow_mut().poll_recv(cx));
+  let mut recv = std::pin::pin!(tokio::task::unconstrained(recv));
+  loop {
+    match recv.as_mut().poll(&mut cx) {
+      std::task::Poll::Ready(received) => return received,
+      // Woken by the sender, or spuriously: poll again.
+      std::task::Poll::Pending => std::thread::park(),
+    }
+  }
+}
+
+/// Wakes a thread parked in `recv_blocking`.
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.unpark();
+  }
 }
 
 /// Post message to guest worker as host
@@ -900,4 +985,59 @@ fn op_host_post_message_raw(
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::cell::RefCell;
+  use std::time::Duration;
+
+  use super::recv_blocking;
+
+  #[test]
+  fn recv_blocking_waits_for_a_message() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    let rx = RefCell::new(rx);
+    let sender = std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_millis(50));
+      tx.send(1).unwrap();
+    });
+    assert_eq!(recv_blocking(&rx), Some(1));
+    sender.join().unwrap();
+    // Every sender is gone.
+    assert_eq!(recv_blocking(&rx), None);
+  }
+
+  #[test]
+  fn recv_blocking_returns_with_the_tasks_budget_spent() {
+    // Called from an op, it runs inside the event loop's task, whose tokio
+    // budget may be spent: polled as that task, the channel would then
+    // answer `Pending` and wake at once, forever, since the task can't
+    // yield to get a new budget while this blocks.
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+      runtime.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let rx = RefCell::new(rx);
+        for i in 0..1000 {
+          tx.send(i).unwrap();
+        }
+        let mut received = 0;
+        while tokio::task::coop::has_budget_remaining() {
+          let next = rx.borrow_mut().try_recv();
+          assert!(next.is_ok());
+          tokio::task::coop::consume_budget().await;
+          received += 1;
+        }
+        let _ = done.send((received, recv_blocking(&rx)));
+      });
+    });
+    let (received, next) = result
+      .recv_timeout(Duration::from_secs(10))
+      .expect("recv_blocking spun with the budget spent");
+    assert_eq!(next, Some(received));
+  }
 }

@@ -856,19 +856,16 @@ impl ModuleGraphBuilder {
       None
     };
     // So does every import from the app into a sandboxed module (see
-    // `crate::isolate::types`).
+    // `crate::isolate::types`). An invalid `isolate` section is an error,
+    // as it is when the app runs: typing the imports as unsandboxed would
+    // hide it.
     let isolate_types = if graph.graph_kind().include_types() {
-      self
+      let config = self
         .cli_options
         .workspace()
         .to_isolate_config()
-        .ok()
-        .and_then(|config| {
-          crate::isolate::types::IsolateTypes::new(
-            &config,
-            crate::args::jsr_url(),
-          )
-        })
+        .map_err(JsErrorBox::from_err)?;
+      crate::isolate::types::IsolateTypes::new(&config, crate::args::jsr_url())
     } else {
       None
     };

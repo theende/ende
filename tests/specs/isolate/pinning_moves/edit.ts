@@ -3,7 +3,6 @@ const [what] = Ende.args;
 const outer =
   '"./vendor/": { "permissions": { "read": ["./data"], "env": true } }';
 const inner = '"./vendor/m/": { "permissions": [] }';
-const outerRead = '"./vendor/": { "permissions": { "read": ["./data"] } }';
 const write = (rules: string[]) =>
   Ende.writeTextFileSync(
     "ende.json",
@@ -19,11 +18,8 @@ switch (what) {
   case "reorder":
     write([outer, inner]);
     break;
-  case "read_after":
-    write([inner, outerRead]);
-    break;
-  case "read_first":
-    write([outerRead, inner]);
+  case "inner_read":
+    write(['"./vendor/m/": { "permissions": { "read": ["./data"] } }', outer]);
     break;
   case "inner_only":
     write([inner]);

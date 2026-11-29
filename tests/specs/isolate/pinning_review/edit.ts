@@ -27,12 +27,10 @@ switch (what) {
     replace("ende.json", '"./vendor/m/"', '"./Vendor/m/"');
     replace("ende.json", '"env": true', '"env": true, "sys": true');
     break;
+  // A broader rule in place of the package's own: with both declared,
+  // the more specific one would keep it.
   case "overlap":
-    replace(
-      "ende.json",
-      '"isolate": {',
-      '"isolate": {\n    "./vendor/": { "permissions": { "read": ["./data"], "env": true } },',
-    );
+    replace("ende.json", '"./vendor/m/"', '"./vendor/"');
     break;
   case "rename":
     Ende.renameSync("vendor/m/mod.ts", "vendor/m/index.ts");

@@ -1,0 +1,62 @@
+{
+  "tempDir": true,
+  "tests": {
+    // A module matched by a folder rule and by one inside it belongs to the
+    // inner one, whichever is written first.
+    "the_inner_rule_wins": {
+      "args": "run --quiet --allow-read main.ts",
+      "output": "main.out"
+    },
+    "in_either_order": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-write reorder.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read main.ts",
+          "output": "[WILDCARD]app -> b: NotCapable: ./vendor/a/b/[WILDCARD]app -> a -> b: nested: NotCapable: ./vendor/a/b/[WILDCARD]b -> b: local\n"
+        }
+      ]
+    },
+    // Neither rule is reported as matching nothing.
+    "no_unmatched_warning": {
+      "args": "run --allow-read main.ts",
+      "output": "main.out"
+    },
+    // A rule whose every module a narrower rule takes is said so, naming
+    // one, rather than "matches no module".
+    "an_outer_rule_that_takes_nothing": {
+      "args": "run inner_only.ts",
+      "output": "inner_only.out"
+    },
+    "audit": {
+      "args": "audit --quiet main.ts",
+      "output": "audit.out"
+    },
+    // A lockfile that recorded the inner rule's modules under the outer one
+    // (before the inner rule held them) refuses the move until
+    // `ende install` approves it.
+    "an_old_pin_fails_closed": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write use_old_lock.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read main.ts",
+          "output": "old_pin_blocked.out",
+          "exitCode": 1
+        },
+        {
+          "args": "install --entrypoint main.ts --yes",
+          "output": "[WILDCARD]Recorded the approved changes[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --allow-read --frozen main.ts",
+          "output": "[WILDCARD]app -> b: NotCapable: ./vendor/a/b/[WILDCARD]b -> b: local\n"
+        }
+      ]
+    }
+  }
+}

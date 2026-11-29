@@ -49,8 +49,9 @@
         }
       ]
     },
-    // Nor when the broader rule is put first.
-    "a_package_doesnt_move_to_a_broader_sandbox_when_rules_are_reordered": {
+    // The order rules are written in decides nothing: the more specific
+    // rule keeps its package, so a reorder moves nothing.
+    "reordering_the_rules_moves_nothing": {
       "steps": [
         {
           "args": "run --quiet --allow-read --allow-env main.ts",
@@ -74,26 +75,12 @@
         },
         {
           "args": "run --quiet --allow-read --allow-env --frozen main.ts",
-          "output": "moved_blocked.out",
-          "exitCode": 1
+          "output": "m: NotCapable | NotCapable other: data | string\n"
         },
-        {
-          "args": "install --entrypoint main.ts --frozen --yes",
-          "output": "[WILDCARD]The lockfile is out of date[WILDCARD]",
-          "exitCode": 1
-        },
-        {
-          "args": "install --entrypoint main.ts --yes",
-          "output": "[WILDCARD]takes over ./vendor/m/mod.ts, which isolate[\"./vendor/m/\"] sandboxed[WILDCARD]Recorded the approved changes[WILDCARD]"
-        },
-        // Approved, the move holds for any spelling, and runs write nothing.
+        // Under any spelling.
         {
           "args": "run --quiet --allow-read --allow-env --frozen main_query.ts",
-          "output": "m: data | string\n"
-        },
-        {
-          "args": "run --quiet --allow-read --allow-env --frozen main.ts",
-          "output": "m: data | string other: data | string\n"
+          "output": "m: NotCapable | NotCapable\n"
         }
       ]
     },
@@ -104,38 +91,8 @@
       "output": "badkey.out",
       "exitCode": 1
     },
-    // A package is held to its rule by what the rule covers, not by the spelling an entry was recorded under: a query or a fragment doesn't move it either.
-    "another_spelling_after_a_reorder": {
-      "steps": [
-        {
-          "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "Recorded [WILDLINE]\nm: data | string other: data | string\n"
-        },
-        {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts add_inner",
-          "output": ""
-        },
-        {
-          "args": "install --entrypoint main.ts --yes",
-          "output": "[WILDCARD]Recorded the approved changes[WILDCARD]"
-        },
-        {
-          "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "m: NotCapable | NotCapable other: data | string\n"
-        },
-        {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
-          "output": ""
-        },
-        {
-          "args": "run --quiet --allow-read --allow-env --frozen main_query.ts",
-          "output": "[WILDCARD]now falls under isolate[\"./vendor/\"][WILDCARD]",
-          "exitCode": 1
-        }
-      ]
-    },
     // A fragment is the same module too.
-    "a_fragment_after_a_reorder": {
+    "a_fragment_after_a_removal": {
       "steps": [
         {
           "args": "run --quiet --allow-read --allow-env main.ts",
@@ -154,7 +111,7 @@
           "output": "m: NotCapable | NotCapable other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts remove_inner",
           "output": ""
         },
         {
@@ -195,7 +152,7 @@
       ]
     },
     // Nor another case, where paths fold case.
-    "another_case_after_a_reorder": {
+    "another_case_after_a_removal": {
       "if": "mac",
       "steps": [
         {
@@ -215,7 +172,7 @@
           "output": "m: NotCapable | NotCapable other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts remove_inner",
           "output": ""
         },
         {
@@ -249,7 +206,7 @@
           "output": "m: NotCapable | NotCapable other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts remove_inner",
           "output": ""
         },
         {
@@ -275,26 +232,26 @@
           "args": "run --quiet --no-config --allow-read --allow-write edit.ts link_m",
           "output": ""
         },
+        // Repointed at vendor/m, the link names the same folder as
+        // ./vendor/m/: two rules for one folder, so its modules are refused.
         {
           "args": "run --quiet --allow-read --allow-env --frozen --config links.json main_m.ts",
-          "output": "[WILDCARD]now falls under isolate[\"./link/\"][WILDCARD]",
+          "output": "[WILDCARD]vendor/m/mod.ts is matched by both isolate[\"./link/\"] and isolate[\"./vendor/m/\"][WILDCARD]",
           "exitCode": 1
         }
       ]
     },
-    // An approved move doesn't outlive the rule it was approved for: removed and declared again with a wider grant, it takes nothing unapproved.
+    // An approved move doesn't outlive the rule it was approved for:
+    // removed and declared again with a wider grant, it takes nothing
+    // unapproved.
     "a_move_doesnt_carry_over_to_a_rule_declared_again": {
       "steps": [
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts read_after",
-          "output": ""
-        },
-        {
           "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "[WILDCARD]m: NotCapable | NotCapable other: data | NotCapable\n"
+          "output": "Recorded [WILDLINE]\nm: data | string other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts read_first",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts add_inner",
           "output": ""
         },
         {
@@ -303,10 +260,10 @@
         },
         {
           "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "m: data | NotCapable other: data | NotCapable\n"
+          "output": "m: NotCapable | NotCapable other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts inner_only",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts remove_inner",
           "output": ""
         },
         {
@@ -314,16 +271,12 @@
           "output": "[WILDCARD]"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts inner_read",
           "output": ""
         },
         {
-          "args": "run --quiet --allow-read --allow-env main_other.ts",
-          "output": "Recorded [WILDLINE]\nother: data | string\n"
-        },
-        {
           "args": "run --quiet --allow-read --allow-env --frozen main.ts",
-          "output": "[WILDCARD]now falls under isolate[\"./vendor/\"][WILDCARD]",
+          "output": "[WILDCARD]now falls under isolate[\"./vendor/m/\"][WILDCARD]",
           "exitCode": 1
         }
       ]
@@ -332,15 +285,11 @@
     "a_move_doesnt_carry_over_to_a_new_grant": {
       "steps": [
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts read_after",
-          "output": ""
-        },
-        {
           "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "[WILDCARD]m: NotCapable | NotCapable other: data | NotCapable\n"
+          "output": "Recorded [WILDLINE]\nm: data | string other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts read_first",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts add_inner",
           "output": ""
         },
         {
@@ -349,10 +298,10 @@
         },
         {
           "args": "run --quiet --allow-read --allow-env main.ts",
-          "output": "m: data | NotCapable other: data | NotCapable\n"
+          "output": "m: NotCapable | NotCapable other: data | string\n"
         },
         {
-          "args": "run --quiet --no-config --allow-read --allow-write edit.ts reorder",
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts inner_read",
           "output": ""
         },
         {
@@ -361,7 +310,7 @@
         },
         {
           "args": "run --quiet --allow-read --allow-env --frozen main.ts",
-          "output": "[WILDCARD]now falls under isolate[\"./vendor/\"][WILDCARD]",
+          "output": "[WILDCARD]now falls under isolate[\"./vendor/m/\"][WILDCARD]",
           "exitCode": 1
         }
       ]

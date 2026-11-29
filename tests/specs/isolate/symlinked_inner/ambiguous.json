@@ -1,0 +1,6 @@
+{
+  "isolate": {
+    "./vendor/x/": { "permissions": [] },
+    "./vendor/y/": { "permissions": { "read": ["./data"] } }
+  }
+}

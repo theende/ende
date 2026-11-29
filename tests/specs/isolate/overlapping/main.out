@@ -1,0 +1,6 @@
+Recorded isolate["./vendor/a/"] in ende.lock; it will run with: read [WILDLINE]
+Recorded isolate["./vendor/a/b/"] in ende.lock; it will run with: no permissions
+a: x
+app -> b: NotCapable: ./vendor/a/b/: Requires read access to "data/x.txt"[WILDCARD]
+app -> a -> b: nested: NotCapable: ./vendor/a/b/: Requires read access to "data/x.txt"[WILDCARD]
+b -> b: local

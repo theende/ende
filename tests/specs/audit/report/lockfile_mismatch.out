@@ -48,5 +48,5 @@ local modules (the app)
   effective:    the app's: import (+ prompts)
   lockfile:     local, not pinned
 
-Rules that match nothing:
+Rules that sandbox nothing:
   isolate["jsr:@endetest/subtract"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map.

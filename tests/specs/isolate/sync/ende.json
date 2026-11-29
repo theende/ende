@@ -1,0 +1,10 @@
+{
+  "isolate": {
+    "./vendor/sync/": { "permissions": { "read": ["./data"] }, "sync": true },
+    "./vendor/plain/": { "permissions": [] },
+    "./vendor/outer/": { "permissions": [] },
+    "./vendor/outer_sync/": { "permissions": [], "sync": true },
+    "./vendor/inner_sync/": { "permissions": [], "sync": true },
+    "./vendor/inner_async/": { "permissions": [] }
+  }
+}

@@ -592,6 +592,11 @@ impl<TSys: EndeLibSys> LibWorkerFactorySharedState<TSys> {
       let has_resource_limits = args.resource_limits.is_some();
       let (mut worker, handle, bootstrap_options) =
         WebWorker::from_options(services, options);
+      // No memory is shared across a sandbox's or an extension's boundary.
+      // (Ende only.)
+      if labelled {
+        worker.js_runtime.refuse_shared_memory();
+      }
 
       worker.bootstrap(&bootstrap_options);
       if let Some(provider) = sandbox_host {

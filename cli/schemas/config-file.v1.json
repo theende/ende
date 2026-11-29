@@ -164,6 +164,11 @@
           }, {
             "$ref": "#/$defs/permissionSet"
           }]
+        },
+        "sync": {
+          "type": "boolean",
+          "default": false,
+          "description": "Make calls into the sandbox block until they return, so its functions, `new`, statics and the methods of what they return give values instead of promises. The sandbox's permissions are the same either way, and turning this on or off needs no new approval. While the app waits, a callback the sandbox calls into the app fails, and nothing else in the app runs; a sandbox that never answers keeps the app waiting."
         }
       }
     },
@@ -1278,7 +1283,7 @@
     },
     "isolate": {
       "type": "object",
-      "description": "Dependencies to run in a sandbox of their own, with only the permissions granted here (never more than the program has). Keys match resolved modules: jsr:@scope/name (every version and entry), an https: URL (ending in / for every module under it), or a folder relative to this file starting with ./ or ../ and ending in /. Workspace root only. Functions and classes cross into the app as handles, called async, and constants as snapshots; a function the app passes in runs in the app, with the app's permissions; `ende audit` reports what each rule matches. A write grant makes its folders untrusted for anything run outside Ende: Ende never loads code from them and refuses grants over what it reads or runs itself (config, lockfile, import map, env files, task scripts, its own binary, the repository's .git), but other tools that read or run files there aren't guarded.",
+      "description": "Dependencies to run in a sandbox of their own, with only the permissions granted here (never more than the program has). Keys match resolved modules: jsr:@scope/name (every version and entry), an https: URL (ending in / for every module under it), or a folder relative to this file starting with ./ or ../ and ending in /. A module several rules match belongs to the most specific one (the deepest folder, the longest URL prefix), whatever their order. Workspace root only. Functions and classes cross into the app as handles, called async (or sync, with `\"sync\": true`), and constants as snapshots; a function the app passes in runs in the app, with the app's permissions; `ende audit` reports what each rule matches. A write grant makes its folders untrusted for anything run outside Ende: Ende never loads code from them and refuses grants over what it reads or runs itself (config, lockfile, import map, env files, task scripts, its own binary, the repository's .git), but other tools that read or run files there aren't guarded.",
       "propertyNames": {
         "pattern": "^(https:|file:|jsr:@|\\./|\\.\\./)"
       },

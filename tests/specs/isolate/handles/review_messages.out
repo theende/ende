@@ -8,4 +8,6 @@
 6 rejected: RangeError: Maximum call stack size exceeded
 7 rejected: TypeError: isolate["./vendor/none/"] sent an invalid message
 sent
+sent
+outer alive after inner: sent
 app alive: crossed

@@ -111,6 +111,7 @@ use crate::lsp::compiler_options::LspCompilerOptionsResolver;
 use crate::lsp::completions::CompletionItemData;
 use crate::lsp::config::ConfigWatchedFileType;
 use crate::lsp::diagnostics::EndeDiagnostic;
+use crate::lsp::diagnostics::generate_config_file_diagnostics;
 use crate::lsp::diagnostics::generate_import_map_diagnostics;
 use crate::lsp::diagnostics::generate_module_diagnostics;
 use crate::lsp::lint::LspLinterResolver;
@@ -3320,13 +3321,23 @@ impl Inner {
       return Ok(empty_result());
     };
     let url = uri_to_url(document.uri());
-    if matches!(
-      self.config.tree.watched_file_type(&url),
-      Some((_, ConfigWatchedFileType::ImportMap))
-    ) && let Some(open_doc) = document.open()
+    // An invalid `isolate` section of an ende.json (Ende only).
+    let config_diagnostics = document
+      .open()
+      .map(|open_doc| {
+        generate_config_file_diagnostics(open_doc, &self.snapshot())
+      })
+      .unwrap_or_default();
+    if (!config_diagnostics.is_empty()
+      || matches!(
+        self.config.tree.watched_file_type(&url),
+        Some((_, ConfigWatchedFileType::ImportMap))
+      ))
+      && let Some(open_doc) = document.open()
     {
-      let diagnostics =
+      let mut diagnostics =
         generate_import_map_diagnostics(open_doc, &self.snapshot());
+      diagnostics.extend(config_diagnostics);
       return Ok(DocumentDiagnosticReportResult::Report(
         DocumentDiagnosticReport::Full(RelatedFullDocumentDiagnosticReport {
           related_documents: None,

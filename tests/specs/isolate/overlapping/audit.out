@@ -1,0 +1,25 @@
+./vendor/a/
+  sandboxed:    yes
+  matcher:      "./vendor/a/"
+  granted:      {"read":["./data"]}
+  requested:    —
+  effective:    none
+  lockfile:     local, not pinned
+
+./vendor/a/b/
+  sandboxed:    yes
+  matcher:      "./vendor/a/b/"
+  granted:      []
+  requested:    —
+  effective:    none
+  nested in:    isolate["./vendor/a/"], which imports it: none
+  lockfile:     local, not pinned
+
+local modules (the app)
+  sandboxed:    no, runs in the app
+  matcher:      —
+  granted:      —
+  requested:    —
+  effective:    the app's: [WILDLINE]
+  lockfile:     local, not pinned
+

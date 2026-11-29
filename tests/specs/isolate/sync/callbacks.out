@@ -1,0 +1,9 @@
+Recorded [WILDLINE]
+refused: TypeError: isolate["./vendor/sync/"] called back into the app during a sync call into it, which the app waits for; call it after the call returns, or drop "sync" from the rule
+kept
+the app's callback ran
+called: from the app, later, 3
+kept
+the app's callback ran again
+isolate["./vendor/sync/"] called back into the app during a sync call into it, which the app waits for; call it after the call returns, or drop "sync" from the rule
+poked

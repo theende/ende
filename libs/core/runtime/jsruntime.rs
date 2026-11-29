@@ -522,6 +522,10 @@ pub struct JsRuntimeState {
   pub(crate) source_mapper: Rc<RefCell<SourceMapper>>,
   pub(crate) op_state: Rc<RefCell<OpState>>,
   pub(crate) shared_array_buffer_store: Option<SharedArrayBufferStore>,
+  /// Whether this runtime may neither send nor receive a SharedArrayBuffer
+  /// through `shared_array_buffer_store` (see
+  /// [`JsRuntime::refuse_shared_memory`]). (Ende only.)
+  pub(crate) refuse_shared_memory: Cell<bool>,
   pub(crate) compiled_wasm_module_store: Option<CompiledWasmModuleStore>,
   wait_for_inspector_disconnect_callback:
     Option<WaitForInspectorDisconnectCallback>,
@@ -884,6 +888,7 @@ impl JsRuntime {
     let state_rc = Rc::new(JsRuntimeState {
       source_mapper: Rc::new(RefCell::new(source_mapper)),
       shared_array_buffer_store: options.shared_array_buffer_store,
+      refuse_shared_memory: Cell::new(false),
       compiled_wasm_module_store: options.compiled_wasm_module_store,
       wait_for_inspector_disconnect_callback: options
         .wait_for_inspector_disconnect_callback,
@@ -1925,6 +1930,17 @@ impl JsRuntime {
         .borrow_mut()
         .replace(wasm_instances_map);
     }
+  }
+
+  /// Makes this runtime refuse to share memory with another: serializing a
+  /// SharedArrayBuffer (or a shared `WebAssembly.Memory`, or a view of one)
+  /// to post it to another thread is a `DataCloneError`, and one posted to
+  /// it fails to deserialize. Cloning within the thread (`structuredClone`,
+  /// a `BroadcastChannel` among its own workers) is unaffected. Ende puts
+  /// this on the workers of sandboxes and extensions, so no memory is shared
+  /// across their boundary. (Ende only; upstream Deno shares them.)
+  pub fn refuse_shared_memory(&self) {
+    self.inner.state.refuse_shared_memory.set(true);
   }
 
   /// Returns the runtime's op state, which can be used to maintain ops

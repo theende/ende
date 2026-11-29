@@ -1,0 +1,11 @@
+{
+  "isolate": {
+    "https://localhost:5545/isolate/": {
+      "permissions": { "read": ["./data"], "import": ["localhost:5545"] }
+    },
+    "https://localhost:5545/isolate/pkg": { "permissions": [] },
+    "https://localhost:5545/isolate/strict/": {
+      "permissions": { "import": ["localhost:5545"] }
+    }
+  }
+}

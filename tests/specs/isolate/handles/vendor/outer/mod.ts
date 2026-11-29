@@ -1,5 +1,12 @@
 // A sandbox granted read access to ./data, importing ../inner.
-import { callBack, keep, makeReader, stackOf, use } from "../inner/mod.ts";
+import {
+  badId,
+  callBack,
+  keep,
+  makeReader,
+  stackOf,
+  use,
+} from "../inner/mod.ts";
 
 // The inner sandbox's class, passed on as it is.
 export { Box } from "../inner/mod.ts";
@@ -39,4 +46,11 @@ export function errorInAMap(): Promise<string> {
   const error: any = new Error("outer secret");
   error.extra = "extra";
   return stackOf(new Map([["e", error]]));
+}
+
+// The inner sandbox posts a call whose id is a port; this worker carries on.
+export async function pokeInner(): Promise<string> {
+  const sent = await badId();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  return `outer alive after inner: ${sent}`;
 }

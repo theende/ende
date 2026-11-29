@@ -1,6 +1,7 @@
 {
   "isolate": {
     "./vendor/pkg/": { "permissions": [] },
+    "./vendor/syncpkg/": { "permissions": [], "sync": true },
     "jsr:@endetest/multiple-exports": { "permissions": [] },
     "https://localhost:5545/run/extension_lockfile/": { "permissions": [] }
   }

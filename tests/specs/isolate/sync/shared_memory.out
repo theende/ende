@@ -1,0 +1,12 @@
+[WILDCARD]
+sync result refused: result is a view of a SharedArrayBuffer, which would share memory across the sandbox boundary
+async result refused: result is a view of a SharedArrayBuffer, which would share memory across the sandbox boundary
+sync argument refused: args[0] is a SharedArrayBuffer, which would share memory across the sandbox boundary
+async argument refused: args[0] is a view of a SharedArrayBuffer, which would share memory across the sandbox boundary
+in an object refused: args[0].buf is a SharedArrayBuffer, which would share memory across the sandbox boundary
+in a Map refused: args[0].entries()[0][1] is a SharedArrayBuffer, which would share memory across the sandbox boundary
+raw post: DataCloneError: A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension
+raw post: DataCloneError: A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension
+raw post: DataCloneError: A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension
+inside the sandbox: 5
+constant refused: Cannot import "constant" from "[WILDCARD]vendor/plain/constant.ts": it is a SharedArrayBuffer, which can't leave the sandbox of isolate["./vendor/plain/"].[WILDCARD]

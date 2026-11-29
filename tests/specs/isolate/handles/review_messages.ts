@@ -1,5 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
-import { answer, shapes, unsolicited } from "./vendor/none/review.ts";
+import { answer, badIds, shapes, unsolicited } from "./vendor/none/review.ts";
+import { pokeInner } from "./vendor/outer/mod.ts";
 import { keep } from "./vendor/none/review.ts";
 
 // A malformed reply rejects the call it answers, with an error; nothing a
@@ -16,5 +17,11 @@ for (let shape = 0; shape < shapes; shape++) {
   }
 }
 console.log(await unsolicited());
+// Nor a call whose id isn't a number (a transferred port can't even be
+// echoed back): it is ignored.
+console.log(await badIds());
+// The same from a nested sandbox into its outer one leaves the outer's
+// worker running.
+console.log(await pokeInner());
 await new Promise((resolve) => setTimeout(resolve, 100));
 console.log("app alive:", await keep(1));

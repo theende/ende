@@ -1,0 +1,11 @@
+Recorded [WILDLINE]
+3 false
+AWAITED THERE
+2 7
+11
+15
+true sandbox failed true
+true too far
+args[0].test is a method of Ende's own code, which isn't the app's own code; pass a function that does what the sandbox needs instead
+a
+NotCapable ./vendor/sync/: Requires read access to "secret.txt"; grant it in ende.json under isolate["./vendor/sync/"].permissions.read

@@ -1,0 +1,1 @@
+error: [WILDCARD]/vendor/x/m/mod.ts is matched by both isolate["./vendor/x/"] and isolate["./vendor/y/"] (through a redirect or a symlink), and neither rule's folder or URL lies inside the other's, so Ende can't tell which sandbox runs it. Change the rules so that only one matches it, or so that one lies inside the other

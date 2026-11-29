@@ -40,3 +40,11 @@ export function stackOf(map: Map<string, any>): string {
   const error = map.get("e");
   return `inner got: stack=${JSON.stringify(error.stack)} extra=${error.extra}`;
 }
+
+// A call whose id is a transferred port, posted to the outer sandbox.
+export function badId(): string {
+  const { port1 } = new MessageChannel();
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).postMessage({ call: 12345, id: port1 }, [port1]);
+  return "sent";
+}

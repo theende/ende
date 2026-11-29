@@ -89,6 +89,17 @@ export async function answer(shape: number): Promise<string> {
 export const shapes = malformed.length;
 
 // Messages no call asked for.
+// Calls whose id isn't a number: one a port, transferred, which the
+// refusal can't echo back.
+export function badIds(): string {
+  const { port1 } = new MessageChannel();
+  postMessage({ call: 12345, id: port1 }, [port1]);
+  for (const id of [NaN, 1.5, -1, "1", { toString: 1 }, 2 ** 60]) {
+    postMessage({ call: 12345, id });
+  }
+  return "sent";
+}
+
 export function unsolicited(): string {
   for (
     const message of [

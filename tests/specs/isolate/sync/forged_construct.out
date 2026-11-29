@@ -1,0 +1,6 @@
+[WILDCARD]
+hi
+armed
+sync: isolate["./vendor/sync/"] sent an invalid message
+armed
+async: isolate["./vendor/plain/"] sent an invalid message

@@ -12,11 +12,13 @@ const {
   op_host_post_message_raw,
   op_host_recv_ctrl,
   op_host_recv_message,
+  op_host_recv_message_blocking,
   op_host_recv_message_sync,
   op_host_terminate_worker,
 } = core.ops;
 const {
   ArrayIsArray,
+  DataViewPrototypeGetBuffer,
   ArrayPrototypeFilter,
   ArrayPrototypeIncludes,
   ArrayPrototypeJoin,
@@ -31,6 +33,7 @@ const {
   MapPrototypeForEach,
   MapPrototypeGet,
   MapPrototypeSet,
+  NumberIsSafeInteger,
   ObjectGetOwnPropertyDescriptor,
   ObjectGetOwnPropertyNames,
   ObjectGetPrototypeOf,
@@ -61,6 +64,7 @@ const {
   ObjectPrototypeIsPrototypeOf,
   ObjectSetPrototypeOf,
   Promise,
+  PromisePrototypeThen,
   queueMicrotask,
   String,
   StringPrototypeStartsWith,
@@ -70,6 +74,7 @@ const {
   SymbolToStringTag,
   SyntaxError,
   TypeError,
+  TypedArrayPrototypeGetBuffer,
   URIError,
 } = primordials;
 
@@ -568,6 +573,10 @@ function callExtension(name, exportName, args) {
   if (extension.failure !== undefined) {
     return PromiseReject(extension.failure);
   }
+  const shared = sharedMemoryIn(args, "args");
+  if (shared !== undefined) {
+    return PromiseReject(sharedMemoryError(shared[0], shared[1]));
+  }
   const id = extension.nextId++;
   try {
     extension.worker.postMessage(
@@ -583,6 +592,72 @@ function callExtension(name, exportName, args) {
   return new Promise((resolve, reject) => {
     MapPrototypeSet(extension.pending, id, { resolve, reject });
   });
+}
+
+// What shares memory, if `value` is that: a SharedArrayBuffer, or a view of
+// one. The worker of a sandbox or an extension refuses to send or receive
+// one (`JsRuntime::refuse_shared_memory`); this names it where it is sent.
+// (A shared `WebAssembly.Memory` is refused there too.)
+function sharedMemory(value) {
+  if (core.isSharedArrayBuffer(value)) return "a SharedArrayBuffer";
+  if (core.isArrayBufferView(value)) {
+    const buffer = core.isDataView(value)
+      ? DataViewPrototypeGetBuffer(value)
+      : TypedArrayPrototypeGetBuffer(value);
+    if (core.isSharedArrayBuffer(buffer)) {
+      return "a view of a SharedArrayBuffer";
+    }
+  }
+  return undefined;
+}
+
+function sharedMemoryError(path, what) {
+  return new TypeError(
+    `${path} is ${what}, which would share memory across the sandbox boundary`,
+  );
+}
+
+// [path, what] of the first value in `value` that shares memory (see
+// `sharedMemory`), through arrays, objects' own data, Maps and Sets: what
+// structured clone copies.
+function sharedMemoryIn(value, path, seen = new SafeSet()) {
+  if (value === null || typeof value !== "object") return undefined;
+  const what = sharedMemory(value);
+  if (what !== undefined) return [path, what];
+  if (SetPrototypeHas(seen, value)) return undefined;
+  SetPrototypeAdd(seen, value);
+  let found;
+  if (core.isMap(value)) {
+    let i = 0;
+    MapPrototypeForEach(value, (item, key) => {
+      const at = `${path}.entries()[${i++}]`;
+      found ??= sharedMemoryIn(key, `${at}[0]`, seen) ??
+        sharedMemoryIn(item, `${at}[1]`, seen);
+    });
+    return found;
+  }
+  if (core.isSet(value)) {
+    let i = 0;
+    SetPrototypeForEach(value, (item) => {
+      found ??= sharedMemoryIn(item, `${path}.values()[${i++}]`, seen);
+    });
+    return found;
+  }
+  if (isLeaf(value)) return undefined;
+  const keys = ObjectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const descriptor = ObjectGetOwnPropertyDescriptor(value, keys[i]);
+    if (descriptor === undefined || !ObjectHasOwn(descriptor, "value")) {
+      continue;
+    }
+    found = sharedMemoryIn(
+      descriptor.value,
+      ArrayIsArray(value) ? `${path}[${keys[i]}]` : childPath(path, keys[i]),
+      seen,
+    );
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
 /** The `Ende.Root`s inside `value`, which are transferred rather than cloned. */
@@ -714,6 +789,11 @@ function reviveOrInvalid(label, described) {
 // `refusedGoingDown`), and errors keep only their name, message and cause.
 // What a sandbox sends up is unchanged.
 //
+// Calls into the sandbox of a rule with `"sync": true` block the importer's
+// thread until they return (see `requestSync`): every call through a handle
+// of that connection, so its functions, `new`, statics and the methods of
+// what they return. Calls the sandbox makes back stay async.
+//
 // Extensions keep their own clone-only protocol (`callExtension`).
 
 /** stand-in -> { connection, id, kind }: the handle a stand-in calls. */
@@ -764,6 +844,13 @@ function createConnection(label, post, down = false) {
     /** Called with true when a request starts and none was pending, with
      * false when the last one ends. */
     busy: undefined,
+    /** Calls through this connection's handles block (see `requestSync`). */
+    sync: false,
+    /** For `sync`: blocks until the next message comes, and returns it
+     * (undefined once the other side stopped). */
+    waitForMessage: undefined,
+    /** For `sync`: handles a message as the message event does. */
+    onMessage: undefined,
   };
   connection.registry = new SafeFinalizationRegistry((counter) =>
     releaseImport(connection, counter)
@@ -1043,6 +1130,8 @@ function encode(connection, value, refs, transfer, exported, path) {
   const index = MapPrototypeGet(refs, value);
   if (index !== undefined) return ["r", index];
   if (isLeaf(value)) {
+    const shared = sharedMemory(value);
+    if (shared !== undefined) throw sharedMemoryError(path, shared);
     if (connection.down && isError(value)) {
       MapPrototypeSet(refs, value, refs.size);
       const node = ["e", describeGoingDown(value)];
@@ -1399,7 +1488,8 @@ function importFunction(connection, handle) {
   const name = handle.name;
   let standIn;
   if (handle.kind === "class") {
-    // `new` resolves to the instance's stand-in: `await new Widget()`.
+    // `new` resolves to the instance's stand-in: `await new Widget()` (or
+    // is it, for a sync rule: `new Widget()`).
     standIn = function (...args) {
       if (new.target === undefined) {
         throw new TypeError(
@@ -1436,7 +1526,31 @@ function releaseImport(connection, counter) {
 function callHandle(standIn, message, args) {
   const { connection, id } = handleOwners.get(standIn);
   message.call = id;
-  return request(connection, message, args);
+  if (message.construct === true) {
+    if (connection.sync) {
+      return constructed(connection, requestSync(connection, message, args));
+    }
+    return PromisePrototypeThen(
+      request(connection, message, args),
+      (value) => constructed(connection, value),
+    );
+  }
+  return connection.sync
+    ? requestSync(connection, message, args)
+    : request(connection, message, args);
+}
+
+// What `new` of a class handle gives: an object (an instance's stand-in, or
+// its data), never anything else, which only a forged reply could be (and
+// which, from a constructor, would leave `new` its own empty `this`).
+function constructed(connection, value) {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function")
+  ) {
+    throw invalidMessage(connection);
+  }
+  return value;
 }
 
 // Posts `message` carrying `value`, as it is when it needs no handles.
@@ -1465,6 +1579,8 @@ function sendValue(connection, message, value, path) {
       throw error;
     }
   } else {
+    const shared = sharedMemoryIn(value, path);
+    if (shared !== undefined) throw sharedMemoryError(shared[0], shared[1]);
     message.value = value;
     transfer = transferredRoots(value);
   }
@@ -1496,6 +1612,70 @@ function request(connection, message, value) {
   });
 }
 
+// A call into the sandbox of a rule with `"sync": true`: posted as
+// `request` posts it, then this thread blocks until its reply comes
+// (op_host_recv_message_blocking), so it returns what the call returns or
+// throws what it throws. The arguments and the reply go through the
+// worker's own messages, as for an async call: nothing is shared between
+// the threads, there is no size limit, and roots in the arguments still
+// pass `op_host_post_message`'s check (rule B). The messages the sandbox
+// sends meanwhile are handled as they come: replies to other requests and
+// releases as usual, while a call into this side, which can't run while
+// this thread waits, is refused, so the sandbox gets an error instead of a
+// deadlock. A worker that stops wakes this thread, and the call fails.
+// (Ende only.)
+function requestSync(connection, message, value) {
+  if (connection.failure !== undefined) throw connection.failure;
+  const id = connection.nextRequest++;
+  message.id = id;
+  sendValue(connection, message, value, "args");
+  let settled = false;
+  let failed = false;
+  let result;
+  const call = {
+    resolve: (value) => {
+      settled = true;
+      result = value;
+    },
+    reject: (error) => {
+      settled = true;
+      failed = true;
+      result = error;
+    },
+  };
+  while (!settled) {
+    const data = connection.waitForMessage();
+    if (connection.failure !== undefined) throw connection.failure;
+    if (data === null || typeof data !== "object") continue;
+    if (own(data, "reply") === id) {
+      settleReply(connection, call, data);
+    } else if (ObjectHasOwn(data, "call")) {
+      // Refused, if it can be answered at all (see `receive`).
+      if (NumberIsSafeInteger(own(data, "id"))) {
+        replyError(connection, data.id, reentrantCall(connection));
+      }
+    } else {
+      // Not this call's reply: an error handling it isn't this call's.
+      try {
+        connection.onMessage(data);
+      } catch {
+        // Ignored, as the message event would drop it.
+      }
+    }
+  }
+  if (failed) throw result;
+  return result;
+}
+
+// What a call into this side gets while this thread waits for a sync call
+// into the sandbox it comes from.
+function reentrantCall(connection) {
+  const waiting = serving === undefined ? "the app" : `isolate["${serving}"]`;
+  return new TypeError(
+    `${connection.label} called back into ${waiting} during a sync call into it, which ${waiting} waits for; call it after the call returns, or drop "sync" from the rule`,
+  );
+}
+
 // Handles a message from the other side: a reply to one of this side's
 // requests, a release, or a call into one of this side's exports (and, in
 // a sandbox, `load` of an entry).
@@ -1507,37 +1687,45 @@ function receive(connection, data, load) {
     if (call === undefined) return;
     MapPrototypeDelete(connection.pending, id);
     if (connection.pending.size === 0) connection.busy?.(false);
-    const error = own(data, "error");
-    if (own(data, "ok") === true) {
-      let value;
-      try {
-        value = decodeValue(connection, data);
-      } catch (error) {
-        call.reject(error);
-        return;
-      }
-      call.resolve(value);
-    } else if (error !== null && typeof error === "object") {
-      call.reject(reviveOrInvalid(connection.label, error));
-    } else if (ObjectHasOwn(data, "node") || ObjectHasOwn(data, "value")) {
-      // What was thrown on the way down (see `replyError`).
-      let thrown;
-      try {
-        thrown = decodeValue(connection, data);
-      } catch (error) {
-        thrown = error;
-      }
-      call.reject(thrown);
-    } else {
-      call.reject(own(data, "thrown"));
-    }
+    settleReply(connection, call, data);
   } else if (ObjectHasOwn(data, "release")) {
     releaseExport(connection, data.release, own(data, "count"));
   } else if (
     ObjectHasOwn(data, "call") ||
     (load !== undefined && ObjectHasOwn(data, "load"))
   ) {
+    // Only a call that can be answered: its reply echoes the id, and one
+    // that isn't a number (a transferred port, say) couldn't even be sent.
+    if (!NumberIsSafeInteger(own(data, "id"))) return;
     serveRequest(connection, data, load);
+  }
+}
+
+// Settles `call` with the reply `data`.
+function settleReply(connection, call, data) {
+  const error = own(data, "error");
+  if (own(data, "ok") === true) {
+    let value;
+    try {
+      value = decodeValue(connection, data);
+    } catch (error) {
+      call.reject(error);
+      return;
+    }
+    call.resolve(value);
+  } else if (error !== null && typeof error === "object") {
+    call.reject(reviveOrInvalid(connection.label, error));
+  } else if (ObjectHasOwn(data, "node") || ObjectHasOwn(data, "value")) {
+    // What was thrown on the way down (see `replyError`).
+    let thrown;
+    try {
+      thrown = decodeValue(connection, data);
+    } catch (error) {
+      thrown = error;
+    }
+    call.reject(thrown);
+  } else {
+    call.reject(own(data, "thrown"));
   }
 }
 
@@ -1545,9 +1733,20 @@ async function serveRequest(connection, data, load) {
   const id = own(data, "id");
   let value;
   try {
-    value = ObjectHasOwn(data, "call")
-      ? await callExport(connection, data)
-      : await loadExports(load, data.load);
+    if (!ObjectHasOwn(data, "call")) {
+      value = await loadExports(load, data.load);
+    } else if (own(data, "construct") === true) {
+      // `new` gives the instance, never what a `then` of it resolves to:
+      // the other side gets an object, sync or async (see `constructed`).
+      // Only `new` of a stand-in (a nested sandbox's class passed on) gives
+      // a promise of its instance, which is awaited.
+      value = callExport(connection, data);
+      if (core.isPromise(value) && isStandInClass(connection, data)) {
+        value = await value;
+      }
+    } else {
+      value = await callExport(connection, data);
+    }
   } catch (thrown) {
     replyError(connection, id, thrown);
     return;
@@ -1557,6 +1756,12 @@ async function serveRequest(connection, data, load) {
   } catch (error) {
     replyError(connection, id, error);
   }
+}
+
+// Whether the class `data` constructs is a stand-in (see `serveRequest`).
+function isStandInClass(connection, data) {
+  const record = MapPrototypeGet(connection.exports, own(data, "call"));
+  return record !== undefined && handleOwners.has(record.target);
 }
 
 // Runs a call the other side makes through one of this side's handles.
@@ -1627,15 +1832,20 @@ function replyError(connection, id, thrown) {
     } catch {
       // Not even that could be sent (an error whose fields can't be
       // cloned): a reply that can always be, so the call still settles.
-      connection.post({
-        reply: id,
-        ok: false,
-        error: {
-          name: "Error",
-          message: "The error couldn't be sent",
-          stack: "Error: The error couldn't be sent",
-        },
-      }, []);
+      try {
+        connection.post({
+          reply: id,
+          ok: false,
+          error: {
+            name: "Error",
+            message: "The error couldn't be sent",
+            stack: "Error: The error couldn't be sent",
+          },
+        }, []);
+      } catch {
+        // The other side is gone: nothing awaits this reply. A handler of
+        // its messages never throws.
+      }
     }
   }
 }
@@ -1692,7 +1902,8 @@ function describeGoingDown(error) {
 /** rule -> connection, with { worker, ready, entries } */
 const sandboxWorkers = new SafeMap();
 
-function sandboxWorker(rule) {
+// `sync`: the rule's `"sync"` (see `requestSync`).
+function sandboxWorker(rule, sync) {
   let sandbox = MapPrototypeGet(sandboxWorkers, rule);
   if (sandbox === undefined) {
     const label = `isolate["${rule}"]`;
@@ -1718,8 +1929,7 @@ function sandboxWorker(rule) {
       current.resolveReady = resolve;
       current.rejectReady = reject;
     });
-    worker.onmessage = (event) => {
-      const data = event.data;
+    current.onMessage = (data) => {
       if (
         data !== null && typeof data === "object" &&
         own(data, "ready") === true
@@ -1733,6 +1943,21 @@ function sandboxWorker(rule) {
         return;
       }
       receive(current, data, undefined);
+    };
+    worker.onmessage = (event) => current.onMessage(event.data);
+    current.sync = sync === true;
+    current.waitForMessage = () => {
+      const data = op_host_recv_message_blocking(id);
+      if (data === null) {
+        failConnection(current, stoppedError(label));
+        return undefined;
+      }
+      try {
+        return deserializeJsMessageData(data)[0];
+      } catch {
+        // It could have been the reply: the call fails, it doesn't wait on.
+        throw invalidMessage(current);
+      }
     };
     worker.onerror = (event) => {
       event.preventDefault();
@@ -1780,9 +2005,10 @@ function unsupportedExport(rule, entry, name, what) {
 // order. `named` are the exports the importer names; `implicit` are the
 // others a namespace import sees. Either way an export the sandbox can't
 // hand over is an error at the import, naming it. Every importer gets the
-// same stand-ins.
-async function startSandbox(rule, entry, named, implicit) {
-  const sandbox = sandboxWorker(rule);
+// same stand-ins. `sync` is the rule's `"sync"`. Either way the import waits
+// for the worker to start and the entry to load, so no call comes first.
+async function startSandbox(rule, entry, named, implicit, sync) {
+  const sandbox = sandboxWorker(rule, sync);
   const exports = await sandboxEntry(sandbox, entry);
   const bindings = [];
   for (let i = 0; i < named.length; i++) {
@@ -1826,6 +2052,8 @@ function notCopyable(value, seen = new SafeSet()) {
   }
   SetPrototypeAdd(seen, value);
   if (value[core.hostObjectBrand] !== undefined) return "a host object";
+  const shared = sharedMemory(value);
+  if (shared !== undefined) return shared;
   let reason;
   if (core.isMap(value)) {
     MapPrototypeForEach(value, (item, key) => {

@@ -1,0 +1,5 @@
+[WILDCARD]
+result refused: A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension
+argument refused: args[0] is a SharedArrayBuffer, which would share memory across the sandbox boundary
+view refused: args[0].view is a view of a SharedArrayBuffer, which would share memory across the sandbox boundary
+raw post: DataCloneError: A SharedArrayBuffer would share memory across the sandbox boundary, so it can't be sent to or from a sandbox or an extension

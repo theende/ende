@@ -1112,6 +1112,184 @@ fn lsp_isolate_class_types() {
 }
 
 #[test(timeout = 300)]
+fn lsp_isolate_sync_types() {
+  // A sync rule's exports are typed without Promises: its functions, `new`,
+  // its statics and its instances' methods return what crosses back.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "isolate": { "./vendor/pkg/": { "permissions": [], "sync": true } } }"#,
+  );
+  temp_dir.write(
+    "vendor/pkg/mod.ts",
+    "export class Gadget {\n  \
+       static make(): Gadget {\n    return new Gadget();\n  }\n  \
+       shout(text: string): string {\n    return text.toUpperCase();\n  }\n}\n\
+     export async function later(): Promise<number> {\n  return 1;\n}\n",
+  );
+  let main_url = temp_dir.url().join("main.ts").unwrap();
+  let main_text = "import { Gadget, later } from \"./vendor/pkg/mod.ts\";\n\
+    const gadget: Gadget = new Gadget();\n\
+    const a: string = gadget.shout(\"a\");\n\
+    const b: string = Gadget.make().shout(\"b\");\n\
+    const c: number = later();\n\
+    const d: Promise<string> = gadget.shout(\"d\");\n\
+    console.log(a, b, c, d);\n";
+  temp_dir.write("main.ts", main_text);
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&main_url).unwrap();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": main_text,
+    }
+  }));
+  let diagnostics = client.read_diagnostics();
+  let messages = diagnostics
+    .all()
+    .iter()
+    .map(|d| format!("{}: {}", d.range.start.line, d.message))
+    .collect::<Vec<_>>();
+  // Only a result used as a Promise is an error.
+  assert!(
+    messages.iter().any(|m| m.starts_with("5:")
+      && m
+        .contains("Type 'string' is not assignable to type 'Promise<string>'")),
+    "{messages:#?}"
+  );
+  assert_eq!(messages.len(), 1, "{messages:#?}");
+
+  // An instance's method shows its sync type.
+  let res = client.write_request(
+    "textDocument/hover",
+    json!({
+      "textDocument": { "uri": uri },
+      "position": { "line": 2, "character": 26 }
+    }),
+  );
+  let value = res.pointer("/contents").map(|v| v.to_string()).unwrap();
+  assert!(value.contains("shout(text: string): string"), "{value}");
+
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_isolate_config_error() {
+  // An invalid `isolate` section is reported on ende.json, as `ende run`
+  // and `ende check` report it.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let config = "{\n  \"isolate\": {\n    \"./vendor/s/\": { \"permissions\": [], \"sync\": \"yes\" }\n  }\n}\n";
+  temp_dir.write("ende.json", config);
+  temp_dir.write("vendor/s/mod.ts", "export const x = 1;\n");
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let uri = url_to_uri(&temp_dir.url().join("ende.json").unwrap()).unwrap();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "json",
+      "version": 1,
+      "text": config,
+    }
+  }));
+  assert_eq!(
+    json!(diagnostics.all()),
+    json!([{
+      "range": {
+        "start": { "line": 1, "character": 2 },
+        "end": { "line": 1, "character": 11 },
+      },
+      "severity": 1,
+      "code": "isolate-config",
+      "source": "ende",
+      "message": "isolate[\"./vendor/s/\"].sync must be true or false.",
+    }])
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_isolate_overlapping_rules() {
+  // A folder rule inside another holds its own folder, whichever is written
+  // first: the app's import of it hovers with its grant, and the outer
+  // package's import of it runs nested in the outer sandbox.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{
+  "isolate": {
+    "./vendor/a/": { "permissions": { "read": ["./data"] } },
+    "./vendor/a/b/": { "permissions": { "read": ["./more"] } }
+  }
+}"#,
+  );
+  temp_dir.write(
+    "vendor/a/b/mod.ts",
+    "export function readIn(path: string): string {\n  \
+       return Ende.readTextFileSync(path);\n}\n",
+  );
+  let outer_text = "import { readIn } from \"./b/mod.ts\";\n\
+    export function viaInner(path: string): Promise<string> {\n  \
+      return readIn(path);\n}\n";
+  temp_dir.write("vendor/a/mod.ts", outer_text);
+  let main_text = "import { readIn } from \"./vendor/a/b/mod.ts\";\n\
+    console.log(await readIn(\"more/a.txt\"));\n";
+  temp_dir.write("main.ts", main_text);
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize(|builder| {
+    builder.set_config("./ende.json");
+  });
+  let hover = |client: &mut LspClient, url: &str, text: &str| {
+    let uri = url_to_uri(&temp_dir.url().join(url).unwrap()).unwrap();
+    client.did_open(json!({
+      "textDocument": {
+        "uri": uri,
+        "languageId": "typescript",
+        "version": 1,
+        "text": text,
+      }
+    }));
+    let res = client.write_request(
+      "textDocument/hover",
+      json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": 0, "character": 26 }
+      }),
+    );
+    res
+      .pointer("/contents/value")
+      .and_then(|v| v.as_str())
+      .unwrap_or_default()
+      .to_string()
+  };
+  let from_app = hover(&mut client, "main.ts", main_text);
+  assert!(
+    from_app
+      .contains("**Sandbox**: `isolate[\"./vendor/a/b/\"]` runs with: read "),
+    "{from_app}"
+  );
+  let from_outer = hover(&mut client, "vendor/a/mod.ts", outer_text);
+  assert!(
+    from_outer.contains("Imported here from inside the sandbox of `isolate[\"./vendor/a/\"]`, it runs in a sandbox nested in that one"),
+    "{from_outer}"
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
 fn lsp_isolate_nested_types() {
   // An import from inside one rule's sandbox into another rule's package
   // (a nested rule) is typed through its proxy too, and hovering it shows

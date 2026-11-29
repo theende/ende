@@ -6,5 +6,5 @@ local modules (the app)
   effective:    the app's: import: [WILDLINE]
   lockfile:     local, not pinned
 
-Rules that match nothing:
+Rules that sandbox nothing:
   isolate["https://localhost:5545/subdir/"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map.

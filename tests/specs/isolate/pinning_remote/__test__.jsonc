@@ -98,8 +98,9 @@
         }
       ]
     },
-    // A new rule that takes a pinned package over through a redirect needs
-    // approval: what the run loads is compared, not only the rule's text.
+    // A new rule that would take a pinned package over through a redirect,
+    // neither rule inside the other, is refused outright: the module is
+    // ambiguous.
     "a_redirect_doesnt_hand_a_package_to_a_new_rule": {
       "steps": [
         {
@@ -111,10 +112,11 @@
           "output": "redirect_blocked.out",
           "exitCode": 1
         },
-        // Nor by importing what the redirect led to directly.
+        // Nor imported directly: the lockfile keeps the redirect, so the
+        // module is known by both URLs, and still refused.
         {
           "args": "run --quiet --config redirect_b.json --cert RootCA.pem --allow-import=localhost:5545 main_direct.ts",
-          "output": "[WILDCARD]now falls under isolate[\"https://localhost:5545/run/\"][WILDCARD]",
+          "output": "redirect_blocked.out",
           "exitCode": 1
         }
       ]

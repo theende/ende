@@ -1,0 +1,7 @@
+[WILDCARD]
+number 5
+8
+AWAITED
+inner refused: TypeError: isolate["./vendor/inner_sync/"] called back into isolate["./vendor/outer_sync/"] during a sync call into it, which isolate["./vendor/outer_sync/"] waits for; call it after the call returns, or drop "sync" from the rule
+inner refused: TypeError: isolate["./vendor/outer_sync/"] called back into the app during a sync call into it, which the app waits for; call it after the call returns, or drop "sync" from the rule
+inner refused: TypeError: isolate["./vendor/inner_sync/"] called back into isolate["./vendor/outer_sync/"] during a sync call into it, which isolate["./vendor/outer_sync/"] waits for; call it after the call returns, or drop "sync" from the rule

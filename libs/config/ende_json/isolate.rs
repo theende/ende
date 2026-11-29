@@ -23,8 +23,15 @@
 //! - `./dir/`, `../dir/` or a `file:` URL ending in `/` matches every module
 //!   in that folder.
 //!
+//! A module several rules match belongs to the most specific one: the
+//! deepest folder, the longest URL prefix (see `cli/isolate`).
+//!
 //! `permissions` is required (`[]` grants nothing) and takes the same forms
 //! as an extension's. A sandbox never gets more than the app has.
+//!
+//! `"sync": true` makes the importer's calls into the sandbox block until
+//! they return, so they return values instead of promises. It isn't a
+//! permission, so it isn't pinned in the lockfile.
 
 use deno_error::JsError;
 use indexmap::IndexMap;
@@ -53,6 +60,8 @@ pub struct IsolateRule {
   pub permissions: ExtensionPermissions,
   /// `permissions` as written in ende.json.
   pub permissions_json: Value,
+  /// `"sync": true`: calls into the sandbox block and return values.
+  pub sync: bool,
 }
 
 /// Which modules a rule matches. Modules are matched by their resolved
@@ -170,9 +179,11 @@ pub enum IsolateConfigError {
   #[error("isolate[\"{matcher}\"] must be an object with \"permissions\".")]
   EntryNotAnObject { matcher: String },
   #[error(
-    "Unknown field \"{field}\" in isolate[\"{matcher}\"]. Expected \"permissions\"."
+    "Unknown field \"{field}\" in isolate[\"{matcher}\"]. Expected \"permissions\" or \"sync\"."
   )]
   UnknownField { matcher: String, field: String },
+  #[error("isolate[\"{matcher}\"].sync must be true or false.")]
+  InvalidSync { matcher: String },
   #[error(
     "isolate[\"{matcher}\"].permissions is required. Use [] to grant no permissions."
   )]
@@ -240,12 +251,24 @@ fn parse_rule(
       matcher: matcher.to_string(),
     });
   };
-  if let Some(field) = entry.keys().find(|field| *field != "permissions") {
+  if let Some(field) = entry
+    .keys()
+    .find(|field| *field != "permissions" && *field != "sync")
+  {
     return Err(IsolateConfigError::UnknownField {
       matcher: matcher.to_string(),
       field: field.clone(),
     });
   }
+  let sync = match entry.remove("sync") {
+    None => false,
+    Some(Value::Bool(sync)) => sync,
+    Some(_) => {
+      return Err(IsolateConfigError::InvalidSync {
+        matcher: matcher.to_string(),
+      });
+    }
+  };
   let permissions_json = entry.get("permissions").cloned().unwrap_or_default();
   // The same forms as an extension's grant; only the messages name the rule.
   let permissions =
@@ -272,6 +295,7 @@ fn parse_rule(
     matcher: parsed,
     permissions,
     permissions_json,
+    sync,
   })
 }
 
@@ -580,6 +604,30 @@ mod test {
   }
 
   #[test]
+  fn sync_is_a_boolean_off_by_default() {
+    let config = parse(json!({
+      "jsr:@std/csv": { "permissions": [] },
+      "./vendor/a/": { "permissions": [], "sync": true },
+      "./vendor/b/": { "permissions": [], "sync": false },
+    }))
+    .unwrap();
+    let sync = config
+      .rules
+      .values()
+      .map(|rule| rule.sync)
+      .collect::<Vec<_>>();
+    assert_eq!(sync, vec![false, true, false]);
+    for value in [json!("true"), json!(1), json!(null)] {
+      assert_eq!(
+        parse(json!({ "./vendor/a/": { "permissions": [], "sync": value } }))
+          .unwrap_err()
+          .to_string(),
+        "isolate[\"./vendor/a/\"].sync must be true or false."
+      );
+    }
+  }
+
+  #[test]
   fn matches_specifier() {
     let jsr = IsolateMatcher::JsrPackage("@std/csv".to_string());
     for specifier in
@@ -669,5 +717,7 @@ mod test {
       rule["properties"]["permissions"]["oneOf"],
       schema["$defs"]["extension"]["properties"]["permissions"]["oneOf"]
     );
+    assert_eq!(rule["properties"]["sync"]["type"], json!("boolean"));
+    assert_eq!(rule["properties"]["sync"]["default"], json!(false));
   }
 }

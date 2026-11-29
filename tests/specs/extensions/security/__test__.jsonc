@@ -106,6 +106,12 @@
     // don't crash the app or turn the error into something else, and a
     // malformed error (a name or message that isn't a string) rejects the
     // call instead of throwing in the app's message handler.
+    // No SharedArrayBuffer crosses into or out of an extension, as for
+    // sandboxes (S3).
+    "shared_memory_is_refused": {
+      "args": "run --quiet shared.ts",
+      "output": "shared.out"
+    },
     "crafted_error_names": {
       "args": "run --quiet errors.ts",
       "output": "crafted_error_names.out"

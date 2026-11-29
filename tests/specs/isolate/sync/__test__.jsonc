@@ -1,0 +1,85 @@
+{
+  "tempDir": true,
+  // A sync call that deadlocked would block the app forever.
+  "timeout": 120,
+  "tests": {
+    // A sync rule's functions, `new`, methods and statics return values;
+    // errors are thrown at the call, as 5a sends them up; the sandbox keeps
+    // its own permissions.
+    "calls_return_values": {
+      "args": "run --quiet --allow-read calls.ts",
+      "output": "calls.out"
+    },
+    // A callback the sandbox calls while the app waits for a sync call is
+    // refused in the sandbox, and the sync call still returns; called later,
+    // the same kind of callback works.
+    "reentrant_callbacks_are_refused": {
+      "args": "run --quiet callbacks.ts",
+      "output": "callbacks.out"
+    },
+    // The import waits for the worker to start, so a first call finds it
+    // ready.
+    "first_call": {
+      "args": "run --quiet first_call.ts",
+      "output": "Recorded [WILDLINE]\nready\n"
+    },
+    "large_values": {
+      "args": "run --quiet large.ts",
+      "output": "large.out"
+    },
+    // Roots cross through rule B's check, as in async calls.
+    "roots": {
+      "args": "run --quiet --unstable-fs --allow-read --allow-write roots.ts",
+      "output": "roots.out"
+    },
+    // Sync and async rules nested in each other; a callback into a sandbox
+    // that waits for a sync call is refused wherever it comes from.
+    "nesting": {
+      "args": "run --quiet nesting.ts",
+      "output": "nesting.out"
+    },
+    // `new` answered with a value that isn't an object is an invalid
+    // message, in a sync call as in an async one.
+    "forged_construct": {
+      "args": "run --quiet forged_construct.ts",
+      "output": "forged_construct.out"
+    },
+    // No SharedArrayBuffer crosses into or out of a sandbox (S3).
+    "shared_memory_is_refused": {
+      "args": "run --quiet shared_memory.ts",
+      "output": "shared_memory.out"
+    },
+    // A worker that stops during a sync call fails it.
+    "worker_stops": {
+      "args": "run --quiet exit.ts",
+      "output": "exit.out"
+    },
+    // Without "sync", calls stay async.
+    "without_sync_unchanged": {
+      "args": "run --quiet unchanged.ts",
+      "output": "Recorded [WILDLINE]\ntrue 3\n"
+    },
+    // "sync" isn't part of the pin: turning it off needs no approval, even
+    // with --frozen, and leaves ende.lock as it was.
+    "sync_is_not_pinned": {
+      "steps": [
+        {
+          "args": "run --quiet toggle.ts",
+          "output": "Recorded [WILDLINE]\n3 sync\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write toggle_sync.ts save",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --frozen toggle.ts",
+          "output": "3\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read toggle_sync.ts compare",
+          "output": "ende.lock unchanged\n"
+        }
+      ]
+    }
+  }
+}

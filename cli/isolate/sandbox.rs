@@ -47,7 +47,6 @@ use super::exports::module_exports;
 use super::exports::requested_exports;
 use super::manifests;
 use super::paths_of;
-use super::unmatched_rule_warning;
 use crate::args::CliLockfile;
 use crate::args::extension_grant_permissions_options;
 use crate::graph_container::MainModuleGraphContainer;
@@ -79,6 +78,12 @@ pub struct SandboxRegistry {
   /// [`Self::requested_by`]), with a hash of the code it was read from;
   /// `None` when it doesn't parse.
   requested: Mutex<HashMap<ModuleSpecifier, (u64, RequestedByImporter)>>,
+  /// Every name each module was found by in any graph of this run (its
+  /// URL and those that redirected to it), by the module: a sandbox's
+  /// worker that loads a module another thread's graph found through a
+  /// redirect must put it under the same rule (see [`Self::sandbox_of`]).
+  /// Only graphs add to it, never JS.
+  known_names: Mutex<HashMap<ModuleSpecifier, Vec<ModuleSpecifier>>>,
   /// The rules whose too-wide grant was warned about.
   warned_grants: Mutex<HashSet<SandboxId>>,
   warned_unmatched: Mutex<bool>,
@@ -149,6 +154,7 @@ impl SandboxRegistry {
       requested: Default::default(),
       warned_grants: Default::default(),
       warned_unmatched: Default::default(),
+      known_names: Default::default(),
       lockfile,
       no_lock_flag,
       root_dir,
@@ -160,30 +166,82 @@ impl SandboxRegistry {
     }
   }
 
-  /// The sandbox the module `specifier` resolves to in `graph` belongs to.
+  /// The sandbox the module `specifier` resolves to in `graph` belongs to,
+  /// with the names `graph` and the app's main graph give it: a graph built
+  /// for one load (a proxy module's, a worker's) may not hold the redirects
+  /// that led to the module, which the main graph does, and every part of a
+  /// run must put a module under the same rule.
   pub fn sandbox_of(
     &self,
     graph: &ModuleGraph,
     specifier: &ModuleSpecifier,
   ) -> Option<SandboxId> {
+    let names = self.names_of(graph, specifier);
+    let names = names.iter().collect::<Vec<_>>();
     self
       .classifier
-      .sandbox_of(graph, specifier, &|url| self.cached_paths(url))
+      .sandbox_of_names(&names, &|url| self.cached_paths(url))
   }
 
-  /// Whether `specifier` is one of sandbox `id`'s own modules. For a
-  /// folder rule that is decided by where the file really is, with symlinks
-  /// resolved, never by the path it is reached through: a link in the
-  /// folder doesn't make what it points at the sandbox's. Other rules
-  /// classify as the app does.
+  /// The error for the module `specifier` resolves to, if two rules make
+  /// it ambiguous (see `super::classify`): the same on every path that
+  /// would load it.
+  pub fn ambiguity_error(
+    &self,
+    graph: &ModuleGraph,
+    specifier: &ModuleSpecifier,
+  ) -> Option<JsErrorBox> {
+    let names = self.names_of(graph, specifier);
+    let names = names.iter().collect::<Vec<_>>();
+    let (first, second) = self
+      .classifier
+      .ambiguity_of_names(&names, &|url| self.cached_paths(url))?;
+    Some(JsErrorBox::type_error(super::ambiguous_rule_message(
+      graph.resolve(specifier),
+      self.matcher(first),
+      self.matcher(second),
+    )))
+  }
+
+  /// Every name of the module `specifier` resolves to: those `graph` and
+  /// the main graph give it, and those any graph of this run gave it
+  /// before (recorded here for the next one).
+  fn names_of(
+    &self,
+    graph: &ModuleGraph,
+    specifier: &ModuleSpecifier,
+  ) -> Vec<ModuleSpecifier> {
+    let main = self.main_graph.graph();
+    let target = graph.resolve(specifier).clone();
+    let mut known = self.known_names.lock();
+    let names = known.entry(target.clone()).or_insert_with(|| vec![target]);
+    for graph in [graph, &main] {
+      for name in super::Classifier::names_of(graph, specifier) {
+        if !names.contains(name) {
+          names.push(name.clone());
+        }
+      }
+    }
+    names.clone()
+  }
+
+  /// Whether `specifier` is one of sandbox `id`'s own modules: the module
+  /// the classifier puts under rule `id` (with every name and path it has,
+  /// see `Classifier::sandbox_of`). For a folder rule its file must also
+  /// really be in the folder, with symlinks resolved, never only by the
+  /// path it is reached through: a link in the folder doesn't make what it
+  /// points at the sandbox's.
   pub fn is_own(
     &self,
     id: SandboxId,
     graph: &ModuleGraph,
     specifier: &ModuleSpecifier,
   ) -> bool {
+    if self.sandbox_of(graph, specifier) != Some(id) {
+      return false;
+    }
     if !self.classifier.is_folder_rule(id) {
-      return self.sandbox_of(graph, specifier) == Some(id);
+      return true;
     }
     let target = graph.resolve(specifier);
     if target.scheme() != "file" {
@@ -196,6 +254,21 @@ impl SandboxRegistry {
       return false;
     };
     real_path(&path).is_some_and(|real| real.starts_with(&folder))
+  }
+
+  /// Errors if `graph` holds a module two rules match without one lying
+  /// inside the other (see `super::classify`): running it in either
+  /// sandbox could give it a grant meant for other code.
+  pub fn check_unambiguous(
+    &self,
+    graph: &ModuleGraph,
+  ) -> Result<(), JsErrorBox> {
+    let classification =
+      super::classify(graph, &self.config, &self.classifier.jsr_url, &self.sys);
+    match classification.ambiguity_error(&self.config) {
+      Some(message) => Err(JsErrorBox::type_error(message)),
+      None => Ok(()),
+    }
   }
 
   /// `paths_of(url)`, cached for the life of the registry.
@@ -252,12 +325,8 @@ impl SandboxRegistry {
     *warned = true;
     let classification =
       super::classify(graph, &self.config, &self.classifier.jsr_url, &self.sys);
-    for id in classification.unmatched {
-      log::warn!(
-        "{} {}",
-        crate::colors::yellow("Warning"),
-        unmatched_rule_warning(self.matcher(id))
-      );
+    for warning in classification.warnings(&self.config) {
+      log::warn!("{} {}", crate::colors::yellow("Warning"), warning);
     }
   }
 
@@ -360,7 +429,8 @@ impl SandboxRegistry {
       Vec::new()
     };
     self.check_entry(id, entry, &target)?;
-    Ok(proxy_module_code(rule, &target, &named, &implicit))
+    let sync = self.config.rules[id.0].sync;
+    Ok(proxy_module_code(rule, &target, &named, &implicit, sync))
   }
 
   /// Prepares sandbox `id` when the app first imports it: reads the
@@ -1696,15 +1766,17 @@ fn js_string(value: &str) -> String {
 }
 
 /// The proxy module: starts the sandbox (once), then binds each export.
+/// `sync`: the rule's `"sync"`, so its calls block and return values.
 fn proxy_module_code(
   rule: &str,
   entry: &ModuleSpecifier,
   named: &[String],
   implicit: &[String],
+  sync: bool,
 ) -> String {
   let list = |names: &[String]| serde_json::to_string(names).unwrap();
   let mut code = format!(
-    "const {{ start }} = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start({}, {}, {}, {});\n",
+    "const {{ start }} = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start({}, {}, {}, {}, {sync});\n",
     js_string(rule),
     js_string(entry.as_str()),
     list(named),
@@ -1863,10 +1935,13 @@ mod test {
       &entry,
       &["default".to_string()],
       &["parse".to_string()],
+      false,
     );
     assert_eq!(
       code,
-      "const { start } = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start(\"./vendor/a/\", \"file:///app/vendor/a/mod.ts\", [\"default\"], [\"parse\"]);\nconst b0 = bindings[0];\nexport { b0 as \"default\" };\nconst b1 = bindings[1];\nexport { b1 as \"parse\" };\n"
+      "const { start } = globalThis.Ende[globalThis.Ende.internal].sandboxes;\nconst bindings = await start(\"./vendor/a/\", \"file:///app/vendor/a/mod.ts\", [\"default\"], [\"parse\"], false);\nconst b0 = bindings[0];\nexport { b0 as \"default\" };\nconst b1 = bindings[1];\nexport { b1 as \"parse\" };\n"
     );
+    let code = proxy_module_code("./vendor/a/", &entry, &[], &[], true);
+    assert!(code.contains("[], [], true);\n"), "{code}");
   }
 }

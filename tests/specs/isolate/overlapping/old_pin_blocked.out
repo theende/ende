@@ -1,0 +1,1 @@
+[WILDCARD]./vendor/a/b/[WILDCARD] was approved under isolate["./vendor/a/"], but it now falls under isolate["./vendor/a/b/"]. Moving a package to another sandbox needs approval. Run `ende install --entrypoint main.ts`[WILDCARD]

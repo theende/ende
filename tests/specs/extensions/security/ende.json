@@ -16,7 +16,8 @@
     "@sec/fmt2": { "source": "./ext_fmt2/mod.ts", "permissions": [] },
     "@sec/real": { "source": "./ext_real/mod.ts", "permissions": [] },
     "@sec/bare": { "source": "./ext_bare/mod.ts", "permissions": [] },
-    "@sec/errors": { "source": "./ext_errors/mod.ts", "permissions": [] }
+    "@sec/errors": { "source": "./ext_errors/mod.ts", "permissions": [] },
+    "@sec/shared": { "source": "./ext_shared/mod.ts", "permissions": [] }
   },
   "imports": {
     "./ext_real/mod.ts": "./impostor.ts",
