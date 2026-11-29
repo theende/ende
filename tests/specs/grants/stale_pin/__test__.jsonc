@@ -1,0 +1,75 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) A report never writes ende.lock: not the pin of an
+    // extension ende.json no longer declares (which a run drops), and not
+    // what the extension's graph added.
+    "grants_leaves_ende_lock_alone": {
+      "steps": [
+        {
+          "args": "run --quiet main.ts",
+          "output": "Recorded extension \"@acme/fmt\" in ende.lock; it will run with: no permissions\n1\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write rename.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write snapshot.ts",
+          "output": ""
+        },
+        {
+          "args": "grants plain.ts",
+          "output": "[WILDCARD]Extensions:\n  @acme/other\n[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read compare.ts",
+          "output": "ende.lock unchanged\n"
+        }
+      ]
+    },
+    // What the app's own graph fetches (remote modules from the test
+    // server) is added to the lockfile in memory only.
+    "grants_with_remote_modules": {
+      "steps": [
+        {
+          "args": "run --quiet main.ts",
+          "output": "Recorded extension \"@acme/fmt\" in ende.lock; it will run with: no permissions\n1\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write rename.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write snapshot.ts",
+          "output": ""
+        },
+        {
+          "args": "grants --cert RootCA.pem --allow-import remote.ts",
+          "output": "[WILDCARD]https://localhost:5545[WILDCARD]Extensions:\n  @acme/other\n[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read compare.ts",
+          "output": "ende.lock unchanged\n"
+        }
+      ]
+    },
+    // The same with --frozen: a write that wasn't made can't be out of date.
+    "grants_with_frozen": {
+      "steps": [
+        {
+          "args": "run --quiet main.ts",
+          "output": "Recorded extension \"@acme/fmt\" in ende.lock; it will run with: no permissions\n1\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write rename.ts",
+          "output": ""
+        },
+        {
+          "args": "grants --frozen plain.ts",
+          "output": "[WILDCARD]Extensions:\n  @acme/other\n[WILDCARD]"
+        }
+      ]
+    }
+  }
+}

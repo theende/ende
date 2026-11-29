@@ -19,8 +19,10 @@ pub fn parse(
 
   // Determine if the first non-flag arg is a subcommand
   let sub_def = resolve_subcommand(def, args);
-  if let Some(sub) = sub_def {
+  if let Some((sub, typed)) = sub_def {
     result.subcommand = Some(sub.name.to_string());
+    // (Ende only.) Kept for the warning about a deprecated alias.
+    result.subcommand_as_typed = Some(typed.to_string());
 
     // Parse full args (parse_args will skip the subcommand token)
     parse_args(sub, def, args, Some(sub.name), &mut result)?;
@@ -47,8 +49,8 @@ pub fn parse(
 /// (so parse_args can skip it when it encounters it).
 fn resolve_subcommand<'a>(
   def: &'a CommandDef,
-  args: &[String],
-) -> Option<&'a CommandDef> {
+  args: &'a [String],
+) -> Option<(&'a CommandDef, &'a str)> {
   // Walk past any global flags to find the subcommand position.
   let mut i = 0;
   while i < args.len() {
@@ -96,7 +98,7 @@ fn resolve_subcommand<'a>(
     } else {
       // Positional - check if it's a subcommand
       if let Some(sub) = def.find_subcommand(arg) {
-        return Some(sub);
+        return Some((sub, arg));
       }
       break;
     }

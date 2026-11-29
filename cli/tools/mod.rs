@@ -1,6 +1,5 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
-pub mod audit;
 pub mod bench;
 pub mod bump_version;
 pub mod check;
@@ -12,6 +11,7 @@ pub mod desktop_devtools;
 pub mod doc;
 pub mod fmt;
 pub mod fmt_editorconfig;
+pub mod grants;
 pub mod info;
 pub mod init;
 pub mod installer;

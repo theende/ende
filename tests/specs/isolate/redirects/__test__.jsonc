@@ -26,9 +26,9 @@
       "args": "run --quiet --cert RootCA.pem --allow-read --allow-import=localhost:5545 main_nested.ts",
       "output": "[WILDCARD]own: READ x\nRecorded isolate[\"https://localhost:5545/isolate/strict/\"] in ende.lock; [WILDLINE]\nvia strict/: denied: NotCapable\n"
     },
-    "audit": {
-      "args": "audit --quiet --cert RootCA.pem --allow-import=localhost:5545 main_pkg.ts",
-      "output": "audit.out"
+    "grants": {
+      "args": "grants --quiet --cert RootCA.pem --allow-import=localhost:5545 main_pkg.ts",
+      "output": "grants.out"
     },
     // Two rules along a redirect, neither inside the other: refused.
     "unrelated_rules_along_a_redirect_are_refused": {
@@ -36,8 +36,8 @@
       "output": "ambiguous.out",
       "exitCode": 1
     },
-    "unrelated_rules_along_a_redirect_in_audit": {
-      "args": "audit --quiet --config ambiguous.json --cert RootCA.pem --allow-import=localhost:5545 main_ambiguous.ts",
+    "unrelated_rules_along_a_redirect_in_grants": {
+      "args": "grants --quiet --config ambiguous.json --cert RootCA.pem --allow-import=localhost:5545 main_ambiguous.ts",
       "output": "ambiguous.out",
       "exitCode": 1
     }

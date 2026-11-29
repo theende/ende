@@ -13,6 +13,7 @@ description = "Reads ENDE_* environment variables, falling back to the deprecate
 path = "lib.rs"
 
 [dependencies]
+deno_terminal.workspace = true
 sys_traits.workspace = true
 
 [dev-dependencies]

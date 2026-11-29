@@ -55,6 +55,11 @@ pub static ENV_VARS: &[EnvVar] = &[
     example: None,
   },
   EnvVar {
+    name: "ENDE_NO_COLOR",
+    description: "Set to disable color (alternative to passing --no-color).",
+    example: None,
+  },
+  EnvVar {
     name: "ENDE_NO_PROMPT",
     description: "Set to disable permission prompts on access\n(alternative to passing --no-prompt on invocation).",
     example: None,
@@ -118,7 +123,7 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "FORCE_COLOR",
-    description: "Set force color output even if stdout isn't a tty.",
+    description: "Set force color output even if stdout isn't a tty.\nFORCE_COLOR=0 turns color off.",
     example: None,
   },
   EnvVar {

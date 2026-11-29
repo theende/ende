@@ -25,11 +25,12 @@
       "args": "run main.ts",
       "output": "deno_jsonc/main.out"
     },
-    // When both exist, ende.json wins and nothing is printed.
+    // When both exist, ende.json wins, and (Ende only) a warning says the
+    // deno.json is ignored.
     "both": {
       "cwd": "both",
       "args": "run main.ts",
-      "output": "ende.json\n"
+      "output": "both/main.out"
     },
     // An ende.json workspace root with a deno.json member warns once for the
     // member.

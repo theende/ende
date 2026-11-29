@@ -1,0 +1,21 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) A deno.json (or deno.jsonc) in the folder of an ende.json
+    // is never read, and the run says so rather than leave it unexplained.
+    "warns": {
+      "args": "run main.ts",
+      "output": "Warning [WILDLINE]deno.json is ignored because ende.json is in the same folder. Remove it, or move its settings into ende.json.\nok\n"
+    },
+    // A deno.json named by --config is the one in use, not an ignored one:
+    // only the usual deprecation warning, no "ignored" one.
+    "config_flag_names_it": {
+      "args": "run --config deno.json main.ts",
+      "output": "Warning \"deno.json\" in [WILDLINE] is deprecated. Rename it to \"ende.json\".\nok\n"
+    },
+    "quiet_hides_the_warning": {
+      "args": "run --quiet main.ts",
+      "output": "ok\n"
+    }
+  }
+}

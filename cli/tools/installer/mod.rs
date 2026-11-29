@@ -149,7 +149,12 @@ pub async fn install_from_entrypoints(
   // sandboxes may need approval that the lockfile alone can't settle.
   if let Some(yes) = entrypoints_flags.approve {
     let graph = main_graph_container.graph();
-    approve_sandbox_pins(&factory, Some((&graph, &specifiers)), yes).await?;
+    approve_sandbox_pins(
+      &factory,
+      Some((&graph, &specifiers)),
+      crate::pins::Approval::new(yes, &flags),
+    )
+    .await?;
     if let Some(lockfile) = factory.maybe_lockfile().await? {
       lockfile.write_if_changed()?;
     }
@@ -168,7 +173,7 @@ pub async fn install_from_entrypoints(
 async fn approve_sandbox_pins(
   factory: &CliFactory,
   app: Option<(&deno_graph::ModuleGraph, &[ende_core::ModuleSpecifier])>,
-  yes: bool,
+  approval: crate::pins::Approval,
 ) -> Result<(), AnyError> {
   let Some(sandboxes) = factory.sandbox_registry().await? else {
     // No rule is declared: dropping a pin still needs approval, since what
@@ -181,9 +186,9 @@ async fn approve_sandbox_pins(
       .iter()
       .map(|(key, pin)| crate::isolate::RulePin::removal(key, pin))
       .collect::<Vec<_>>();
-    return crate::pins::approve_changes(items, lockfile, yes);
+    return crate::pins::approve_changes(items, lockfile, approval);
   };
-  sandboxes.approve_changes(app, yes)
+  sandboxes.approve_changes(app, approval)
 }
 
 pub async fn install_command(

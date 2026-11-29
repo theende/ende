@@ -1,0 +1,50 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) The report lists the extensions ende.json declares, with
+    // what the app grants each and whether ende.lock records it. It never
+    // writes the lockfile.
+    "lists_extensions": {
+      "steps": [
+        {
+          "args": "grants main.ts",
+          "output": "[WILDCARD]Extensions:\n  @acme/fmt\n    source:     ./ext/fmt/mod.ts\n    granted:    []\n    approval:   not recorded\n"
+        },
+        {
+          "args": "run --quiet main.ts",
+          "output": "Recorded extension \"@acme/fmt\" in ende.lock; it will run with: no permissions\n1\n"
+        },
+        {
+          "args": "grants main.ts",
+          "output": "[WILDCARD]    approval:   recorded\n"
+        }
+      ]
+    },
+    // (Ende only.) Changed code is `changed`, as `ende run` would refuse it.
+    "changed_code_is_changed": {
+      "steps": [
+        {
+          "args": "run --quiet main.ts",
+          "output": "Recorded extension \"@acme/fmt\" in ende.lock; it will run with: no permissions\n1\n"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet main.ts",
+          "output": "[WILDCARD]changed since ende.lock approved it[WILDCARD]",
+          "exitCode": 1
+        },
+        {
+          "args": "grants main.ts",
+          "output": "[WILDCARD]    approval:   changed since ende.lock recorded it\n"
+        }
+      ]
+    },
+    "lists_extensions_as_json": {
+      "args": "grants --json main.ts",
+      "output": "json.out"
+    }
+  }
+}

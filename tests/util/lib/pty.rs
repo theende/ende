@@ -75,6 +75,36 @@ impl Pty {
     pty
   }
 
+  /// (Ende only.) Waits for the process to exit, returning its exit code.
+  /// `None` on timeout, and on Windows, where the pty can't tell.
+  pub fn wait_for_exit(&mut self) -> Option<i32> {
+    self.pty.wait_for_exit(Duration::from_secs(15))
+  }
+
+  /// (Ende only.) Like [`Pty::new`], but stdin is a pipe holding `input`
+  /// (then closed) instead of the terminal. Unix only.
+  #[cfg(unix)]
+  pub fn new_with_piped_stdin(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    env_vars: Option<HashMap<String, String>>,
+    input: &'static str,
+  ) -> Self {
+    let pty = create_pty_with_stdin(
+      program,
+      args,
+      cwd,
+      env_vars,
+      Some(input.as_bytes()),
+    );
+    Self {
+      pty,
+      read_bytes: Vec::new(),
+      last_index: 0,
+    }
+  }
+
   pub fn is_supported() -> bool {
     let is_windows = cfg!(windows);
     if is_windows && *IS_CI {
@@ -302,7 +332,13 @@ impl Pty {
   }
 }
 
-trait SystemPty: Read + Write {}
+trait SystemPty: Read + Write {
+  /// (Ende only.) Waits for the process to exit and returns its exit code,
+  /// or `None` on timeout (or where the pty can't tell).
+  fn wait_for_exit(&mut self, _timeout: Duration) -> Option<i32> {
+    None
+  }
+}
 
 impl SystemPty for std::fs::File {}
 
@@ -507,12 +543,26 @@ fn run_in_pty_impl(
   }
 }
 
+/// (Ende only.) Where a pty'd process gets its stdin: the pty (the default),
+/// or a pipe that holds `input` and then ends, so stdout and stderr are
+/// terminals but stdin isn't (as in `echo y | ende install`).
 #[cfg(unix)]
 fn create_pty(
   program: &Path,
   args: &[&str],
   cwd: &Path,
   env_vars: Option<HashMap<String, String>>,
+) -> Box<dyn SystemPty> {
+  create_pty_with_stdin(program, args, cwd, env_vars, None)
+}
+
+#[cfg(unix)]
+fn create_pty_with_stdin(
+  program: &Path,
+  args: &[&str],
+  cwd: &Path,
+  env_vars: Option<HashMap<String, String>>,
+  piped_stdin: Option<&'static [u8]>,
 ) -> Box<dyn SystemPty> {
   use std::os::unix::process::CommandExt;
 
@@ -554,7 +604,19 @@ fn create_pty(
 
         // Close parent's main handle
         libc::close(fdm);
-        libc::dup2(fds, 0);
+        if let Some(input) = piped_stdin {
+          let mut pipe = [0; 2];
+          if libc::pipe(pipe.as_mut_ptr()) == -1 {
+            return Err(std::io::Error::last_os_error());
+          }
+          // a small input fits the pipe's buffer, so this doesn't block
+          libc::write(pipe[1], input.as_ptr().cast(), input.len());
+          libc::close(pipe[1]);
+          libc::dup2(pipe[0], 0);
+          libc::close(pipe[0]);
+        } else {
+          libc::dup2(fds, 0);
+        }
         libc::dup2(fds, 1);
         libc::dup2(fds, 2);
 
@@ -572,7 +634,11 @@ fn create_pty(
     use std::os::fd::FromRawFd;
     let pid = nix::unistd::Pid::from_raw(cmd.id() as _);
     let file = std::fs::File::from_raw_fd(fdm);
-    Box::new(UnixPty { pid, file })
+    Box::new(UnixPty {
+      pid,
+      file,
+      reaped: false,
+    })
   }
 }
 
@@ -586,17 +652,45 @@ mod unix {
   pub struct UnixPty {
     pub pid: nix::unistd::Pid,
     pub file: std::fs::File,
+    /// Set once `wait_for_exit` reaped the process, which can't be killed
+    /// after that.
+    pub reaped: bool,
   }
 
   impl Drop for UnixPty {
     fn drop(&mut self) {
       use nix::sys::signal::Signal;
       use nix::sys::signal::kill;
-      kill(self.pid, Signal::SIGTERM).unwrap()
+      if !self.reaped {
+        kill(self.pid, Signal::SIGTERM).unwrap()
+      }
     }
   }
 
-  impl SystemPty for UnixPty {}
+  impl SystemPty for UnixPty {
+    fn wait_for_exit(&mut self, timeout: std::time::Duration) -> Option<i32> {
+      let deadline = std::time::Instant::now() + timeout;
+      loop {
+        let mut status = 0;
+        // SAFETY: waitpid on our own child, with a valid status pointer.
+        let result = unsafe {
+          libc::waitpid(self.pid.as_raw(), &mut status, libc::WNOHANG)
+        };
+        if result == self.pid.as_raw() {
+          self.reaped = true;
+          return if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status))
+          } else {
+            None
+          };
+        }
+        if result < 0 || std::time::Instant::now() > deadline {
+          return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+      }
+    }
+  }
 
   impl Read for UnixPty {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

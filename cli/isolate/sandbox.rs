@@ -826,14 +826,15 @@ impl SandboxRegistry {
   /// grant changes, with `--entrypoint` approves the moves of the entry
   /// points' modules from one pin to another rule (see `super::PinChecks`), and with `--entrypoint` (`app`: the
   /// entry points' graph and the entry points) adds each entry point's run
-  /// to what's approved. It asks before recording what needs approval; `yes`
-  /// approves without asking, and without a terminal changes need `yes`.
+  /// to what's approved. It asks before recording what needs approval;
+  /// `approval.yes` approves without asking, and without a terminal changes
+  /// need it.
   /// It never removes an approved run, and reads no entry again, so nothing
   /// it can't load gets it stuck or resets anything.
   pub fn approve_changes(
     &self,
     app: Option<(&ModuleGraph, &[ModuleSpecifier])>,
-    yes: bool,
+    approval: crate::pins::Approval,
   ) -> Result<(), ende_core::error::AnyError> {
     let Some(lockfile) = &self.lockfile else {
       return Ok(());
@@ -865,6 +866,18 @@ impl SandboxRegistry {
         }
       }
     }
+    // (Ende only.) What approves a refusal: this `ende install`, as run.
+    let approve_command = match app {
+      Some((_, roots)) => format!(
+        "ende install --entrypoint {}",
+        roots
+          .iter()
+          .map(|root| self.shown_root(root))
+          .collect::<Vec<_>>()
+          .join(" ")
+      ),
+      None => "ende install".to_string(),
+    };
     let mut reached = HashSet::new();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -946,6 +959,7 @@ impl SandboxRegistry {
           },
           runs,
           root_dir: &self.root_dir,
+          approve_command: approve_command.clone(),
         },
         approved,
         self.desc_parser.as_ref(),
@@ -971,7 +985,7 @@ impl SandboxRegistry {
         );
       }
     }
-    crate::pins::approve_changes(items, lockfile, yes)
+    crate::pins::approve_changes(items, lockfile, approval)
   }
 
   /// The error for an import, in a worker that sandbox `outer` started, of

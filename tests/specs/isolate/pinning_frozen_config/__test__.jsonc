@@ -1,0 +1,41 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) A lockfile frozen by the config ("lock": {"frozen": true})
+    // refuses an approval like --frozen does, and the refusal names both
+    // ways to freeze it and carries `--frozen=false` into each command it
+    // suggests, so following it ends in a run that works.
+    "frozen_by_config_follows_to_a_working_run": {
+      "steps": [
+        {
+          "args": "run --quiet --frozen=false --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "install --entrypoint main.ts",
+          "output": "refused.out",
+          "exitCode": 1
+        },
+        // Unfrozen by the flag, but with no terminal: the config would freeze
+        // it again, so the command it suggests keeps --frozen=false.
+        {
+          "args": "install --entrypoint main.ts --frozen=false",
+          "output": "refused_no_terminal.out",
+          "exitCode": 1
+        },
+        {
+          "args": "install --entrypoint main.ts --frozen=false --yes",
+          "output": "[WILDCARD]Recorded the approved changes to [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "data\nNotCapable: [WILDLINE]\n"
+        }
+      ]
+    }
+  }
+}

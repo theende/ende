@@ -338,6 +338,9 @@ impl ValueParser {
 pub struct ParseResult {
   /// Which subcommand was matched (None if default/root).
   pub subcommand: Option<String>,
+  /// (Ende only.) The subcommand as the user typed it: its name, or one of
+  /// its aliases.
+  pub subcommand_as_typed: Option<String>,
   /// Parsed argument values, keyed by arg name.
   pub args: Vec<ParsedArg>,
   /// Remaining positional args after `--` or trailing var args.
@@ -348,6 +351,7 @@ impl ParseResult {
   pub fn new() -> Self {
     Self {
       subcommand: None,
+      subcommand_as_typed: None,
       args: Vec::new(),
       trailing: Vec::new(),
     }

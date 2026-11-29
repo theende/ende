@@ -40,7 +40,6 @@ mod runtime_descriptor_parser;
 pub mod which;
 
 use prompter::MAYBE_CURRENT_STACKTRACE;
-use prompter::PERMISSION_EMOJI;
 use prompter::permission_prompt;
 pub use runtime_descriptor_parser::RuntimePermissionDescriptorParser;
 
@@ -1540,11 +1539,11 @@ impl PermissionState {
     // log_enabled!(Debug) check in a hot path still has overhead
     // TODO(AaronO): generalize or upstream this optimization
     if *DEBUG_LOG_ENABLED {
+      // (Ende only.) No glyph.
       log::debug!(
         "{}",
         colors::bold(&format!(
-          "{}️  Granted {}",
-          PERMISSION_EMOJI,
+          "Granted {}",
           Self::fmt_access(name, info().as_deref())
         ))
       );

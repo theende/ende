@@ -1,0 +1,31 @@
+{
+  "tempDir": true,
+  "envs": { "DENO_COVERAGE_DIR": "$PWD/cov_deno" },
+  "tests": {
+    // (Ende only.) A DENO_* name for a folder is never read: it may be
+    // another tool's folder (the real Deno's). One note says to set the
+    // ENDE_ name, and the old folder isn't used.
+    "ignored_with_a_note": {
+      "steps": [
+        {
+          "args": "run main.ts",
+          "output": "Warning DENO_COVERAGE_DIR is set, but Ende doesn't read it. Set ENDE_COVERAGE_DIR to choose where coverage is written.\nhi\n"
+        },
+        {
+          "args": "run --allow-read check.ts",
+          "output": "Warning DENO_COVERAGE_DIR is set, but Ende doesn't read it. Set ENDE_COVERAGE_DIR to choose where coverage is written.\ncov_deno absent\n"
+        }
+      ]
+    },
+    "note_respects_quiet": {
+      "args": "run --quiet main.ts",
+      "output": "hi\n"
+    },
+    // Setting the ENDE_ name says the user knows: no note.
+    "ende_name_set": {
+      "envs": { "ENDE_COVERAGE_DIR": "$PWD/cov_ende" },
+      "args": "run main.ts",
+      "output": "hi\n"
+    }
+  }
+}

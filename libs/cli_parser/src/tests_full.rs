@@ -7990,12 +7990,12 @@ fn why_missing_package() {
 }
 
 #[test]
-fn audit() {
-  let r = flags_from_vec(svec!["ende", "audit", "main.ts"]);
+fn grants() {
+  let r = flags_from_vec(svec!["ende", "grants", "main.ts"]);
   assert_eq!(
     r.unwrap(),
     Flags {
-      subcommand: EndeSubcommand::Audit(AuditFlags {
+      subcommand: EndeSubcommand::Grants(GrantsFlags {
         files: svec!["main.ts"],
         json: false,
       }),
@@ -8005,10 +8005,10 @@ fn audit() {
 }
 
 #[test]
-fn audit_json_permissions_and_config() {
+fn grants_json_permissions_and_config() {
   let r = flags_from_vec(svec![
     "ende",
-    "audit",
+    "grants",
     "--json",
     "--allow-read=./data",
     "--allow-net",
@@ -8021,7 +8021,7 @@ fn audit_json_permissions_and_config() {
   assert_eq!(
     r.unwrap(),
     Flags {
-      subcommand: EndeSubcommand::Audit(AuditFlags {
+      subcommand: EndeSubcommand::Grants(GrantsFlags {
         files: svec!["main.ts", "other.ts"],
         json: true,
       }),
@@ -8036,11 +8036,11 @@ fn audit_json_permissions_and_config() {
     }
   );
 
-  let r = flags_from_vec(svec!["ende", "audit", "-A", "main.ts"]);
+  let r = flags_from_vec(svec!["ende", "grants", "-A", "main.ts"]);
   assert_eq!(
     r.unwrap(),
     Flags {
-      subcommand: EndeSubcommand::Audit(AuditFlags {
+      subcommand: EndeSubcommand::Grants(GrantsFlags {
         files: svec!["main.ts"],
         json: false,
       }),
@@ -8053,9 +8053,52 @@ fn audit_json_permissions_and_config() {
   );
 }
 
+// (Ende only.) `ende audit` is the old name of `ende grants`.
 #[test]
-fn audit_needs_an_entry_module() {
-  let r = flags_from_vec(svec!["ende", "audit"]);
+fn audit_is_an_alias_of_grants() {
+  let r = flags_from_vec(svec!["ende", "audit", "--json", "main.ts"]);
+  assert_eq!(
+    r.unwrap(),
+    Flags {
+      subcommand: EndeSubcommand::Grants(GrantsFlags {
+        files: svec!["main.ts"],
+        json: true,
+      }),
+      ..Flags::default()
+    }
+  );
+}
+
+// (Ende only.) A flag before any subcommand is reported as such, not read as
+// the name of a script: the list of subcommands is the parser's own.
+// (Ende only.) A path to a script named like a subcommand is a script.
+#[test]
+fn a_path_named_like_a_subcommand_runs_as_a_script() {
+  let r = flags_from_vec(svec!["ende", "-A", "./grants"]);
+  let flags = r.unwrap();
+  match flags.subcommand {
+    EndeSubcommand::Run(run) => assert_eq!(run.script, "./grants"),
+    other => panic!("{other:?}"),
+  }
+  assert!(flags.permissions.allow_all);
+}
+
+#[test]
+fn flag_before_every_subcommand() {
+  for command in crate::defs::ENDE_ROOT.subcommands {
+    let r = flags_from_vec(svec!["ende", "--allow-net", command.name]);
+    let err = r.unwrap_err().to_string();
+    assert!(
+      err.starts_with("error: unexpected argument '--allow-net' found"),
+      "ende --allow-net {}: {err}",
+      command.name
+    );
+  }
+}
+
+#[test]
+fn grants_needs_an_entry_module() {
+  let r = flags_from_vec(svec!["ende", "grants"]);
   assert!(r.is_err());
 }
 

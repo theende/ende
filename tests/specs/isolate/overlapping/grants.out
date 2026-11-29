@@ -1,0 +1,29 @@
+./vendor/a/
+  sandboxed:    yes
+  matcher:      "./vendor/a/"
+  granted:      {"read":["./data"]}
+  requested:    —
+  effective:    none
+  lockfile:     local (no content pin)
+  approval:     not recorded
+
+./vendor/a/b/
+  sandboxed:    yes
+  matcher:      "./vendor/a/b/"
+  granted:      []
+  requested:    —
+  effective:    none
+  nested in:    isolate["./vendor/a/"], which imports it: none
+  lockfile:     local (no content pin)
+  approval:     not recorded
+
+local modules (the app)
+  sandboxed:    no, runs in the app
+  matcher:      —
+  granted:      —
+  requested:    —
+  effective:    the app's: [WILDLINE]
+  lockfile:     local (no content pin)
+
+Approval is judged with the permission flags passed to this command: pass the same ones as `ende run`.
+

@@ -133,9 +133,154 @@
       "args": "run --quiet --no-lock --allow-read main.ts",
       "output": "no_lock.out"
     },
-    // `ende audit` shows what the manifest asks for.
-    "audit_shows_the_manifest": {
-      "args": "audit --json main.ts",
+    // (Ende only.) `ende install` can't ask when --frozen refuses the write,
+    // so it says the approval needs a run without --frozen.
+    "frozen_install_says_to_run_without_frozen": {
+      "steps": [
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "install --frozen",
+          "output": "install_frozen.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // (Ende only.) --no-prompt (and ENDE_NO_PROMPT) turn the question off,
+    // so the refusal names --yes.
+    "no_prompt_install_says_to_pass_yes": {
+      "steps": [
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "install --no-prompt",
+          "output": "install_no_prompt.out",
+          "exitCode": 1
+        },
+        {
+          "args": "install",
+          "envs": { "ENDE_NO_PROMPT": "1" },
+          "output": "[WILDCARD]--no-prompt (or ENDE_NO_PROMPT) turns the question off[WILDCARD]",
+          "exitCode": 1
+        }
+      ]
+    },
+    // (Ende only.) --quiet hides logs, but a refusal still says what changed.
+    "quiet_refusal_says_what_changed": {
+      "steps": [
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "install --quiet",
+          "output": "[WILDCARD]isolate[\"./vendor/m/\"] changed:\n  grant (ende.json):[WILDCARD]No changes were approved.\n",
+          "exitCode": 1
+        }
+      ]
+    },
+    // (Ende only.) The refusal without a terminal names the command the
+    // run printed, `--entrypoint` included, with --yes added, and that
+    // command ends the run -> install -> run loop in a run that works.
+    "no_terminal_refusal_keeps_the_entrypoint": {
+      "steps": [
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "install --entrypoint main.ts",
+          "output": "install_entrypoint_no_tty.out",
+          "exitCode": 1
+        },
+        {
+          "args": "install --entrypoint main.ts --yes",
+          "output": "[WILDCARD]Recorded the approved changes to [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "data\nNotCapable: [WILDLINE]\n"
+        }
+      ]
+    },
+    // (Ende only.) `ende grants` shows the pin apart from the code's
+    // integrity: not recorded before a run, recorded after it, changed
+    // once the grant differs from the recorded one.
+    "grants_shows_the_pin_status": {
+      "steps": [
+        {
+          "args": "grants --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]  approval:     not recorded\n[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "grants --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]  approval:     recorded\n[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "grants --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]  approval:     changed since ende.lock recorded it\n[WILDCARD]"
+        }
+      ]
+    },
+    // (Ende only.) The pin line agrees with what a run would do: a manifest
+    // that now asks for more than any approved run got is `changed`, though
+    // the grant in ende.json is the one recorded. A narrower one still fits.
+    "grants_shows_a_widened_manifest": {
+      "steps": [
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "grants --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]  approval:     recorded\n[WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts manifest",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]changed since ende.lock approved it[WILDCARD]",
+          "exitCode": 1
+        },
+        {
+          "args": "grants --allow-read --allow-env main.ts",
+          "output": "[WILDCARD]  approval:     changed since ende.lock recorded it\n[WILDCARD]"
+        }
+      ]
+    },
+    // `ende grants` shows what the manifest asks for.
+    "grants_shows_the_manifest": {
+      "args": "grants --json main.ts",
       "output": "[WILDCARD]\"requested\": {\n        \"./vendor/m/mod.ts\": {\n          \"read\": true\n        }\n      },[WILDCARD]"
     }
   }

@@ -1498,7 +1498,7 @@ impl WorkspaceDirectory {
         workspace.resolve_member_dir(&start_dir)
       }
       ConfigFileDiscovery::Workspace { workspace } => {
-        warn_deprecated_config_file_names(&workspace);
+        warn_deprecated_config_file_names(sys, &workspace);
         workspace.resolve_member_dir(&start_dir)
       }
     };
@@ -2360,12 +2360,17 @@ impl WorkspaceTasksConfig {
 /// Warns about any `deno.json`/`deno.jsonc` config file used by the
 /// workspace root or its members. Linked packages are not included because
 /// they are often outside the user's control.
-fn warn_deprecated_config_file_names(workspace: &Workspace) {
+fn warn_deprecated_config_file_names(
+  sys: &impl FsMetadata,
+  workspace: &Workspace,
+) {
   for folder in workspace.config_folders.values() {
     if let Some(ende_json) = &folder.ende_json
       && let Ok(path) = url_to_file_path(&ende_json.specifier)
     {
       crate::ende_json::warn_if_deprecated_file_name(&path);
+      // (Ende only.)
+      crate::ende_json::warn_if_deprecated_config_is_ignored(sys, &path);
     }
   }
 }

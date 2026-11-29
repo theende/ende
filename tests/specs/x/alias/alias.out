@@ -1,1 +1,4 @@
-Provide a JSR package or a URL to run. For example: ende x jsr:@ende/http/file-server
+error: ende x needs a JSR package or a URL to run.
+  Usage: ende x [OPTIONS] <PACKAGE> [ARGS]...
+  Example: ende x jsr:@ende/http/file-server
+  See `ende x --help` for the options.

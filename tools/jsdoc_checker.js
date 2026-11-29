@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-env --allow-sys --config=tests/config/deno.json
+#!/usr/bin/env -S deno run --allow-read --allow-env --allow-sys --config=tests/config/ende.json
 // Copyright 2018-2026 the Deno authors. MIT license.
 import { Node, Project, ts } from "jsr:@ts-morph/ts-morph@25.0.1";
 import { join, ROOT_PATH } from "./util.js";

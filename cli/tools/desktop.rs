@@ -43,9 +43,11 @@ pub async fn desktop(
   flags: Flags,
   mut desktop_flags: DesktopFlags,
 ) -> Result<(), AnyError> {
+  // (Ende only.) The word `Warning`, not a glyph.
   log::warn!(
-    "{}",
-    colors::yellow_bold("⚠ ende desktop is experimental and subject to change")
+    "{} {}",
+    colors::yellow_bold("Warning"),
+    colors::yellow_bold("ende desktop is experimental and subject to change")
   );
 
   let all_targets = desktop_flags.all_targets;

@@ -205,7 +205,7 @@ pub fn convert(result: ParseResult) -> Result<Flags, CliError> {
     Some("lsp") => lsp_parse(&mut flags),
     Some("vendor") => vendor_parse(&mut flags),
     Some("why") => why_parse(&result, &mut flags),
-    Some("audit") => audit_parse(&result, &mut flags)?,
+    Some("grants" | "audit") => grants_parse(&result, &mut flags)?,
     Some("transpile") => transpile_parse(&result, &mut flags),
     Some("bump-version") => bump_version_parse(&result, &mut flags)?,
     Some("ci") => ci_parse(&result, &mut flags),
@@ -346,41 +346,11 @@ fn default_parse(
     }
     // Check if the script name is actually a known subcommand name.
     // If so, a non-global flag was placed before it and we should error.
-    let known_subcommands = [
-      "run",
-      "watch",
-      "serve",
-      "eval",
-      "fmt",
-      "lint",
-      "test",
-      "upgrade",
-      "cache",
-      "check",
-      "info",
-      "doc",
-      "task",
-      "bench",
-      "compile",
-      "coverage",
-      "repl",
-      "install",
-      "uninstall",
-      "completions",
-      "init",
-      "create",
-      "publish",
-      "add",
-      "remove",
-      "outdated",
-      "update",
-      "clean",
-      "types",
-      "lsp",
-      "vendor",
-      "x",
-    ];
-    if known_subcommands.contains(&script) {
+    // (Ende only.) The parser's own list of subcommands, so one added later
+    // (`grants`, `list`, `link`, `ci`, `desktop`...) is never missed here.
+    let is_known_subcommand =
+      crate::defs::ENDE_ROOT.find_subcommand(script).is_some();
+    if is_known_subcommand {
       // Check if any non-global flags were parsed before this
       // subcommand name. If so, the user likely put flags before
       // the subcommand.
@@ -389,6 +359,7 @@ fn default_parse(
           && a.name != "script_arg"
           && a.name != "log-level"
           && a.name != "quiet"
+          && a.name != "no-color"
           && a.name != "unstable"
       });
       if has_non_global_flags {
@@ -401,6 +372,7 @@ fn default_parse(
               && a.name != "script_arg"
               && a.name != "log-level"
               && a.name != "quiet"
+              && a.name != "no-color"
               && a.name != "unstable"
           })
           .filter_map(|a| {
@@ -513,6 +485,10 @@ fn global_args_parse(result: &ParseResult, flags: &mut Flags) {
   }
   if result.get_bool("quiet") {
     flags.log_level = Some(log::Level::Error);
+  }
+  // (Ende only.)
+  if result.get_bool("no-color") {
+    flags.no_color = true;
   }
 }
 
@@ -2632,17 +2608,33 @@ fn why_parse(result: &ParseResult, flags: &mut Flags) {
   });
 }
 
-fn audit_parse(
+fn grants_parse(
   result: &ParseResult,
   flags: &mut Flags,
 ) -> Result<(), CliError> {
+  // (Ende only.) `ende audit` is the old name; it still works, for a
+  // release.
+  if result.subcommand_as_typed.as_deref() == Some("audit")
+    && flags
+      .log_level
+      .is_none_or(|level| level >= log::Level::Warn)
+  {
+    // use eprintln instead of log::warn because logging hasn't been initialized yet
+    #[allow(clippy::print_stderr, reason = "can't use log crate yet")]
+    {
+      eprintln!(
+        "{} `ende audit` is now `ende grants`; the old name will go away in a later release.",
+        ende_runtime::colors::yellow("Warning")
+      );
+    }
+  }
   compile_args_without_check_parse(result, flags);
   permission_args_parse(result, flags)?;
   let files = result
     .get_many("files")
     .map(|v| v.iter().map(|s| s.to_string()).collect())
     .unwrap_or_default();
-  flags.subcommand = EndeSubcommand::Audit(AuditFlags {
+  flags.subcommand = EndeSubcommand::Grants(GrantsFlags {
     files,
     json: result.get_bool("json"),
   });

@@ -2539,6 +2539,12 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
     .set_true()
     .global()
 .help("Suppress diagnostic output"),
+  // (Ende only.)
+  ArgDef::new("no-color")
+    .long("no-color")
+    .set_true()
+    .global()
+.help("Turn off colored output (also set by ENDE_NO_COLOR, NO_COLOR or FORCE_COLOR=0)"),
 ];
 
 pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
@@ -2793,19 +2799,20 @@ pub static WHY_SUBCOMMAND: CommandDef = CommandDef {
   keep_double_dash: false,
 };
 
-// `audit` was npm's vulnerability audit upstream; Ende reuses the name for a
-// report of which dependencies run sandboxed and what each may do.
-pub static AUDIT_SUBCOMMAND: CommandDef = CommandDef {
-  name: "audit",
-  about: "Show which dependencies run sandboxed and what each may do",
-  aliases: &[],
+// (Ende only.) A report of which dependencies run sandboxed and what each
+// may do. It was `audit` (upstream's was npm's vulnerability audit), which
+// stays as an alias that warns for a release.
+pub static GRANTS_SUBCOMMAND: CommandDef = CommandDef {
+  name: "grants",
+  about: "Show which dependencies run sandboxed and what each may do\n\nThe approval shown for each rule is judged with the permission flags you pass to this command, so pass the same ones as `ende run`.",
+  aliases: &["audit"],
   args: &[
     ArgDef::new("files")
       .positional()
       .action(ArgAction::Append)
       .num_args(NumArgs::OneOrMore)
       .required()
-      .help("The entry modules whose module graph to audit"),
+      .help("The entry modules whose module graph to report on"),
     ArgDef::new("json")
       .long("json")
       .set_true()
@@ -2911,7 +2918,7 @@ pub static ENDE_ROOT: CommandDef = CommandDef {
     LSP_SUBCOMMAND,
     VENDOR_SUBCOMMAND,
     WHY_SUBCOMMAND,
-    AUDIT_SUBCOMMAND,
+    GRANTS_SUBCOMMAND,
     TRANSPILE_SUBCOMMAND,
     BUMP_VERSION_SUBCOMMAND,
     CI_SUBCOMMAND,

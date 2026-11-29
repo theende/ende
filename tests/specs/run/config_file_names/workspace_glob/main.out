@@ -1,2 +1,2 @@
-Warning: "deno.json" in [WILDLINE]b is deprecated. Rename it to "ende.json".
+Warning "deno.json" in [WILDLINE]b is deprecated. Rename it to "ende.json".
 a b

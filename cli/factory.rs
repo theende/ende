@@ -825,24 +825,41 @@ impl CliFactory {
       .extension_registry
       .get_or_try_init_async(
         async {
-          let config = self
-            .cli_options()?
-            .workspace()
-            .to_extensions_config()
-            .map_err(|err| err.to_string());
-          Ok(Arc::new(crate::extensions::ExtensionRegistry::new(
-            config,
-            self.module_load_preparer().await?.clone(),
-            self.resolver().await?.clone(),
-            self.permission_desc_parser()?.clone(),
-            self.cli_options()?.workspace().root_dir_path(),
-            self.maybe_lockfile().await?.cloned(),
-            self.cli_options()?.no_lock_flag(),
-          )))
+          let registry = self.new_extension_registry().await?;
+          // Pins of extensions no longer declared go on the next write.
+          registry.prune_undeclared_pins();
+          Ok(Arc::new(registry))
         }
         .boxed_local(),
       )
       .await
+  }
+
+  /// (Ende only.) A registry for reporting (`ende grants`): it leaves the
+  /// lockfile as it is, pins of undeclared extensions included.
+  pub async fn extension_registry_for_report(
+    &self,
+  ) -> Result<crate::extensions::ExtensionRegistry, AnyError> {
+    self.new_extension_registry().await
+  }
+
+  async fn new_extension_registry(
+    &self,
+  ) -> Result<crate::extensions::ExtensionRegistry, AnyError> {
+    let config = self
+      .cli_options()?
+      .workspace()
+      .to_extensions_config()
+      .map_err(|err| err.to_string());
+    Ok(crate::extensions::ExtensionRegistry::new(
+      config,
+      self.module_load_preparer().await?.clone(),
+      self.resolver().await?.clone(),
+      self.permission_desc_parser()?.clone(),
+      self.cli_options()?.workspace().root_dir_path(),
+      self.maybe_lockfile().await?.cloned(),
+      self.cli_options()?.no_lock_flag(),
+    ))
   }
 
   /// The sandboxes of the `isolate` rules the root ende.json declares, if

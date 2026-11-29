@@ -152,10 +152,10 @@ mod test {
       .envs
       .insert("XDG_CACHE_HOME".into(), "/xdg/cache".into());
     assert_eq!(resolve(&sys), PathBuf::from("/xdg/cache/ende"));
-    // the deprecated DENO_DIR is used as-is
+    // (Ende only.) DENO_DIR belongs to the real Deno, so it is ignored
     sys.envs.insert("DENO_DIR".into(), "/deprecated".into());
-    assert_eq!(resolve(&sys), PathBuf::from("/deprecated"));
-    // ENDE_DIR is used as-is and wins over DENO_DIR
+    assert_eq!(resolve(&sys), PathBuf::from("/xdg/cache/ende"));
+    // ENDE_DIR is used as-is
     sys.envs.insert("ENDE_DIR".into(), "/custom".into());
     assert_eq!(resolve(&sys), PathBuf::from("/custom"));
   }

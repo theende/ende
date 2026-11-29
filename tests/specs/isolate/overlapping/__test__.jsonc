@@ -30,9 +30,9 @@
       "args": "run inner_only.ts",
       "output": "inner_only.out"
     },
-    "audit": {
-      "args": "audit --quiet main.ts",
-      "output": "audit.out"
+    "grants": {
+      "args": "grants --quiet main.ts",
+      "output": "grants.out"
     },
     // A lockfile that recorded the inner rule's modules under the outer one
     // (before the inner rule held them) refuses the move until

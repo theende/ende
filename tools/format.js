@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-all --config=tests/config/deno.json
+#!/usr/bin/env -S deno run --allow-all --config=tests/config/ende.json
 // Copyright 2018-2026 the Deno authors. MIT license.
 import { join, ROOT_PATH } from "./util.js";
 

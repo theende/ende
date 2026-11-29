@@ -1,7 +1,7 @@
 // Copyright 2018-2026 the Ende authors. MIT license.
 
 //! Per-package permissions (`isolate` in ende.json): which modules of a graph
-//! fall under which rule (`ende audit` reports it), and the sandboxes that
+//! fall under which rule (`ende grants` reports it), and the sandboxes that
 //! run them (`sandbox`).
 //!
 //! Modules are matched by their resolved specifier, the one the graph holds
@@ -33,6 +33,8 @@ pub use exports::ExportsSource;
 pub use exports::Requested;
 pub use exports::SourceModule;
 pub use manifests::RulePin;
+pub use manifests::RunInputs;
+pub use manifests::decide_run;
 pub use manifests::effective_options;
 pub use manifests::entry_key;
 pub use manifests::read_manifest;

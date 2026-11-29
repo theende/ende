@@ -16,11 +16,11 @@
       "args": "run --quiet --allow-read revoke.ts",
       "output": "revoke.out"
     },
-    // `ende audit` lists what a nested sandbox runs with inside each
+    // `ende grants` lists what a nested sandbox runs with inside each
     // sandbox that imports it.
-    "audit_reports_nesting": {
-      "args": "audit --quiet --allow-read main.ts",
-      "output": "audit.out"
+    "grants_reports_nesting": {
+      "args": "grants --quiet --allow-read main.ts",
+      "output": "grants.out"
     },
     // A nested package importing the package that encloses it would run it
     // again inside itself: refused.

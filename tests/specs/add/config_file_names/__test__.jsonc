@@ -17,7 +17,7 @@
       "steps": [{
         "cwd": "existing_deno_json",
         "args": "add jsr:@endetest/add",
-        "output": "Warning: \"deno.json\" in [WILDLINE] is deprecated. Rename it to \"ende.json\".\n[WILDCARD]"
+        "output": "Warning \"deno.json\" in [WILDLINE] is deprecated. Rename it to \"ende.json\".\n[WILDCARD]"
       }, {
         "cwd": "existing_deno_json",
         "args": "run --no-config --no-lock -R ../check.ts",

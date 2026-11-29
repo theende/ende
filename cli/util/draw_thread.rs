@@ -2,6 +2,8 @@
 
 use std::io::IsTerminal;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use console_static_text::ConsoleStaticText;
@@ -73,6 +75,18 @@ static IS_TTY_WITH_CONSOLE_SIZE: Lazy<bool> = Lazy::new(|| {
       .unwrap_or(false)
 });
 
+/// (Ende only.) See [`DrawThread::force_supported`].
+static FORCE_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// (Ende only.) Ends [`DrawThread::force_supported`] when dropped.
+pub struct ForceSupportedGuard;
+
+impl Drop for ForceSupportedGuard {
+  fn drop(&mut self) {
+    FORCE_SUPPORTED.store(false, Ordering::Relaxed);
+  }
+}
+
 /// The draw thread is responsible for rendering multiple active
 /// `DrawThreadRenderer`s to stderr. It is global because the
 /// concept of stderr in the process is also a global concept.
@@ -84,7 +98,18 @@ impl DrawThread {
   pub fn is_supported() -> bool {
     // don't put the log level in the lazy because the
     // log level may change as the application runs
-    log::log_enabled!(log::Level::Info) && *IS_TTY_WITH_CONSOLE_SIZE
+    // (Ende only.) A question being asked shows even when the log level
+    // hides everything else (see `force_supported`).
+    (log::log_enabled!(log::Level::Info)
+      || FORCE_SUPPORTED.load(Ordering::Relaxed))
+      && *IS_TTY_WITH_CONSOLE_SIZE
+  }
+
+  /// (Ende only.) Makes the draw thread work even with `--quiet` until the
+  /// guard is dropped. `--quiet` hides logs, not questions.
+  pub fn force_supported() -> ForceSupportedGuard {
+    FORCE_SUPPORTED.store(true, Ordering::Relaxed);
+    ForceSupportedGuard
   }
 
   /// Adds a renderer to the draw thread.

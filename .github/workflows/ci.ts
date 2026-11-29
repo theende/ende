@@ -1148,9 +1148,9 @@ const buildJobs = buildItems.map((rawBuildItem) => {
             if: isDebug,
             env: { ENDE_BIN: "./target/debug/ende" },
             run: [
-              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/deno.json \\",
+              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json \\",
               "    ./tests/wpt/wpt.ts setup",
-              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/deno.json --unsafely-ignore-certificate-errors \\",
+              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json --unsafely-ignore-certificate-errors \\",
               '    ./tests/wpt/wpt.ts run --all --quiet --binary="$ENDE_BIN"',
             ],
           },
@@ -1161,9 +1161,9 @@ const buildJobs = buildItems.map((rawBuildItem) => {
               ENDE_BIN: "./target/release/ende",
             },
             run: [
-              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/deno.json \\",
+              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json \\",
               "    ./tests/wpt/wpt.ts setup",
-              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/deno.json --unsafely-ignore-certificate-errors \\",
+              "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json --unsafely-ignore-certificate-errors \\",
               '    ./tests/wpt/wpt.ts run --all --quiet --release --binary="$ENDE_BIN" --json=wpt.json --wptreport=wptreport.json',
             ],
           },

@@ -62,12 +62,60 @@ pub fn warn_if_deprecated_file_name(path: &Path) {
   static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
   if WARNED.lock().unwrap().insert(path.to_path_buf()) {
     let dir = path.parent().unwrap_or(path);
+    // (Ende only.) The same `Warning` word as the other warnings.
     log::warn!(
-      "Warning: \"{}\" in {} is deprecated. Rename it to \"{}\".",
+      "{} \"{}\" in {} is deprecated. Rename it to \"{}\".",
+      deno_terminal::colors::yellow("Warning"),
       name,
       dir.display(),
       replacement
     );
+  }
+}
+
+/// (Ende only.) The `deno.json(c)` files in `folder` that are ignored
+/// because the config that was read, `found`, is an `ende.json(c)` in the
+/// same folder.
+fn ignored_deprecated_configs(
+  sys: &impl FsMetadata,
+  folder: &Path,
+  found: &str,
+) -> Vec<&'static str> {
+  if !matches!(found, "ende.json" | "ende.jsonc") {
+    return Vec::new();
+  }
+  ["deno.json", "deno.jsonc"]
+    .into_iter()
+    .filter(|name| sys.fs_exists_no_err(folder.join(name)))
+    .collect()
+}
+
+/// (Ende only.) Warns, once per file per process, about a `deno.json(c)`
+/// beside `config_path`, a config in use named `ende.json(c)`: it is never
+/// read, and nothing else says so. (A `deno.json` that `--config` names is
+/// the config in use, so it isn't asked about.)
+pub fn warn_if_deprecated_config_is_ignored(
+  sys: &impl FsMetadata,
+  config_path: &Path,
+) {
+  let (Some(folder), Some(found)) = (
+    config_path.parent(),
+    config_path.file_name().and_then(|name| name.to_str()),
+  ) else {
+    return;
+  };
+  static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+  for name in ignored_deprecated_configs(sys, folder, found) {
+    let ignored = folder.join(name);
+    if WARNED.lock().unwrap().insert(ignored.clone()) {
+      log::warn!(
+        "{} {} is ignored because {} is in the same folder. Remove it, or move its settings into {}.",
+        deno_terminal::colors::yellow("Warning"),
+        ignored.display(),
+        found,
+        found
+      );
+    }
   }
 }
 
@@ -99,5 +147,26 @@ mod test {
       resolve_default_lockfile_path(&sys, &dir),
       dir.join("ende.lock")
     );
+  }
+
+  // (Ende only.)
+  #[test]
+  fn deno_config_beside_ende_config_is_ignored() {
+    let sys = InMemorySys::default();
+    let dir = PathBuf::from("/project");
+    sys.fs_insert(dir.join("ende.json"), "{}");
+    assert!(ignored_deprecated_configs(&sys, &dir, "ende.json").is_empty());
+    sys.fs_insert(dir.join("deno.json"), "{}");
+    sys.fs_insert(dir.join("deno.jsonc"), "{}");
+    assert_eq!(
+      ignored_deprecated_configs(&sys, &dir, "ende.json"),
+      vec!["deno.json", "deno.jsonc"]
+    );
+    assert_eq!(
+      ignored_deprecated_configs(&sys, &dir, "ende.jsonc"),
+      vec!["deno.json", "deno.jsonc"]
+    );
+    // a deno.json that is the config read isn't ignored
+    assert!(ignored_deprecated_configs(&sys, &dir, "deno.json").is_empty());
   }
 }

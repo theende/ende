@@ -1,5 +1,6 @@
 {
   "tempDir": true,
   "args": "x",
-  "output": "print.out"
+  "output": "print.out",
+  "exitCode": 2
 }

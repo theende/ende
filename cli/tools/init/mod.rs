@@ -257,7 +257,8 @@ Ende.test("returns json on /api", async () => {
     )?;
   }
 
-  info!("✅ {}", colors::green("Project initialized"));
+  // (Ende only.) No glyph.
+  info!("{}", colors::green("Project initialized"));
   info!("");
   info!("{}", colors::gray("Run these commands to get started"));
   info!("");
@@ -341,9 +342,10 @@ fn confirm_package_trust(
   }
 
   if std::io::stdin().is_terminal() {
+    // (Ende only.) The word `Warning`, not a glyph.
     log::info!(
       cstr!(
-        "⚠️  Do you fully trust <y>{}</> package? Ende will invoke code from it with all permissions. Do you want to continue? <p(245)>[y/n]</>"
+        "<y>Warning</> Do you fully trust <y>{}</> package? Ende will invoke code from it with all permissions. Do you want to continue? <p(245)>[y/n]</>"
       ),
       script_name
     );
@@ -435,8 +437,9 @@ fn create_file(
 ) -> Result<(), AnyError> {
   let path = dir.join(filename);
   if path.exists() {
+    // (Ende only.) No glyph.
     info!(
-      "ℹ️ {}",
+      "{}",
       colors::gray(format!("Skipped creating {filename} as it already exists"))
     );
     Ok(())

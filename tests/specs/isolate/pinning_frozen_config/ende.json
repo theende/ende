@@ -1,0 +1,6 @@
+{
+  "lock": { "frozen": true },
+  "isolate": {
+    "./vendor/m/": { "permissions": { "read": ["./data"], "env": true } }
+  }
+}

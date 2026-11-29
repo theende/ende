@@ -97,6 +97,9 @@ pub struct LockfileLock<TSys: LockfileSys> {
   lockfile: Mutex<Lockfile>,
   pub filename: PathBuf,
   frozen: bool,
+  /// (Ende only.) Whether the config freezes it (`"lock": {"frozen": true}`),
+  /// whatever `--frozen` says: running without the flag freezes it again.
+  config_frozen: bool,
   skip_write: bool,
 }
 
@@ -137,6 +140,19 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
         .iter()
         .map(|(dep, id)| (dep, id.as_str())),
     });
+  }
+
+  /// (Ende only.) Whether the lockfile is frozen (`--frozen`, or `"lock":
+  /// {"frozen": true}`): changing it is an error, so nothing can be
+  /// approved into it.
+  pub fn is_frozen(&self) -> bool {
+    self.frozen
+  }
+
+  /// (Ende only.) Whether the config freezes the lockfile (see
+  /// `config_frozen`).
+  pub fn is_frozen_by_config(&self) -> bool {
+    self.config_frozen
   }
 
   pub fn overwrite(&self) -> bool {
@@ -193,14 +209,13 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       },
     };
     let root_folder = workspace.root_folder_configs();
-    let frozen = flags.frozen_lockfile.unwrap_or_else(|| {
-      root_folder
-        .ende_json
-        .as_ref()
-        .and_then(|c| c.to_lock_config().ok().flatten().map(|c| c.frozen()))
-        .unwrap_or(false)
-    });
-    let lockfile = Self::read_from_path(
+    let config_frozen = root_folder
+      .ende_json
+      .as_ref()
+      .and_then(|c| c.to_lock_config().ok().flatten().map(|c| c.frozen()))
+      .unwrap_or(false);
+    let frozen = flags.frozen_lockfile.unwrap_or(config_frozen);
+    let mut lockfile = Self::read_from_path(
       sys,
       LockfileReadFromPathOptions {
         file_path,
@@ -209,6 +224,7 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       },
     )
     .await?;
+    lockfile.config_frozen = config_frozen;
     let root_url = workspace.root_dir_url();
     let config = ende_lockfile::WorkspaceConfig {
       root: WorkspaceMemberConfig {
@@ -330,6 +346,7 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       filename: lockfile.filename.clone(),
       lockfile: Mutex::new(lockfile),
       frozen: opts.frozen,
+      config_frozen: false,
       skip_write: opts.skip_write,
     })
   }

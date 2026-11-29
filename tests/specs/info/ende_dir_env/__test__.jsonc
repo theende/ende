@@ -7,11 +7,47 @@
       "args": "info",
       "output": "ende_dir.out"
     },
-    // The deprecated DENO_DIR is still read, with exactly one warning.
-    "deno_dir": {
+    // (Ende only.) DENO_DIR is a folder the real Deno owns, so an Ende run
+    // never reads it: the cache stays where ENDE_DIR (here the harness's)
+    // says, and DENO_DIR's folder is never created. The note about it
+    // appears only when the ENDE_ name isn't set (see tests/specs/run/
+    // deno_folder_vars).
+    "deno_dir_is_ignored": {
       "envs": { "DENO_DIR": "$PWD/deno_cache" },
-      "args": "info",
-      "output": "deno_dir.out"
+      "steps": [
+        {
+          "args": "info",
+          "output": "deno_dir.out"
+        },
+        {
+          "args": "run --allow-read deno_cache_absent.ts",
+          "output": "deno_cache absent\n"
+        }
+      ]
+    },
+    // (Ende only.) Other deprecated DENO_* names still fall back, and
+    // --quiet hides their warning.
+    "deprecated_name_quiet": {
+      "envs": { "DENO_NO_PROMPT": "1" },
+      "args": "run --quiet --allow-read deno_cache_absent.ts",
+      "output": "deno_cache absent\n"
+    },
+    "deprecated_name_warns": {
+      "envs": { "DENO_NO_PROMPT": "1" },
+      "args": "run --allow-read deno_cache_absent.ts",
+      "output": "Warning DENO_NO_PROMPT is deprecated. Use ENDE_NO_PROMPT instead.\ndeno_cache absent\n"
+    },
+    // (Ende only.) DENO_LOG is read before the flags are, so --quiet is
+    // looked for in argv first.
+    "deno_log_warns": {
+      "envs": { "DENO_LOG": "error" },
+      "args": "run --allow-read deno_cache_absent.ts",
+      "output": "Warning DENO_LOG is deprecated. Use ENDE_LOG instead.\ndeno_cache absent\n"
+    },
+    "deno_log_quiet": {
+      "envs": { "DENO_LOG": "error" },
+      "args": "run --quiet --allow-read deno_cache_absent.ts",
+      "output": "deno_cache absent\n"
     },
     // ENDE_DIR wins over DENO_DIR, and there is no warning.
     "both": {

@@ -1,0 +1,20 @@
+./vendor/outer/
+  sandboxed:    yes
+  matcher:      "./vendor/outer/"
+  granted:      {"read":["./data","./other"]}
+  requested:    —
+  effective:    read: [WILDCARD]data, [WILDCARD]other
+  lockfile:     local (no content pin)
+  approval:     not recorded
+
+./vendor/inner/
+  sandboxed:    yes
+  matcher:      "./vendor/inner/"
+  granted:      {"read":["./data","./more"]}
+  requested:    —
+  effective:    read: [WILDCARD]data, [WILDCARD]more
+  nested in:    isolate["./vendor/outer/"], which imports it: read: [WILDLINE]data
+  lockfile:     local (no content pin)
+  approval:     not recorded
+
+[WILDCARD]

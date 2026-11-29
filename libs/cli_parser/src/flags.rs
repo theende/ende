@@ -338,8 +338,8 @@ pub struct InitFlags {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuditFlags {
-  /// The entry modules whose graph is audited.
+pub struct GrantsFlags {
+  /// The entry modules whose graph is reported on.
   pub files: Vec<String>,
   pub json: bool,
 }
@@ -662,7 +662,7 @@ pub struct CleanFlags {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EndeSubcommand {
   Add(AddFlags),
-  Audit(AuditFlags),
+  Grants(GrantsFlags),
   Remove(RemoveFlags),
   Bench(BenchFlags),
   Cache(CacheFlags),
@@ -818,6 +818,8 @@ pub struct Flags {
   pub location: Option<Url>,
   pub lock: Option<String>,
   pub log_level: Option<Level>,
+  /// (Ende only.) `--no-color`.
+  pub no_color: bool,
   pub minimum_dependency_age: Option<NewestDependencyDate>,
   pub no_remote: bool,
   pub no_lock: bool,

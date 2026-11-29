@@ -1,0 +1,31 @@
+{
+  "tempDir": true,
+  "tests": {
+    // An invalid "isolate" key stops the report (and running the app
+    // too).
+    "npm_matcher": {
+      "args": "grants main.ts",
+      "output": "npm_matcher.out",
+      "exitCode": 1
+    },
+    // (Ende only.) The help says what the approval line depends on.
+    "help_names_the_flags": {
+      "args": "grants --help",
+      "output": "[WILDCARD]The approval shown for each rule is judged with the permission flags you pass to this command, so pass the same ones as `ende run`.[WILDCARD]"
+    },
+    // (Ende only.) `ende audit` is the old name of `ende grants`: it still
+    // works, and says so.
+    "audit_alias_warns": {
+      "args": "audit main.ts",
+      "output": "audit_alias.out",
+      "exitCode": 1
+    },
+    // Running refuses rules it can't enforce rather than run the code they
+    // name with the app's permissions.
+    "run_refuses_invalid_rules": {
+      "args": "run main.ts",
+      "output": "npm_matcher.out",
+      "exitCode": 1
+    }
+  }
+}

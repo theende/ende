@@ -155,6 +155,10 @@ fn print_cache_info(
   if json {
     let mut json_output = serde_json::json!({
       "version": JSON_SCHEMA_VERSION,
+      // (Ende only.) The old `deno*` keys stay beside the new ones, for
+      // scripts that read them.
+      "endeVersion": ende_version,
+      "endeDir": ende_dir,
       "denoVersion": ende_version,
       "denoDir": ende_dir,
       "modulesCache": modules_cache,

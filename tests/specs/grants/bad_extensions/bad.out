@@ -1,0 +1,1 @@
+error: extensions["@acme/fmt"].permissions must be an array of permission names or a permissions object: expected an array or an object, got 5

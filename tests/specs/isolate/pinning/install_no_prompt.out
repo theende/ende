@@ -1,0 +1,1 @@
+[WILDCARD]Isolate rule changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --yes` to approve them. No changes were approved.

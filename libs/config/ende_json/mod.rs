@@ -51,6 +51,7 @@ pub use file_names::DEPRECATED_LOCKFILE_NAME;
 pub use file_names::LOCKFILE_NAME;
 pub use file_names::is_config_file_name;
 pub use file_names::resolve_default_lockfile_path;
+pub use file_names::warn_if_deprecated_config_is_ignored;
 pub use file_names::warn_if_deprecated_file_name;
 pub use isolate::IsolateConfig;
 pub use isolate::IsolateConfigError;

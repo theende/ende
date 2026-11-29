@@ -76,9 +76,24 @@ chmod +x "$bin_dir/ende"
 echo "Ende was installed to $bin_dir/ende"
 "$bin_dir/ende" --version
 
+# Where Ende keeps its cache, for the uninstall note below: ENDE_DIR, else
+# XDG_CACHE_HOME, else the system's cache folder.
+if [ -n "${ENDE_DIR:-}" ]; then
+	cache_dir="$ENDE_DIR"
+elif [ -n "${XDG_CACHE_HOME:-}" ]; then
+	cache_dir="$XDG_CACHE_HOME/ende"
+else
+	case "$target" in
+	*-apple-darwin) cache_dir="$HOME/Library/Caches/ende" ;;
+	*) cache_dir="$HOME/.cache/ende" ;;
+	esac
+fi
+
+path_note=""
 case ":$PATH:" in
 *":$bin_dir:"*) echo "Run 'ende --help' to get started." ;;
 *)
+	path_note=" and remove the lines above from your shell profile if you added them"
 	echo
 	echo "Add Ende to your PATH by adding these lines to your shell profile"
 	echo "(for example ~/.zshrc or ~/.bashrc):"
@@ -87,3 +102,12 @@ case ":$PATH:" in
 	echo "  export PATH=\"\$ENDE_INSTALL_ROOT/bin:\$PATH\""
 	;;
 esac
+
+echo
+# Only what Ende put there: a custom install root may be a shared folder.
+if [ "$root" = "$HOME/.ende" ]; then
+	echo "To uninstall Ende, remove $root and $cache_dir$path_note."
+else
+	echo "To uninstall Ende, remove $bin_dir/ende (and the shims \`ende install -g\` put in"
+	echo "$bin_dir) and $cache_dir$path_note."
+fi

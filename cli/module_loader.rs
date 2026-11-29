@@ -315,6 +315,14 @@ impl ModuleLoadPreparer {
         allow_sloppy_imports_hints_for_unreferenced_roots: false,
       },
     )?;
+    // (Ende only.) It doesn't write the lockfile: `ende grants` builds these
+    // graphs and must not change ende.lock. Callers that should write call
+    // `write_lockfile`.
+    Ok(())
+  }
+
+  /// (Ende only.) Writes the lockfile if there is one and it changed.
+  pub fn write_lockfile(&self) -> Result<(), PrepareModuleLoadError> {
     if let Some(lockfile) = &self.lockfile {
       lockfile.write_if_changed()?;
     }
@@ -1845,6 +1853,9 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
             inner.parent_permissions.clone(),
           )
           .await
+          .map_err(JsErrorBox::from_err)?;
+        module_load_preparer
+          .write_lockfile()
           .map_err(JsErrorBox::from_err)?;
         crate::extensions::check_extension_graph_resolution(name, graph)?;
         graph.prune_types();

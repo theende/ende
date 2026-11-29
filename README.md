@@ -23,6 +23,34 @@ PowerShell (Windows):
 irm https://ende.sh/install.ps1 | iex
 ```
 
+### Uninstall
+
+Ende puts files in two places and may add a line to your PATH. Remove them to
+uninstall it.
+
+Shell (Mac, Linux):
+
+```sh
+rm -rf ~/.ende                # the binary, and what `ende install -g` installed
+rm -rf ~/Library/Caches/ende  # the cache on a Mac (on Linux: ~/.cache/ende)
+```
+
+Then delete the `ENDE_INSTALL_ROOT` and `PATH` lines for Ende from your shell
+profile (for example `~/.zshrc` or `~/.bashrc`), if you added them.
+
+PowerShell (Windows):
+
+```powershell
+Remove-Item -Recurse -Force "$HOME\.ende", "$env:LOCALAPPDATA\ende"
+```
+
+Then remove `%USERPROFILE%\.ende\bin` from your user PATH (Settings, System,
+About, Advanced system settings, Environment Variables).
+
+If you set `ENDE_INSTALL_ROOT`, `ENDE_DIR` or `XDG_CACHE_HOME`, the folders are
+those instead. Don't delete a shared folder: with a custom install root, remove
+only `bin/ende` and the shims `ende install -g` put in `bin`.
+
 ### Build and install from source
 
 Complete instructions for building Ende from source can be found
@@ -59,8 +87,12 @@ to the Deno authors for the work it builds on. Existing Deno projects keep
 working: the `Deno` global is a permanent alias of `Ende`, and `deno.json`,
 `deno.lock` and `DENO_*` environment variables are still read (with a
 deprecation warning) when their `ende.json`, `ende.lock` and `ENDE_*`
-counterparts are absent. Unlike Deno, Ende does not support npm packages, Node
-built-ins (`node:*`) or CommonJS.
+counterparts are absent. The one exception is the places Ende writes to:
+`DENO_DIR`, `DENO_INSTALL_ROOT`, `DENO_COVERAGE_DIR`, `DENO_REPL_HISTORY` and
+`DENO_AUDIT_PERMISSIONS` are never read, since they may belong to Deno itself;
+set `ENDE_DIR`, `ENDE_INSTALL_ROOT`, `ENDE_COVERAGE_DIR`, `ENDE_REPL_HISTORY`
+and `ENDE_AUDIT_PERMISSIONS` instead. Unlike Deno, Ende does not support npm
+packages, Node built-ins (`node:*`) or CommonJS.
 
 ## Additional resources
 

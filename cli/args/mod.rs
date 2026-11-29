@@ -1421,8 +1421,8 @@ impl CliOptions {
         EndeSubcommand::Check(check_flags) => {
           Some(files_to_urls(&check_flags.files))
         }
-        EndeSubcommand::Audit(audit_flags) => {
-          Some(files_to_urls(&audit_flags.files))
+        EndeSubcommand::Grants(grants_flags) => {
+          Some(files_to_urls(&grants_flags.files))
         }
         EndeSubcommand::Install(InstallFlags::Global(flags)) => flags
           .module_urls

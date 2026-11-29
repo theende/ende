@@ -122,13 +122,114 @@ pub fn check_pin<P: Pinned>(
   Ok(())
 }
 
+/// How `ende install` may get an approval. (Ende only.)
+#[derive(Clone, Copy, Debug)]
+pub struct Approval {
+  /// `--yes`: approve without asking.
+  pub yes: bool,
+  /// `--no-prompt` or `ENDE_NO_PROMPT`: never ask.
+  pub no_prompt: bool,
+}
+
+impl Approval {
+  pub fn new(yes: bool, flags: &crate::args::Flags) -> Self {
+    Self {
+      yes,
+      no_prompt: crate::args::resolve_no_prompt(&flags.permissions),
+    }
+  }
+}
+
+/// What `ende install` does about changes that need approval. (Ende only.)
+#[derive(Debug, PartialEq, Eq)]
+enum Asking {
+  /// `--yes` approved them.
+  Approved,
+  /// Ask in the terminal.
+  Prompt,
+  Refuse(Refusal),
+}
+
+/// Why `ende install` can't ask. (Ende only.)
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+  /// The lockfile is frozen, so an approval can't be written.
+  Frozen,
+  /// `--no-prompt` or `ENDE_NO_PROMPT`.
+  NoPrompt,
+  /// Stdin or stderr isn't a terminal.
+  NoTerminal,
+}
+
+/// `--yes` approves without asking, frozen or not (a frozen lockfile's write
+/// says why it fails). Without it a frozen lockfile can't take the approval,
+/// so that is refused first, then `--no-prompt`; the prompt needs a terminal
+/// on both stdin (to answer) and stderr (to ask), whatever the log level.
+fn how_to_ask(
+  approval: Approval,
+  frozen: bool,
+  stdin_is_terminal: bool,
+  stderr_is_terminal: bool,
+) -> Asking {
+  if approval.yes {
+    Asking::Approved
+  } else if frozen {
+    Asking::Refuse(Refusal::Frozen)
+  } else if approval.no_prompt {
+    Asking::Refuse(Refusal::NoPrompt)
+  } else if !(stdin_is_terminal && stderr_is_terminal) {
+    Asking::Refuse(Refusal::NoTerminal)
+  } else {
+    Asking::Prompt
+  }
+}
+
+/// The error for changes that can't be approved: `commands` are what
+/// approves them (see [`Pinned::approve_command`]), once each.
+fn refusal_message(
+  refusal: &Refusal,
+  kind: &str,
+  commands: &[String],
+  lockfile: &str,
+  keep_unfrozen: bool,
+) -> String {
+  // The config freezes the lockfile whatever was passed, so each command
+  // that follows needs `--frozen=false` again.
+  let unfrozen = if keep_unfrozen { " --frozen=false" } else { "" };
+  let quoted = |suffix: &str| {
+    commands
+      .iter()
+      .map(|command| format!("`{command}{suffix}`"))
+      .collect::<Vec<_>>()
+      .join(" and ")
+  };
+  let kind = capitalized(kind);
+  match refusal {
+    Refusal::Frozen => format!(
+      "{kind} changes need approval, which writes {lockfile}, but the lockfile is frozen (--frozen, or lock.frozen in ende.json). Run {} where Ende can ask (stdin and stderr on a terminal), or {} to approve them. No changes were approved.",
+      quoted(" --frozen=false"),
+      quoted(" --frozen=false --yes"),
+    ),
+    Refusal::NoPrompt => format!(
+      "{kind} changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run {} to approve them. No changes were approved.",
+      quoted(&format!("{unfrozen} --yes")),
+    ),
+    Refusal::NoTerminal => format!(
+      "{kind} changes need approval: run {} where Ende can ask (stdin and stderr on a terminal) to review them, or {} to approve them. No changes were approved.",
+      quoted(unfrozen),
+      quoted(&format!("{unfrozen} --yes")),
+    ),
+  }
+}
+
 /// `ende install`: records new items and asks before recording changes to
-/// approved ones. `yes` approves them without asking; without a terminal,
-/// changes need `yes`.
+/// approved ones. `approval.yes` approves them without asking; otherwise
+/// changes are asked about in a terminal (see [`how_to_ask`]) and refused
+/// where that isn't possible.
 pub fn approve_changes<P: Pinned>(
   items: Vec<P>,
   lockfile: &CliLockfile,
-  yes: bool,
+  approval: Approval,
 ) -> Result<(), AnyError> {
   let mut changed = Vec::new();
   let mut recorded = Vec::new();
@@ -147,37 +248,64 @@ pub fn approve_changes<P: Pinned>(
   if changed.is_empty() {
     return write_and_report(lockfile, &[], &recorded);
   }
+  use std::io::IsTerminal;
+  let asking = how_to_ask(
+    approval,
+    lockfile.is_frozen(),
+    std::io::stdin().is_terminal(),
+    std::io::stderr().is_terminal(),
+  );
   for (item, approved) in &changed {
-    log::info!("{}", item.describe_change(approved.as_ref()));
+    let description = item.describe_change(approved.as_ref());
+    if asking != Asking::Approved {
+      // What is being approved, or refused, shows even with --quiet.
+      #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+      {
+        eprintln!("{description}");
+      }
+    } else {
+      log::info!("{description}");
+    }
   }
-  let approve = yes
-    || match crate::util::console::confirm(
+  // The change is shown even when it can't be approved, so the refusal
+  // says what was refused.
+  if let Asking::Refuse(refusal) = &asking {
+    return Err(refused::<P>(refusal, &changed, lockfile).into());
+  }
+  if asking == Asking::Prompt {
+    match crate::util::console::confirm_or_cancel(
       crate::util::console::ConfirmOptions {
         message: format!("Approve these {} changes?", P::KIND),
         default: false,
       },
     ) {
-      Some(answer) => answer,
-      None => {
+      Some(crate::util::console::Confirmation::Answer(true)) => {}
+      Some(crate::util::console::Confirmation::Answer(false)) => {
         return Err(
           JsErrorBox::type_error(format!(
-            "{} changes need approval: run `ende install` in a terminal to review them, or `ende install --yes` to approve them. {} was not changed.",
+            "{} changes not approved.",
             capitalized(P::KIND),
-            lockfile_name(lockfile),
           ))
           .into(),
         );
       }
-    };
-  if !approve {
-    return Err(
-      JsErrorBox::type_error(format!(
-        "{} changes not approved; {} was not changed.",
-        capitalized(P::KIND),
-        lockfile_name(lockfile),
-      ))
-      .into(),
-    );
+      Some(crate::util::console::Confirmation::Cancelled) => {
+        #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+        {
+          // Not "ende.lock was not changed": caching what `ende install`
+          // installs may have written it already.
+          eprintln!("Cancelled. No changes were approved.");
+        }
+        // 128 + SIGINT, as if the interrupt had not been caught.
+        ende_runtime::exit(130);
+      }
+      // Couldn't ask after all (no console size, say).
+      None => {
+        return Err(
+          refused::<P>(&Refusal::NoTerminal, &changed, lockfile).into(),
+        );
+      }
+    }
   }
   let mut approved_items = Vec::with_capacity(changed.len());
   for (item, approved) in changed {
@@ -186,6 +314,29 @@ pub fn approve_changes<P: Pinned>(
     approved_items.push(item);
   }
   write_and_report(lockfile, &approved_items, &recorded)
+}
+
+/// The error for changes that can't be approved: each distinct command that
+/// approves them, from the items.
+fn refused<P: Pinned>(
+  refusal: &Refusal,
+  changed: &[(P, Option<P::Entry>)],
+  lockfile: &CliLockfile,
+) -> JsErrorBox {
+  let mut commands = Vec::new();
+  for (item, _) in changed {
+    let command = item.approve_command();
+    if !commands.contains(&command) {
+      commands.push(command);
+    }
+  }
+  JsErrorBox::type_error(refusal_message(
+    refusal,
+    P::KIND,
+    &commands,
+    &lockfile_name(lockfile),
+    lockfile.is_frozen_by_config(),
+  ))
 }
 
 /// Writes what `ende install` recorded, then says so: one line per approved
@@ -276,5 +427,152 @@ fn capitalized(text: &str) -> String {
   match chars.next() {
     Some(first) => first.to_uppercase().chain(chars).collect(),
     None => String::new(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const ASK: Approval = Approval {
+    yes: false,
+    no_prompt: false,
+  };
+
+  #[test]
+  fn asks_only_with_a_terminal_on_stdin_and_stderr() {
+    assert_eq!(how_to_ask(ASK, false, true, true), Asking::Prompt);
+    assert_eq!(
+      how_to_ask(ASK, false, false, true),
+      Asking::Refuse(Refusal::NoTerminal)
+    );
+    assert_eq!(
+      how_to_ask(ASK, false, true, false),
+      Asking::Refuse(Refusal::NoTerminal)
+    );
+  }
+
+  #[test]
+  fn yes_approves_without_asking() {
+    let yes = Approval { yes: true, ..ASK };
+    assert_eq!(how_to_ask(yes, false, false, false), Asking::Approved);
+    assert_eq!(how_to_ask(yes, false, true, true), Asking::Approved);
+    // frozen: the write says why it fails
+    assert_eq!(how_to_ask(yes, true, true, true), Asking::Approved);
+  }
+
+  #[test]
+  fn no_prompt_never_asks() {
+    let no_prompt = Approval {
+      no_prompt: true,
+      ..ASK
+    };
+    assert_eq!(
+      how_to_ask(no_prompt, false, true, true),
+      Asking::Refuse(Refusal::NoPrompt)
+    );
+  }
+
+  #[test]
+  fn frozen_is_checked_before_asking() {
+    assert_eq!(
+      how_to_ask(ASK, true, true, true),
+      Asking::Refuse(Refusal::Frozen)
+    );
+    let no_prompt = Approval {
+      no_prompt: true,
+      ..ASK
+    };
+    assert_eq!(
+      how_to_ask(no_prompt, true, true, true),
+      Asking::Refuse(Refusal::Frozen)
+    );
+  }
+
+  #[test]
+  fn refusals_name_the_command_that_approves() {
+    let commands = vec!["ende install --entrypoint main.ts".to_string()];
+    assert_eq!(
+      refusal_message(
+        &Refusal::NoTerminal,
+        "isolate rule",
+        &commands,
+        "ende.lock",
+        false
+      ),
+      "Isolate rule changes need approval: run `ende install --entrypoint main.ts` where Ende can ask (stdin and stderr on a terminal) to review them, or `ende install --entrypoint main.ts --yes` to approve them. No changes were approved."
+    );
+    assert_eq!(
+      refusal_message(
+        &Refusal::NoPrompt,
+        "extension",
+        &commands,
+        "ende.lock",
+        false
+      ),
+      "Extension changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --entrypoint main.ts --yes` to approve them. No changes were approved."
+    );
+  }
+
+  // A frozen lockfile (by --frozen or the config) can't take the approval,
+  // and `--frozen=false` is carried into each command that follows.
+  #[test]
+  fn the_frozen_refusal_carries_frozen_false_into_every_command() {
+    let commands = vec!["ende install --entrypoint main.ts".to_string()];
+    assert_eq!(
+      refusal_message(
+        &Refusal::Frozen,
+        "extension",
+        &commands,
+        "ende.lock",
+        false
+      ),
+      "Extension changes need approval, which writes ende.lock, but the lockfile is frozen (--frozen, or lock.frozen in ende.json). Run `ende install --entrypoint main.ts --frozen=false` where Ende can ask (stdin and stderr on a terminal), or `ende install --entrypoint main.ts --frozen=false --yes` to approve them. No changes were approved."
+    );
+  }
+
+  // A user who passed `--frozen=false` with no terminal is told to run the
+  // command again; without the flag the config would freeze it again.
+  #[test]
+  fn refusals_keep_frozen_false_when_the_config_freezes_the_lockfile() {
+    let commands = vec!["ende install".to_string()];
+    assert_eq!(
+      refusal_message(
+        &Refusal::NoTerminal,
+        "extension",
+        &commands,
+        "ende.lock",
+        true
+      ),
+      "Extension changes need approval: run `ende install --frozen=false` where Ende can ask (stdin and stderr on a terminal) to review them, or `ende install --frozen=false --yes` to approve them. No changes were approved."
+    );
+    assert_eq!(
+      refusal_message(
+        &Refusal::NoPrompt,
+        "extension",
+        &commands,
+        "ende.lock",
+        true
+      ),
+      "Extension changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --frozen=false --yes` to approve them. No changes were approved."
+    );
+  }
+
+  #[test]
+  fn refusals_name_every_command_once_each() {
+    let commands = vec![
+      "ende install".to_string(),
+      "ende install --entrypoint main.ts".to_string(),
+    ];
+    assert_eq!(
+      refusal_message(
+        &Refusal::NoPrompt,
+        "isolate rule",
+        &commands,
+        "ende.lock",
+        false
+      ),
+      "Isolate rule changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --yes` and `ende install --entrypoint main.ts --yes` to approve them. No changes were approved."
+    );
   }
 }

@@ -629,7 +629,17 @@ impl TestCommandBuilder {
     self
   }
 
-  pub fn with_pty(&self, mut action: impl FnMut(Pty)) {
+  pub fn with_pty(&self, action: impl FnMut(Pty)) {
+    self.with_pty_inner(None, action)
+  }
+
+  /// `with_pty`; with `piped_stdin` (unix only), stdin is a pipe holding it
+  /// instead of the terminal.
+  fn with_pty_inner(
+    &self,
+    piped_stdin: Option<&'static str>,
+    action: impl FnOnce(Pty),
+  ) {
     if !Pty::is_supported() {
       return;
     }
@@ -661,7 +671,32 @@ impl TestCommandBuilder {
     self
       .diagnostic_logger
       .writeln(format!("command cwd {}", cwd.display()));
-    action(Pty::new(command_path.as_path(), &args, &cwd, Some(envs)))
+    let envs = Some(envs);
+    let pty = match piped_stdin {
+      None => Pty::new(command_path.as_path(), &args, &cwd, envs),
+      #[cfg(unix)]
+      Some(input) => Pty::new_with_piped_stdin(
+        command_path.as_path(),
+        &args,
+        &cwd,
+        envs,
+        input,
+      ),
+      #[cfg(not(unix))]
+      Some(_) => unreachable!("piped stdin is unix only"),
+    };
+    action(pty)
+  }
+
+  /// (Ende only.) Like `with_pty`, but stdin is a pipe holding `input`
+  /// while stdout and stderr are the terminal. Unix only.
+  #[cfg(unix)]
+  pub fn with_pty_piped_stdin(
+    &self,
+    input: &'static str,
+    action: impl FnOnce(Pty),
+  ) {
+    self.with_pty_inner(Some(input), action)
   }
 
   pub fn output(&self) -> Result<std::process::Output, std::io::Error> {
@@ -946,8 +981,8 @@ impl TestCommandBuilder {
 
   fn build_envs(&self, cwd: &Path) -> HashMap<String, String> {
     let mut envs = self.envs.clone();
-    // a test that sets the deprecated DENO_DIR is testing the fallback to it
-    if !envs.contains_key("ENDE_DIR") && !envs.contains_key("DENO_DIR") {
+    // (Ende only.) DENO_DIR is never read, so it doesn't stand in for this.
+    if !envs.contains_key("ENDE_DIR") {
       envs.insert("ENDE_DIR".to_string(), self.ende_dir.path().to_string());
     }
     if !envs.contains_key("ENDE_NO_UPDATE_CHECK") {

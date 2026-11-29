@@ -1,0 +1,9 @@
+[WILDCARD]  "extensions": [
+    {
+      "name": "@acme/fmt",
+      "source": "./ext/fmt/mod.ts",
+      "granted": [],
+      "approval": "not recorded"
+    }
+  ],
+[WILDCARD]

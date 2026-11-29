@@ -114,3 +114,62 @@ fn help_output_says_ende() {
     }
   }
 }
+
+/// (Ende only.) What a run prints while the flags are still being parsed
+/// (an `error:` for a bad flag, the `ende audit` alias warning) follows the
+/// colour settings too: `--no-color`, `ENDE_NO_COLOR` and `FORCE_COLOR=0`.
+#[test]
+fn output_printed_while_parsing_follows_the_colour_settings() {
+  // The test harness strips colour from what it captures, so this runs the
+  // binary itself.
+  let colored = |args: &[&str], envs: &[(&str, &str)]| {
+    let mut cmd = std::process::Command::new(util::ende_exe_path().as_path());
+    cmd
+      .args(args)
+      .env_remove("NO_COLOR")
+      .env("FORCE_COLOR", "1")
+      .env("ENDE_NO_UPDATE_CHECK", "1");
+    for (key, value) in envs {
+      cmd.env(key, value);
+    }
+    let output = cmd.output().unwrap();
+    String::from_utf8_lossy(&[output.stdout, output.stderr].concat())
+      .contains("\x1b[")
+  };
+  // the baseline: a bad flag is coloured when colour is forced
+  assert!(colored(&["--bogus"], &[]));
+  assert!(!colored(&["--no-color", "--bogus"], &[]));
+  assert!(!colored(&["--bogus"], &[("ENDE_NO_COLOR", "1")]));
+  assert!(!colored(&["--bogus"], &[("FORCE_COLOR", "0")]));
+  // the `ende audit` alias warning, printed once the subcommand is known
+  assert!(colored(&["audit"], &[]));
+  assert!(!colored(&["--no-color", "audit"], &[]));
+  assert!(!colored(&["audit"], &[("ENDE_NO_COLOR", "1")]));
+  assert!(!colored(&["audit"], &[("FORCE_COLOR", "0")]));
+}
+
+/// (Ende only.) The early look for `--no-color` can't tell a flag from a
+/// flag's value (`--filter --no-color`); the real parse undoes that guess, so
+/// colour stays on.
+#[test]
+fn a_no_color_that_is_a_flags_value_leaves_colour_on() {
+  let dir = util::TempDir::new();
+  dir.write("t_test.ts", "Ende.test(\"t\", () => {});\n");
+  let run = |args: &[&str]| {
+    let output = std::process::Command::new(util::ende_exe_path().as_path())
+      .args(args)
+      .current_dir(dir.path())
+      .env_remove("NO_COLOR")
+      .env("FORCE_COLOR", "1")
+      .env("ENDE_NO_UPDATE_CHECK", "1")
+      .env("ENDE_DIR", dir.path().join("cache").as_path())
+      .output()
+      .unwrap();
+    String::from_utf8_lossy(&[output.stdout, output.stderr].concat())
+      .contains("\x1b[")
+  };
+  // `--no-color` is the filter's value here, not a flag
+  assert!(run(&["test", "--filter", "--no-color", "t_test.ts"]));
+  // and as a flag it does turn colour off
+  assert!(!run(&["test", "--no-color", "t_test.ts"]));
+}

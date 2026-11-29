@@ -1,0 +1,5 @@
+{
+  "extensions": {
+    "@acme/fmt": { "source": "./ext/fmt/mod.ts", "permissions": [] }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) A broken `extensions` key stops the report, as it stops a
+    // run, rather than leave the extensions out.
+    "report_stops": {
+      "args": "grants main.ts",
+      "output": "bad.out",
+      "exitCode": 1
+    },
+    "run_stops": {
+      "args": "run main.ts",
+      "output": "bad.out",
+      "exitCode": 1
+    }
+  }
+}

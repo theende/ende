@@ -1,5 +1,7 @@
 {
   "version": 1,
+  "endeVersion": "[WILDLINE].[WILDLINE].[WILDLINE]",
+  "endeDir": "[WILDCARD]",
   "denoVersion": "[WILDLINE].[WILDLINE].[WILDLINE]",
   "denoDir": "[WILDCARD]",
   "modulesCache": "[WILDCARD]remote",

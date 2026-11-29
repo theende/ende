@@ -579,6 +579,9 @@ pub struct InstallInputs<'a> {
   /// entries' manifests.
   pub runs: Vec<(String, PermissionsOptions, BTreeMap<String, Value>)>,
   pub root_dir: &'a Url,
+  /// (Ende only.) The command that approves what needs approval: this very
+  /// `ende install`, with the same `--entrypoint` and entry points.
+  pub approve_command: String,
 }
 
 /// What `ende install` records for a rule. It never removes an approved
@@ -670,7 +673,7 @@ pub fn decide_install(
     record,
     needs_approval: needs,
     description: describe(rule, &lines),
-    approve_command: "ende install --entrypoint".to_string(),
+    approve_command: inputs.approve_command,
     options: options_shown,
     notice: true,
     keep: true,

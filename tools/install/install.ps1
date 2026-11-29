@@ -62,11 +62,28 @@ $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not $UserPath) {
   [Environment]::SetEnvironmentVariable('Path', $BinDir, 'User')
   $env:Path = "$BinDir;$env:Path"
+  Write-Output "Added $BinDir to your user PATH."
 } elseif (($UserPath -split ';') -notcontains $BinDir) {
   [Environment]::SetEnvironmentVariable('Path', "$BinDir;$UserPath", 'User')
   $env:Path = "$BinDir;$env:Path"
+  Write-Output "Added $BinDir to your user PATH."
 }
 
 Write-Output "Ende was installed to $BinDir\ende.exe"
 & "$BinDir\ende.exe" --version
 Write-Output "Run 'ende --help' to get started (restart your terminal first)."
+# Where Ende keeps its cache: ENDE_DIR, else XDG_CACHE_HOME (as on every
+# platform), else the local app data folder.
+$Cache = if ($env:ENDE_DIR) {
+  $env:ENDE_DIR
+} elseif ($env:XDG_CACHE_HOME) {
+  "$env:XDG_CACHE_HOME\ende"
+} else {
+  "$env:LOCALAPPDATA\ende"
+}
+if ($Root -eq "$HOME\.ende") {
+  Write-Output "To uninstall Ende, remove $Root and $Cache, and remove $BinDir from your user PATH."
+} else {
+  # A custom install root may be a shared folder: name only what Ende put there.
+  Write-Output "To uninstall Ende, remove $BinDir\ende.exe (and the shims 'ende install -g' put in $BinDir) and $Cache, and remove $BinDir from your user PATH."
+}

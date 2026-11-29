@@ -41,6 +41,9 @@ async fn install_top_level(
   top_level_flags: InstallTopLevelFlags,
 ) -> Result<(), AnyError> {
   let start_instant = std::time::Instant::now();
+  // (Ende only.) Whether the approvals below may ask: --yes, --no-prompt
+  // and ENDE_NO_PROMPT.
+  let approval = crate::pins::Approval::new(top_level_flags.yes, &flags);
   let factory = CliFactory::from_flags(flags);
 
   // the actual work
@@ -59,12 +62,12 @@ async fn install_top_level(
   factory
     .extension_registry()
     .await?
-    .approve_changes(top_level_flags.yes)
+    .approve_changes(approval)
     .await?;
 
   // Pins the `isolate` rules' grants, and asks before it records a changed
   // grant or a changed manifest of an entry the lockfile records.
-  super::approve_sandbox_pins(&factory, None, top_level_flags.yes).await?;
+  super::approve_sandbox_pins(&factory, None, approval).await?;
 
   if let Some(lockfile) = factory.maybe_lockfile().await? {
     lockfile.write_if_changed()?;

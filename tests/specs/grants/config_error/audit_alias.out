@@ -1,0 +1,2 @@
+Warning `ende audit` is now `ende grants`; the old name will go away in a later release.
+error: isolate["npm:chalk"]: npm: packages are not supported. Use a jsr: package, an https: URL or a local folder.

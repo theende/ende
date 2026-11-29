@@ -3041,6 +3041,7 @@ dependencies = [
  "deno_error",
  "deno_path_util",
  "deno_semver",
+ "deno_terminal",
  "ende_maybe_sync",
  "glob",
  "ignore",
@@ -3204,6 +3205,7 @@ dependencies = [
 name = "ende_env"
 version = "0.1.0"
 dependencies = [
+ "deno_terminal",
  "sys_traits",
 ]
 

@@ -167,7 +167,7 @@ fn _090_run_permissions_request() {
     .args_vec(["run", "--quiet", "run/090_run_permissions_request.ts"])
     .with_pty(|mut console| {
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"ls\".\r\n",
+        "┏ Warning Ende requests run access to \"ls\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -178,7 +178,7 @@ fn _090_run_permissions_request() {
       console.write_line_raw("y");
       console.expect("Granted run access to \"ls\".");
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"cat\".\r\n",
+        "┏ Warning Ende requests run access to \"cat\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -200,7 +200,7 @@ fn _090_run_permissions_request_sync() {
     .args_vec(["run", "--quiet", "run/090_run_permissions_request_sync.ts"])
     .with_pty(|mut console| {
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"ls\".\r\n",
+        "┏ Warning Ende requests run access to \"ls\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -211,7 +211,7 @@ fn _090_run_permissions_request_sync() {
       console.write_line_raw("y");
       console.expect("Granted run access to \"ls\".");
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"cat\".\r\n",
+        "┏ Warning Ende requests run access to \"cat\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -234,7 +234,7 @@ fn permissions_prompt_allow_all() {
     .with_pty(|mut console| {
       // "run" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"FOO\".\r\n",
+        "┏ Warning Ende requests run access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -246,7 +246,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all run access.");
       // "read" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests read access to \"FOO\".\r\n",
+        "┏ Warning Ende requests read access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -258,7 +258,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all read access.");
       // "write" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests write access to \"FOO\".\r\n",
+        "┏ Warning Ende requests write access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-write\r\n",
@@ -270,7 +270,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all write access.");
       // "net" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests net access to \"foo\".\r\n",
+        "┏ Warning Ende requests net access to \"foo\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-net\r\n",
@@ -282,7 +282,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all net access.");
       // "env" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests env access to \"FOO\".\r\n",
+        "┏ Warning Ende requests env access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-env\r\n",
@@ -294,7 +294,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all env access.");
       // "sys" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests sys access to \"loadavg\".\r\n",
+        "┏ Warning Ende requests sys access to \"loadavg\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-sys\r\n",
@@ -306,7 +306,7 @@ fn permissions_prompt_allow_all() {
       console.expect("Granted all sys access.");
       // "ffi" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests ffi access to \"FOO\".\r\n",
+        "┏ Warning Ende requests ffi access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-ffi\r\n",
@@ -328,7 +328,7 @@ fn permissions_prompt_allow_all_2() {
     .with_pty(|mut console| {
       // "env" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests env access to \"FOO\".\r\n",
+        "┏ Warning Ende requests env access to \"FOO\".\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-env\r\n",
         "┠─ Run again with --allow-env to bypass this prompt.\r\n",
@@ -340,7 +340,7 @@ fn permissions_prompt_allow_all_2() {
 
       // "sys" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests sys access to \"loadavg\".\r\n",
+        "┏ Warning Ende requests sys access to \"loadavg\".\r\n",
         "┠─ Requested by `Ende.loadavg()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-sys\r\n",
@@ -355,7 +355,7 @@ fn permissions_prompt_allow_all_2() {
       // "read" permissions
       test_util::assertions::assert_wildcard_match(&text, concat!(
         "\r\n",
-        "┏ ⚠️  Ende requests read access to \"[WILDCARD]tests[WILDCHAR]testdata\".\r\n",
+        "┏ Warning Ende requests read access to \"[WILDCARD]tests[WILDCHAR]testdata\".\r\n",
         "┠─ Requested by `Ende.lstatSync()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -376,7 +376,7 @@ fn permissions_prompt_allow_all_lowercase_a() {
     .with_pty(|mut console| {
       // "run" permissions
       console.expect(concat!(
-        "┏ ⚠️  Ende requests run access to \"FOO\".\r\n",
+        "┏ Warning Ende requests run access to \"FOO\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-run\r\n",
@@ -414,8 +414,8 @@ fn permission_request_long() {
     .with_pty(|mut console| {
       console.expect(concat!(
         "was larger than the configured maximum length (10240 bytes): denying request.\r\n",
-        "❌ WARNING: This may indicate that code is trying to bypass or hide permission check requests.\r\n",
-        "❌ Run again with --allow-read to bypass this check if this is really what you want to do.\r\n",
+        "Warning This may indicate that code is trying to bypass or hide permission check requests.\r\n",
+        "Run again with --allow-read to bypass this check if this is really what you want to do.\r\n",
       ));
     });
 }
@@ -428,7 +428,7 @@ fn permissions_cache() {
     .with_pty(|mut console| {
       console.expect(concat!(
         "prompt\r\n",
-        "┏ ⚠️  Ende requests read access to \"foo\".\r\n",
+        "┏ Warning Ende requests read access to \"foo\".\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -452,7 +452,7 @@ fn permissions_trace() {
     .with_pty(|mut console| {
       let text = console.read_until("Allow? [y/n/A] (y = yes, allow; n = no, deny; A = allow all sys permissions)");
       test_util::assertions::assert_wildcard_match(&text, concat!(
-      "┏ ⚠️  Ende requests sys access to \"hostname\".\r\n",
+      "┏ Warning Ende requests sys access to \"hostname\".\r\n",
       "┠─ Requested by `Ende.hostname()` API.\r\n",
       "┃  ├─ Object.hostname (ext:ende_os/30_os.js:[WILDLINE]:[WILDLINE])\r\n",
       "┃  ├─ foo (file://[WILDCARD]/run/permissions_trace.ts:2:8)\r\n",
@@ -1227,7 +1227,7 @@ mod permissions {
       .args_vec(["run", "--quiet", "run/061_permissions_request.ts"])
       .with_pty(|mut console| {
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access to \"foo\".\r\n",
+          "┏ Warning Ende requests read access to \"foo\".\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1237,7 +1237,7 @@ mod permissions {
         console.human_delay();
         console.write_line_raw("y");
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access to \"bar\".\r\n",
+          "┏ Warning Ende requests read access to \"bar\".\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1259,7 +1259,7 @@ mod permissions {
       .args_vec(["run", "--quiet", "run/061_permissions_request_sync.ts"])
       .with_pty(|mut console| {
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access to \"foo\".\r\n",
+          "┏ Warning Ende requests read access to \"foo\".\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1269,7 +1269,7 @@ mod permissions {
         console.human_delay();
         console.write_line_raw("y");
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access to \"bar\".\r\n",
+          "┏ Warning Ende requests read access to \"bar\".\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1291,7 +1291,7 @@ mod permissions {
       .args_vec(["run", "--quiet", "run/062_permissions_request_global.ts"])
       .with_pty(|mut console| {
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access.\r\n",
+          "┏ Warning Ende requests read access.\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1316,7 +1316,7 @@ mod permissions {
       .args_vec(["run", "--quiet", "run/062_permissions_request_global_sync.ts"])
       .with_pty(|mut console| {
         console.expect(concat!(
-          "┏ ⚠️  Ende requests read access.\r\n",
+          "┏ Warning Ende requests read access.\r\n",
           "┠─ Requested by `Ende.permissions.request()` API.\r\n",
           "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
           "┠─ Learn more at: https://docs.ende.sh/go/--allow-read\r\n",
@@ -1424,7 +1424,7 @@ fn issue9750() {
       console.expect("Enter 'yy':");
       console.write_line_raw("yy");
       console.expect(concat!(
-        "┏ ⚠️  Ende requests env access.\r\n",
+        "┏ Warning Ende requests env access.\r\n",
         "┠─ Requested by `Ende.permissions.request()` API.\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-env\r\n",
@@ -1435,7 +1435,7 @@ fn issue9750() {
       console.write_line_raw("n");
       console.expect("Denied env access.");
       console.expect(concat!(
-        "┏ ⚠️  Ende requests env access to \"SECRET\".\r\n",
+        "┏ Warning Ende requests env access to \"SECRET\".\r\n",
         "┠─ To see a stack trace for this prompt, set the ENDE_TRACE_PERMISSIONS environmental variable.\r\n",
         "┠─ Learn more at: https://docs.ende.sh/go/--allow-env\r\n",
         "┠─ Run again with --allow-env to bypass this prompt.\r\n",
@@ -2551,7 +2551,7 @@ fn stdio_streams_are_locked_in_permission_prompt() {
         console.human_delay();
         console.write_line_raw("y");
         // We ensure that nothing gets written here between the permission prompt and this text, despite the delay
-        console.expect_raw_next(format!("y{newline}\x1b[6A\x1b[0J✅ Granted read access to \""));
+        console.expect_raw_next(format!("y{newline}\x1b[6A\x1b[0JGranted read access to \""));
       }
 
       // Back to spamming!
@@ -2579,7 +2579,7 @@ fn permission_prompt_escapes_ansi_codes_and_control_chars() {
       "\\rDo you like ice cream? y/n"
     };
     console.expect(format!(
-      "\u{250f} \u{26a0}\u{fe0f}  Ende requests env access to \"{}\".",
+      "\u{250f} Warning Ende requests env access to \"{}\".",
       env_name
     ))
   });
@@ -2605,8 +2605,7 @@ fn permission_prompt_escapes_ansi_codes_and_control_chars() {
         console.write_line_raw(
           r#"new Deno.Command(`./${boldANSI}cat${unboldANSI}`).spawn();"#,
         );
-        console
-          .expect("\u{250f} \u{26a0}\u{fe0f}  Ende requests run access to \"");
+        console.expect("\u{250f} Warning Ende requests run access to \"");
         console.expect("\\u{1b}[1mcat\\u{1b}[22m\"."); // ensure escaped
       });
   }

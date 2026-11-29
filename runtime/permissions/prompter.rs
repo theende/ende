@@ -62,8 +62,6 @@ fn is_prompt_control_character(c: char) -> bool {
     )
 }
 
-pub const PERMISSION_EMOJI: &str = "⚠️";
-
 #[derive(Debug, Eq, PartialEq)]
 pub enum PromptResponse {
   Allow,
@@ -444,12 +442,13 @@ impl PermissionPrompter for TtyPrompter {
     if stdin_is_raw_mode() {
       // Escape the message/name since they can contain user-controlled strings
       // (env var names, file paths) that could otherwise spoof the terminal.
+      // (Ende only.) No glyph on these messages.
       eprintln!(
-        "❌ Cannot prompt for {}: stdin is in raw mode (a library has likely called setRawMode).",
+        "Cannot prompt for {}: stdin is in raw mode (a library has likely called setRawMode).",
         escape_control_characters(message)
       );
       eprintln!(
-        "❌ Run again with --allow-{} to grant the permission up front, or with -A to allow all permissions.",
+        "Run again with --allow-{} to grant the permission up front, or with -A to allow all permissions.",
         escape_control_characters(name)
       );
       return PromptResponse::Deny;
@@ -457,16 +456,18 @@ impl PermissionPrompter for TtyPrompter {
 
     #[allow(clippy::print_stderr, reason = "actually want to print")]
     if message.len() > MAX_PERMISSION_PROMPT_LENGTH {
+      // (Ende only.) No glyph on these messages.
       eprintln!(
-        "❌ Permission prompt length ({} bytes) was larger than the configured maximum length ({} bytes): denying request.",
+        "Permission prompt length ({} bytes) was larger than the configured maximum length ({} bytes): denying request.",
         message.len(),
         MAX_PERMISSION_PROMPT_LENGTH
       );
       eprintln!(
-        "❌ WARNING: This may indicate that code is trying to bypass or hide permission check requests."
+        "{} This may indicate that code is trying to bypass or hide permission check requests.",
+        colors::yellow("Warning")
       );
       eprintln!(
-        "❌ Run again with --allow-{name} to bypass this check if this is really what you want to do."
+        "Run again with --allow-{name} to bypass this check if this is really what you want to do."
       );
       return PromptResponse::Deny;
     }
@@ -506,7 +507,8 @@ impl PermissionPrompter for TtyPrompter {
     // output everything in one shot to make the tests more reliable
     let stack_lines_count = {
       let mut output = String::new();
-      write!(&mut output, "┏ {PERMISSION_EMOJI}  ").unwrap();
+      // (Ende only.) The word, not a glyph, so a log or a pipe reads the same.
+      write!(&mut output, "┏ {} ", colors::yellow("Warning")).unwrap();
       write!(&mut output, "{}", colors::bold("Ende requests ")).unwrap();
       write!(&mut output, "{}", colors::bold(message.clone())).unwrap();
       writeln!(&mut output, "{}", colors::bold(".")).unwrap();
@@ -588,20 +590,21 @@ impl PermissionPrompter for TtyPrompter {
       match input.as_bytes()[0] as char {
         'y' | 'Y' => {
           clear_n_lines(&mut stderr_lock, clear_n);
+          // (Ende only.) No glyph on these answers.
           let msg = format!("Granted {message}.");
-          writeln!(stderr_lock, "✅ {}", colors::bold(&msg)).unwrap();
+          writeln!(stderr_lock, "{}", colors::bold(&msg)).unwrap();
           break PromptResponse::Allow;
         }
         'n' | 'N' | '\x1b' => {
           clear_n_lines(&mut stderr_lock, clear_n);
           let msg = format!("Denied {message}.");
-          writeln!(stderr_lock, "❌ {}", colors::bold(&msg)).unwrap();
+          writeln!(stderr_lock, "{}", colors::bold(&msg)).unwrap();
           break PromptResponse::Deny;
         }
         'A' if is_unary => {
           clear_n_lines(&mut stderr_lock, clear_n);
           let msg = format!("Granted all {name} access.");
-          writeln!(stderr_lock, "✅ {}", colors::bold(&msg)).unwrap();
+          writeln!(stderr_lock, "{}", colors::bold(&msg)).unwrap();
           break PromptResponse::AllowAll;
         }
         _ => {

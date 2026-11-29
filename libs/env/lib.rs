@@ -5,14 +5,91 @@
 //! deprecated name with `DENO` in place of `ENDE` (`DENO_X`, `OTEL_DENO_X`) is
 //! read instead and a deprecation warning is printed to stderr (once per
 //! variable per process).
+//!
+//! (Ende only.) Names of folders never fall back (see [`FOLDER_NAMES`]), and
+//! `--quiet` hides these warnings (see [`set_quiet`]).
 
 use std::collections::BTreeSet;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use sys_traits::EnvVar;
+
+/// (Ende only.) Names of folders. `DENO_DIR` and its like belong to the real
+/// Deno, which is often installed beside Ende, so Ende never reads them: a
+/// stray `DENO_DIR` must not move Ende's cache into Deno's.
+///
+/// These are the places Ende writes to (read-only ones such as `ENDE_CERT`
+/// keep falling back).
+const FOLDER_NAMES: [&str; 5] = [
+  "ENDE_DIR",
+  "ENDE_INSTALL_ROOT",
+  "ENDE_COVERAGE_DIR",
+  "ENDE_REPL_HISTORY",
+  "ENDE_AUDIT_PERMISSIONS",
+];
+
+/// (Ende only.) What setting the Ende name of a folder variable does, for
+/// the note.
+fn folder_purpose(name: &str) -> &'static str {
+  match name {
+    "ENDE_DIR" => "move Ende's cache",
+    "ENDE_INSTALL_ROOT" => "move where `ende install -g` puts executables",
+    "ENDE_COVERAGE_DIR" => "choose where coverage is written",
+    "ENDE_REPL_HISTORY" => "choose the REPL history file",
+    "ENDE_AUDIT_PERMISSIONS" => "write a permission audit",
+    _ => "set it",
+  }
+}
+
+/// (Ende only.) Set when the run is `--quiet` (or its log level hides
+/// warnings), so the warnings here stay silent.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// (Ende only.) Silences (or restores) the warnings about `DENO` names. The
+/// log level is only known once the flags are parsed, so this is called
+/// then.
+pub fn set_quiet(quiet: bool) {
+  QUIET.store(quiet, Ordering::Relaxed);
+}
+
+fn warning_is_shown() -> bool {
+  !QUIET.load(Ordering::Relaxed)
+}
+
+/// (Ende only.) Prints `message` to stderr unless quiet.
+fn warn(message: &str) {
+  if warning_is_shown() {
+    #[allow(
+      clippy::print_stderr,
+      reason = "env vars can be read before any logger is initialized"
+    )]
+    {
+      eprintln!("{message}");
+    }
+  }
+}
+
+/// (Ende only.) The note for a `DENO` folder name that is set while its
+/// Ende name isn't (`ende_is_set`); `None` when the user set the Ende name,
+/// since they know.
+fn folder_note(
+  deprecated_name: &str,
+  name: &str,
+  ende_is_set: bool,
+) -> Option<String> {
+  (!ende_is_set).then(|| {
+    format!(
+      "{} {deprecated_name} is set, but Ende doesn't read it. Set {name} to {}.",
+      deno_terminal::colors::yellow("Warning"),
+      folder_purpose(name)
+    )
+  })
+}
 
 /// Reads `name` (an Ende name, see the module docs) from `sys`, falling back
 /// to the deprecated `DENO` name.
@@ -65,20 +142,27 @@ fn read(
     debug_assert!(false, "expected a name with an ENDE segment, got {name}");
     return get(name);
   };
-  if let Some(value) = get(name) {
+  let ende_value = get(name);
+  if FOLDER_NAMES.contains(&name) {
+    // (Ende only.) Never falls back; a one-time note says so.
+    if get(&deprecated_name).is_some()
+      && first_use_of_deprecated_name(&deprecated_name)
+      && let Some(note) =
+        folder_note(&deprecated_name, name, ende_value.is_some())
+    {
+      warn(&note);
+    }
+    return ende_value;
+  }
+  if let Some(value) = ende_value {
     return Some(value);
   }
   let value = get(&deprecated_name)?;
   if first_use_of_deprecated_name(&deprecated_name) {
-    #[allow(
-      clippy::print_stderr,
-      reason = "env vars can be read before any logger is initialized"
-    )]
-    {
-      eprintln!(
-        "Warning: {deprecated_name} is deprecated. Use {name} instead."
-      );
-    }
+    warn(&format!(
+      "{} {deprecated_name} is deprecated. Use {name} instead.",
+      deno_terminal::colors::yellow("Warning")
+    ));
   }
   Some(value)
 }
@@ -182,6 +266,68 @@ mod test {
       var_with("ENDE_TEST_ONLY_GETTER_UNSET", get),
       Err(VarError::NotPresent)
     );
+  }
+
+  // (Ende only.)
+  #[test]
+  fn folder_names_never_fall_back() {
+    let sys = InMemorySys::default();
+    for name in FOLDER_NAMES {
+      sys.env_set_var(deprecated_name(name).unwrap(), "/deno/place");
+      assert_eq!(env_var_os(&sys, name), None, "{name}");
+    }
+    assert_eq!(env_var_path(&sys, "ENDE_DIR"), None);
+  }
+
+  // (Ende only.) Places Ende writes to never fall back; places it only
+  // reads keep falling back.
+  #[test]
+  fn the_places_ende_writes_to_are_folder_names() {
+    for name in [
+      "ENDE_DIR",
+      "ENDE_INSTALL_ROOT",
+      "ENDE_COVERAGE_DIR",
+      "ENDE_REPL_HISTORY",
+      "ENDE_AUDIT_PERMISSIONS",
+    ] {
+      assert!(FOLDER_NAMES.contains(&name), "{name}");
+    }
+    for name in ["ENDE_CERT", "ENDE_PERMISSION_BROKER_PATH"] {
+      assert!(!FOLDER_NAMES.contains(&name), "{name}");
+    }
+  }
+
+  // (Ende only.)
+  #[test]
+  fn folder_names_are_still_read_under_the_ende_name() {
+    let sys = InMemorySys::default();
+    sys.env_set_var("ENDE_DIR", "/ende/cache");
+    sys.env_set_var("DENO_DIR", "/deno/cache");
+    assert_eq!(
+      env_var_path(&sys, "ENDE_DIR"),
+      Some(PathBuf::from("/ende/cache"))
+    );
+  }
+
+  // (Ende only.) The note is for someone who exports DENO_DIR for Deno, so it
+  // says what Ende does instead, per variable.
+  #[test]
+  fn the_folder_note_says_what_to_set() {
+    deno_terminal::colors::set_use_color(false);
+    assert_eq!(
+      folder_note("DENO_DIR", "ENDE_DIR", false).as_deref(),
+      Some(
+        "Warning DENO_DIR is set, but Ende doesn't read it. Set ENDE_DIR to move Ende's cache."
+      )
+    );
+    assert_eq!(
+      folder_note("DENO_INSTALL_ROOT", "ENDE_INSTALL_ROOT", false).as_deref(),
+      Some(
+        "Warning DENO_INSTALL_ROOT is set, but Ende doesn't read it. Set ENDE_INSTALL_ROOT to move where `ende install -g` puts executables."
+      )
+    );
+    // The user set the Ende name, so they know.
+    assert_eq!(folder_note("DENO_DIR", "ENDE_DIR", true), None);
   }
 
   #[test]

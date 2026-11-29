@@ -11,7 +11,8 @@
         {
           "commandName": "dx${COMMAND_SUFFIX}",
           "args": "",
-          "output": "alias.out"
+          "output": "alias.out",
+          "exitCode": 2
         }
       ]
     },
@@ -25,7 +26,8 @@
         {
           "commandName": "endex${COMMAND_SUFFIX}",
           "args": "",
-          "output": "alias.out"
+          "output": "alias.out",
+          "exitCode": 2
         }
       ]
     },
@@ -39,7 +41,8 @@
         {
           "commandName": "dnx${COMMAND_SUFFIX}",
           "args": "",
-          "output": "alias.out"
+          "output": "alias.out",
+          "exitCode": 2
         }
       ]
     },
@@ -53,7 +56,8 @@
         {
           "commandName": "deno-x-shim${COMMAND_SUFFIX}",
           "args": "",
-          "output": "alias.out"
+          "output": "alias.out",
+          "exitCode": 2
         }
       ]
     }

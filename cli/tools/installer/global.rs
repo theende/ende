@@ -277,7 +277,8 @@ pub async fn uninstall(
       log::info!("deleted {}", config_dir.display());
     }
 
-    log::info!("✅ Successfully uninstalled {}", name);
+    // (Ende only.) No glyph.
+    log::info!("Successfully uninstalled {}", name);
   }
 
   Ok(())
@@ -365,6 +366,7 @@ async fn install_global_compiled(
 
   if !is_in_path(&install_dir) {
     let installation_dir_str = install_dir.to_string_lossy();
+    // (Ende only.) No glyph.
     log::info!("Add {} to PATH", installation_dir_str);
     if cfg!(windows) {
       log::info!("    set PATH=%PATH%;{}", installation_dir_str);
@@ -655,7 +657,8 @@ fn create_install_shim(
 
   generate_executable_file(&shim_data)?;
 
-  log::info!("✅ Successfully installed {}", bin_name_and_url.name);
+  // (Ende only.) No glyph.
+  log::info!("Successfully installed {}", bin_name_and_url.name);
   log::info!("{}", shim_data.file_path.display());
   if cfg!(windows) {
     let display_path = shim_data.file_path.with_extension("");
@@ -664,7 +667,7 @@ fn create_install_shim(
   let installation_dir_str = shim_data.installation_dir.to_string_lossy();
 
   if !is_in_path(&shim_data.installation_dir) {
-    log::info!("ℹ️  Add {} to PATH", installation_dir_str);
+    log::info!("Add {} to PATH", installation_dir_str);
     if cfg!(windows) {
       log::info!("    set PATH=%PATH%;{}", installation_dir_str);
     } else {

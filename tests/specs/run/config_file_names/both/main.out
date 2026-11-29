@@ -1,0 +1,2 @@
+Warning [WILDLINE]deno.json is ignored because ende.json is in the same folder. Remove it, or move its settings into ende.json.
+ende.json

@@ -90,12 +90,6 @@ impl ExtensionRegistry {
     lockfile: Option<Arc<CliLockfile>>,
     no_lock_flag: bool,
   ) -> Self {
-    // Pins of extensions no longer declared go on the next lockfile write.
-    if let (Ok(config), Some(lockfile)) = (&config, &lockfile) {
-      lockfile
-        .lock()
-        .retain_extensions(|name| config.extensions.contains_key(name));
-    }
     Self {
       config,
       module_load_preparer,
@@ -105,6 +99,16 @@ impl ExtensionRegistry {
       lockfile,
       no_lock_flag,
       prepared: Default::default(),
+    }
+  }
+
+  /// Pins of extensions no longer declared go on the next lockfile write.
+  /// (Ende only.) Separate from `new` so `ende grants` can leave them be.
+  pub fn prune_undeclared_pins(&self) {
+    if let (Ok(config), Some(lockfile)) = (&self.config, &self.lockfile) {
+      lockfile
+        .lock()
+        .retain_extensions(|name| config.extensions.contains_key(name));
     }
   }
 
@@ -191,6 +195,12 @@ impl ExtensionRegistry {
       return Ok(prepared.clone());
     }
     let loaded = self.load(name).await?;
+    // (Ende only.) `load` no longer writes the lockfile (`ende grants`
+    // loads too); a run does.
+    self
+      .module_load_preparer
+      .write_lockfile()
+      .map_err(JsErrorBox::from_err)?;
     self.check_pin(name, &loaded.pin, &loaded.prepared.options)?;
     let mut map = self.prepared.lock();
     if let Some(existing) = map.get(name) {
@@ -275,10 +285,42 @@ impl ExtensionRegistry {
     )
   }
 
+  /// (Ende only.) For `ende grants`: each declared extension, with whether
+  /// the lockfile approved it and what in it changed since, by the same
+  /// check `ende run` makes (`crate::pins::check_pin`). It never writes.
+  pub async fn pin_checks(
+    &self,
+  ) -> Result<Vec<(String, bool, Vec<String>)>, AnyError> {
+    use crate::pins::Pinned;
+    let names = match &self.config {
+      Ok(config) => config.extensions.keys().cloned().collect::<Vec<_>>(),
+      Err(err) => return Err(JsErrorBox::type_error(err.clone()).into()),
+    };
+    let mut checks = Vec::with_capacity(names.len());
+    for name in names {
+      let loaded = self.load(&name).await?;
+      let item = ExtensionPin {
+        name: &name,
+        pin: &loaded.pin,
+        options: &loaded.prepared.options,
+      };
+      let approved = self
+        .lockfile
+        .as_ref()
+        .and_then(|lockfile| item.approved(&lockfile.lock()));
+      let parts = item.changed_parts(approved.as_ref());
+      checks.push((name, approved.is_some(), parts));
+    }
+    Ok(checks)
+  }
+
   /// `ende install`: loads every declared extension, records new ones and
-  /// asks before recording changes to approved ones. `yes` approves them
-  /// without asking; without a terminal, changes need `yes`.
-  pub async fn approve_changes(&self, yes: bool) -> Result<(), AnyError> {
+  /// asks before recording changes to approved ones. `approval.yes`
+  /// approves them without asking; without a terminal, changes need it.
+  pub async fn approve_changes(
+    &self,
+    approval: crate::pins::Approval,
+  ) -> Result<(), AnyError> {
     let Some(lockfile) = &self.lockfile else {
       return Ok(());
     };
@@ -299,7 +341,7 @@ impl ExtensionRegistry {
         options: &loaded.prepared.options,
       })
       .collect();
-    crate::pins::approve_changes(items, lockfile, yes)
+    crate::pins::approve_changes(items, lockfile, approval)
   }
 
   /// What an extension's static module graph is fetched with: remote

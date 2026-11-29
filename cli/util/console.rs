@@ -19,6 +19,94 @@ use unicode_general_category::get_general_category;
 
 use super::draw_thread::DrawThread;
 
+/// (Ende only.) Whether color is off by the user's choice: `--no-color`, a
+/// non-empty `ENDE_NO_COLOR`, or `FORCE_COLOR=0` (upstream treats any
+/// `FORCE_COLOR` as "force on", `0` included). `NO_COLOR` is read by
+/// `deno_terminal` itself.
+pub fn color_is_off(
+  no_color_flag: bool,
+  ende_no_color: Option<&std::ffi::OsStr>,
+  force_color: Option<&std::ffi::OsStr>,
+) -> bool {
+  no_color_flag
+    || ende_no_color.is_some_and(|value| !value.is_empty())
+    || force_color.is_some_and(|value| value == "0")
+}
+
+/// (Ende only.) Global flags found in argv before it is parsed, for the
+/// output that comes before the flags are known: the `DENO_LOG` warning and
+/// what the parser prints.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EarlyFlags {
+  pub no_color: bool,
+  pub quiet: bool,
+}
+
+/// (Ende only.) Looks for `--no-color` and `-q`/`--quiet` among the flags
+/// before the script (or the script's arguments, which are the script's).
+/// Best effort: the parser's own reading, which follows, is what counts.
+pub fn scan_early_flags<S: AsRef<str>>(args: &[S]) -> EarlyFlags {
+  let mut found = EarlyFlags::default();
+  let mut words = 0;
+  for arg in args.iter().skip(1) {
+    let arg = arg.as_ref();
+    match arg {
+      "--" => break,
+      "--no-color" => found.no_color = true,
+      "-q" | "--quiet" => found.quiet = true,
+      _ if arg.starts_with('-') => {}
+      _ => {
+        words += 1;
+        // The first word may be the subcommand; any other word is the
+        // script or its arguments.
+        let is_subcommand = words == 1
+          && ende_cli_parser::defs::ENDE_ROOT
+            .find_subcommand(arg)
+            .is_some();
+        if !is_subcommand {
+          break;
+        }
+      }
+    }
+  }
+  found
+}
+
+/// (Ende only.) Whether color is on after the user's settings: it was on
+/// before them (`initial`: what `NO_COLOR` and `FORCE_COLOR` made it) and
+/// none of them turns it off. Deciding from `initial` each time lets a later,
+/// better-informed call undo an earlier guess.
+pub fn color_after(initial: bool, off_by_the_user: bool) -> bool {
+  initial && !off_by_the_user
+}
+
+/// (Ende only.) Sets color from what it was before any setting here (the
+/// first call records that) and the user's settings (see [`color_is_off`]).
+/// It is called before the flags are parsed, with a guess from argv, and
+/// again after, with the truth, which undoes a wrong guess.
+pub fn apply_color_settings(no_color_flag: bool) {
+  static INITIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  let initial = *INITIAL.get_or_init(deno_terminal::colors::use_color);
+  // ENDE_NO_COLOR is new in Ende, so it has no `DENO` name to fall back to
+  // (which `ende_env` would warn about); FORCE_COLOR is a standard name.
+  #[allow(
+    clippy::disallowed_methods,
+    reason = "reads the process environment before anything else is set up"
+  )]
+  let (ende_no_color, force_color) = (
+    std::env::var_os("ENDE_NO_COLOR"),
+    std::env::var_os("FORCE_COLOR"),
+  );
+  deno_terminal::colors::set_use_color(color_after(
+    initial,
+    color_is_off(
+      no_color_flag,
+      ende_no_color.as_deref(),
+      force_color.as_deref(),
+    ),
+  ));
+}
+
 /// Gets the console size.
 pub fn console_size() -> Option<ConsoleSize> {
   ende_runtime::ops::tty::console_size_of_stderr().ok()
@@ -413,6 +501,35 @@ pub struct ConfirmOptions {
 ///
 /// Returns `None` when a tty.
 pub fn confirm(options: ConfirmOptions) -> Option<bool> {
+  if !DrawThread::is_supported() {
+    return None;
+  }
+  match prompt_confirmation(options)? {
+    Confirmation::Answer(answer) => Some(answer),
+    Confirmation::Cancelled => None,
+  }
+}
+
+/// (Ende only.) How a question asked with [`confirm_or_cancel`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+  Answer(bool),
+  /// Ctrl-C or `q`.
+  Cancelled,
+}
+
+/// (Ende only.) Like [`confirm`], but it asks even with `--quiet` (which
+/// hides logs, not questions), and tells a cancel (Ctrl-C or `q`) apart
+/// from not being able to ask (`None`).
+pub fn confirm_or_cancel(options: ConfirmOptions) -> Option<Confirmation> {
+  let _force = DrawThread::force_supported();
+  if !DrawThread::is_supported() {
+    return None;
+  }
+  prompt_confirmation(options)
+}
+
+fn prompt_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
   #[derive(Debug)]
   struct PromptRenderer {
     options: ConfirmOptions,
@@ -431,10 +548,6 @@ pub fn confirm(options: ConfirmOptions) -> Option<bool> {
         *selection,
       )
     }
-  }
-
-  if !DrawThread::is_supported() {
-    return None;
   }
 
   let _raw_mode = RawMode::enable().ok()?;
@@ -462,7 +575,9 @@ pub fn confirm(options: ConfirmOptions) -> Option<bool> {
         ..
       }) => match (code, modifiers) {
         (KeyCode::Char('c'), KeyModifiers::CONTROL)
-        | (KeyCode::Char('q'), KeyModifiers::NONE) => break,
+        | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+          return Some(Confirmation::Cancelled);
+        }
         (KeyCode::Char('y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
           selected = true;
           *selection.lock() = "Y".to_string();
@@ -477,15 +592,13 @@ pub fn confirm(options: ConfirmOptions) -> Option<bool> {
         }
         // l is common for enter in vim keybindings
         (KeyCode::Enter, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => {
-          return Some(selected);
+          return Some(Confirmation::Answer(selected));
         }
         _ => {}
       },
       _ => {}
     }
   }
-
-  None
 }
 
 #[cfg(test)]
@@ -506,6 +619,67 @@ mod tests {
       saved.restore();
     }
     SavedTerminalMode::capture().restore();
+  }
+
+  #[test]
+  fn early_flags_stop_at_the_script() {
+    let scan = |args: &[&str]| scan_early_flags(args);
+    let no_color = EarlyFlags {
+      no_color: true,
+      quiet: false,
+    };
+    let quiet = EarlyFlags {
+      no_color: false,
+      quiet: true,
+    };
+    assert_eq!(scan(&["ende", "--no-color", "--bogus"]), no_color);
+    assert_eq!(scan(&["ende", "run", "--no-color", "main.ts"]), no_color);
+    assert_eq!(scan(&["ende", "audit", "--no-color"]), no_color);
+    assert_eq!(scan(&["ende", "-q", "run", "x.ts"]), quiet);
+    assert_eq!(scan(&["ende", "run", "--quiet", "x.ts"]), quiet);
+    // after the script, a flag is the script's
+    assert_eq!(
+      scan(&["ende", "run", "x.ts", "--no-color"]),
+      Default::default()
+    );
+    assert_eq!(scan(&["ende", "x.ts", "-q"]), Default::default());
+    assert_eq!(scan(&["ende", "--", "--no-color"]), Default::default());
+  }
+
+  // A wrong early guess (`--no-color` was a flag's value) is undone: colour
+  // comes back when the real parse finds no setting.
+  #[test]
+  fn a_later_call_undoes_an_earlier_guess() {
+    assert!(!color_after(true, true)); // the guess
+    assert!(color_after(true, false)); // the truth
+    // what NO_COLOR turned off stays off
+    assert!(!color_after(false, false));
+  }
+
+  #[test]
+  fn an_early_guess_takes_a_flags_value_for_a_flag() {
+    // the scan can't know `--filter` takes a value; the parse sets it right
+    let found =
+      scan_early_flags(&["ende", "test", "--filter", "--no-color", "x.ts"]);
+    assert!(found.no_color);
+  }
+
+  #[test]
+  fn color_is_off_by_the_flag_or_the_env() {
+    use std::ffi::OsStr;
+    let off = |flag, ende_no_color: Option<&str>, force: Option<&str>| {
+      color_is_off(flag, ende_no_color.map(OsStr::new), force.map(OsStr::new))
+    };
+    assert!(!off(false, None, None));
+    assert!(off(true, None, None));
+    assert!(off(false, Some("1"), None));
+    // empty means unset, as for NO_COLOR
+    assert!(!off(false, Some(""), None));
+    assert!(off(false, None, Some("0")));
+    assert!(!off(false, None, Some("1")));
+    assert!(!off(false, None, Some("")));
+    // the flag wins over FORCE_COLOR
+    assert!(off(true, None, Some("1")));
   }
 
   #[test]

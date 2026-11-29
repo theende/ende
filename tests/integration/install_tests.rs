@@ -5,6 +5,7 @@ use util::TestContext;
 use util::TestContextBuilder;
 use util::assert_contains;
 use util::assert_not_contains;
+use util::pty::Pty;
 use util::test;
 
 #[test]
@@ -31,7 +32,7 @@ fn install_basic() {
 
   output.assert_exit_code(0);
   let output_text = output.combined_output();
-  assert_contains!(output_text, "✅ Successfully installed echo_test");
+  assert_contains!(output_text, "Successfully installed echo_test");
 
   // no lockfile should be created locally
   assert!(!temp_dir.path().join("ende.lock").exists());
@@ -213,7 +214,7 @@ fn install_global_from_task_with_relative_import_map() {
 
   output.assert_exit_code(0);
   let output_text = output.combined_output();
-  assert_contains!(output_text, "✅ Successfully installed test");
+  assert_contains!(output_text, "Successfully installed test");
   assert_not_contains!(output_text, ".test/imports.json");
 
   let mut file_path = temp_dir.path().join("root/bin/test");
@@ -268,7 +269,7 @@ fn install_global_with_absolute_import_map() {
 
   output.assert_exit_code(0);
   let output_text = output.combined_output();
-  assert_contains!(output_text, "✅ Successfully installed test");
+  assert_contains!(output_text, "Successfully installed test");
 
   let mut file_path = temp_dir.path().join("root/bin/test");
   if cfg!(windows) {
@@ -600,7 +601,7 @@ fn install_asks_before_approving_extension_changes() {
     pty.expect("Extension \"@acme/fmt\" changed:");
     pty.expect("Approve these extension changes?");
     pty.write_raw("n\r\n");
-    pty.expect("Extension changes not approved; ende.lock was not changed.");
+    pty.expect("Extension changes not approved.");
   });
   let output = context.new_command().args("run --quiet main.ts").run();
   output.assert_exit_code(1);
@@ -616,4 +617,106 @@ fn install_asks_before_approving_extension_changes() {
   });
   let output = context.new_command().args("run --quiet main.ts").run();
   output.assert_matches_text("1\n");
+}
+
+/// (Ende only.) Asserts the exit code of a process in a pty once it is done.
+/// Windows ptys can't report it.
+#[track_caller]
+fn assert_pty_exit_code(pty: &mut Pty, expected: i32) {
+  if cfg!(unix) {
+    assert_eq!(pty.wait_for_exit(), Some(expected));
+  }
+}
+
+// (Ende only.) --quiet hides logs, not questions: the approval still asks.
+#[test(flaky)]
+fn install_asks_even_with_quiet() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  extension_project_with_changed_grant(&context);
+
+  context
+    .new_command()
+    .args("install --quiet")
+    .with_pty(|mut pty| {
+      // The change is what the user approves, so it shows with --quiet too.
+      pty.expect("Extension \"@acme/fmt\" changed:");
+      pty.expect("Approve these extension changes?");
+      pty.write_raw("y\r\n");
+      assert_pty_exit_code(&mut pty, 0);
+    });
+  let output = context.new_command().args("run --quiet main.ts").run();
+  output.assert_matches_text("1\n");
+}
+
+// (Ende only.) Ctrl-C and `q` cancel: nothing is written, and the exit code
+// is the one for SIGINT.
+#[test(flaky)]
+fn install_cancelled_at_the_prompt_exits_130() {
+  for key in ["\x03", "q"] {
+    let context = TestContextBuilder::new().use_temp_cwd().build();
+    extension_project_with_changed_grant(&context);
+
+    context.new_command().arg("install").with_pty(|mut pty| {
+      pty.expect("Approve these extension changes?");
+      pty.write_raw(key);
+      pty.expect("Cancelled. No changes were approved.");
+      assert_pty_exit_code(&mut pty, 130);
+    });
+    let output = context.new_command().args("run --quiet main.ts").run();
+    output.assert_exit_code(1);
+    assert_contains!(output.combined_output(), "changed since ende.lock");
+  }
+}
+
+// (Ende only.) --no-prompt and ENDE_NO_PROMPT turn the question off even in
+// a terminal; the refusal names the command that approves.
+#[test(flaky)]
+fn install_does_not_ask_with_no_prompt() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  extension_project_with_changed_grant(&context);
+
+  context
+    .new_command()
+    .args("install --no-prompt")
+    .with_pty(|mut pty| {
+      pty.expect(
+        "Extension changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --yes` to approve them. No changes were approved.",
+      );
+      assert_pty_exit_code(&mut pty, 1);
+    });
+  context
+    .new_command()
+    .arg("install")
+    .env("ENDE_NO_PROMPT", "1")
+    .with_pty(|mut pty| {
+      pty.expect("--no-prompt (or ENDE_NO_PROMPT) turns the question off");
+      assert_pty_exit_code(&mut pty, 1);
+    });
+  let output = context.new_command().args("run --quiet main.ts").run();
+  output.assert_exit_code(1);
+  assert_contains!(output.combined_output(), "changed since ende.lock");
+}
+
+// (Ende only.) `echo y | ende install`: stderr is a terminal but stdin is a
+// pipe, so nothing can answer. It must not ask (or read the pipe as an
+// answer); it refuses and names `--yes`.
+#[cfg(unix)]
+#[test(flaky)]
+fn install_does_not_ask_when_stdin_is_a_pipe() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  extension_project_with_changed_grant(&context);
+
+  context
+    .new_command()
+    .arg("install")
+    .with_pty_piped_stdin("y\n", |mut pty| {
+      pty.expect(
+        "Extension changes need approval: run `ende install` where Ende can ask (stdin and stderr on a terminal) to review them, or `ende install --yes` to approve them. No changes were approved.",
+      );
+      assert_pty_exit_code(&mut pty, 1);
+      assert_not_contains!(pty.all_output(), "Approve these");
+    });
+  let output = context.new_command().args("run --quiet main.ts").run();
+  output.assert_exit_code(1);
+  assert_contains!(output.combined_output(), "changed since ende.lock");
 }

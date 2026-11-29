@@ -194,8 +194,10 @@ async fn run_subcommand(
     }),
     EndeSubcommand::Transpile(transpile_flags) => {
       spawn_subcommand(async move {
+        // (Ende only.) The word `Warning`, not a glyph.
         log::warn!(
-          "⚠️  {} is experimental and subject to changes",
+          "{} {} is experimental and subject to changes",
+          colors::yellow("Warning"),
           colors::cyan("ende transpile")
         );
         tools::transpile::transpile(Arc::new(flags), transpile_flags).await
@@ -204,8 +206,8 @@ async fn run_subcommand(
     EndeSubcommand::Init(init_flags) => spawn_subcommand(async {
       tools::init::init_project(flags, init_flags).await
     }),
-    EndeSubcommand::Audit(audit_flags) => spawn_subcommand(async {
-      tools::audit::audit(Arc::new(flags), audit_flags).await
+    EndeSubcommand::Grants(grants_flags) => spawn_subcommand(async {
+      tools::grants::grants(Arc::new(flags), grants_flags).await
     }),
     EndeSubcommand::Info(info_flags) => spawn_subcommand(async {
       tools::info::info(Arc::new(flags), info_flags).await
@@ -461,8 +463,9 @@ async fn run_subcommand(
       );
       tools::bump_version::bump_version_command(Arc::new(flags), version_flags)
     }),
+    // (Ende only.) No glyph.
     EndeSubcommand::Vendor => exit_with_message(
-      "⚠️  `ende vendor` was removed.\n\nSee the Migration Guide for migration instructions: https://docs.ende.sh/runtime/manual/advanced/migrate_deprecations",
+      "`ende vendor` was removed.\n\nSee the Migration Guide for migration instructions: https://docs.ende.sh/runtime/manual/advanced/migrate_deprecations",
       1,
     ),
     EndeSubcommand::Publish(publish_flags) => spawn_subcommand(async {
@@ -810,6 +813,20 @@ pub fn main() {
 
   setup_panic_hook();
 
+  // (Ende only.) Before anything can print: the colour settings and --quiet
+  // apply to the logger's first warnings and to what the parser prints.
+  // `--no-color` and `-q` are found in argv ahead of the real parse, which
+  // settles both again below.
+  {
+    let early = util::console::scan_early_flags(
+      &env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>(),
+    );
+    ende_env::set_quiet(early.quiet);
+    util::console::apply_color_settings(early.no_color);
+  }
+
   init_logging(None, None);
   boot_phase("after panic+logging");
 
@@ -935,6 +952,14 @@ fn resolve_flags_and_init(
       }
       Err(err) => exit_for_error(AnyError::from(err), initial_cwd.as_deref()),
     };
+  // (Ende only.) The log level is known now: `--quiet` hides the warnings
+  // about `DENO` env var names, and the color settings apply from here on.
+  ende_env::set_quiet(
+    flags
+      .log_level
+      .is_some_and(|level| level < log::Level::Warn),
+  );
+  util::console::apply_color_settings(flags.no_color);
   // preserve already loaded env variables
   if flags.watch.is_some() {
     WatchEnvTracker::snapshot();
@@ -1009,7 +1034,8 @@ fn resolve_flags_and_init(
 
     let result = ende_runtime::ende_permissions::AUDIT_SINK.set(sink);
     if result.is_err() {
-      log::warn!("⚠️  {}", colors::yellow("Audit sink is already set"));
+      // (Ende only.) The word `Warning`, not a glyph.
+      log::warn!("{} Audit sink is already set", colors::yellow("Warning"));
     }
   }
 
