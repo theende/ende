@@ -3536,7 +3536,7 @@ pub static UNLINK_SUBCOMMAND: CommandDef = CommandDef {
 
 pub static ENDE_ROOT: CommandDef = CommandDef {
   name: "ende",
-  about: "A modern JavaScript and TypeScript runtime",
+  about: "A modern {JavaScript,TypeScript,Civet} runtime",
   examples: &[
     Example {
       about: "Run a program",
