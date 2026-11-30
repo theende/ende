@@ -65,6 +65,12 @@ pub trait Pinned {
   fn notice(&self) -> bool {
     true
   }
+  /// (Ende only.) The command that records it before a first run, when
+  /// that isn't plain `ende install` (which records every extension but no
+  /// `isolate` rule's run). A frozen first run names it.
+  fn first_record_command(&self) -> Option<String> {
+    None
+  }
 }
 
 /// Errors if the lockfile approved `item` differently. A first run (or
@@ -115,6 +121,18 @@ pub fn check_pin<P: Pinned>(
   }
   let pin = item.pin(approved.as_ref());
   if approved.as_ref() != Some(&pin) {
+    // (Ende only.) The lockfile's own error would say `ende install`,
+    // which doesn't record this.
+    if approved.is_none()
+      && lockfile.is_frozen()
+      && let Some(command) = item.first_record_command()
+    {
+      return Err(JsErrorBox::type_error(format!(
+        "{} isn't recorded in {}, and the lockfile is frozen (--frozen, or lock.frozen in ende.json), so this run can't record it. Run `{command} --frozen=false` to record it, or rerun with --frozen=false.",
+        item.title(),
+        lockfile_name(lockfile),
+      )));
+    }
     item.record(&mut lockfile.lock(), pin);
     lockfile.write_if_changed().map_err(JsErrorBox::from_err)?;
     print_recorded_notice(item, lockfile);

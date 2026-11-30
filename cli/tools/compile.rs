@@ -665,6 +665,13 @@ fn ensure_no_extensions(graph: &ModuleGraph) -> Result<(), AnyError> {
 fn ensure_no_isolate_rules(cli_options: &CliOptions) -> Result<(), AnyError> {
   let declared = match cli_options.workspace().to_isolate_config() {
     Ok(config) => !config.rules.is_empty(),
+    // (Ende only.) A member's rules: that is the error to fix, not the
+    // compile.
+    Err(
+      err @ ende_config::ende_json::IsolateConfigError::InWorkspaceMember {
+        ..
+      },
+    ) => return Err(err.into()),
     Err(_) => true,
   };
   if declared {

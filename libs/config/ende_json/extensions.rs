@@ -134,6 +134,12 @@ pub enum ExtensionsConfigError {
     "extensions[\"{name}\"].permissions must be an array of permission names or a permissions object: {message}"
   )]
   InvalidPermissions { name: String, message: String },
+  /// (Ende only.) A workspace member's extensions: only the workspace
+  /// root's apply.
+  #[error(
+    "\"extensions\" can only be specified in the workspace root ende.json file. Move them from {member} to {root}, with local sources rewritten relative to it."
+  )]
+  InWorkspaceMember { member: String, root: String },
 }
 
 impl ExtensionsConfig {

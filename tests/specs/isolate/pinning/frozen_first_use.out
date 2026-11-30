@@ -1,0 +1,2 @@
+error: isolate["./vendor/m/"] isn't recorded in ende.lock, and the lockfile is frozen (--frozen, or lock.frozen in ende.json), so this run can't record it. Run `ende install --entrypoint main.ts --frozen=false` to record it, or rerun with --frozen=false.
+    at file:///[WILDCARD]/main.ts:1:32

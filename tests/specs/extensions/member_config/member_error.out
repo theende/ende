@@ -1,0 +1,1 @@
+error: "extensions" can only be specified in the workspace root ende.json file. Move them from file:///[WILDCARD]/member/ende.json to file:///[WILDCARD]/ende.json, with local sources rewritten relative to it.

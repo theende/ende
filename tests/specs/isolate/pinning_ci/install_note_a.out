@@ -1,0 +1,3 @@
+Warning ende.lock has no record of these isolate rules yet, so `ende ci` fails and the first run that imports them records them:
+  isolate["./vendor/a/"]
+Run `ende install --entrypoint <entry>` with the entry points that import them (or, for a rule only a computed import() reaches, its sandboxed module), and commit ende.lock. Remove rules nothing imports.

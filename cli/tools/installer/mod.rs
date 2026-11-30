@@ -159,10 +159,55 @@ pub async fn install_from_entrypoints(
       lockfile.write_if_changed()?;
     }
   }
+  // (Ende only.) Rules these entry points don't reach stay unrecorded.
+  check_unrecorded_rules(&factory, false).await?;
 
   print_install_report(
     started.elapsed(),
     &factory.install_reporter()?.unwrap().clone(),
+  );
+  Ok(())
+}
+
+/// (Ende only.) The `isolate` rules the lockfile has no record of: the
+/// first run that imports one records it on first use, so in CI an unfrozen
+/// `ende test` would record it unreviewed. `ende ci` (`ci`) refuses them;
+/// `ende install`, which records only the runs of the entry points it is
+/// given, names them and what records them.
+async fn check_unrecorded_rules(
+  factory: &CliFactory,
+  ci: bool,
+) -> Result<(), AnyError> {
+  let (Some(sandboxes), Some(lockfile)) = (
+    factory.sandbox_registry().await?,
+    factory.maybe_lockfile().await?,
+  ) else {
+    return Ok(());
+  };
+  let unrecorded = sandboxes.unrecorded_rules();
+  if unrecorded.is_empty() {
+    return Ok(());
+  }
+  let name = crate::pins::lockfile_name(lockfile);
+  let rules = unrecorded
+    .iter()
+    .map(|rule| format!("\n  {rule}"))
+    .collect::<String>();
+  // A rule only a computed import() reaches (or nothing yet) is recorded
+  // with its sandboxed module as the entry point.
+  let how = "with the entry points that import them (or, for a rule only a computed import() reaches, its sandboxed module)";
+  let fix = format!(
+    "`ende install --entrypoint <entry>`{} {how}, and commit {name}. Remove rules nothing imports.",
+    if ci { " locally" } else { "" }
+  );
+  if ci {
+    ende_core::anyhow::bail!(
+      "The lockfile has no record of these isolate rules, so the first run that imports them would record them unreviewed:{rules}\nRun {fix}"
+    );
+  }
+  log::warn!(
+    "{} {name} has no record of these isolate rules yet, so `ende ci` fails and the first run that imports them records them:{rules}\nRun {fix}",
+    crate::colors::yellow("Warning"),
   );
   Ok(())
 }

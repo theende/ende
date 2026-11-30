@@ -31,14 +31,19 @@ pub async fn install_local(
       super::install_from_entrypoints(flags, entrypoints).await
     }
     InstallFlagsLocal::TopLevel(top_level_flags) => {
-      install_top_level(flags, top_level_flags).await
+      // (Ende only.) `false`: not `ende ci`.
+      install_top_level(flags, top_level_flags, false).await
     }
   }
 }
 
+/// `ende install` with no packages or entry points, and `ende ci`.
 async fn install_top_level(
   flags: Arc<Flags>,
   top_level_flags: InstallTopLevelFlags,
+  // (Ende only.) Whether this is `ende ci`, which refuses `isolate` rules
+  // the lockfile has no record of instead of naming them.
+  ci: bool,
 ) -> Result<(), AnyError> {
   let start_instant = std::time::Instant::now();
   // (Ende only.) Whether the approvals below may ask: --yes, --no-prompt
@@ -73,6 +78,9 @@ async fn install_top_level(
     lockfile.write_if_changed()?;
   }
 
+  // (Ende only.)
+  super::check_unrecorded_rules(&factory, ci).await?;
+
   let install_reporter = factory.install_reporter()?.unwrap().clone();
   print_install_report(start_instant.elapsed(), &install_reporter);
 
@@ -96,6 +104,8 @@ pub async fn ci_command(
       lockfile_only: false,
       yes: false,
     },
+    // (Ende only.) `ende ci`.
+    true,
   )
   .await
 }

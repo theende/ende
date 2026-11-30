@@ -694,6 +694,74 @@ fn lsp_extension_types() {
 }
 
 #[test(timeout = 300)]
+fn lsp_extension_member_config_error() {
+  // (Ende only.) A workspace member's `extensions` is an error, as
+  // `ende run` reports it, shown on that member's ende.json and not on the
+  // root's; a module importing one of them is still served.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let root_config = "{\n  \"workspace\": [\"./member\"]\n}\n";
+  let member_config = "{\n  \"extensions\": {\n    \"@acme/fmt\": { \"source\": \"./ext/fmt/mod.ts\", \"permissions\": [] }\n  }\n}\n";
+  temp_dir.write("ende.json", root_config);
+  temp_dir.write("member/ende.json", member_config);
+  temp_dir.write(
+    "member/ext/fmt/mod.ts",
+    "export const manifest = { permissions: [] };\n\
+     export function shout(text: string): string {\n  \
+       return text.toUpperCase();\n}\n",
+  );
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  let member_url = temp_dir.url().join("member/ende.json").unwrap();
+  let member_uri = url_to_uri(&member_url).unwrap();
+  let root_url = temp_dir.url().join("ende.json").unwrap();
+  let root_uri = url_to_uri(&root_url).unwrap();
+  let expected = json!([{
+    "range": {
+      "start": { "line": 1, "character": 2 },
+      "end": { "line": 1, "character": 14 },
+    },
+    "severity": 1,
+    "code": "extensions-config",
+    "source": "ende",
+    "message": format!("\"extensions\" can only be specified in the workspace root ende.json file. Move them from {member_url} to {root_url}, with local sources rewritten relative to it."),
+  }]);
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": member_uri,
+      "languageId": "json",
+      "version": 1,
+      "text": member_config,
+    }
+  }));
+  assert_eq!(json!(diagnostics.for_file(&member_uri)), expected);
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": root_uri,
+      "languageId": "json",
+      "version": 1,
+      "text": root_config,
+    }
+  }));
+  assert_eq!(json!(diagnostics.for_file(&root_uri)), json!([]));
+  // A module importing the member's extension is served, and the error
+  // stays on the member's ende.json.
+  let main_uri =
+    url_to_uri(&temp_dir.url().join("member/main.ts").unwrap()).unwrap();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": main_uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": "import { shout } from \"extension:@acme/fmt\";\nconsole.log(await shout(\"a\"));\n",
+    }
+  }));
+  assert_eq!(json!(diagnostics.for_file(&member_uri)), expected);
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
 fn lsp_extension_types_refresh_on_change() {
   // A new export in a local extension's source is picked up when the file
   // changes on disk, without reloading the config.
@@ -1209,6 +1277,74 @@ fn lsp_isolate_config_error() {
       "range": {
         "start": { "line": 1, "character": 2 },
         "end": { "line": 1, "character": 11 },
+      },
+      "severity": 1,
+      "code": "isolate-config",
+      "source": "ende",
+      "message": "isolate[\"./vendor/s/\"].sync must be true or false.",
+    }])
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_isolate_member_config_error() {
+  // (Ende only.) A workspace member's `isolate` is an error, as `ende run`
+  // reports it, shown on each such member's ende.json; the root's own
+  // error is still shown on the root's.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let root_config = "{\n  \"workspace\": [\"./a\", \"./b\"],\n  \"isolate\": {\n    \"./vendor/s/\": { \"permissions\": [], \"sync\": \"yes\" }\n  }\n}\n";
+  let member_config = "{\n  \"isolate\": {\n    \"./vendor/s/\": { \"permissions\": [] }\n  }\n}\n";
+  temp_dir.write("ende.json", root_config);
+  temp_dir.write("a/ende.json", member_config);
+  temp_dir.write("b/ende.json", member_config);
+  temp_dir.write("vendor/s/mod.ts", "export const x = 1;\n");
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  let root_url = temp_dir.url().join("ende.json").unwrap();
+  for member in ["a", "b"] {
+    let member_url =
+      temp_dir.url().join(&format!("{member}/ende.json")).unwrap();
+    let member_uri = url_to_uri(&member_url).unwrap();
+    let diagnostics = client.did_open(json!({
+      "textDocument": {
+        "uri": member_uri,
+        "languageId": "json",
+        "version": 1,
+        "text": member_config,
+      }
+    }));
+    assert_eq!(
+      json!(diagnostics.for_file(&member_uri)),
+      json!([{
+        "range": {
+          "start": { "line": 1, "character": 2 },
+          "end": { "line": 1, "character": 11 },
+        },
+        "severity": 1,
+        "code": "isolate-config",
+        "source": "ende",
+        "message": format!("\"isolate\" can only be specified in the workspace root ende.json file. Move the rules from {member_url} to {root_url}, with folder matchers rewritten relative to it."),
+      }])
+    );
+  }
+  let root_uri = url_to_uri(&root_url).unwrap();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": root_uri,
+      "languageId": "json",
+      "version": 1,
+      "text": root_config,
+    }
+  }));
+  assert_eq!(
+    json!(diagnostics.for_file(&root_uri)),
+    json!([{
+      "range": {
+        "start": { "line": 2, "character": 2 },
+        "end": { "line": 2, "character": 11 },
       },
       "severity": 1,
       "code": "isolate-config",

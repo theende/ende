@@ -89,6 +89,25 @@ pub fn rule_key(
   }
 }
 
+/// (Ende only.) Each rule of `config` that `pinned` has no pin of, as
+/// `isolate["…"]`, once per pin key (see [`rule_key`]): the first run that
+/// imports one records it.
+pub fn unrecorded_rules(
+  config: &IsolateConfig,
+  root_dir: &Url,
+  pinned: &BTreeMap<String, ende_lockfile::IsolateLockEntry>,
+) -> Vec<String> {
+  let mut seen = std::collections::HashSet::new();
+  let mut unrecorded = Vec::new();
+  for (written, rule) in &config.rules {
+    let key = rule_key(written, &rule.matcher, root_dir);
+    if !pinned.contains_key(&key) && seen.insert(key) {
+      unrecorded.push(format!("isolate[\"{written}\"]"));
+    }
+  }
+  unrecorded
+}
+
 /// How `module`, an entry point or entry, is shown in a command to type:
 /// relative to `cwd` when it is a file under it.
 pub fn shown_module(cwd: &Path, module: &ModuleSpecifier) -> String {
@@ -963,6 +982,36 @@ mod test {
 
   fn config(json: ende_core::serde_json::Value, base: &Url) -> IsolateConfig {
     IsolateConfig::parse(json, base).unwrap()
+  }
+
+  // (Ende only.) Two spellings of one rule share a pin, so an unrecorded
+  // rule is named once; a pinned one isn't named.
+  #[test]
+  fn unrecorded_rules_are_named_once_per_pin_key() {
+    let root = Url::parse("file:///app/").unwrap();
+    let config = config(
+      json!({
+        "./vendor/a/": { "permissions": [] },
+        "./vendor//a/": { "permissions": [] },
+        "./vendor/b/": { "permissions": [] },
+        "jsr:@std/csv": { "permissions": [] },
+      }),
+      &root,
+    );
+    let pin = ende_lockfile::IsolateLockEntry {
+      grant: json!([]),
+      runs: Vec::new(),
+      manifests: Default::default(),
+      yields_to: Vec::new(),
+    };
+    let pinned = BTreeMap::from([("./vendor/b/".to_string(), pin)]);
+    assert_eq!(
+      unrecorded_rules(&config, &root, &pinned),
+      vec![
+        "isolate[\"./vendor/a/\"]".to_string(),
+        "isolate[\"jsr:@std/csv\"]".to_string(),
+      ]
+    );
   }
 
   /// An import map, for the remapping test.

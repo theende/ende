@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -186,6 +187,17 @@ pub enum WorkspaceDiagnosticKind {
     "\"minimumDependencyAge.exclude\" entry \"{entry}\" may only use a single '*' wildcard at the end, preceded by a package name prefix (e.g. \"jsr:@scope/*\")."
   )]
   MinimumDependencyAgeExcludeInvalidWildcard { entry: String },
+  /// (Ende only.) A linked package is a dependency: only the root's rules
+  /// apply.
+  #[error(
+    "\"isolate\" in a linked package's ende.json doesn't apply: a linked package's rules are ignored. To sandbox its code, add rules to {root}, with paths relative to that file."
+  )]
+  LinkedIsolateIgnored { root: String },
+  /// (Ende only.) Likewise for its extensions.
+  #[error(
+    "\"extensions\" in a linked package's ende.json doesn't apply: a linked package's extensions are ignored. To use them, declare them in {root}, with sources relative to that file."
+  )]
+  LinkedExtensionsIgnored { root: String },
 }
 
 #[derive(Debug, Error, JsError, Clone, PartialEq, Eq)]
@@ -436,6 +448,9 @@ pub struct Workspace {
   root_dir_url: UrlRc,
   config_folders: IndexMap<UrlRc, FolderConfigs>,
   links: BTreeMap<UrlRc, FolderConfigs>,
+  /// (Ende only.) The links the root's `links` names, apart from those
+  /// found from import map paths.
+  explicit_links: BTreeSet<UrlRc>,
   pub(crate) vendor_dir: Option<PathBuf>,
   cached: WorkspaceCachedValues,
 }
@@ -444,7 +459,7 @@ impl Workspace {
   pub(crate) fn new(
     root: ConfigFolder,
     members: BTreeMap<UrlRc, ConfigFolder>,
-    link: BTreeMap<UrlRc, ConfigFolder>,
+    link: discovery::LinkConfigFolders,
     vendor_dir: Option<PathBuf>,
   ) -> Self {
     let root_dir_url = new_rc(root.folder_url());
@@ -463,9 +478,11 @@ impl Workspace {
       root_dir_url,
       config_folders,
       links: link
+        .folders
         .into_iter()
         .map(|(url, folder)| (url, FolderConfigs::from_config_folder(folder)))
         .collect(),
+      explicit_links: link.explicit,
       vendor_dir,
       cached: Default::default(),
     }
@@ -837,18 +854,9 @@ impl Workspace {
           kind: WorkspaceDiagnosticKind::RootOnlyOption("minimumDependencyAge"),
         });
       }
-      if member_config.json.extensions.is_some() {
-        diagnostics.push(WorkspaceDiagnostic {
-          config_url: member_config.specifier.clone(),
-          kind: WorkspaceDiagnosticKind::RootOnlyOption("extensions"),
-        });
-      }
-      if member_config.json.isolate.is_some() {
-        diagnostics.push(WorkspaceDiagnostic {
-          config_url: member_config.specifier.clone(),
-          kind: WorkspaceDiagnosticKind::RootOnlyOption("isolate"),
-        });
-      }
+      // (Ende only.) A member's "extensions" and "isolate" are errors where
+      // they would apply (see `Workspace::to_isolate_config`), not
+      // warnings.
       if member_config.json.links.is_some() {
         diagnostics.push(WorkspaceDiagnostic {
           config_url: member_config.specifier.clone(),
@@ -1007,6 +1015,34 @@ impl Workspace {
         }
 
         check_all_configs(config, &mut diagnostics);
+      }
+    }
+
+    // (Ende only.) The links the root names; those found from import map
+    // paths are other projects, whose config is theirs.
+    for url in &self.explicit_links {
+      let Some(config) = self
+        .links
+        .get(url)
+        .and_then(|folder| folder.ende_json.as_ref())
+      else {
+        continue;
+      };
+      if config.json.isolate.is_some() {
+        diagnostics.push(WorkspaceDiagnostic {
+          config_url: config.specifier.clone(),
+          kind: WorkspaceDiagnosticKind::LinkedIsolateIgnored {
+            root: self.root_config_shown(),
+          },
+        });
+      }
+      if config.json.extensions.is_some() {
+        diagnostics.push(WorkspaceDiagnostic {
+          config_url: config.specifier.clone(),
+          kind: WorkspaceDiagnosticKind::LinkedExtensionsIgnored {
+            root: self.root_config_shown(),
+          },
+        });
       }
     }
 
@@ -1296,9 +1332,29 @@ impl Workspace {
     self.root_ende_json().map(|c| with_root(c))
   }
 
-  /// The root config's `extensions`; a member's are ignored (and reported
-  /// as a root-only option).
+  /// The root config's `extensions`. (Ende only.) A member's are an error:
+  /// only the root's apply. (A linked package's are ignored with a warning,
+  /// see [`Self::diagnostics`].)
   pub fn to_extensions_config(
+    &self,
+  ) -> Result<ExtensionsConfig, ExtensionsConfigError> {
+    if let Some(member) = self
+      .member_ende_jsons()
+      .find(|config| config.json.extensions.is_some())
+    {
+      return Err(ExtensionsConfigError::InWorkspaceMember {
+        member: member.specifier.to_string(),
+        root: self.root_config_shown(),
+      });
+    }
+    self.to_root_extensions_config()
+  }
+
+  /// (Ende only.) The root config's `extensions`, whatever a member
+  /// declares. Only for what protects the root's extensions (their
+  /// folders, the write guard), which must hold while
+  /// [`Self::to_extensions_config`] refuses a member's.
+  pub fn to_root_extensions_config(
     &self,
   ) -> Result<ExtensionsConfig, ExtensionsConfigError> {
     self
@@ -1306,12 +1362,44 @@ impl Workspace {
       .unwrap_or(Ok(Default::default()))
   }
 
-  /// The root config's `isolate` rules; a member's are ignored (and reported
-  /// as a root-only option).
+  /// The root config's `isolate` rules. (Ende only.) A member's are an
+  /// error: only the root's apply, and dropping a member's would run the
+  /// code they name with the app's permissions. (A linked package's are
+  /// ignored with a warning, see [`Self::diagnostics`]: it is a
+  /// dependency, whose rules serve its own development.)
   pub fn to_isolate_config(&self) -> Result<IsolateConfig, IsolateConfigError> {
+    if let Some(member) = self
+      .member_ende_jsons()
+      .find(|config| config.json.isolate.is_some())
+    {
+      return Err(IsolateConfigError::InWorkspaceMember {
+        member: member.specifier.to_string(),
+        root: self.root_config_shown(),
+      });
+    }
     self
       .with_root_config_only(|root_config| root_config.to_isolate_config())
       .unwrap_or(Ok(Default::default()))
+  }
+
+  /// (Ende only.) The ende.json files of the workspace's members (not the
+  /// root's).
+  pub fn member_ende_jsons(&self) -> impl Iterator<Item = &ConfigFileRc> {
+    self
+      .config_folders
+      .iter()
+      .filter(|(url, _)| **url != self.root_dir_url)
+      .filter_map(|(_, folder)| folder.ende_json.as_ref())
+  }
+
+  /// (Ende only.) The root ende.json, as an error names it. Members are
+  /// declared there, so it exists whenever one does; the root folder
+  /// stands in should that ever change, so the error still stands.
+  pub fn root_config_shown(&self) -> String {
+    match self.root_ende_json() {
+      Some(root) => root.specifier.to_string(),
+      None => self.root_dir_url.to_string(),
+    }
   }
 
   pub fn minimum_dependency_age(
@@ -1408,6 +1496,7 @@ impl WorkspaceDirectory {
       )]),
       root_dir_url: opts.root_dir.clone(),
       links: BTreeMap::new(),
+      explicit_links: Default::default(),
       vendor_dir: match opts.use_vendor_dir {
         VendorEnablement::Enable { cwd } => Some(cwd.join("vendor")),
         VendorEnablement::Disable => None,
@@ -1492,6 +1581,7 @@ impl WorkspaceDirectory {
           )]),
           root_dir_url: start_dir.clone(),
           links: BTreeMap::new(),
+          explicit_links: Default::default(),
           vendor_dir,
           cached: Default::default(),
         });
@@ -2981,20 +3071,21 @@ pub mod test {
         },
       }),
     );
-    // Only the root's extensions count; a member's are reported and ignored.
-    let extensions = workspace_dir.workspace.to_extensions_config().unwrap();
+    // (Ende only.) Only the root's extensions apply, so a member's are an
+    // error rather than dropped: the import would fail, or name another one.
     assert_eq!(
-      extensions.extensions.keys().collect::<Vec<_>>(),
-      vec!["@scope/root"]
+      workspace_dir.workspace.to_extensions_config(),
+      Err(ExtensionsConfigError::InWorkspaceMember {
+        member: url_from_file_path(&root_dir().join("member/ende.json"))
+          .unwrap()
+          .to_string(),
+        root: url_from_file_path(&root_dir().join("ende.json"))
+          .unwrap()
+          .to_string(),
+      })
     );
-    assert_eq!(
-      workspace_dir.workspace.diagnostics(),
-      vec![WorkspaceDiagnostic {
-        kind: WorkspaceDiagnosticKind::RootOnlyOption("extensions"),
-        config_url: url_from_file_path(&root_dir().join("member/ende.json"))
-          .unwrap(),
-      }]
-    );
+    // The error stands in for the root-only warning.
+    assert_eq!(workspace_dir.workspace.diagnostics(), vec![]);
   }
 
   #[test]
@@ -3007,22 +3098,24 @@ pub mod test {
         "isolate": { "jsr:@std/path": { "permissions": ["read"] } },
       }),
     );
-    // Only the root's rules count; a member's are reported and ignored.
-    let isolate = workspace_dir.workspace.to_isolate_config().unwrap();
+    // (Ende only.) Only the root's rules apply, so a member's are an error
+    // rather than dropped: dropping them would run what they name with the
+    // app's permissions.
     assert_eq!(
-      isolate.rules.keys().collect::<Vec<_>>(),
-      vec!["jsr:@std/csv"]
-    );
-    assert_eq!(
-      workspace_dir.workspace.diagnostics(),
-      vec![WorkspaceDiagnostic {
-        kind: WorkspaceDiagnosticKind::RootOnlyOption("isolate"),
-        config_url: url_from_file_path(
+      workspace_dir.workspace.to_isolate_config(),
+      Err(IsolateConfigError::InWorkspaceMember {
+        member: url_from_file_path(
           &root_dir().join("member").join("ende.json")
         )
-        .unwrap(),
-      }]
+        .unwrap()
+        .to_string(),
+        root: url_from_file_path(&root_dir().join("ende.json"))
+          .unwrap()
+          .to_string(),
+      })
     );
+    // The error stands in for the root-only warning.
+    assert_eq!(workspace_dir.workspace.diagnostics(), vec![]);
   }
 
   #[test]
@@ -3249,6 +3342,71 @@ pub mod test {
         == url_from_directory_path(&root_dir().join("packages/package-c"))
           .unwrap()
     }));
+  }
+
+  // (Ende only.) A package a glob link names is linked explicitly: its
+  // `isolate` is ignored with a warning, at its own ende.json.
+  #[test]
+  fn test_link_glob_isolate_warns() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("app/ende.json"),
+      json!({ "links": ["../pk/*"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("pk/a/ende.json"),
+      json!({ "isolate": { "./vendor/x/": { "permissions": [] } } }),
+    );
+    let workspace_dir = workspace_at_start_dir(&sys, &root_dir().join("app"));
+    assert_eq!(
+      workspace_dir.workspace.diagnostics(),
+      vec![WorkspaceDiagnostic {
+        kind: WorkspaceDiagnosticKind::LinkedIsolateIgnored {
+          root: url_from_file_path(&root_dir().join("app/ende.json"))
+            .unwrap()
+            .to_string(),
+        },
+        config_url: url_from_file_path(&root_dir().join("pk/a/ende.json"))
+          .unwrap(),
+      }]
+    );
+  }
+
+  // (Ende only.) Linking one member of a workspace links its siblings too,
+  // explicitly: a sibling's `extensions` is ignored with a warning.
+  #[test]
+  fn test_link_workspace_sibling_extensions_warns() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("app/ende.json"),
+      json!({ "links": ["../ws/a"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("ws/ende.json"),
+      json!({ "workspace": ["./a", "./b"] }),
+    );
+    sys.fs_insert_json(root_dir().join("ws/a/ende.json"), json!({}));
+    sys.fs_insert_json(
+      root_dir().join("ws/b/ende.json"),
+      json!({
+        "extensions": {
+          "@a/e": { "source": "./ext/e/mod.ts", "permissions": [] }
+        }
+      }),
+    );
+    let workspace_dir = workspace_at_start_dir(&sys, &root_dir().join("app"));
+    assert_eq!(
+      workspace_dir.workspace.diagnostics(),
+      vec![WorkspaceDiagnostic {
+        kind: WorkspaceDiagnosticKind::LinkedExtensionsIgnored {
+          root: url_from_file_path(&root_dir().join("app/ende.json"))
+            .unwrap()
+            .to_string(),
+        },
+        config_url: url_from_file_path(&root_dir().join("ws/b/ende.json"))
+          .unwrap(),
+      }]
+    );
   }
 
   #[test]

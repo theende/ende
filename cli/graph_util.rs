@@ -863,12 +863,19 @@ impl ModuleGraphBuilder {
     // Type checking sees `extension:` imports through generated stubs (see
     // `crate::extensions::ExtensionTypes`); running never needs them.
     let extension_types = if graph.graph_kind().include_types() {
-      self
-        .cli_options
-        .workspace()
-        .to_extensions_config()
-        .ok()
-        .and_then(crate::extensions::ExtensionTypes::new)
+      match self.cli_options.workspace().to_extensions_config() {
+        Ok(config) => crate::extensions::ExtensionTypes::new(config),
+        // (Ende only.) A member's `extensions` is an error, as a member's
+        // `isolate` is below. Here that holds even for a graph that imports
+        // no extension, which `ende run` would run: stricter, but it fails
+        // closed.
+        Err(
+          err @ ende_config::ende_json::ExtensionsConfigError::InWorkspaceMember {
+            ..
+          },
+        ) => return Err(JsErrorBox::from_err(err).into()),
+        Err(_) => None,
+      }
     } else {
       None
     };

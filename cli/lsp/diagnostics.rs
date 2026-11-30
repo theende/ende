@@ -19,6 +19,8 @@ use deno_graph::fast_check::FastCheckDiagnostic;
 use deno_graph::source::ResolveError;
 use deno_semver::jsr::JsrPackageReqReference;
 use deno_semver::package::PackageReq;
+use ende_config::ende_json::ExtensionsConfigError;
+use ende_config::ende_json::IsolateConfigError;
 use ende_core::ModuleSpecifier;
 use ende_core::anyhow::anyhow;
 use ende_core::error::AnyError;
@@ -1560,7 +1562,9 @@ fn diagnose_import_map_entry_value(
 
 /// An error in the `isolate` section of `document`, an ende.json the editor
 /// uses, as `ende run` and `ende check` report it: until it is fixed, the
-/// editor types sandboxed imports as if they weren't sandboxed. (Ende only.)
+/// editor types sandboxed imports as if they weren't sandboxed. On a
+/// workspace member's ende.json, its `isolate` and `extensions` are errors:
+/// only the root's apply. (Ende only.)
 pub(crate) fn generate_config_file_diagnostics(
   document: &Arc<OpenDocument>,
   snapshot: &StateSnapshot,
@@ -1574,13 +1578,60 @@ pub(crate) fn generate_config_file_diagnostics(
   let Some(data) = snapshot.config.tree.data_by_scope().get(scope) else {
     return Vec::new();
   };
-  let Err(error) = data.member_dir.workspace.to_isolate_config() else {
-    return Vec::new();
-  };
-  // At the `"isolate"` key, where the editor's text has it.
+  let workspace = &data.member_dir.workspace;
+  // Each error to show here: the key it is at, its code and its message.
+  let mut errors = Vec::new();
+  if let Some(root) = workspace
+    .root_ende_json()
+    .filter(|root| root.specifier == specifier)
+  {
+    // The root's own rules, as `ende run` reads them.
+    if let Err(error) = root.to_isolate_config() {
+      errors.push(("isolate", "isolate-config", error.to_string()));
+    }
+  } else if let Some(member) = workspace
+    .member_ende_jsons()
+    .find(|config| config.specifier == specifier)
+  {
+    // A member's, which only the root may declare. (A linked package's are
+    // ignored with a warning, which the editor doesn't show, as it shows
+    // no other config warning.)
+    let root = workspace.root_config_shown();
+    if member.json.isolate.is_some() {
+      let error = IsolateConfigError::InWorkspaceMember {
+        member: specifier.to_string(),
+        root: root.clone(),
+      };
+      errors.push(("isolate", "isolate-config", error.to_string()));
+    }
+    if member.json.extensions.is_some() {
+      let error = ExtensionsConfigError::InWorkspaceMember {
+        member: specifier.to_string(),
+        root,
+      };
+      errors.push(("extensions", "extensions-config", error.to_string()));
+    }
+  }
   let text = document.text.as_ref();
-  let range = text
-    .find("\"isolate\"")
+  errors
+    .into_iter()
+    .map(|(key, code, message)| lsp::Diagnostic {
+      range: key_range(text, key),
+      severity: Some(lsp::DiagnosticSeverity::ERROR),
+      code: Some(lsp::NumberOrString::String(code.to_string())),
+      source: Some(DiagnosticSource::Ende.as_lsp_source().to_string()),
+      message,
+      ..Default::default()
+    })
+    .collect()
+}
+
+/// Where `text`, an ende.json, has the key `key` (quoted), or the start of
+/// the file. (Ende only.)
+fn key_range(text: &str, key: &str) -> lsp::Range {
+  let quoted = format!("\"{key}\"");
+  text
+    .find(&quoted)
     .map(|offset| {
       let before = &text[..offset];
       let line = before.matches('\n').count() as u32;
@@ -1594,19 +1645,11 @@ pub(crate) fn generate_config_file_diagnostics(
         start: lsp::Position { line, character },
         end: lsp::Position {
           line,
-          character: character + "\"isolate\"".len() as u32,
+          character: character + quoted.chars().count() as u32,
         },
       }
     })
-    .unwrap_or_default();
-  vec![lsp::Diagnostic {
-    range,
-    severity: Some(lsp::DiagnosticSeverity::ERROR),
-    code: Some(lsp::NumberOrString::String("isolate-config".to_string())),
-    source: Some(DiagnosticSource::Ende.as_lsp_source().to_string()),
-    message: error.to_string(),
-    ..Default::default()
-  }]
+    .unwrap_or_default()
 }
 
 pub(crate) fn generate_import_map_diagnostics(

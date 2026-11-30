@@ -678,7 +678,9 @@ impl SandboxRegistry {
       approved.as_ref(),
       self.desc_parser.as_ref(),
     )?;
-    if !pin.needs_approval.is_empty() {
+    // (Ende only.) A first record names it too, should the lockfile be
+    // frozen (see `crate::pins::Pinned::first_record_command`).
+    if !pin.needs_approval.is_empty() || approved.is_none() {
       pin.approve_command = self.entrypoint_command(id, modules);
     }
     let noticed = crate::pins::Pinned::notice(&pin);
@@ -820,6 +822,19 @@ impl SandboxRegistry {
         manifests,
       ),
     ))
+  }
+
+  /// (Ende only.) Each declared rule the lockfile has no pin of (see
+  /// [`super::unrecorded_rules`]). Empty without a lockfile.
+  pub fn unrecorded_rules(&self) -> Vec<String> {
+    let Some(lockfile) = &self.lockfile else {
+      return Vec::new();
+    };
+    super::unrecorded_rules(
+      &self.config,
+      &self.root_dir,
+      &lockfile.lock().content.isolate,
+    )
   }
 
   /// `ende install`: drops the pins of rules no longer declared, records

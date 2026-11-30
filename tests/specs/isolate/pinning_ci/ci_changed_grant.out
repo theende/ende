@@ -1,0 +1,6 @@
+isolate["./vendor/a/"] changed:
+  grant (ende.json):
+    - []
+    + ["env"]
+  (never more than the app)
+error: Isolate rule changes need approval, which writes ende.lock, but the lockfile is frozen (--frozen, or lock.frozen in ende.json). Run `ende install --frozen=false` where Ende can ask (stdin and stderr on a terminal), or `ende install --frozen=false --yes` to approve them. No changes were approved.

@@ -896,7 +896,9 @@ impl CliFactory {
             &workspace.root_dir_path(),
             &sys,
           )?;
-          if let Ok(extensions) = workspace.to_extensions_config() {
+          // (Ende only.) The root's extensions, whatever a member declares:
+          // what protects them holds while a member's are refused.
+          if let Ok(extensions) = workspace.to_root_extensions_config() {
             crate::isolate::check_extensions(
               &config,
               &extensions,
@@ -920,7 +922,7 @@ impl CliFactory {
             cli_options.initial_cwd().to_path_buf(),
           );
           let extension_folders = workspace
-            .to_extensions_config()
+            .to_root_extensions_config()
             .map(|extensions| {
               extensions
                 .extensions
@@ -1003,7 +1005,7 @@ impl CliFactory {
     // Without sandboxes or extensions no thread is labelled, so there is
     // nothing to guard and nothing to pay.
     let has_extensions = workspace
-      .to_extensions_config()
+      .to_root_extensions_config()
       .map(|extensions| !extensions.extensions.is_empty())
       .unwrap_or(false);
     if self.sandbox_registry().await?.is_none() && !has_extensions {
@@ -1031,7 +1033,7 @@ impl CliFactory {
         writable.push((ThreadLabel::Sandbox(matcher), granted, at_start));
       }
     }
-    if let Ok(extensions) = workspace.to_extensions_config() {
+    if let Ok(extensions) = workspace.to_root_extensions_config() {
       for (name, extension) in &extensions.extensions {
         if let Some(dir) =
           crate::extensions::extension_directory(&extension.source)

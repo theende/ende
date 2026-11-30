@@ -94,10 +94,11 @@
         }
       ]
     },
-    // --frozen refuses to write the lockfile, a first record included.
+    // --frozen refuses to write the lockfile, a first record included, and
+    // (Ende only.) names the `ende install --entrypoint` that records it.
     "frozen_refuses_the_write": {
       "args": "run --quiet --frozen --allow-read --allow-env main.ts",
-      "output": "[WILDCARD]The lockfile is out of date[WILDCARD]",
+      "output": "frozen_first_use.out",
       "exitCode": 1
     },
     "frozen_install_refuses_the_write": {

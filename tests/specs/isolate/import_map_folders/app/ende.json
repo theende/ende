@@ -1,0 +1,6 @@
+{
+  "imports": {
+    "shared/": "../shared/",
+    "lib/": "../third_party/lib/"
+  }
+}

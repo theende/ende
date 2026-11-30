@@ -212,6 +212,13 @@ pub enum IsolateConfigError {
     "isolate[\"{matcher}\"] overlaps the folder of extension \"{extension}\". An extension's code and its dependencies run under the grant in extensions[\"{extension}\"], so an \"isolate\" rule can't claim them too."
   )]
   OverlapsExtensionFolder { matcher: String, extension: String },
+  /// (Ende only.) A workspace member's rules: only the workspace root's
+  /// apply, and dropping a member's would run the code they name with the
+  /// app's permissions.
+  #[error(
+    "\"isolate\" can only be specified in the workspace root ende.json file. Move the rules from {member} to {root}, with folder matchers rewritten relative to it."
+  )]
+  InWorkspaceMember { member: String, root: String },
 }
 
 impl IsolateConfig {

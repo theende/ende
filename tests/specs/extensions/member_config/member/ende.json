@@ -1,0 +1,8 @@
+{
+  "name": "@a/m",
+  "version": "1.0.0",
+  "exports": "./mod.ts",
+  "extensions": {
+    "@a/e": { "source": "./ext/e/mod.ts", "permissions": [] }
+  }
+}

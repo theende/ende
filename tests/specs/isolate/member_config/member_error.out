@@ -1,0 +1,1 @@
+error: "isolate" can only be specified in the workspace root ende.json file. Move the rules from file:///[WILDCARD]/member/ende.json to file:///[WILDCARD]/ende.json, with folder matchers rewritten relative to it.

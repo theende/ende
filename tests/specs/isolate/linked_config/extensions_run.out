@@ -1,0 +1,3 @@
+Warning "extensions" in a linked package's ende.json doesn't apply: a linked package's extensions are ignored. To use them, declare them in file:///[WILDCARD]/app_ext/ende.json, with sources relative to that file.
+    at file:///[WILDCARD]/linked_ext/ende.json
+2

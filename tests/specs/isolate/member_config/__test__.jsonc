@@ -1,0 +1,56 @@
+{
+  // (Ende only.) Only the workspace root's `isolate` rules apply, so a
+  // member's are an error, not a warning: dropping them would run the code
+  // they name with the app's permissions. Every command that would apply
+  // the rules refuses them, and the warning is gone.
+  "tempDir": true,
+  "tests": {
+    "run_in_member": {
+      "cwd": "member",
+      "args": "run mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "run_from_root": {
+      "args": "run member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "check": {
+      "args": "check member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "test": {
+      "args": "test member/",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "grants": {
+      "args": "grants member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "install": {
+      "args": "install",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "install_entrypoint": {
+      "args": "install --entrypoint member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "ci": {
+      "args": "ci",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    // Not "Remove \"isolate\" from ende.json": the error is the member's.
+    "compile": {
+      "args": "compile -o out member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    }
+  }
+}

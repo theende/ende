@@ -1,0 +1,6 @@
+{
+  "workspace": ["./member"],
+  "extensions": {
+    "@r/e": { "source": "./ext/e/mod.ts", "permissions": [] }
+  }
+}

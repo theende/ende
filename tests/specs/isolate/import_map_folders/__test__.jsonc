@@ -1,0 +1,19 @@
+{
+  // (Ende only.) Folders an import map path reaches are other projects,
+  // not packages the root links: the `isolate` rules of the ende.json that
+  // governs them (here the one above the app, and a third-party library's)
+  // are theirs, neither an error nor a warning here.
+  "tempDir": true,
+  "tests": {
+    "run": {
+      "cwd": "app",
+      "args": "run -A main.ts",
+      "output": "shared x\n"
+    },
+    "install": {
+      "cwd": "app",
+      "args": "install",
+      "output": ""
+    }
+  }
+}

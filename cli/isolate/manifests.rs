@@ -336,6 +336,11 @@ impl crate::pins::Pinned for RulePin {
   fn notice(&self) -> bool {
     self.notice
   }
+
+  /// (Ende only.) `ende install --entrypoint` with this run's entry points.
+  fn first_record_command(&self) -> Option<String> {
+    Some(self.approve_command.clone())
+  }
 }
 
 /// Puts `yielded` in `list`, in place of what it held for that rule.

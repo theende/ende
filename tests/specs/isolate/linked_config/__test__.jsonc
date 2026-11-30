@@ -1,0 +1,43 @@
+{
+  // (Ende only.) A linked package is a dependency: its `isolate` rules and
+  // `extensions` serve its own development and don't apply (only the
+  // root's do). Each is ignored with a warning, which --quiet hides, and
+  // the run goes on without them.
+  "tempDir": true,
+  "tests": {
+    // The linked package's rule doesn't sandbox its code: it reads HOME.
+    "isolate_run": {
+      "cwd": "app_iso",
+      "args": "run -A main.ts",
+      "output": "isolate_run.out"
+    },
+    "isolate_quiet": {
+      "cwd": "app_iso",
+      "args": "run --quiet -A main.ts",
+      "output": "string\n"
+    },
+    "isolate_install": {
+      "cwd": "app_iso",
+      "args": "install",
+      "output": "isolate_warning.out"
+    },
+    "extensions_run": {
+      "cwd": "app_ext",
+      "args": "run -A main.ts",
+      "output": "extensions_run.out"
+    },
+    // The linked package's extension stays unusable: the root declares no
+    // extensions.
+    "extensions_not_declared": {
+      "cwd": "app_ext",
+      "args": "run --quiet -A use_ext.ts",
+      "output": "error: Unknown extension \"@a/e\"[WILDCARD]",
+      "exitCode": 1
+    },
+    "extensions_install": {
+      "cwd": "app_ext",
+      "args": "install",
+      "output": "extensions_warning.out"
+    }
+  }
+}

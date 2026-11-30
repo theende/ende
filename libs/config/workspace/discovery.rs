@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -1082,6 +1083,14 @@ fn resolve_link_member_config_folders<TSys: FsRead + FsMetadata + FsReadDir>(
   }
 }
 
+/// (Ende only.) The folders linked to a workspace.
+pub(crate) struct LinkConfigFolders {
+  pub folders: BTreeMap<UrlRc, ConfigFolder>,
+  /// Those the root's `links` names (directly, by a pattern, or as members
+  /// of a linked workspace), apart from those found from import map paths.
+  pub explicit: BTreeSet<UrlRc>,
+}
+
 /// Resolves links from a config folder and then additionally auto-discovers
 /// external packages that are referenced by relative/absolute path in import
 /// maps, registering them so that bare specifier imports made *from* those
@@ -1095,9 +1104,10 @@ fn resolve_link_config_folders_with_auto<
   load_config_folder: impl Fn(
     &Path,
   ) -> Result<Option<ConfigFolder>, ConfigReadError>,
-) -> Result<BTreeMap<UrlRc, ConfigFolder>, WorkspaceDiscoverError> {
+) -> Result<LinkConfigFolders, WorkspaceDiscoverError> {
   let mut links =
     resolve_link_config_folders(sys, root_config_folder, &load_config_folder)?;
+  let explicit = links.keys().cloned().collect();
   resolve_auto_link_config_folders(
     sys,
     root_config_folder,
@@ -1105,7 +1115,10 @@ fn resolve_link_config_folders_with_auto<
     &mut links,
     &load_config_folder,
   );
-  Ok(links)
+  Ok(LinkConfigFolders {
+    folders: links,
+    explicit,
+  })
 }
 
 /// Walks path-style import map entries to a fixpoint and registers the

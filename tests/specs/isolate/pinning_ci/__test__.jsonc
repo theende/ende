@@ -1,0 +1,115 @@
+{
+  // (Ende only.) `ende ci` fails on an `isolate` rule ende.lock has no
+  // record of: a run that imports it would record it on first use, unseen
+  // (in CI, `ende test` without lock.frozen). Plain `ende install` records
+  // no run, so it says which rules are unrecorded and what records them.
+  "tempDir": true,
+  "tests": {
+    "new_rule": {
+      "steps": [
+        {
+          "args": "install --entrypoint main.ts",
+          "output": "Recorded isolate[\"./vendor/a/\"] in ende.lock; it will run with: no permissions\n"
+        },
+        {
+          "args": "ci",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts add",
+          "output": ""
+        },
+        {
+          "args": "ci",
+          "output": "ci_new_rule.out",
+          "exitCode": 1
+        },
+        // Plain `ende install` records nothing for the rule, and says so;
+        // so does `ende install --entrypoint` with entry points that don't
+        // reach it.
+        {
+          "args": "install",
+          "output": "install_note.out"
+        },
+        {
+          "args": "install --entrypoint main.ts",
+          "output": "install_note.out"
+        },
+        // A frozen run can't record it on first use, and says what does.
+        {
+          "args": "run --quiet --frozen b.ts",
+          "output": "frozen_first_use.out",
+          "exitCode": 1
+        },
+        {
+          "args": "ci",
+          "output": "ci_new_rule.out",
+          "exitCode": 1
+        },
+        {
+          "args": "install --entrypoint b.ts",
+          "output": "Recorded isolate[\"./vendor/b/\"] in ende.lock; it will run with: no permissions\n"
+        },
+        {
+          "args": "ci",
+          "output": ""
+        },
+        {
+          "args": "install",
+          "output": ""
+        }
+      ]
+    },
+    // A rule only a computed import() reaches, or nothing yet, is recorded
+    // with its sandboxed module as the entry point.
+    "rule_recorded_by_its_own_module": {
+      "steps": [
+        {
+          "args": "install",
+          "output": "install_note_a.out"
+        },
+        {
+          "args": "install --entrypoint vendor/a/mod.ts",
+          "output": "Recorded isolate[\"./vendor/a/\"] in ende.lock; it will run with: no permissions\n"
+        },
+        {
+          "args": "ci",
+          "output": ""
+        }
+      ]
+    },
+    // A rule no run was recorded for yet, in a project without ende.lock.
+    "new_project": {
+      "steps": [
+        {
+          "args": "install",
+          "output": "install_note_a.out"
+        },
+        {
+          "args": "ci",
+          "output": "ci_new_project.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // A grant changed since ende.lock recorded the rule needs approval,
+    // which `ende ci` can't give.
+    "changed_grant": {
+      "steps": [
+        {
+          "args": "install --entrypoint main.ts",
+          "output": "Recorded [WILDCARD]"
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write edit.ts grant",
+          "output": ""
+        },
+        {
+          "args": "ci",
+          "output": "ci_changed_grant.out",
+          "exitCode": 1
+        }
+      ]
+    }
+  }
+}

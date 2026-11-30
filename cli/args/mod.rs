@@ -1134,7 +1134,9 @@ impl CliOptions {
   }
 
   fn augment_extension_deny_write(&self, options: &mut PermissionsOptions) {
-    let Ok(config) = self.workspace().to_extensions_config() else {
+    // (Ende only.) The root's extensions, whatever a member declares: their
+    // folders stay protected while a member's `extensions` are refused.
+    let Ok(config) = self.workspace().to_root_extensions_config() else {
       // reported when an extension is imported
       return;
     };
@@ -1342,7 +1344,7 @@ impl CliOptions {
         }
       }
     }
-    if let Ok(extensions) = self.workspace().to_extensions_config() {
+    if let Ok(extensions) = self.workspace().to_root_extensions_config() {
       for (name, extension) in &extensions.extensions {
         if let Ok(grant) =
           extension_grant_permissions_options(&extension.permissions)

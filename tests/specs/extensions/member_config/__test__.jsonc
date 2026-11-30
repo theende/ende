@@ -1,0 +1,53 @@
+{
+  // (Ende only.) Only the workspace root's `extensions` apply, so a
+  // member's are an error, not a warning, wherever they would be applied:
+  // an `extension:` import, type checking, and the commands that pin or
+  // report extensions.
+  "tempDir": true,
+  "tests": {
+    "run_in_member": {
+      "cwd": "member",
+      "args": "run mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "run_from_root": {
+      "args": "run member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    // Type checking refuses them even for a graph that imports no
+    // extension (which `ende run` would run): stricter, but it fails closed.
+    "check": {
+      "args": "check member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "cache": {
+      "args": "cache member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "grants": {
+      "args": "grants member/mod.ts",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "install": {
+      "args": "install",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    "ci": {
+      "args": "ci",
+      "output": "member_error.out",
+      "exitCode": 1
+    },
+    // The root's extensions stay protected meanwhile: the app still can't
+    // rewrite their source.
+    "root_extension_stays_protected": {
+      "args": "run --quiet -A rewrite.ts",
+      "output": "NotCapable\n"
+    }
+  }
+}
