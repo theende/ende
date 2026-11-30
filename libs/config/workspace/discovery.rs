@@ -172,6 +172,323 @@ fn discover_workspace_config_files_for_single_dir<
   sys: &TSys,
   start: DirOrConfigFile,
   opts: &WorkspaceDiscoverOptions,
+  checked: Option<&mut HashSet<PathBuf>>,
+) -> Result<ConfigFileDiscovery, WorkspaceDiscoverError> {
+  let discovery = discover_workspace_config_files_for_single_dir_inner(
+    sys, start, opts, checked,
+  )?;
+  // (Ende only.) A config named with --config is the user's choice of root;
+  // discovery from a folder may settle below an ancestor whose rules then
+  // wouldn't apply.
+  if let DirOrConfigFile::Dir(_) = start
+    && let ConfigFileDiscovery::Workspace { workspace } = &discovery
+  {
+    check_ancestor_rules(sys, workspace, opts)?;
+  }
+  Ok(discovery)
+}
+
+/// (Ende only.) Why the `isolate` rules or `extensions` of an ancestor's
+/// config would be skipped for a discovered workspace (see
+/// [`check_ancestor_rules`]).
+#[derive(Debug, Clone)]
+pub(crate) struct SkippedRules {
+  ancestor_config: Url,
+  keys: &'static str,
+  workspace_dir: Url,
+  workspace_config: String,
+  reason: String,
+  fix: String,
+}
+
+/// (Ende only.) Errors when the config of a folder above `workspace`'s root
+/// declares `isolate` rules or `extensions` for code in it that discovery
+/// settled below (a nested `"workspace"` key, or upstream's "not a member"
+/// fallback), so they would silently not apply:
+///
+/// - its workspace lists a member that is, holds or lies inside
+///   `workspace`'s root, and it declares either key; or
+/// - one of its `isolate` folder rules lies strictly inside `workspace`'s
+///   root.
+///
+/// The walk runs once per workspace (see `WorkspaceCachedValues`).
+fn check_ancestor_rules<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  workspace: &Workspace,
+  opts: &WorkspaceDiscoverOptions,
+) -> Result<(), WorkspaceDiscoverError> {
+  let found = workspace
+    .cached
+    .skipped_rules
+    .get_or_init(|| find_skipped_rules(sys, workspace, opts));
+  match found {
+    Some(skipped) => Err(
+      WorkspaceDiscoverErrorKind::AncestorRulesSkipped {
+        ancestor_config: skipped.ancestor_config.clone(),
+        keys: skipped.keys,
+        workspace_dir: skipped.workspace_dir.clone(),
+        workspace_config: skipped.workspace_config.clone(),
+        reason: skipped.reason.clone(),
+        fix: skipped.fix.clone(),
+      }
+      .into(),
+    ),
+    None => Ok(()),
+  }
+}
+
+/// (Ende only.) See [`check_ancestor_rules`]. Ancestor configs are found as
+/// upstream's discovery finds configs, through its cache. Only an ancestor
+/// that declares `isolate` or `extensions` is looked at further: plain-path
+/// members are compared by URL without loading them (so nothing is
+/// printed about one that is gone), and glob members are matched by
+/// upstream's own pattern collection. An ancestor whose config can't be
+/// read or parsed, or whose globs don't resolve, is skipped.
+fn find_skipped_rules<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  workspace: &Workspace,
+  opts: &WorkspaceDiscoverOptions,
+) -> Option<SkippedRules> {
+  let config_file_names =
+    ConfigFile::resolve_config_file_names(opts.additional_config_file_names);
+  let workspace_dir: &Url = workspace.root_dir_url();
+  let workspace_config = workspace.root_ende_json();
+  // The configs whose "workspace" key stops discovery below an ancestor.
+  let mut stops: Vec<Url> = workspace_config
+    .filter(|config| config.json.workspace.is_some())
+    .map(|config| config.specifier.clone())
+    .into_iter()
+    .collect();
+  for ancestor in workspace.root_dir_path().ancestors().skip(1) {
+    let Ok(Some(config)) = ConfigFile::maybe_find_in_folder(
+      sys,
+      opts.ende_json_cache,
+      ancestor,
+      &config_file_names,
+    ) else {
+      continue;
+    };
+    let json = &config.json;
+    let has_workspace = json.workspace.is_some();
+    let keys = match (json.isolate.is_some(), json.extensions.is_some()) {
+      (true, true) => "\"isolate\" and \"extensions\"",
+      (true, false) => "\"isolate\"",
+      (false, true) => "\"extensions\"",
+      (false, false) => {
+        if has_workspace {
+          stops.push(config.specifier.clone());
+        }
+        continue;
+      }
+    };
+    let folder = ConfigFolder(config.clone());
+    let folder_url = folder.folder_url();
+    let rule_reason =
+      rule_inside(json.isolate.as_ref(), &folder_url, workspace_dir);
+    let from_rule = rule_reason.is_some();
+    let reason = rule_reason.or_else(|| {
+      has_workspace
+        .then(|| member_overlapping(sys, &folder, workspace_dir, opts))
+        .flatten()
+    });
+    if let Some(reason) = reason {
+      let root_path = url_to_file_path(&config.specifier)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| config.specifier.to_string());
+      let mut fix = if !stops.is_empty() {
+        format!(
+          "Remove the \"workspace\" key from {} and list those folders, with the members they listed, in the \"workspace\" of {}, or pass --config {root_path}.",
+          stops
+            .iter()
+            .map(|url| url.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+          config.specifier,
+        )
+      } else if has_workspace {
+        format!(
+          "List {workspace_dir} in the \"workspace\" of {}, or pass --config {root_path}.",
+          config.specifier,
+        )
+      } else {
+        format!("Pass --config {root_path}.")
+      };
+      // A folder a rule reaches into may be a project of its own: naming
+      // its own config is the explicit way to run it without the rules.
+      if from_rule
+        && let Some(own) = workspace_config
+          .and_then(|config| url_to_file_path(&config.specifier).ok())
+      {
+        fix.push_str(&format!(
+          " To run it on its own, without those rules, pass --config {}.",
+          own.display()
+        ));
+      }
+      return Some(SkippedRules {
+        ancestor_config: config.specifier.clone(),
+        keys,
+        workspace_dir: workspace_dir.clone(),
+        workspace_config: workspace_config
+          .map(|config| config.specifier.to_string())
+          .unwrap_or_else(|| workspace_dir.to_string()),
+        reason,
+        fix,
+      });
+    }
+    if has_workspace {
+      stops.push(config.specifier.clone());
+    }
+  }
+  None
+}
+
+/// (Ende only.) The first `isolate` folder rule of the config in
+/// `folder_url` that lies strictly inside `dir`, as the reason.
+fn rule_inside(
+  isolate: Option<&serde_json::Value>,
+  folder_url: &Url,
+  dir: &Url,
+) -> Option<String> {
+  let serde_json::Value::Object(rules) = isolate? else {
+    return None;
+  };
+  rules.keys().find_map(|matcher| {
+    if !(matcher.starts_with("./") || matcher.starts_with("../"))
+      || !matcher.ends_with('/')
+    {
+      return None;
+    }
+    let rule = folder_url.join(matcher).ok()?;
+    (is_within(&rule, dir) && !is_within(dir, &rule))
+      .then(|| format!("its rule isolate[\"{matcher}\"] names a folder in it"))
+  })
+}
+
+/// (Ende only.) The first workspace member of `folder`'s config that is or
+/// lies inside `dir`, or that holds `dir` and claims it (see [`claims`]),
+/// as the reason.
+fn member_overlapping<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  folder: &ConfigFolder,
+  dir: &Url,
+  opts: &WorkspaceDiscoverOptions,
+) -> Option<String> {
+  workspace_members(sys, folder.ende_json(), opts)
+    .into_iter()
+    .find(|(_, member)| {
+      is_within(member, dir)
+        || (is_within(dir, member) && claims(sys, member, dir, opts))
+    })
+    .map(|(listed, _)| format!("it lists {listed} as a workspace member"))
+}
+
+/// (Ende only.) Whether the folder `member`, which holds `dir`, claims it
+/// through nested workspaces: its config's `"workspace"` lists `dir` or a
+/// folder inside it, or a folder between them that claims it in turn. A folder with its own
+/// config that no workspace lists (examples, a sample workspace) isn't
+/// claimed.
+fn claims<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  member: &Url,
+  dir: &Url,
+  opts: &WorkspaceDiscoverOptions,
+) -> bool {
+  let config_file_names =
+    ConfigFile::resolve_config_file_names(opts.additional_config_file_names);
+  let Ok(path) = url_to_file_path(member) else {
+    return false;
+  };
+  let Ok(Some(config)) = ConfigFile::maybe_find_in_folder(
+    sys,
+    opts.ende_json_cache,
+    &path,
+    &config_file_names,
+  ) else {
+    return false;
+  };
+  workspace_members(sys, &config, opts)
+    .iter()
+    .any(|(_, next)| {
+      // `dir` itself, or a folder inside it
+      is_within(next, dir)
+        || (is_within(dir, next)
+          // strictly deeper each time, so this ends
+          && is_within(next, member)
+          && !is_within(member, next)
+          && claims(sys, next, dir, opts))
+    })
+}
+
+/// (Ende only.) The workspace members `config` lists, each as listed and
+/// as a folder URL: plain paths are joined without loading them (so
+/// nothing is printed about one that is gone), and globs (with `!`
+/// negations) are matched by upstream's own pattern collection, as
+/// `resolve_workspace_for_config_folder` splits them. Empty when it has no
+/// `"workspace"` or its globs don't resolve.
+fn workspace_members<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  config: &ConfigFileRc,
+  opts: &WorkspaceDiscoverOptions,
+) -> Vec<(String, Url)> {
+  let Ok(Some(workspace_config)) = config.to_workspace_config() else {
+    return Vec::new();
+  };
+  let folder_url = url_parent(&config.specifier);
+  let (pattern_members, path_members): (Vec<_>, Vec<_>) = workspace_config
+    .members
+    .iter()
+    .partition(|member| is_glob_pattern(member) || member.starts_with('!'));
+  let mut members = path_members
+    .into_iter()
+    .filter_map(|raw_member| {
+      let member = folder_url.join(&ensure_trailing_slash(raw_member)).ok()?;
+      Some((format!("\"{raw_member}\""), member))
+    })
+    .collect::<Vec<_>>();
+  if !pattern_members.is_empty() {
+    let maybe_vendor_dir = resolve_vendor_dir(
+      Some(config.as_ref()),
+      opts.maybe_vendor_override.as_ref(),
+    );
+    let paths = collect_member_config_paths(
+      sys,
+      "Ende",
+      pattern_members,
+      &config.dir_path(),
+      &MEMBER_CONFIG_FILE_NAMES,
+      maybe_vendor_dir,
+      &folder_url,
+    )
+    .unwrap_or_default();
+    members.extend(paths.iter().filter_map(|path| {
+      let member = url_from_directory_path(path.parent()?).ok()?;
+      Some((format!("{member} (through a pattern)"), member))
+    }));
+  }
+  members
+}
+
+/// (Ende only.) Whether the folder `inner` is `outer` or inside it, both
+/// directory URLs. Case-insensitive where the file system usually is
+/// (macOS, Windows), so a member listed as "./Member" is the folder
+/// `member`; on a case-sensitive macOS volume that errs towards refusing.
+fn is_within(inner: &Url, outer: &Url) -> bool {
+  if cfg!(any(target_os = "macos", target_os = "windows")) {
+    inner
+      .as_str()
+      .to_lowercase()
+      .starts_with(&outer.as_str().to_lowercase())
+  } else {
+    inner.as_str().starts_with(outer.as_str())
+  }
+}
+
+fn discover_workspace_config_files_for_single_dir_inner<
+  TSys: FsRead + FsMetadata + FsReadDir,
+>(
+  sys: &TSys,
+  start: DirOrConfigFile,
+  opts: &WorkspaceDiscoverOptions,
   mut checked: Option<&mut HashSet<PathBuf>>,
 ) -> Result<ConfigFileDiscovery, WorkspaceDiscoverError> {
   fn strip_up_to_node_modules(path: &Path) -> PathBuf {
@@ -651,6 +968,8 @@ fn resolve_workspace_for_config_folder<
       })
     };
 
+  // (Ende only.) The body is `collect_member_config_paths`, which
+  // `find_skipped_rules` shares.
   #[allow(
     clippy::result_large_err,
     reason = "WorkspaceDiscoverErrorKind is large by design"
@@ -661,49 +980,15 @@ fn resolve_workspace_for_config_folder<
      dir_path: &Path,
      config_file_names: &'static [&'static str]|
      -> Result<Vec<PathBuf>, WorkspaceDiscoverErrorKind> {
-      let patterns = pattern_members
-        .iter()
-        .flat_map(|raw_member| {
-          config_file_names.iter().map(|config_file_name| {
-            PathOrPattern::from_relative(
-              dir_path,
-              &format!(
-                "{}{}",
-                ensure_trailing_slash(raw_member),
-                config_file_name
-              ),
-            )
-            .map_err(|err| {
-              ResolveWorkspaceMemberErrorKind::MemberToPattern {
-                kind,
-                base: root_config_file_directory_url.clone(),
-                member: raw_member.to_string(),
-                source: err,
-              }
-              .into_box()
-            })
-          })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-      let paths = if patterns.is_empty() {
-        Vec::new()
-      } else {
-        FileCollector::new(|_| true)
-          .ignore_git_folder()
-          .ignore_node_modules()
-          .set_vendor_folder(maybe_vendor_dir.clone())
-          .collect_file_patterns(
-            sys,
-            &FilePatterns {
-              base: dir_path.to_path_buf(),
-              include: Some(PathOrPatternSet::new(patterns)),
-              exclude: PathOrPatternSet::new(Vec::new()),
-            },
-          )
-      };
-
-      Ok(paths)
+      collect_member_config_paths(
+        sys,
+        kind,
+        pattern_members,
+        dir_path,
+        config_file_names,
+        maybe_vendor_dir.clone(),
+        &root_config_file_directory_url,
+      )
     };
 
   let ende_json = root_config_folder.ende_json();
@@ -787,6 +1072,63 @@ fn resolve_workspace_for_config_folder<
     members: final_members,
     vendor_dir: maybe_vendor_dir,
   })
+}
+
+/// The config files the glob (and `!` negation) workspace members of the
+/// config in `dir_path` match. (Ende only: taken out of
+/// `resolve_workspace_for_config_folder`, unchanged, to share it.)
+#[allow(
+  clippy::result_large_err,
+  reason = "WorkspaceDiscoverErrorKind is large by design"
+)]
+fn collect_member_config_paths<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  kind: &'static str,
+  pattern_members: Vec<&String>,
+  dir_path: &Path,
+  config_file_names: &'static [&'static str],
+  maybe_vendor_dir: Option<PathBuf>,
+  root_config_file_directory_url: &Url,
+) -> Result<Vec<PathBuf>, WorkspaceDiscoverErrorKind> {
+  let patterns = pattern_members
+    .iter()
+    .flat_map(|raw_member| {
+      config_file_names.iter().map(|config_file_name| {
+        PathOrPattern::from_relative(
+          dir_path,
+          &format!("{}{}", ensure_trailing_slash(raw_member), config_file_name),
+        )
+        .map_err(|err| {
+          ResolveWorkspaceMemberErrorKind::MemberToPattern {
+            kind,
+            base: root_config_file_directory_url.clone(),
+            member: raw_member.to_string(),
+            source: err,
+          }
+          .into_box()
+        })
+      })
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+
+  let paths = if patterns.is_empty() {
+    Vec::new()
+  } else {
+    FileCollector::new(|_| true)
+      .ignore_git_folder()
+      .ignore_node_modules()
+      .set_vendor_folder(maybe_vendor_dir)
+      .collect_file_patterns(
+        sys,
+        &FilePatterns {
+          base: dir_path.to_path_buf(),
+          include: Some(PathOrPatternSet::new(patterns)),
+          exclude: PathOrPatternSet::new(Vec::new()),
+        },
+      )
+  };
+
+  Ok(paths)
 }
 
 fn member_dir_exists<TSys: FsMetadata>(sys: &TSys, dir_url: &Url) -> bool {

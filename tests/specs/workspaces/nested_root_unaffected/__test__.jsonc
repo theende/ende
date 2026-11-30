@@ -1,0 +1,44 @@
+{
+  // (Ende only.) A nested workspace root is left as it was when the
+  // workspace above doesn't list it (a), lists it but declares neither
+  // "isolate" nor "extensions" (b), or has a config that doesn't parse (c).
+  "tempDir": true,
+  "tests": {
+    "not_listed": {
+      "cwd": "a/nested",
+      "args": "run main.ts",
+      "output": "ok\n"
+    },
+    "no_rules": {
+      "cwd": "b/nested",
+      "args": "run main.ts",
+      "output": "ok\n"
+    },
+    // A folder with its own config inside a member that no workspace
+    // claims: a plain project (f), and a sample workspace (g). The warning
+    // for f is upstream's, from before Ende's check.
+    "examples_in_member": {
+      "cwd": "f/pkg/examples",
+      "args": "run main.ts",
+      "output": "Warning: config file [WILDCARD]/f/pkg/examples/ende.json is not a member of the workspace at [WILDCARD]/f/. Ignoring the parent workspace config.\nok\n"
+    },
+    "sample_workspace_in_member": {
+      "cwd": "g/pkg/examples",
+      "args": "run main.ts",
+      "output": "ok\n"
+    },
+    "unparseable_ancestor": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-write=c write_bad_config.ts",
+          "output": ""
+        },
+        {
+          "cwd": "c/nested",
+          "args": "run main.ts",
+          "output": "ok\n"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "workspace": ["./pkg"],
+  "isolate": {
+    "./vendor/x/": { "permissions": [] },
+    "jsr:@std/csv": { "permissions": [] }
+  }
+}

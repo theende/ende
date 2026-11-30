@@ -1,0 +1,38 @@
+{
+  // (Ende only.) A member whose own "workspace" key makes it a workspace
+  // root of its own would drop the `isolate` rules of the workspace that
+  // lists it, running what they sandbox with the app's permissions. That
+  // is an error wherever discovery starts in the member.
+  "tempDir": true,
+  "tests": {
+    "run_from_root": {
+      "args": "run -A member/mod.ts",
+      "output": "nested_error.out",
+      "exitCode": 1
+    },
+    "run_in_member": {
+      "cwd": "member",
+      "args": "run -A mod.ts",
+      "output": "nested_error.out",
+      "exitCode": 1
+    },
+    "check_in_member": {
+      "cwd": "member",
+      "args": "check mod.ts",
+      "output": "nested_error.out",
+      "exitCode": 1
+    },
+    // From the root, discovery finds the root: its rules apply, and the
+    // member's "workspace" key is the usual warning.
+    "check_from_root": {
+      "args": "check member/mod.ts",
+      "output": "Warning \"workspace\" field can only be specified in the workspace root ende.json file.\n    at file:///[WILDCARD]/member/ende.json\nCheck member/mod.ts\n"
+    },
+    // The way out the error names: the root's config.
+    "run_with_root_config": {
+      "args": "run --quiet -A --config ende.json member/mod.ts",
+      "output": "[WILDCARD]NotCapable: ./member/vendor/z/: Requires env access to \"HOME\"[WILDCARD]",
+      "exitCode": 1
+    }
+  }
+}

@@ -1,0 +1,2 @@
+[WILDCARD]not a member of the workspace[WILDCARD]
+error: file:///[WILDCARD]/l3/ende.json declares "isolate" for code in file:///[WILDCARD]/l3/m/n/ ([WILDCARD]), but there Ende uses file:///[WILDCARD]/l3/m/n/ende.json as the workspace root, so they would not apply. Remove the "workspace" key from file:///[WILDCARD]/l3/m/ende.json and list those folders, with the members they listed, in the "workspace" of file:///[WILDCARD]/l3/ende.json, or pass --config [WILDCARD]l3/ende.json. To run it on its own, without those rules, pass --config [WILDCARD]l3/m/n/ende.json.

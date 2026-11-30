@@ -1,0 +1,64 @@
+{
+  // (Ende only.) When discovery settles below a workspace whose `isolate`
+  // rules or `extensions` cover code there, they would silently not apply,
+  // and the sandboxed module would run with the app's permissions: an
+  // error, in every layout that gets there.
+  "tempDir": true,
+  "tests": {
+    // A member inside the root discovery settled on: R lists ./m/x, and
+    // m's own "workspace" lists ./x.
+    "member_inside_nested_root": {
+      "cwd": "l1/m/x",
+      "args": "run -A mod.ts",
+      "output": "l1.out",
+      "exitCode": 1
+    },
+    "member_inside_nested_root_from_r": {
+      "cwd": "l1",
+      "args": "run -A m/x/mod.ts",
+      "output": "l1.out",
+      "exitCode": 1
+    },
+    // Nested deeper: R lists ./m, m lists ./n, n has its own "workspace".
+    "root_inside_member": {
+      "cwd": "l2/m/n",
+      "args": "run -A mod.ts",
+      "output": "l2.out",
+      "exitCode": 1
+    },
+    // Upstream's "not a member" fallback: m's "workspace" doesn't list n,
+    // so n is used alone, with no "workspace" key of its own.
+    "not_a_member_fallback": {
+      "cwd": "l3/m/n",
+      "args": "run -A mod.ts",
+      "output": "l3.out",
+      "exitCode": 1
+    },
+    "check_not_a_member_fallback": {
+      "cwd": "l3/m/n",
+      "args": "check mod.ts",
+      "output": "l3.out",
+      "exitCode": 1
+    },
+    // Where the file system ignores case, "./Member" is the folder member.
+    "member_case": {
+      "if": "mac",
+      "cwd": "l4/member",
+      "args": "run -A mod.ts",
+      "output": "[WILDCARD]l4/ende.json declares \"isolate\" for code in [WILDCARD]",
+      "exitCode": 1
+    },
+    // A nested root a glob's `!` excludes is left as it was.
+    "glob_exclusion": {
+      "cwd": "l5/pk/a",
+      "args": "run main.ts",
+      "output": "ok\n"
+    },
+    // An unrelated ancestor whose member is gone adds no output.
+    "no_stray_warning": {
+      "cwd": "l6/app",
+      "args": "run main.ts",
+      "output": "ok\n"
+    }
+  }
+}

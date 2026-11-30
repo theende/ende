@@ -1,0 +1,6 @@
+{
+  "workspace": ["./other"],
+  "isolate": {
+    "./other/vendor/z/": { "permissions": [] }
+  }
+}

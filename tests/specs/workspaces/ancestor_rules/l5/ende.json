@@ -1,0 +1,4 @@
+{
+  "workspace": ["./pk/*", "!./pk/a"],
+  "isolate": { "./pk/b/vendor/z/": { "permissions": [] } }
+}

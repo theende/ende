@@ -13274,6 +13274,47 @@ fn lsp_completions_private_class_fields() {
 }
 
 #[test(timeout = 300)]
+fn lsp_workspace_nested_root_hides_rules() {
+  // (Ende only.) A member whose own "workspace" key would hide the root's
+  // `isolate` rules is a discovery error, which the server logs as it logs
+  // other config errors; the member's files are still served.
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "workspace": ["./member"], "isolate": { "./member/vendor/z/": { "permissions": [] } } }"#,
+  );
+  temp_dir.write("member/ende.json", r#"{ "workspace": [] }"#);
+  temp_dir.write("member/vendor/z/mod.ts", "export const z = 1;\n");
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.wait_until_stderr_line(|line| {
+    line.contains("Couldn't open workspace")
+      && line.contains("declares \"isolate\" for code in")
+  });
+  let uri = url_to_uri(&temp_dir.url().join("member/mod.ts").unwrap()).unwrap();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": "const n: number = \"a\";\nconsole.log(n);\n",
+    }
+  }));
+  // Still type checked.
+  assert!(
+    diagnostics
+      .for_file(&uri)
+      .iter()
+      .any(|d| d.message.contains("not assignable to type 'number'")),
+    "{:#?}",
+    diagnostics.all()
+  );
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
 fn lsp_workspace_symbol() {
   let context = TestContextBuilder::new().use_temp_cwd().build();
   let mut client = context.new_lsp_command().build();

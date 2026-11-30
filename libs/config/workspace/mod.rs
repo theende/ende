@@ -378,6 +378,21 @@ pub enum WorkspaceDiscoverErrorKind {
     "Config file must be a member of the workspace.\n  Config: {config_url}\n  Workspace: {workspace_url}"
   )]
   ConfigNotWorkspaceMember { workspace_url: Url, config_url: Url },
+  /// (Ende only.) Discovery settled below an ancestor whose `isolate`
+  /// rules or `extensions` cover code there, so they would silently not
+  /// apply (see `discovery::check_ancestor_rules`).
+  #[class(type)]
+  #[error(
+    "{ancestor_config} declares {keys} for code in {workspace_dir} ({reason}), but there Ende uses {workspace_config} as the workspace root, so they would not apply. {fix}"
+  )]
+  AncestorRulesSkipped {
+    ancestor_config: Url,
+    keys: &'static str,
+    workspace_dir: Url,
+    workspace_config: String,
+    reason: String,
+    fix: String,
+  },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -441,6 +456,10 @@ pub struct LintConfigError;
 #[derive(Debug, Default)]
 struct WorkspaceCachedValues {
   dirs: ende_maybe_sync::MaybeDashMap<UrlRc, WorkspaceDirectoryRc>,
+  /// (Ende only.) What `discovery::check_ancestor_rules` found, so a
+  /// workspace shared through the workspace cache (one per LSP scope)
+  /// walks its ancestors once.
+  skipped_rules: std::sync::OnceLock<Option<discovery::SkippedRules>>,
 }
 
 #[derive(Debug)]
@@ -3342,6 +3361,359 @@ pub mod test {
         == url_from_directory_path(&root_dir().join("packages/package-c"))
           .unwrap()
     }));
+  }
+
+  /// (Ende only.) For discovery from `start`: the ancestor config whose
+  /// rules would be skipped, what it declares, the root discovery settled
+  /// on, and why.
+  fn skipped_rules(
+    sys: &InMemorySys,
+    start: &Path,
+  ) -> Option<(Url, &'static str, Url, String)> {
+    match workspace_at_start_dir_result(sys, start) {
+      Err(err) => match err.into_kind() {
+        WorkspaceDiscoverErrorKind::AncestorRulesSkipped {
+          ancestor_config,
+          keys,
+          workspace_dir,
+          reason,
+          ..
+        } => Some((ancestor_config, keys, workspace_dir, reason)),
+        other => panic!("unexpected error: {other}"),
+      },
+      Ok(_) => None,
+    }
+  }
+
+  fn dir_url(path: &str) -> Url {
+    url_from_directory_path(&root_dir().join(path)).unwrap()
+  }
+
+  fn file_url(path: &str) -> Url {
+    url_from_file_path(&root_dir().join(path)).unwrap()
+  }
+
+  // (Ende only.) A member with its own "workspace" key would be its own
+  // root, dropping the rules of the workspace that lists it: an error.
+  #[test]
+  fn test_ancestor_rules_nested_root_listed() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./member"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("member/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    assert_eq!(
+      skipped_rules(&sys, &root_dir().join("member")),
+      Some((
+        file_url("ende.json"),
+        "\"isolate\"",
+        dir_url("member"),
+        "it lists \"./member\" as a workspace member".to_string(),
+      ))
+    );
+    // From a folder inside the member too.
+    sys.fs_insert(root_dir().join("member/sub/a.ts"), "");
+    assert!(skipped_rules(&sys, &root_dir().join("member/sub")).is_some());
+  }
+
+  // (Ende only.) Listed through a glob, with `extensions`: the same.
+  #[test]
+  fn test_ancestor_rules_listed_by_glob() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./pk/*"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+        "extensions": {
+          "@a/e": { "source": "./ext/e/mod.ts", "permissions": [] }
+        },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("pk/a/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    let (ancestor, keys, dir, _) =
+      skipped_rules(&sys, &root_dir().join("pk/a")).unwrap();
+    assert_eq!(
+      (ancestor, keys, dir),
+      (
+        file_url("ende.json"),
+        "\"isolate\" and \"extensions\"",
+        dir_url("pk/a")
+      )
+    );
+  }
+
+  // (Ende only.) A member inside the root discovery settled on: R lists
+  // ./m/x, and m's own "workspace" lists ./x, so running in m/x uses m.
+  #[test]
+  fn test_ancestor_rules_member_inside_nested_root() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./m/x"],
+        "extensions": {
+          "@a/e": { "source": "./ext/e/mod.ts", "permissions": [] }
+        },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/ende.json"),
+      json!({ "workspace": ["./x"] }),
+    );
+    sys.fs_insert_json(root_dir().join("m/x/ende.json"), json!({}));
+    assert_eq!(
+      skipped_rules(&sys, &root_dir().join("m/x")),
+      Some((
+        file_url("ende.json"),
+        "\"extensions\"",
+        dir_url("m"),
+        "it lists \"./m/x\" as a workspace member".to_string(),
+      ))
+    );
+  }
+
+  // (Ende only.) A root nested deeper, inside a member: R lists ./m, m's
+  // "workspace" lists ./n, and n has its own.
+  #[test]
+  fn test_ancestor_rules_root_inside_member() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./m"],
+        "isolate": { "./m/n/vendor/z/": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/ende.json"),
+      json!({ "workspace": ["./n"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/n/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    let (ancestor, _, dir, reason) =
+      skipped_rules(&sys, &root_dir().join("m/n")).unwrap();
+    assert_eq!(
+      (ancestor, dir, reason.as_str()),
+      (
+        file_url("ende.json"),
+        dir_url("m/n"),
+        "its rule isolate[\"./m/n/vendor/z/\"] names a folder in it"
+      )
+    );
+  }
+
+  // (Ende only.) The same with a jsr rule, which names no folder: R's
+  // member m claims n through m's own "workspace".
+  #[test]
+  fn test_ancestor_rules_member_claims_root_through_workspace() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./m"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/ende.json"),
+      json!({ "workspace": ["./n"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/n/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    assert_eq!(
+      skipped_rules(&sys, &root_dir().join("m/n")),
+      Some((
+        file_url("ende.json"),
+        "\"isolate\"",
+        dir_url("m/n"),
+        "it lists \"./m\" as a workspace member".to_string(),
+      ))
+    );
+  }
+
+  // (Ende only.) A chain that reaches inside the root discovery settled on:
+  // R's member m lists ./n/x, but n's own "workspace" makes n the root.
+  #[test]
+  fn test_ancestor_rules_member_claims_folder_inside_root() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./m"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/ende.json"),
+      json!({ "workspace": ["./n/x"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/n/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert_json(root_dir().join("m/n/x/ende.json"), json!({}));
+    assert_eq!(
+      skipped_rules(&sys, &root_dir().join("m/n")),
+      Some((
+        file_url("ende.json"),
+        "\"isolate\"",
+        dir_url("m/n"),
+        "it lists \"./m\" as a workspace member".to_string(),
+      ))
+    );
+  }
+
+  // (Ende only.) Upstream's "not a member" fallback settles on a root with
+  // no "workspace" key: m's "workspace" doesn't list n, so running in m/n
+  // uses n alone.
+  #[test]
+  fn test_ancestor_rules_not_a_member_fallback() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./m/n"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("m/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert_json(root_dir().join("m/n/ende.json"), json!({}));
+    assert_eq!(
+      skipped_rules(&sys, &root_dir().join("m/n")),
+      Some((
+        file_url("ende.json"),
+        "\"isolate\"",
+        dir_url("m/n"),
+        "it lists \"./m/n\" as a workspace member".to_string(),
+      ))
+    );
+  }
+
+  // (Ende only.) Where the file system ignores case, "./Member" is the
+  // folder `member`.
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  #[test]
+  fn test_ancestor_rules_member_case() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("ende.json"),
+      json!({
+        "workspace": ["./Member"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("member/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    assert!(skipped_rules(&sys, &root_dir().join("member")).is_some());
+  }
+
+  // (Ende only.) Left as it was: a nested root its ancestor doesn't list,
+  // one whose ancestor declares neither key, one a glob's `!` excludes,
+  // one under an ancestor config that can't be parsed, a folder an
+  // ancestor's rule names exactly (a sandboxed package run on its own), and
+  // a folder inside a member that no workspace claims.
+  #[test]
+  fn test_ancestor_rules_unaffected() {
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("a/ende.json"),
+      json!({
+        "workspace": ["./other"],
+        "isolate": { "./other/vendor/z/": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(root_dir().join("a/other/ende.json"), json!({}));
+    sys.fs_insert_json(
+      root_dir().join("a/nested/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("b/ende.json"),
+      json!({ "workspace": ["./nested"] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("b/nested/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert(root_dir().join("c/ende.json"), "{ not json");
+    sys.fs_insert_json(
+      root_dir().join("c/nested/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("d/ende.json"),
+      json!({
+        "workspace": ["./pk/*", "!./pk/a"],
+        "isolate": { "./pk/b/vendor/z/": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(
+      root_dir().join("d/pk/a/ende.json"),
+      json!({ "workspace": [] }),
+    );
+    sys.fs_insert_json(root_dir().join("d/pk/b/ende.json"), json!({}));
+    sys.fs_insert_json(
+      root_dir().join("e/ende.json"),
+      json!({ "isolate": { "./libs/parser/": { "permissions": [] } } }),
+    );
+    sys.fs_insert_json(root_dir().join("e/libs/parser/ende.json"), json!({}));
+    // A folder with its own config inside a member that no workspace
+    // claims: a plain project, and a sample workspace.
+    for (dir, examples) in [("f", json!({})), ("g", json!({ "workspace": [] }))]
+    {
+      sys.fs_insert_json(
+        root_dir().join(dir).join("ende.json"),
+        json!({
+          "workspace": ["./pkg"],
+          "isolate": {
+            "./vendor/x/": { "permissions": [] },
+            "jsr:@std/csv": { "permissions": [] },
+          },
+        }),
+      );
+      sys.fs_insert_json(root_dir().join(dir).join("pkg/ende.json"), json!({}));
+      sys.fs_insert_json(
+        root_dir().join(dir).join("pkg/examples/ende.json"),
+        examples,
+      );
+    }
+    for nested in [
+      "a/nested",
+      "b/nested",
+      "c/nested",
+      "d/pk/a",
+      "e/libs/parser",
+      "f/pkg/examples",
+      "g/pkg/examples",
+    ] {
+      let workspace_dir =
+        workspace_at_start_dir(&sys, &root_dir().join(nested));
+      assert_eq!(
+        **workspace_dir.workspace.root_dir_url(),
+        dir_url(nested),
+        "{nested}"
+      );
+    }
   }
 
   // (Ende only.) A package a glob link names is linked explicitly: its
