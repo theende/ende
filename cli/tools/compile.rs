@@ -99,15 +99,27 @@ pub fn ensure_entrypoint_given(
   let reason = if source_file.is_empty() || source_file == "." {
     String::new()
   } else if cwd.join(source_file).is_dir() {
-    format!(": '{source_file}' is a directory")
+    format!(" ('{source_file}' is a folder)")
   } else {
     return Ok(());
   };
-  // (Ende only.) A missing or wrong-kind argument: a usage error (exit 2).
-  Err(crate::args::usage_error(format!(
-    "No entrypoint given{reason}.\n  {} Pass the main module, for example `ende {subcommand} main.ts`.",
-    colors::cyan("hint:"),
-  )))
+  // (Ende only.) A missing or wrong-kind argument: a usage error (exit 2),
+  // said as the parser says a missing argument.
+  let command = ende_cli_parser::defs::ENDE_ROOT
+    .find_subcommand(subcommand)
+    .expect("compile or desktop");
+  Err(crate::args::usage_error(
+    ende_cli_parser::missing_argument_message(
+      command,
+      &format!(
+        "a script to {}{reason}",
+        match subcommand {
+          "desktop" => "build into an app",
+          _ => "compile",
+        }
+      ),
+    ),
+  ))
 }
 
 pub async fn compile_binary(

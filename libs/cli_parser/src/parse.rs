@@ -157,12 +157,12 @@ fn parse_args(
         // into the positional (through normal trailing -> handled below)
         i += 1;
         while i < args.len() {
-          set_arg_value(result, trail_def, args[i].clone())?;
+          set_arg_value(result, trail_def, args[i].clone());
           i += 1;
         }
         continue;
       }
-      set_arg_value(result, trail_def, arg.clone())?;
+      set_arg_value(result, trail_def, arg.clone());
       i += 1;
       continue;
     }
@@ -176,7 +176,7 @@ fn parse_args(
     // was already consumed to enter this mode.
     if positional_only {
       if let Some(pos_def) = positional_defs.get(positional_index) {
-        apply_value_with_delimiter(result, pos_def, arg)?;
+        apply_value_with_delimiter(result, pos_def, arg);
         // Move to next positional unless this one accepts multiple
         match pos_def.num_args {
           NumArgs::ZeroOrMore | NumArgs::OneOrMore => {}
@@ -248,17 +248,29 @@ fn parse_args(
       continue;
     }
 
+    // (Ende only.) A bad flag is kept as the error and skipped, so that a
+    // `-h` after it still shows help.
     if arg.starts_with("--") {
       // Long flag
-      i = parse_long_flag(cmd_def, root_def, args, i, result)?;
+      i = parse_long_flag(cmd_def, root_def, args, i, result).unwrap_or_else(
+        |err| {
+          result.defer_error(err);
+          i + 1
+        },
+      );
     } else if arg.starts_with('-') && arg.len() > 1 {
       // Short flag(s)
-      i = parse_short_flag(cmd_def, root_def, args, i, result)?;
+      i = parse_short_flag(cmd_def, root_def, args, i, result).unwrap_or_else(
+        |err| {
+          result.defer_error(err);
+          i + 1
+        },
+      );
     } else {
       // Positional argument
       if let Some(pos_def) = positional_defs.get(positional_index) {
         positional_started = true;
-        apply_value_with_delimiter(result, pos_def, arg)?;
+        apply_value_with_delimiter(result, pos_def, arg);
 
         // If this positional has trailing: true, absorb everything
         // remaining into it (including flags)
@@ -313,7 +325,7 @@ fn parse_args(
         if cmd_def.trailing_var_arg {
           result.trailing.push(arg.clone());
         } else {
-          return Err(CliError::new(
+          result.defer_error(CliError::new(
             CliErrorKind::UnexpectedPositional,
             format!("unexpected argument '{arg}'"),
           ));
@@ -327,22 +339,27 @@ fn parse_args(
   // never executed, so missing/conflicting args don't matter. A value-taking
   // `--version` (e.g. `upgrade --version 1.2.3`) is a normal arg, not the
   // root version flag.
-  if result.contains("help")
-    || (result.contains("version") && result.get_one("version").is_none())
-  {
+  // (Ende only.) Help wins over a bad flag or value anywhere before it or
+  // after it; --version doesn't.
+  if result.contains("help") {
+    return Ok(());
+  }
+  if let Some(err) = result.deferred_error.take() {
+    return Err(err);
+  }
+  if result.contains("version") && result.get_one("version").is_none() {
     return Ok(());
   }
 
   // Enforce required args: every arg marked `required` must have been provided.
+  // (Ende only.) Unless an arg that excludes it is present (clap's rule),
+  // as `ende x --install-alias` needs no package.
   for arg_def in cmd_def.all_args() {
-    if arg_def.required && !result.contains(arg_def.name) {
-      return Err(CliError::new(
-        CliErrorKind::MissingRequired,
-        format!(
-          "the following required arguments were not provided: {}",
-          arg_def.name
-        ),
-      ));
+    if arg_def.required
+      && !result.contains(arg_def.name)
+      && !requirement_waived_by_conflict(cmd_def, result, arg_def.name)
+    {
+      return Err(missing_argument(cmd_def, arg_def));
     }
   }
 
@@ -391,6 +408,43 @@ fn parse_args(
   }
 
   Ok(())
+}
+
+/// (Ende only.) A missing argument, as the command's `needs` phrase or by
+/// the name the help shows.
+fn missing_argument(cmd_def: &CommandDef, arg_def: &ArgDef) -> CliError {
+  let needs = match arg_def.needs {
+    Some(needs) => needs.to_string(),
+    None if arg_def.positional => format!(
+      "<{}>",
+      arg_def.value_name.unwrap_or(arg_def.name).to_uppercase()
+    ),
+    None => display_arg(arg_def),
+  };
+  CliError::new(
+    CliErrorKind::MissingRequired,
+    missing_argument_message(cmd_def, &needs),
+  )
+}
+
+/// (Ende only.) "ende <command> needs <what>.", with the usage line, an
+/// example and where to read more. The CLI uses it for the arguments it
+/// checks itself (`ende run`, `compile`, `desktop`).
+pub fn missing_argument_message(cmd_def: &CommandDef, needs: &str) -> String {
+  let usage = crate::help::usage(cmd_def);
+  let mut message = format!(
+    "ende {} needs {needs}.\n  Usage: {}",
+    cmd_def.name,
+    usage.lines().next().unwrap_or_default()
+  );
+  if let Some(example) = cmd_def.examples.first() {
+    message.push_str(&format!("\n  Example: {}", example.command));
+  }
+  message.push_str(&format!(
+    "\n  See `ende {} --help` for the options.",
+    cmd_def.name
+  ));
+  message
 }
 
 /// Whether a missing required arg conflicts with any arg that is present,
@@ -451,7 +505,7 @@ fn parse_long_flag(
         && (arg_def.num_args == NumArgs::Optional
           || arg_def.num_args == NumArgs::ZeroOrMore)
       {
-        set_arg_value(result, arg_def, val.to_string())?;
+        set_arg_value(result, arg_def, val.to_string());
       }
       Ok(pos + 1)
     }
@@ -469,12 +523,12 @@ fn parse_long_flag(
           if let Some(val) = inline_value {
             // Track occurrence for this flag appearance
             set_arg_bool(result, arg_def);
-            apply_value_with_delimiter(result, arg_def, val)?;
+            apply_value_with_delimiter(result, arg_def, val);
           } else if arg_def.require_equals {
             // Optional with require_equals and no `=`: present but no value
             set_arg_bool(result, arg_def);
           } else if pos + 1 < args.len() && !args[pos + 1].starts_with('-') {
-            set_arg_value(result, arg_def, args[pos + 1].clone())?;
+            set_arg_value(result, arg_def, args[pos + 1].clone());
             return Ok(pos + 2);
           } else {
             set_arg_bool(result, arg_def);
@@ -484,12 +538,12 @@ fn parse_long_flag(
         NumArgs::ZeroOrMore => {
           set_arg_bool(result, arg_def);
           if let Some(val) = inline_value {
-            apply_value_with_delimiter(result, arg_def, val)?;
+            apply_value_with_delimiter(result, arg_def, val);
           } else if !arg_def.require_equals {
             // Consume subsequent non-flag args
             let mut next = pos + 1;
             while next < args.len() && !args[next].starts_with('-') {
-              set_arg_value(result, arg_def, args[next].clone())?;
+              set_arg_value(result, arg_def, args[next].clone());
               next += 1;
             }
             return Ok(next);
@@ -498,10 +552,10 @@ fn parse_long_flag(
         }
         NumArgs::OneOrMore | NumArgs::Exact(_) => {
           if let Some(val) = inline_value {
-            apply_value_with_delimiter(result, arg_def, val)?;
+            apply_value_with_delimiter(result, arg_def, val);
             Ok(pos + 1)
           } else if pos + 1 < args.len() {
-            apply_value_with_delimiter(result, arg_def, &args[pos + 1])?;
+            apply_value_with_delimiter(result, arg_def, &args[pos + 1]);
             Ok(pos + 2)
           } else {
             Err(CliError::missing_value(arg))
@@ -536,6 +590,15 @@ fn parse_short_flag(
         })
       })
       .ok_or_else(|| CliError::unknown_flag(&format!("-{short}"), cmd_def))?;
+    // (Ende only.) A short flag that moved works for a release, with a
+    // warning (see `convert`).
+    if arg_def.deprecated_short == Some(short)
+      && arg_def.short != Some(short)
+      && let Some(long) = arg_def.long
+      && !result.deprecated_shorts.contains(&(short, long))
+    {
+      result.deprecated_shorts.push((short, long));
+    }
 
     match arg_def.action {
       ArgAction::SetTrue => {
@@ -571,7 +634,7 @@ fn parse_short_flag(
               if !next_is_flag {
                 let remaining: String = chars[ci + 1..].iter().collect();
                 let value = remaining.strip_prefix('=').unwrap_or(&remaining);
-                apply_value_with_delimiter(result, arg_def, value)?;
+                apply_value_with_delimiter(result, arg_def, value);
                 return Ok(pos + 1);
               }
             }
@@ -583,11 +646,11 @@ fn parse_short_flag(
               // Rest of the short flags string is the value: -fvalue or -f=value
               let remaining: String = chars[ci + 1..].iter().collect();
               let value = remaining.strip_prefix('=').unwrap_or(&remaining);
-              apply_value_with_delimiter(result, arg_def, value)?;
+              apply_value_with_delimiter(result, arg_def, value);
               return Ok(pos + 1);
             } else if pos + 1 < args.len() {
               // Next arg is the value
-              apply_value_with_delimiter(result, arg_def, &args[pos + 1])?;
+              apply_value_with_delimiter(result, arg_def, &args[pos + 1]);
               return Ok(pos + 2);
             } else {
               return Err(CliError::missing_value(&format!("-{short}")));
@@ -606,20 +669,19 @@ fn apply_value_with_delimiter(
   result: &mut ParseResult,
   arg_def: &ArgDef,
   value: &str,
-) -> Result<(), CliError> {
+) {
   if let Some(delim) = arg_def.value_delimiter {
     if value.is_empty() {
       // Empty value (e.g., --flag=) - preserve it as an empty string
-      set_arg_value(result, arg_def, String::new())?;
+      set_arg_value(result, arg_def, String::new());
     } else {
       for part in value.split(delim) {
-        set_arg_value(result, arg_def, part.to_string())?;
+        set_arg_value(result, arg_def, part.to_string());
       }
     }
   } else {
-    set_arg_value(result, arg_def, value.to_string())?;
+    set_arg_value(result, arg_def, value.to_string());
   }
-  Ok(())
 }
 
 /// Set a boolean flag in the parse result.
@@ -641,17 +703,18 @@ fn set_arg_bool(result: &mut ParseResult, arg_def: &ArgDef) {
 
 /// Add a value to an arg in the parse result, validating it against the arg's
 /// `value_parser` first (mirrors clap rejecting invalid values at parse time).
-fn set_arg_value(
-  result: &mut ParseResult,
-  arg_def: &ArgDef,
-  value: String,
-) -> Result<(), CliError> {
+/// (Ende only.) An invalid value is kept as the parse's error, which a `-h`
+/// anywhere still overrides.
+fn set_arg_value(result: &mut ParseResult, arg_def: &ArgDef, value: String) {
   if let Some(parser) = arg_def.value_parser {
     let flag = arg_def
       .long
       .map(|l| format!("--{l}"))
       .unwrap_or_else(|| arg_def.name.to_string());
-    parser.validate(&value, &flag)?;
+    if let Err(err) = parser.validate(&value, &flag) {
+      result.defer_error(err);
+      return;
+    }
   }
   if let Some(existing) =
     result.args.iter_mut().find(|a| a.name == arg_def.name)
@@ -674,7 +737,6 @@ fn set_arg_value(
       count: 1,
     });
   }
-  Ok(())
 }
 
 /// Increment the count for a Count-action arg.

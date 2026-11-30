@@ -1,11 +1,40 @@
 `ende vendor` was removed.
 
-See the Migration Guide for migration instructions: https://docs.ende.sh/runtime/manual/advanced/migrate_deprecations
+See the Migration Guide for migration instructions:
+https://docs.ende.sh/runtime/manual/advanced/migrate_deprecations
 
 Usage: ende vendor [OPTIONS]
 
 Options:
   -h, --help[=<CONTEXT>]  [possible values: unstable, full]
   -q, --quiet             Suppress diagnostic output
-      --unstable          The `--unstable` flag has been deprecated. Use granular `--unstable-*` flags instead
-                            To view the list of individual unstable feature flags, run this command again with --help=unstable
+      --unstable          The `--unstable` flag has been deprecated. Use
+                          granular `--unstable-*` flags instead
+                            To view the list of individual unstable feature
+                            flags, run this command again with --help=unstable
+
+Global options:
+      --env-file[=<VALUE>]
+                          Load environment variables from local file
+                            Only the first environment variable with a given key
+                            is used.
+                            Existing process environment variables are not
+                            overwritten, so if variables with the same names
+                            already exist in the environment, their values will
+                            be preserved.
+                            Where multiple declarations for the same environment
+                            variable exist in your .env file, the first one
+                            encountered is applied. This is determined by the
+                            order of the files you pass as arguments.
+  -V, --version           Print version
+  -L, --log-level <LEVEL>
+                          Set log level [possible values: trace, debug, info]
+      --no-color          Turn off colored output, even with FORCE_COLOR set (as
+                          ENDE_NO_COLOR does). NO_COLOR and FORCE_COLOR=0 also
+                          turn it off, but FORCE_COLOR wins over NO_COLOR
+      --http-timeout <SECONDS>
+                          How long to wait on a server when fetching modules and
+                          packages: to connect, and for each piece of data (not
+                          the whole download). 0 waits forever. Defaults to 30
+                          seconds to connect and 60 for data (also set by
+                          ENDE_HTTP_TIMEOUT)

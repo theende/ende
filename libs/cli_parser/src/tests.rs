@@ -688,6 +688,8 @@ const SERVE_ARGS: &[ArgDef] = &[
 static TEST_ROOT: CommandDef = CommandDef {
   name: "ende",
   about: "A modern JavaScript and TypeScript runtime",
+  examples: &[],
+  docs: None,
   aliases: &[],
   args: GLOBAL_ARGS,
   arg_groups: &[],
@@ -695,6 +697,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "run",
       about: "Run a JavaScript or TypeScript program",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: RUN_ARGS,
       arg_groups: &[PERMISSION_ARGS, COMPILE_ARGS],
@@ -706,6 +710,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "serve",
       about: "Run a server",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: SERVE_ARGS,
       arg_groups: &[PERMISSION_ARGS],
@@ -717,6 +723,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "eval",
       about: "Evaluate a script",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: EVAL_ARGS,
       arg_groups: &[PERMISSION_ARGS, COMPILE_ARGS],
@@ -728,6 +736,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "fmt",
       about: "Format source files",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: FMT_ARGS,
       arg_groups: &[],
@@ -739,6 +749,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "lint",
       about: "Lint source files",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: LINT_ARGS,
       arg_groups: &[],
@@ -750,6 +762,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "test",
       about: "Run tests",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: TEST_ARGS,
       arg_groups: &[PERMISSION_ARGS],
@@ -761,6 +775,8 @@ static TEST_ROOT: CommandDef = CommandDef {
     CommandDef {
       name: "upgrade",
       about: "Upgrade ende executable",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: UPGRADE_ARGS,
       arg_groups: &[],

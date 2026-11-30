@@ -1,0 +1,4 @@
+error: ende serve needs a script to serve.
+  Usage: ende serve [OPTIONS] <SCRIPT> [ARGS]...
+  Example: ende serve server.ts
+  See `ende serve --help` for the options.

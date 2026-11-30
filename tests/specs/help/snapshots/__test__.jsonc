@@ -1,0 +1,30 @@
+// (Ende only.) The help, as a pipe or a script sees it: wrapped to 80
+// columns, examples first, and a docs link last.
+{
+  "tests": {
+    "top_level": {
+      "args": "--help",
+      "output": "ende.out"
+    },
+    "run": {
+      "args": "run --help",
+      "output": "run.out"
+    },
+    "add": {
+      "args": "add --help",
+      "output": "add.out"
+    },
+    "test": {
+      "args": "test --help",
+      "output": "test.out"
+    },
+    "task": {
+      "args": "task --help",
+      "output": "task.out"
+    },
+    "outdated": {
+      "args": "outdated --help",
+      "output": "outdated.out"
+    }
+  }
+}

@@ -1,0 +1,3 @@
+Warning `-f` for `--filter` is deprecated and will stop working in a later release; use `--filter`.
+Task build (@x/a) echo built a
+built a

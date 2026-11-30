@@ -1,0 +1,104 @@
+// (Ende only.) Usage errors around help, and help that wins over them.
+{
+  "tests": {
+    "a_missing_argument": {
+      "args": "add",
+      "output": "missing_argument.out",
+      "exitCode": 2
+    },
+    "an_unknown_help_context": {
+      "args": "fmt --help=bogus",
+      "output": "error: invalid value 'bogus' for '--help': possible values: unstable, full\n",
+      "exitCode": 2
+    },
+    "help_wins_over_a_bad_flag": {
+      "args": "run -h --bogus",
+      "output": "Run a JavaScript or TypeScript program, or a task\n[WILDCARD]",
+      "exitCode": 0
+    },
+    "help_wins_over_a_bad_flag_before_it": {
+      "args": "run --bogus -h",
+      "output": "Run a JavaScript or TypeScript program, or a task\n[WILDCARD]",
+      "exitCode": 0
+    },
+    "help_wins_over_a_bad_value": {
+      "args": "completions bogus -h",
+      "output": "Generate shell completions\n[WILDCARD]",
+      "exitCode": 0
+    },
+    "help_unstable_lists_the_unstable_flags": {
+      "args": "run --help=unstable",
+      "output": "[WILDCARD]\nUnstable options:\n[WILDCARD]      --unstable-cron[WILDCARD]",
+      "exitCode": 0
+    },
+    // Each command that can't run without its argument says so, with the
+    // usage line its help shows.
+    "run_needs_a_script": {
+      "args": "run",
+      "output": "run_needs_a_script.out",
+      "exitCode": 2
+    },
+    "watch_needs_a_script": {
+      "args": "watch",
+      "output": "watch_needs_a_script.out",
+      "exitCode": 2
+    },
+    "serve_needs_a_script": {
+      "args": "serve",
+      "output": "serve_needs_a_script.out",
+      "exitCode": 2
+    },
+    "x_needs_a_package": {
+      "args": "x",
+      "output": "x_needs_a_package.out",
+      "exitCode": 2
+    },
+    "an_empty_help_context_is_the_default": {
+      "args": "fmt --help=",
+      "output": "Format source files\n[WILDCARD]",
+      "exitCode": 0
+    },
+    // After the folder, `ende init` takes only its own flags: help wins, and
+    // nothing is created.
+    "init_folder_then_help": {
+      "tempDir": true,
+      "steps": [
+        {
+          "args": "init my_app -h",
+          "output": "Initialize a new project\n[WILDCARD]"
+        },
+        {
+          "args": [
+            "eval",
+            "console.log(Ende.statSync('my_app').isDirectory())"
+          ],
+          "output": "[WILDCARD]NotFound[WILDCARD]",
+          "exitCode": 1
+        }
+      ]
+    },
+    "init_folder_then_a_bad_flag": {
+      "tempDir": true,
+      "steps": [
+        {
+          "args": "init my_app --bogus",
+          "output": "error: unexpected argument '--bogus' found\n",
+          "exitCode": 2
+        },
+        {
+          "args": [
+            "eval",
+            "console.log(Ende.statSync('my_app').isDirectory())"
+          ],
+          "output": "[WILDCARD]NotFound[WILDCARD]",
+          "exitCode": 1
+        }
+      ]
+    },
+    "a_test_module_from_stdin": {
+      "args": "test -",
+      "output": "error: ende test can't read tests from stdin ('-'). Save them to a file, such as main_test.ts, and pass its path.\n",
+      "exitCode": 2
+    }
+  }
+}

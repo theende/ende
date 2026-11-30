@@ -108,8 +108,10 @@ where
     // Confidence of 0.7 so that bar -> baz is suggested
     .filter(|(confidence, _)| *confidence > 0.8)
     .collect();
+  // (Ende only.) The closest match first (clap sorted it last and took it
+  // from the end): `instal` suggests 'install' before 'uninstall'.
   candidates
-    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
   candidates.into_iter().map(|(_, pv)| pv).collect()
 }
 

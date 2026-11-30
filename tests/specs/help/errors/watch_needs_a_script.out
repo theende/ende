@@ -1,0 +1,4 @@
+error: ende watch needs a script to run.
+  Usage: ende watch [OPTIONS] <SCRIPT> [ARGS]...
+  Example: ende watch main.ts
+  See `ende watch --help` for the options.

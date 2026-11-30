@@ -23,6 +23,7 @@ pub use error::CliError;
 pub use error::CliErrorKind;
 pub use error::shell_quote;
 pub use error::unknown_command;
+pub use parse::missing_argument_message;
 pub use parse::parse;
 pub use types::*;
 
@@ -30,3 +31,5 @@ pub use types::*;
 mod tests;
 #[cfg(test)]
 mod tests_full;
+#[cfg(test)]
+mod tests_help;

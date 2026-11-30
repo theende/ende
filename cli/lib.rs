@@ -282,13 +282,16 @@ async fn run_subcommand(
         // (Ende only.) A usage error: the message and any task list go to
         // stderr, and it exits 2 (see the exit codes in `ende --help`). A
         // config that fails to load is a failure (1), as anywhere else.
-        const NEEDS_A_SCRIPT: &str = "ende run needs a script or a task name.\n  Usage: ende run [OPTIONS] <SCRIPT_ARG> [ARGS]...\n  Example: ende run main.ts\n  See `ende run --help` for the options.";
+        let needs_a_script = ende_cli_parser::missing_argument_message(
+          &ende_cli_parser::defs::RUN_SUBCOMMAND,
+          "a script or a task name",
+        );
         let flags = Arc::new(flags);
         let factory = factory::CliFactory::from_flags(flags.clone());
         if !factory.cli_options()?.start_dir.has_ende_json() {
-          return Err(args::usage_error(NEEDS_A_SCRIPT));
+          return Err(args::usage_error(needs_a_script));
         }
-        log::error!("{}: {NEEDS_A_SCRIPT}\n", colors::red_bold("error"));
+        log::error!("{}: {needs_a_script}\n", colors::red_bold("error"));
         tools::task::execute_script(flags, task_flags)
           .await
           .map(|_| 2)

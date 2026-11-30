@@ -20,7 +20,7 @@
         },
         {
           "envs": { "ENDE_DIR": "./denodir" },
-          "args": "clean -e jsr_http2.ts",
+          "args": "clean --except jsr_http2.ts",
           "output": "[WILDCARD]"
         },
         {
@@ -51,7 +51,7 @@
         },
         {
           "envs": { "ENDE_DIR": "./denodir" },
-          "args": "clean -e --vendor vendor2.ts",
+          "args": "clean --except --vendor vendor2.ts",
           "output": "vendor_clean_output.out"
         },
         {

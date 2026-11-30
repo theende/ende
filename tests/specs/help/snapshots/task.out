@@ -1,0 +1,73 @@
+Run a task defined in the configuration file
+
+Examples:
+  List the tasks (in a project):
+    ende task
+  Run a task (in a project):
+    ende task dev
+  Run a task in every workspace member (in a project):
+    ende task -r build
+
+Usage: ende task [OPTIONS] [TASK] [ARGS]...
+
+Options:
+      --cwd <VALUE>       Specify the directory to run the task in
+  -c, --config <VALUE>    Configure different aspects of ende including
+                          TypeScript, linting, and code formatting.
+                            Typically the configuration file will be called
+                            `ende.json` or `ende.jsonc` and automatically
+                            detected; in that case this flag is not necessary.
+                            Docs: https://docs.ende.sh/go/config
+  -r, --recursive         Run the task in all projects in the workspace
+      --members           Run the task in all workspace members, but not in the
+                          workspace root
+      --filter <VALUE>    Filter members of the workspace by name, implies
+                          --recursive flag
+      --eval              Evaluate the passed value as if it was a task in a
+                          configuration file
+      --if-present        Exit with code 0 instead of an error when the task is
+                          not found
+      --no-prefix         Disable prefixing the output of concurrently-executing
+                          tasks with the task name
+  -j, --jobs <VALUE>      Maximum number of tasks to run concurrently. Overrides
+                          the ENDE_JOBS environment variable; defaults to the
+                          number of available CPUs. Use 1 to force sequential
+                          execution. Only affects runs where multiple tasks can
+                          run concurrently (workspace runs, or a task with
+                          parallelizable dependencies)
+      --env-file[=<VALUE>]
+                          Load environment variables from local file
+                            Only the first environment variable with a given key
+                            is used.
+                            Existing process environment variables are not
+                            overwritten, so if variables with the same names
+                            already exist in the environment, their values will
+                            be preserved.
+                            Where multiple declarations for the same environment
+                            variable exist in your .env file, the first one
+                            encountered is applied. This is determined by the
+                            order of the files you pass as arguments.
+      --lock[=<VALUE>]    Check the specified lock file. (If value is not
+                          provided, defaults to "./ende.lock")
+      --no-lock           Disable auto discovery of the lock file
+      --frozen-lockfile[=<VALUE>]
+                          Error out if lockfile is out of date
+
+Global options:
+  -h, --help[=<CONTEXT>]  Print help. --help=unstable also lists the
+                          --unstable-* flags; --help=full lists every flag
+  -V, --version           Print version
+  -L, --log-level <LEVEL>
+                          Set log level [possible values: trace, debug, info]
+  -q, --quiet             Suppress diagnostic output
+      --no-color          Turn off colored output, even with FORCE_COLOR set (as
+                          ENDE_NO_COLOR does). NO_COLOR and FORCE_COLOR=0 also
+                          turn it off, but FORCE_COLOR wins over NO_COLOR
+      --http-timeout <SECONDS>
+                          How long to wait on a server when fetching modules and
+                          packages: to connect, and for each piece of data (not
+                          the whole download). 0 waits forever. Defaults to 30
+                          seconds to connect and 60 for data (also set by
+                          ENDE_HTTP_TIMEOUT)
+
+Docs: https://docs.ende.sh/runtime/reference/cli/task/

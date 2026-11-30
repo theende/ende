@@ -1360,6 +1360,7 @@ fn format_stdin(
   file_path: &Path,
 ) -> Result<(), AnyError> {
   let mut source = String::new();
+  crate::util::console::note_reading_stdin();
   if stdin().read_to_string(&mut source).is_err() {
     bail!("Failed to read from stdin");
   }

@@ -6,6 +6,12 @@
 
 use crate::types::*;
 
+/// (Ende only.) The subcommands to offer: not `vendor` (removed) or
+/// `json_reference` (internal).
+fn listed(cmd: &CommandDef) -> impl Iterator<Item = &CommandDef> {
+  cmd.subcommands.iter().filter(|s| crate::help::is_listed(s))
+}
+
 /// Generate a completion script for the given shell.
 pub fn generate(shell: &str, cmd: &CommandDef) -> Vec<u8> {
   match shell {
@@ -22,7 +28,7 @@ fn generate_bash(cmd: &CommandDef) -> Vec<u8> {
   let mut out = String::new();
 
   // Collect all subcommand names
-  let subcmds: Vec<&str> = cmd.subcommands.iter().map(|s| s.name).collect();
+  let subcmds: Vec<&str> = listed(cmd).map(|s| s.name).collect();
   let subcmd_list = subcmds.join(" ");
 
   out.push_str(&format!(
@@ -44,7 +50,7 @@ fn generate_bash(cmd: &CommandDef) -> Vec<u8> {
   ));
 
   // Add subcommand detection
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     out.push_str(&format!(
             "            \"{name},{}\")\n                cmd=\"{name}__{}\"\n                ;;\n",
             sub.name,
@@ -80,7 +86,7 @@ fn generate_bash(cmd: &CommandDef) -> Vec<u8> {
   out.push_str("            return 0\n            ;;\n");
 
   // Subcommand completions
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     let sub_flags: Vec<String> = sub
       .all_args()
       .filter(|a| !a.hidden && !a.positional)
@@ -137,10 +143,11 @@ fn zsh_description(help: &str) -> String {
 }
 
 /// Render a flag as a single-quoted zsh `_arguments` spec, including its short
-/// form when it has one.
-fn zsh_flag_spec(arg: &ArgDef, long: &str) -> String {
+/// form when it has one. (Ende only.) `short` is the one that reaches the arg
+/// on its command (see `CommandDef::visible_short`).
+fn zsh_flag_spec(arg: &ArgDef, short: Option<char>, long: &str) -> String {
   let desc = zsh_description(arg.help);
-  match arg.short {
+  match short {
     Some(short) => {
       format!("'(-{short} --{long})'{{-{short},--{long}}}'{desc}'")
     }
@@ -158,7 +165,7 @@ fn generate_zsh(cmd: &CommandDef) -> Vec<u8> {
   out.push_str(&format!(
     "_{name}_commands() {{\n    local commands; commands=(\n"
   ));
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -203,7 +210,10 @@ fn generate_zsh(cmd: &CommandDef) -> Vec<u8> {
     if let Some(long) = arg.long
       && seen.insert(long)
     {
-      out.push_str(&format!("        {} \\\n", zsh_flag_spec(arg, long)));
+      out.push_str(&format!(
+        "        {} \\\n",
+        zsh_flag_spec(arg, arg.short, long)
+      ));
     }
   }
 
@@ -219,7 +229,7 @@ fn generate_zsh(cmd: &CommandDef) -> Vec<u8> {
   out.push_str("    case $state in\n    (args)\n");
   out.push_str("        case $line[1] in\n");
 
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -231,7 +241,7 @@ fn generate_zsh(cmd: &CommandDef) -> Vec<u8> {
       if let Some(long) = arg.long {
         out.push_str(&format!(
           "                {} \\\n",
-          zsh_flag_spec(arg, long)
+          zsh_flag_spec(arg, sub.visible_short(arg), long)
         ));
       }
     }
@@ -263,7 +273,7 @@ fn generate_fish(cmd: &CommandDef) -> Vec<u8> {
   out.push_str(&format!(
     "function __fish_{name}_no_subcommand\n    for i in (commandline -opc)\n"
   ));
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     out.push_str(&format!(
       "        if test $i = '{}'\n            return 1\n        end\n",
       sub.name
@@ -272,7 +282,7 @@ fn generate_fish(cmd: &CommandDef) -> Vec<u8> {
   out.push_str("    end\n    return 0\nend\n\n");
 
   // Subcommand completions
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -300,7 +310,7 @@ fn generate_fish(cmd: &CommandDef) -> Vec<u8> {
   out.push('\n');
 
   // Per-subcommand flags
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -346,7 +356,7 @@ fn generate_powershell(cmd: &CommandDef) -> Vec<u8> {
 
   // Root completions
   out.push_str(&format!("        '{name}' {{\n"));
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -359,7 +369,7 @@ fn generate_powershell(cmd: &CommandDef) -> Vec<u8> {
   out.push_str("        }\n");
 
   // Subcommand completions
-  for sub in cmd.subcommands {
+  for sub in listed(cmd) {
     if sub.name == "help" {
       continue;
     }
@@ -649,7 +659,7 @@ fn get_candidates(
       root
         .subcommands
         .iter()
-        .filter(|s| s.name != "help" && s.name != "json_reference")
+        .filter(|s| s.name != "help" && crate::help::is_listed(s))
         .filter(|s| s.name.starts_with(current))
         .map(|s| {
           let help = (!s.about.is_empty()).then(|| s.about.to_string());
@@ -686,7 +696,13 @@ fn get_candidates(
         flags.push((flag, help));
       }
     }
-    if want_flag && let Some(short) = arg.short {
+    // (Ende only.) A command's shared arg may have its short flag shadowed.
+    let short = if arg.global {
+      arg.short
+    } else {
+      active_cmd.visible_short(arg)
+    };
+    if want_flag && let Some(short) = short {
       let flag = format!("-{short}");
       if flag.starts_with(current) && current.len() <= 2 {
         flags.push((flag, None));
@@ -849,8 +865,8 @@ mod tests {
         assert!(line.ends_with("' \\") || line.ends_with('\''), "{line}");
       }
     }
-    // `--help` has no help text, so it gets no `[]` description at all.
-    assert!(s.contains("'(-h --help)'{-h,--help}'' \\"), "{s}");
+    // (Ende only.) `--help` has help text now.
+    assert!(s.contains("'(-h --help)'{-h,--help}'[Print help."), "{s}");
     assert!(s.contains("#compdef ende"), "{s}");
     assert!(
       s.contains("_describe -t commands 'ende commands' commands"),

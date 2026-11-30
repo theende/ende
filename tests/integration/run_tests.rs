@@ -3199,6 +3199,24 @@ fn term_dumb_ctrl_d_denies_on_its_own_line() {
     });
 }
 
+// (Ende only.) Reading a program or a file from a terminal says how to end
+// the input, so `ende fmt -` doesn't look stuck. (The test's pty isn't in
+// canonical mode, so a Ctrl-D here is no end of input; the piped specs
+// cover reading.)
+#[cfg(unix)]
+#[test]
+fn reading_stdin_from_a_terminal_says_how_to_finish() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  for command in ["run", "fmt", "lint"] {
+    context
+      .new_command()
+      .args_vec([command, "-"])
+      .with_pty(|mut console| {
+        console.expect("Reading from stdin (Ctrl-D to finish)");
+      });
+  }
+}
+
 // (Ende only.) Runs `ende` under `sh` in a pty and prints the terminal's
 // `echoctl`, `icanon` and `echo` settings before and after, so a test can
 // see that a prompt left them as they were, even after a Ctrl-C. The test's

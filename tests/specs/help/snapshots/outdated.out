@@ -1,0 +1,88 @@
+Find outdated dependencies
+
+Examples:
+  List the dependencies that have newer versions (network, in a project):
+    ende outdated
+  Update them to the latest versions (network, in a project):
+    ende outdated --update --latest
+  Include every workspace member (network, in a project):
+    ende outdated -r
+
+Usage: ende outdated [OPTIONS] [FILTERS]...
+
+Options:
+  -r, --recursive         Include all workspace members
+      --compatible        Only consider versions that satisfy semver
+                          requirements
+      --update            Update dependency versions
+      --latest            Consider the latest version, regardless of semver
+                          constraints
+  -i, --interactive       Interactively select which dependencies to update
+      --lockfile-only     Install only updating the lockfile
+      --env-file[=<VALUE>]
+                          Load environment variables from local file
+                            Only the first environment variable with a given key
+                            is used.
+                            Existing process environment variables are not
+                            overwritten, so if variables with the same names
+                            already exist in the environment, their values will
+                            be preserved.
+                            Where multiple declarations for the same environment
+                            variable exist in your .env file, the first one
+                            encountered is applied. This is determined by the
+                            order of the files you pass as arguments.
+      --no-check[=<VALUE>]
+                          Skip type-checking. If the value of "remote" is
+                          supplied, diagnostic errors from remote modules will
+                          be ignored
+      --import-map <VALUE>
+                          Load import map file from local file or remote URL
+                            Docs: https://docs.ende.sh/runtime/manual/basics/import_maps
+      --no-remote         Do not resolve remote modules
+      --vendor[=<VALUE>]  Toggles local vendor folder usage for remote modules
+  -c, --config <VALUE>    Configure different aspects of ende including
+                          TypeScript, linting, and code formatting.
+                            Typically the configuration file will be called
+                            `ende.json` or `ende.jsonc` and automatically
+                            detected; in that case this flag is not necessary.
+                            Docs: https://docs.ende.sh/go/config
+      --no-config         Disable automatic loading of the configuration file
+      --reload[=VALUE...]
+                          Reload source code cache (recompile TypeScript). With
+                          no value, reloads everything. Pass a comma-separated
+                          list of specifiers to reload only those modules;
+                          jsr:@ende/http/file-server,jsr:@ende/assert/equals
+                          reloads specific modules.
+      --lock[=<VALUE>]    Check the specified lock file. (If value is not
+                          provided, defaults to "./ende.lock")
+      --no-lock           Disable auto discovery of the lock file
+      --frozen-lockfile[=<VALUE>]
+                          Error out if lockfile is out of date
+      --cert <VALUE>      Load certificate authority from PEM encoded file
+      --unsafely-ignore-certificate-errors[=VALUE...]
+                          DANGER: Disables verification of TLS certificates
+      --min-dep-age <VALUE>
+                          (Unstable) The age in minutes, ISO-8601 duration or
+                          RFC3339 absolute timestamp (e.g. '120' for two hours,
+                          'P2D' for two days, '2025-09-16' for cutoff date,
+                          '2025-09-16T12:00:00+00:00' for cutoff time, '0' to
+                          disable)
+
+Global options:
+  -h, --help[=<CONTEXT>]  Print help. --help=unstable also lists the
+                          --unstable-* flags; --help=full lists every flag
+  -V, --version           Print version
+  -L, --log-level <LEVEL>
+                          Set log level [possible values: trace, debug, info]
+  -q, --quiet             Suppress diagnostic output
+      --no-color          Turn off colored output, even with FORCE_COLOR set (as
+                          ENDE_NO_COLOR does). NO_COLOR and FORCE_COLOR=0 also
+                          turn it off, but FORCE_COLOR wins over NO_COLOR
+      --http-timeout <SECONDS>
+                          How long to wait on a server when fetching modules and
+                          packages: to connect, and for each piece of data (not
+                          the whole download). 0 waits forever. Defaults to 30
+                          seconds to connect and 60 for data (also set by
+                          ENDE_HTTP_TIMEOUT)
+
+Docs: https://docs.ende.sh/runtime/reference/cli/outdated/

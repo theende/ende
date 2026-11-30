@@ -1,2 +1,4 @@
-[WILDCARD]error: No entrypoint given.
-  hint: Pass the main module, for example `ende desktop main.ts`.
+[WILDCARD]error: ende desktop needs a script to build into an app.
+  Usage: ende desktop [OPTIONS] <SCRIPT> [ARGS]...
+  Example: ende desktop main.ts
+  See `ende desktop --help` for the options.

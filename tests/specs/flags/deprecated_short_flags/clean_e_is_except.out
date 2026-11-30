@@ -1,0 +1,2 @@
+Warning `-e` for `--except` is deprecated and will stop working in a later release; use `--except`.
+[WILDCARD]

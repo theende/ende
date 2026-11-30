@@ -327,16 +327,8 @@ pub async fn run(flags: Arc<Flags>, x_flags: XFlags) -> Result<i32, AnyError> {
       write_shim(out_dir, shim_name)?;
       return Ok(0);
     }
+    // (Ende only.) A missing package is the parser's usage error now.
     XFlagsKind::Command(command) => command,
-    XFlagsKind::Print => {
-      // (Ende only.) A missing argument is a usage error: it goes to
-      // stderr and exits 2, not a hint on stdout with a success code.
-      log::error!(
-        "{}: ende x needs a JSR package or a URL to run.\n  Usage: ende x [OPTIONS] <PACKAGE> [ARGS]...\n  Example: ende x jsr:@ende/http/file-server\n  See `ende x --help` for the options.",
-        deno_terminal::colors::red_bold("error")
-      );
-      return Ok(2);
-    }
   };
   let factory = CliFactory::from_flags(flags.clone());
   let cli_options = factory.cli_options()?;

@@ -1,2 +1,4 @@
-error: No entrypoint given.
-  hint: Pass the main module, for example `ende compile main.ts`.
+error: ende compile needs a script to compile.
+  Usage: ende compile [OPTIONS] <SCRIPT> [ARGS]...
+  Example: ende compile main.ts
+  See `ende compile --help` for the options.

@@ -26,7 +26,7 @@
     },
     "missing_argument": {
       "args": "add",
-      "output": "error: the following required arguments were not provided: packages\n",
+      "output": "error: ende add needs <PACKAGES>.\n[WILDCARD]",
       "exitCode": 2
     },
     "unknown_subcommand": {
@@ -52,7 +52,7 @@
     },
     "no_entrypoint": {
       "args": "compile .",
-      "output": "error: No entrypoint given.\n[WILDCARD]",
+      "output": "error: ende compile needs a script to compile.\n[WILDCARD]",
       "exitCode": 2
     },
     "help_for_an_unknown_command": {

@@ -207,7 +207,8 @@ pub static COMPILE_ARGS: &[ArgDef] = &[
     .long("config")
     .action(ArgAction::Set)
     .num_args(NumArgs::Exact(1))
-.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and\n  automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
+// (Ende only.) No line break mid-sentence, as the help wraps.
+.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
   ArgDef::new("no-config")
     .long("no-config")
     .set_true()
@@ -539,6 +540,10 @@ static RUN_ARGS: &[ArgDef] = &[
     .positional()
     .action(ArgAction::Set)
     .num_args(NumArgs::Exact(1))
+    // (Ende only.) Required, but the CLI checks it: `ende run` lists the
+    // tasks first (and `ende watch` says so in `convert`).
+    .value_name("SCRIPT")
+    .required_by_command()
 .help("Script arg"),
   ArgDef::new("check")
     .long("check")
@@ -613,6 +618,21 @@ static RUN_ARG_GROUPS: &[&[ArgDef]] = &[
 pub static RUN_SUBCOMMAND: CommandDef = CommandDef {
   name: "run",
   about: "Run a JavaScript or TypeScript program, or a task",
+  examples: &[
+    Example {
+      about: "Run a local file",
+      command: "ende run main.ts",
+    },
+    Example {
+      about: "Allow network access to one host",
+      command: "ende run --allow-net=example.com main.ts",
+    },
+    Example {
+      about: "Read the program from stdin",
+      command: "cat main.ts | ende run -",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/run"),
   aliases: &[],
   args: RUN_ARGS,
   arg_groups: RUN_ARG_GROUPS,
@@ -625,6 +645,11 @@ pub static RUN_SUBCOMMAND: CommandDef = CommandDef {
 pub static WATCH_SUBCOMMAND: CommandDef = CommandDef {
   name: "watch",
   about: "Run a JavaScript or TypeScript program, watching for file changes and hot-replacing modules",
+  examples: &[Example {
+    about: "Run a file, hot-replacing modules as they change",
+    command: "ende watch main.ts",
+  }],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/watch/"),
   aliases: &[],
   args: RUN_ARGS,
   arg_groups: RUN_ARG_GROUPS,
@@ -637,12 +662,27 @@ pub static WATCH_SUBCOMMAND: CommandDef = CommandDef {
 pub static SERVE_SUBCOMMAND: CommandDef = CommandDef {
   name: "serve",
   about: "Run a server",
+  examples: &[
+    Example {
+      about: "Serve the default export of a file",
+      command: "ende serve server.ts",
+    },
+    Example {
+      about: "Serve on port 5050, restarting on changes",
+      command: "ende serve --watch --port 5050 server.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/serve"),
   aliases: &[],
   args: &[
     ArgDef::new("script_arg")
       .positional()
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
+      // (Ende only.) Without one, it served the current folder and failed.
+      .value_name("SCRIPT")
+      .required()
+      .needs("a script to serve")
 .help("Script arg"),
     ArgDef::new("port")
       .long("port")
@@ -727,12 +767,27 @@ pub static SERVE_SUBCOMMAND: CommandDef = CommandDef {
 pub static EVAL_SUBCOMMAND: CommandDef = CommandDef {
   name: "eval",
   about: "Evaluate a script from the command line",
+  examples: &[
+    Example {
+      about: "Run code given on the command line",
+      command: "ende eval \"console.log(1 + 2)\"",
+    },
+    Example {
+      about: "Print the value of an expression",
+      command: "ende eval -p \"2 ** 10\"",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/eval"),
   aliases: &[],
   args: &[
     ArgDef::new("code_arg")
       .positional()
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
+      // (Ende only.) No code is a usage error, not an empty program.
+      .value_name("CODE")
+      .required()
+      .needs("code to run")
 .help("Code to evaluate"),
     ArgDef::new("print").short('p').long("print").set_true()
 .help("print result to stdout"),
@@ -773,6 +828,21 @@ pub static EVAL_SUBCOMMAND: CommandDef = CommandDef {
 pub static FMT_SUBCOMMAND: CommandDef = CommandDef {
   name: "fmt",
   about: "Format source files",
+  examples: &[
+    Example {
+      about: "Format the files in this folder and below",
+      command: "ende fmt",
+    },
+    Example {
+      about: "Check the formatting without changing any file",
+      command: "ende fmt --check",
+    },
+    Example {
+      about: "Format code from stdin",
+      command: "cat main.ts | ende fmt -",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/fmt"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -878,7 +948,8 @@ pub static FMT_SUBCOMMAND: CommandDef = CommandDef {
       .long("config")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and\n  automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
+// (Ende only.) No line break mid-sentence, as the help wraps.
+.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
     ArgDef::new("no-config").long("no-config").set_true()
 .help("Disable automatic loading of the configuration file"),
     ArgDef::new("no-editorconfig")
@@ -917,6 +988,21 @@ pub static FMT_SUBCOMMAND: CommandDef = CommandDef {
 pub static LINT_SUBCOMMAND: CommandDef = CommandDef {
   name: "lint",
   about: "Lint source files",
+  examples: &[
+    Example {
+      about: "Lint the files in this folder and below",
+      command: "ende lint",
+    },
+    Example {
+      about: "Fix the problems that can be fixed",
+      command: "ende lint --fix",
+    },
+    Example {
+      about: "List the lint rules",
+      command: "ende lint --rules",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/lint"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -992,7 +1078,8 @@ pub static LINT_SUBCOMMAND: CommandDef = CommandDef {
       .long("config")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and\n  automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
+// (Ende only.) No line break mid-sentence, as the help wraps.
+.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
     ArgDef::new("no-config").long("no-config").set_true()
 .help("Disable automatic loading of the configuration file"),
     ArgDef::new("ext")
@@ -1029,6 +1116,21 @@ pub static LINT_SUBCOMMAND: CommandDef = CommandDef {
 pub static TEST_SUBCOMMAND: CommandDef = CommandDef {
   name: "test",
   about: "Run tests",
+  examples: &[
+    Example {
+      about: "Run every test file in this folder and below",
+      command: "ende test",
+    },
+    Example {
+      about: "Run one file",
+      command: "ende test src/fetch_test.ts",
+    },
+    Example {
+      about: "Run the tests whose names match",
+      command: "ende test --filter \"parses dates\"",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/test"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -1211,9 +1313,26 @@ pub static TEST_SUBCOMMAND: CommandDef = CommandDef {
 pub static UPGRADE_SUBCOMMAND: CommandDef = CommandDef {
   name: "upgrade",
   about: "Upgrade ende executable to given version",
+  examples: &[
+    Example {
+      about: "Upgrade to the latest version (network)",
+      command: "ende upgrade",
+    },
+    Example {
+      about: "Install a given version (network)",
+      command: "ende upgrade 2026.10.14",
+    },
+    Example {
+      about: "See what would change, without replacing anything (network)",
+      command: "ende upgrade --dry-run",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/upgrade"),
   aliases: &[],
   args: &[
     ArgDef::new("dry-run")
+      // (Ende only.) `-n` is --dry-run wherever there is one.
+      .short('n')
       .long("dry-run")
       .set_true()
       .help("Perform all checks without replacing old exe"),
@@ -1251,14 +1370,20 @@ pub static UPGRADE_SUBCOMMAND: CommandDef = CommandDef {
       .num_args(NumArgs::Exact(1))
       .value_name("VERSION")
       .help("Version (v2026.10.14), or pr 12345 to install from a PR"),
+    // (Ende only.) Hidden from the usage line: VERSION's help explains
+    // `pr 12345`.
     ArgDef::new("pr-number-positional")
       .positional()
       .action(ArgAction::Set)
-      .num_args(NumArgs::Optional),
+      .num_args(NumArgs::Optional)
+      .hidden(),
     ArgDef::new("pr")
       .long("pr")
       .action(ArgAction::Set)
-      .num_args(NumArgs::Exact(1)),
+      .num_args(NumArgs::Exact(1))
+      .value_name("NUMBER")
+      // (Ende only.)
+      .help("Install the build of a pull request, by its number (needs the GitHub CLI, `gh`)"),
     ArgDef::new("checksum")
       .long("checksum")
       .action(ArgAction::Set)
@@ -1269,7 +1394,10 @@ pub static UPGRADE_SUBCOMMAND: CommandDef = CommandDef {
     ArgDef::new("branch")
       .long("branch")
       .action(ArgAction::Set)
-      .num_args(NumArgs::Exact(1)),
+      .num_args(NumArgs::Exact(1))
+      .value_name("BRANCH")
+      // (Ende only.)
+      .help("Install the latest build of a branch (needs the GitHub CLI, `gh`)"),
     ArgDef::new("no-delta")
       .long("no-delta")
       .set_true()
@@ -1285,6 +1413,13 @@ pub static UPGRADE_SUBCOMMAND: CommandDef = CommandDef {
 pub static CACHE_SUBCOMMAND: CommandDef = CommandDef {
   name: "cache",
   about: "Cache the dependencies",
+  examples: &[
+    Example {
+      about: "Download and compile what a file imports (network)",
+      command: "ende cache main.ts",
+    },
+  ],
+  docs: None,
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -1324,6 +1459,21 @@ pub static CACHE_SUBCOMMAND: CommandDef = CommandDef {
 pub static CHECK_SUBCOMMAND: CommandDef = CommandDef {
   name: "check",
   about: "Type-check the dependencies",
+  examples: &[
+    Example {
+      about: "Type-check the project's modules",
+      command: "ende check",
+    },
+    Example {
+      about: "Type-check one file and what it imports",
+      command: "ende check main.ts",
+    },
+    Example {
+      about: "Type-check remote modules too (network)",
+      command: "ende check --all main.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/check"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -1391,6 +1541,17 @@ pub static CHECK_SUBCOMMAND: CommandDef = CommandDef {
 pub static INFO_SUBCOMMAND: CommandDef = CommandDef {
   name: "info",
   about: "Show info about cache or info related to source file",
+  examples: &[
+    Example {
+      about: "Show where Ende keeps its caches",
+      command: "ende info",
+    },
+    Example {
+      about: "Show a file's dependency tree",
+      command: "ende info main.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/info"),
   aliases: &[],
   args: &[
     ArgDef::new("file")
@@ -1416,12 +1577,25 @@ pub static INFO_SUBCOMMAND: CommandDef = CommandDef {
 pub static DOC_SUBCOMMAND: CommandDef = CommandDef {
   name: "doc",
   about: "Generate and show documentation for a module or built-ins",
+  examples: &[
+    Example {
+      about: "Show the documentation of a module",
+      command: "ende doc mod.ts",
+    },
+    Example {
+      about: "Write HTML documentation to ./docs",
+      command: "ende doc --html --name=\"My library\" mod.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/doc"),
   aliases: &[],
   args: &[
     ArgDef::new("source_file")
       .positional()
       .action(ArgAction::Append)
-      .num_args(NumArgs::ZeroOrMore),
+      .num_args(NumArgs::ZeroOrMore)
+      // (Ende only.) A name users know.
+      .value_name("FILES"),
     ArgDef::new("json").long("json").set_true()
 .help("Output documentation in JSON format"),
     ArgDef::new("private").long("private").set_true()
@@ -1484,12 +1658,29 @@ pub static DOC_SUBCOMMAND: CommandDef = CommandDef {
 pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
   name: "task",
   about: "Run a task defined in the configuration file",
+  examples: &[
+    Example {
+      about: "List the tasks (in a project)",
+      command: "ende task",
+    },
+    Example {
+      about: "Run a task (in a project)",
+      command: "ende task dev",
+    },
+    Example {
+      about: "Run a task in every workspace member (in a project)",
+      command: "ende task -r build",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/task/"),
   aliases: &[],
   args: &[
     ArgDef::new("task_name")
       .positional()
       .action(ArgAction::Set)
-      .num_args(NumArgs::Optional),
+      .num_args(NumArgs::Optional)
+      // (Ende only.) A name users know.
+      .value_name("TASK"),
     ArgDef::new("cwd")
       .long("cwd")
       .action(ArgAction::Set)
@@ -1500,7 +1691,8 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
       .long("config")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and\n  automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
+// (Ende only.) No line break mid-sentence, as the help wraps.
+.help("Configure different aspects of ende including TypeScript, linting, and code formatting.\n  Typically the configuration file will be called `ende.json` or `ende.jsonc` and automatically detected; in that case this flag is not necessary.\n  Docs: https://docs.ende.sh/go/config"),
     ArgDef::new("recursive")
       .short('r')
       .long("recursive")
@@ -1512,7 +1704,9 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
       .conflicts_with(&["recursive", "filter"])
 .help("Run the task in all workspace members, but not in the workspace root"),
     ArgDef::new("filter")
-      .short('f')
+      // (Ende only.) `-f` is --force elsewhere; it still works here, with a
+      // warning, for a release.
+      .deprecated_short('f')
       .long("filter")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
@@ -1529,7 +1723,8 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
       .long_aliases(&["concurrency"])
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-.help("Maximum number of tasks to run concurrently.\nOverrides the ENDE_JOBS environment variable; defaults to the number of\navailable CPUs. Use 1 to force sequential execution. Only affects runs\nwhere multiple tasks can run concurrently (workspace runs, or a task with\nparallelizable dependencies)"),
+// (Ende only.) One paragraph, which the help wraps.
+.help("Maximum number of tasks to run concurrently. Overrides the ENDE_JOBS environment variable; defaults to the number of available CPUs. Use 1 to force sequential execution. Only affects runs where multiple tasks can run concurrently (workspace runs, or a task with parallelizable dependencies)"),
     ArgDef::new("env-file")
       .long("env-file")
       .long_aliases(&["env"])
@@ -1565,6 +1760,17 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
 pub static BENCH_SUBCOMMAND: CommandDef = CommandDef {
   name: "bench",
   about: "Run benchmarks",
+  examples: &[
+    Example {
+      about: "Run every benchmark file in this folder and below",
+      command: "ende bench",
+    },
+    Example {
+      about: "Run one file",
+      command: "ende bench parse_bench.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/bench"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -1646,12 +1852,31 @@ pub static BENCH_SUBCOMMAND: CommandDef = CommandDef {
 pub static COMPILE_SUBCOMMAND: CommandDef = CommandDef {
   name: "compile",
   about: "Compile the script into a self contained executable",
+  examples: &[
+    Example {
+      about: "Compile a program into ./main (network)",
+      command: "ende compile main.ts",
+    },
+    Example {
+      about: "Compile with all permissions, to a given path (network)",
+      command: "ende compile -A -o dist/app main.ts",
+    },
+    Example {
+      about: "Compile for Linux (network)",
+      command: "ende compile --target=x86_64-unknown-linux-gnu main.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/compile"),
   aliases: &[],
   args: &[
     ArgDef::new("source_file")
       .positional()
       .action(ArgAction::Set)
-      .num_args(NumArgs::Exact(1)),
+      .num_args(NumArgs::Exact(1))
+      // (Ende only.) Required, but the CLI checks it, to tell a folder from
+      // a file.
+      .value_name("SCRIPT")
+      .required_by_command(),
     ArgDef::new("output")
       .short('o')
       .long("output")
@@ -1757,6 +1982,17 @@ pub static COMPILE_SUBCOMMAND: CommandDef = CommandDef {
 pub static COVERAGE_SUBCOMMAND: CommandDef = CommandDef {
   name: "coverage",
   about: "Print coverage reports",
+  examples: &[
+    Example {
+      about: "Report the coverage of a test run with --coverage",
+      command: "ende coverage",
+    },
+    Example {
+      about: "Write the report as HTML",
+      command: "ende coverage --html",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/coverage"),
   aliases: &[],
   args: &[
     ArgDef::new("files")
@@ -1814,6 +2050,17 @@ pub static COVERAGE_SUBCOMMAND: CommandDef = CommandDef {
 pub static REPL_SUBCOMMAND: CommandDef = CommandDef {
   name: "repl",
   about: "Start an interactive Read-Eval-Print Loop (REPL) for Ende",
+  examples: &[
+    Example {
+      about: "Start the REPL",
+      command: "ende repl",
+    },
+    Example {
+      about: "Run some code first",
+      command: "ende repl --eval \"const answer = 42\"",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/repl/"),
   aliases: &[],
   args: &[
     ArgDef::new("eval")
@@ -1827,7 +2074,11 @@ pub static REPL_SUBCOMMAND: CommandDef = CommandDef {
       .num_args(NumArgs::OneOrMore)
       .value_delimiter(',')
 .help("Evaluates the provided file(s) as scripts when the REPL starts. Accepts file paths and URLs"),
-    ArgDef::new("json").long("json").set_true(),
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      // (Ende only.)
+      .help("Take code and send results as JSON messages over file descriptor 3, instead of showing a prompt, for programs that drive the REPL"),
     ArgDef::new("env-file")
       .long("env-file")
       .long_aliases(&["env"])
@@ -1852,16 +2103,35 @@ pub static REPL_SUBCOMMAND: CommandDef = CommandDef {
 pub static INSTALL_SUBCOMMAND: CommandDef = CommandDef {
   name: "install",
   about: "Installs dependencies either in the local project or globally to a bin directory",
+  examples: &[
+    Example {
+      about: "Install the dependencies in ende.json (network, in a project)",
+      command: "ende install",
+    },
+    Example {
+      about: "Install what an entry point imports (network)",
+      command: "ende install -e main.ts",
+    },
+    Example {
+      about: "Install a tool on your PATH (network)",
+      command: "ende install -g -N -R jsr:@ende/http/file-server",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/install/"),
   aliases: &["i"],
   args: &[
     ArgDef::new("cmd")
       .positional()
       .action(ArgAction::Append)
-      .num_args(NumArgs::ZeroOrMore),
+      .num_args(NumArgs::ZeroOrMore)
+      // (Ende only.) A name users know.
+      .value_name("PACKAGES"),
     ArgDef::new("global").short('g').long("global").set_true()
 .help("Install a package or script as a globally available executable"),
     ArgDef::new("name")
-      .short('n')
+      // (Ende only.) `-n` is --dry-run elsewhere; it still works here, with a
+      // warning, for a release.
+      .deprecated_short('n')
       .long("name")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
@@ -1947,6 +2217,17 @@ pub static INSTALL_SUBCOMMAND: CommandDef = CommandDef {
 pub static UNINSTALL_SUBCOMMAND: CommandDef = CommandDef {
   name: "uninstall",
   about: "Uninstalls a dependency or an executable script in the installation root's bin directory",
+  examples: &[
+    Example {
+      about: "Remove a dependency (in a project)",
+      command: "ende uninstall @ende/path",
+    },
+    Example {
+      about: "Remove a tool installed with -g",
+      command: "ende uninstall -g file-server",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/uninstall/"),
   aliases: &[],
   args: &[
     ArgDef::new("packages")
@@ -1980,6 +2261,11 @@ pub static UNINSTALL_SUBCOMMAND: CommandDef = CommandDef {
 pub static TYPES_SUBCOMMAND: CommandDef = CommandDef {
   name: "types",
   about: "Print runtime TypeScript declarations",
+  examples: &[Example {
+    about: "Write Ende's type declarations to a file",
+    command: "ende types > ende.d.ts",
+  }],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/types/"),
   aliases: &[],
   args: &[],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
@@ -1992,6 +2278,17 @@ pub static TYPES_SUBCOMMAND: CommandDef = CommandDef {
 pub static COMPLETIONS_SUBCOMMAND: CommandDef = CommandDef {
   name: "completions",
   about: "Generate shell completions",
+  examples: &[
+    Example {
+      about: "Write zsh completions to a file",
+      command: "ende completions zsh > _ende",
+    },
+    Example {
+      about: "Load bash completions in this shell",
+      command: "source <(ende completions bash)",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/completions/"),
   aliases: &[],
   args: &[
     ArgDef::new("shell")
@@ -2015,42 +2312,85 @@ pub static COMPLETIONS_SUBCOMMAND: CommandDef = CommandDef {
   keep_double_dash: false,
 };
 
+static INIT_FLAGS: &[ArgDef] = &[
+  ArgDef::new("lib")
+    .long("lib")
+    .set_true()
+    .help("Generate an example library project"),
+  ArgDef::new("serve")
+    .long("serve")
+    .set_true()
+    .conflicts_with(&["lib"])
+    .help("Generate an example project for `ende serve`"),
+  ArgDef::new("jsr")
+    .long("jsr")
+    .set_true()
+    .conflicts_with(&["lib", "serve", "empty"])
+    .help("Generate a project from a JSR package"),
+  ArgDef::new("empty")
+    .long("empty")
+    .set_true()
+    .conflicts_with(&["lib", "serve", "jsr"])
+    .help("Generate a minimal project with just main.ts and ende.json"),
+  ArgDef::new("yes")
+    .short('y')
+    .long("yes")
+    .set_true()
+    .help("Bypass the prompt and run with full permissions"),
+];
+
+/// (Ende only.) What may follow `ende init <DIR>`: init's own flags and the
+/// global ones, so `ende init app -h` shows help and `ende init app --bogus`
+/// is an error. (Without --jsr nothing after the folder is passed on.)
+pub static INIT_AFTER_DIR: CommandDef = CommandDef {
+  name: "init",
+  about: "",
+  examples: &[],
+  docs: None,
+  aliases: &[],
+  args: &[],
+  arg_groups: &[
+    INIT_FLAGS,
+    GLOBAL_ARGS,
+    UNSTABLE_DEPRECATED_ARG,
+    UNSTABLE_FEATURE_ARGS,
+  ],
+  subcommands: &[],
+  default_subcommand: None,
+  trailing_var_arg: false,
+  keep_double_dash: false,
+};
+
 pub static INIT_SUBCOMMAND: CommandDef = CommandDef {
   name: "init",
   about: "Initialize a new project",
+  examples: &[
+    Example {
+      about: "Start a project in this folder",
+      command: "ende init",
+    },
+    Example {
+      about: "Start a project in a new folder",
+      command: "ende init my_project",
+    },
+    Example {
+      about: "Start a library project",
+      command: "ende init --lib",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/init/"),
   aliases: &[],
   args: &[
+    // The folder, or with --jsr the package and the arguments for its
+    // initializer. (Ende only.) After the folder, `convert` parses init's
+    // own flags again (see `INIT_AFTER_DIR`).
     ArgDef::new("args")
       .positional()
       .action(ArgAction::Append)
       .num_args(NumArgs::ZeroOrMore)
       .trailing(),
-    ArgDef::new("lib")
-      .long("lib")
-      .set_true()
-      .help("Generate an example library project"),
-    ArgDef::new("serve")
-      .long("serve")
-      .set_true()
-      .conflicts_with(&["lib"])
-      .help("Generate an example project for `ende serve`"),
-    ArgDef::new("jsr")
-      .long("jsr")
-      .set_true()
-      .conflicts_with(&["lib", "serve", "empty"])
-      .help("Generate a project from a JSR package"),
-    ArgDef::new("empty")
-      .long("empty")
-      .set_true()
-      .conflicts_with(&["lib", "serve", "jsr"])
-      .help("Generate a minimal project with just main.ts and ende.json"),
-    ArgDef::new("yes")
-      .short('y')
-      .long("yes")
-      .set_true()
-      .help("Bypass the prompt and run with full permissions"),
   ],
-  arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
+  arg_groups: &[INIT_FLAGS, UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
   subcommands: &[],
   default_subcommand: None,
   trailing_var_arg: true,
@@ -2060,6 +2400,17 @@ pub static INIT_SUBCOMMAND: CommandDef = CommandDef {
 pub static CREATE_SUBCOMMAND: CommandDef = CommandDef {
   name: "create",
   about: "Create a project from a template",
+  examples: &[
+    Example {
+      about: "Create a project from a JSR template (network)",
+      command: "ende create jsr:@my-scope/my-template",
+    },
+    Example {
+      about: "Pass arguments to the template (network)",
+      command: "ende create jsr:@my-scope/my-template -- --force",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/create/"),
   aliases: &[],
   args: &[
     ArgDef::new("package")
@@ -2089,6 +2440,17 @@ pub static CREATE_SUBCOMMAND: CommandDef = CommandDef {
 pub static PUBLISH_SUBCOMMAND: CommandDef = CommandDef {
   name: "publish",
   about: "Publish the current working directory's package or workspace",
+  examples: &[
+    Example {
+      about: "Check the package without publishing it (network, in a project)",
+      command: "ende publish --dry-run",
+    },
+    Example {
+      about: "Publish the package to JSR (network, in a project)",
+      command: "ende publish",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/publish/"),
   aliases: &[],
   args: &[
     ArgDef::new("token")
@@ -2096,7 +2458,11 @@ pub static PUBLISH_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
 .help("The API token to use when publishing. If unset, interactive authentication is be used"),
-    ArgDef::new("dry-run").long("dry-run").set_true()
+    ArgDef::new("dry-run")
+      // (Ende only.) `-n` is --dry-run wherever there is one.
+      .short('n')
+      .long("dry-run")
+      .set_true()
 .help("Prepare the package for publishing performing all checks and validations without uploading"),
     ArgDef::new("allow-slow-types")
       .long("allow-slow-types")
@@ -2137,6 +2503,17 @@ pub static PUBLISH_SUBCOMMAND: CommandDef = CommandDef {
 pub static ADD_SUBCOMMAND: CommandDef = CommandDef {
   name: "add",
   about: "Add dependencies",
+  examples: &[
+    Example {
+      about: "Add a package from JSR (network)",
+      command: "ende add jsr:@ende/path",
+    },
+    Example {
+      about: "Add an exact version, without the caret (network)",
+      command: "ende add --save-exact jsr:@ende/path@1.0.0",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/add/"),
   aliases: &[],
   args: &[
     ArgDef::new("packages")
@@ -2193,6 +2570,11 @@ pub static ADD_SUBCOMMAND: CommandDef = CommandDef {
 pub static REMOVE_SUBCOMMAND: CommandDef = CommandDef {
   name: "remove",
   about: "Remove dependencies",
+  examples: &[Example {
+    about: "Remove a dependency (in a project)",
+    command: "ende remove @ende/path",
+  }],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/remove/"),
   aliases: &["rm"],
   args: &[
     ArgDef::new("packages")
@@ -2228,6 +2610,21 @@ pub static REMOVE_SUBCOMMAND: CommandDef = CommandDef {
 pub static OUTDATED_SUBCOMMAND: CommandDef = CommandDef {
   name: "outdated",
   about: "Find outdated dependencies",
+  examples: &[
+    Example {
+      about: "List the dependencies that have newer versions (network, in a project)",
+      command: "ende outdated",
+    },
+    Example {
+      about: "Update them to the latest versions (network, in a project)",
+      command: "ende outdated --update --latest",
+    },
+    Example {
+      about: "Include every workspace member (network, in a project)",
+      command: "ende outdated -r",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/outdated/"),
   aliases: &[],
   args: &[
     ArgDef::new("filters")
@@ -2242,7 +2639,9 @@ pub static OUTDATED_SUBCOMMAND: CommandDef = CommandDef {
 .help("Include all workspace members"),
     ArgDef::new("compatible").long("compatible").set_true()
 .help("Only consider versions that satisfy semver requirements"),
-    ArgDef::new("update").long("update").short('u').set_true()
+    // (Ende only.) `-u` is `ende test --update-snapshots`, and `ende update`
+    // does this; `-u` still works here, with a warning, for a release.
+    ArgDef::new("update").long("update").deprecated_short('u').set_true()
 .help("Update dependency versions"),
     ArgDef::new("latest")
       .long("latest")
@@ -2277,6 +2676,17 @@ pub static OUTDATED_SUBCOMMAND: CommandDef = CommandDef {
 pub static UPDATE_SUBCOMMAND: CommandDef = CommandDef {
   name: "update",
   about: "Update outdated dependencies",
+  examples: &[
+    Example {
+      about: "Update the dependencies within their version ranges (network, in a project)",
+      command: "ende update",
+    },
+    Example {
+      about: "Update one package to its latest version (network, in a project)",
+      command: "ende update --latest @ende/path",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/update/"),
   aliases: &[],
   args: &[
     ArgDef::new("filters")
@@ -2320,18 +2730,39 @@ pub static UPDATE_SUBCOMMAND: CommandDef = CommandDef {
 pub static CLEAN_SUBCOMMAND: CommandDef = CommandDef {
   name: "clean",
   about: "Remove the cache directory",
+  examples: &[
+    Example {
+      about: "Remove Ende's cache folder",
+      command: "ende clean",
+    },
+    Example {
+      about: "List what would be removed",
+      command: "ende clean --dry-run",
+    },
+    Example {
+      about: "Keep what a file needs",
+      command: "ende clean --except main.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/clean/"),
   aliases: &[],
   args: &[
     ArgDef::new("except-paths")
       .positional()
       .action(ArgAction::Append)
-      .num_args(NumArgs::ZeroOrMore),
+      .num_args(NumArgs::ZeroOrMore)
+      // (Ende only.) A name users know.
+      .value_name("PATHS"),
     ArgDef::new("except")
       .long("except")
-      .short('e')
+      // (Ende only.) `-e` is `ende install --entrypoint`; it still works
+      // here, with a warning, for a release.
+      .deprecated_short('e')
       .set_true()
       .help("Retain cache data needed by the given files"),
     ArgDef::new("dry-run")
+      // (Ende only.) `-n` is --dry-run wherever there is one.
+      .short('n')
       .long("dry-run")
       .set_true()
       .help("Show what would be removed without performing any actions"),
@@ -2352,6 +2783,21 @@ pub static CLEAN_SUBCOMMAND: CommandDef = CommandDef {
 pub static LIST_SUBCOMMAND: CommandDef = CommandDef {
   name: "list",
   about: "List the dependencies declared in ende.json",
+  examples: &[
+    Example {
+      about: "List the dependencies (in a project)",
+      command: "ende list",
+    },
+    Example {
+      about: "Show two levels of the tree (in a project)",
+      command: "ende list --depth 2",
+    },
+    Example {
+      about: "List only some packages (in a project)",
+      command: "ende list \"@ende/*\"",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/list/"),
   aliases: &[],
   args: &[
     ArgDef::new("filters")
@@ -2381,6 +2827,11 @@ pub static LIST_SUBCOMMAND: CommandDef = CommandDef {
 pub static LSP_SUBCOMMAND: CommandDef = CommandDef {
   name: "lsp",
   about: "Start the language server",
+  examples: &[Example {
+    about: "Start the language server (editors do this for you)",
+    command: "ende lsp",
+  }],
+  docs: Some("https://docs.ende.sh/go/lsp"),
   aliases: &[],
   args: &[],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
@@ -2393,6 +2844,8 @@ pub static LSP_SUBCOMMAND: CommandDef = CommandDef {
 pub static VENDOR_SUBCOMMAND: CommandDef = CommandDef {
   name: "vendor",
   about: "`ende vendor` was removed.\n\nSee the Migration Guide for migration instructions: https://docs.ende.sh/runtime/manual/advanced/migrate_deprecations",
+  examples: &[],
+  docs: None,
   aliases: &[],
   args: &[
     ArgDef::new("help")
@@ -2425,6 +2878,17 @@ pub static VENDOR_SUBCOMMAND: CommandDef = CommandDef {
 pub static X_SUBCOMMAND: CommandDef = CommandDef {
   name: "x",
   about: "Run a package from JSR or a URL, like npx",
+  examples: &[
+    Example {
+      about: "Run a package from JSR (network)",
+      command: "ende x jsr:@ende/http/file-server",
+    },
+    Example {
+      about: "Run it with all permissions (network)",
+      command: "ende x -A jsr:@ende/http/file-server .",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/x/"),
   aliases: &[],
   args: &[
     ArgDef::new("script_arg")
@@ -2432,6 +2896,11 @@ pub static X_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Append)
       .num_args(NumArgs::ZeroOrMore)
       .trailing()
+      // (Ende only.) The package, then its arguments. `--install-alias`
+      // excludes it, and so waives it.
+      .value_name("PACKAGE")
+      .required()
+      .needs("a JSR package or a URL to run")
 .help("Script arg"),
     ArgDef::new("yes")
       .short('y')
@@ -2440,7 +2909,9 @@ pub static X_SUBCOMMAND: CommandDef = CommandDef {
       .conflicts_with(&["install-alias"])
 .help("Assume confirmation for all prompts"),
     ArgDef::new("package")
-      .short('p')
+      // (Ende only.) `-p` is `ende eval --print`; it still works here, with
+      // a warning, for a release.
+      .deprecated_short('p')
       .long("package")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
@@ -2483,6 +2954,8 @@ pub static X_SUBCOMMAND: CommandDef = CommandDef {
 pub static JSON_REFERENCE_SUBCOMMAND: CommandDef = CommandDef {
   name: "json_reference",
   about: "",
+  examples: &[],
+  docs: None,
   aliases: &[],
   args: &[],
   arg_groups: &[],
@@ -2495,11 +2968,18 @@ pub static JSON_REFERENCE_SUBCOMMAND: CommandDef = CommandDef {
 pub static HELP_SUBCOMMAND: CommandDef = CommandDef {
   name: "help",
   about: "Show help for a command",
+  examples: &[Example {
+    about: "Show the help for a command",
+    command: "ende help fmt",
+  }],
+  docs: None,
   aliases: &[],
   args: &[ArgDef::new("subcommand")
     .positional()
     .action(ArgAction::Set)
-    .num_args(NumArgs::Optional)],
+    .num_args(NumArgs::Optional)
+    // (Ende only.) A name users know.
+    .value_name("COMMAND")],
   arg_groups: &[],
   subcommands: &[],
   default_subcommand: None,
@@ -2526,7 +3006,10 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
     .action(ArgAction::Append)
     .num_args(NumArgs::Optional)
     .require_equals()
-    .global(),
+    .value_name("CONTEXT")
+    .global()
+    // (Ende only.)
+.help("Print help. --help=unstable also lists the --unstable-* flags; --help=full lists every flag"),
   ArgDef::new("version")
     .short('V')
     .long("version")
@@ -2539,6 +3022,7 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
     .long("log-level")
     .action(ArgAction::Set)
     .num_args(NumArgs::Exact(1))
+    .value_name("LEVEL")
     .value_parser(ValueParser::Choices(&["trace", "debug", "info"]))
     .global()
 .help("Set log level"),
@@ -2568,12 +3052,31 @@ pub static GLOBAL_ARGS: &[ArgDef] = &[
 pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
   name: "desktop",
   about: "Compile a script into a desktop application",
+  examples: &[
+    Example {
+      about: "Package a desktop app for this platform (network)",
+      command: "ende desktop main.ts",
+    },
+    Example {
+      about: "Run it, hot-replacing modules as they change (network)",
+      command: "ende desktop --hmr main.ts",
+    },
+    Example {
+      about: "Package it as a macOS disk image (network)",
+      command: "ende desktop -o MyApp.dmg main.ts",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/go/desktop"),
   aliases: &[],
   args: &[
     ArgDef::new("script_arg")
       .positional()
       .action(ArgAction::Append)
       .num_args(NumArgs::ZeroOrMore)
+      // (Ende only.) Required, but the CLI checks it, to tell a folder from
+      // a file.
+      .value_name("SCRIPT")
+      .required_by_command()
 .help("Script arg"),
     ArgDef::new("check")
       .long("check")
@@ -2675,6 +3178,13 @@ pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
 pub static CI_SUBCOMMAND: CommandDef = CommandDef {
   name: "ci",
   about: "Install dependencies from a lockfile in a frozen state",
+  examples: &[
+    Example {
+      about: "Install exactly what ende.lock records (network, in a project)",
+      command: "ende ci",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/ci/"),
   aliases: &[],
   args: &[
     ArgDef::new("env-file")
@@ -2695,6 +3205,17 @@ pub static CI_SUBCOMMAND: CommandDef = CommandDef {
 pub static BUMP_VERSION_SUBCOMMAND: CommandDef = CommandDef {
   name: "bump-version",
   about: "Update version in the configuration file",
+  examples: &[
+    Example {
+      about: "Bump the patch version (in a project)",
+      command: "ende bump-version patch",
+    },
+    Example {
+      about: "Show the change without writing it (in a project)",
+      command: "ende bump-version --dry-run minor",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/bump_version/"),
   aliases: &[],
   args: &[
     ArgDef::new("increment")
@@ -2709,7 +3230,11 @@ pub static BUMP_VERSION_SUBCOMMAND: CommandDef = CommandDef {
 .help("Bump every package in the workspace (auto-detected at the workspace root)"),
     ArgDef::new("no-workspace").long("no-workspace").set_true()
 .help("Disable workspace mode and only bump the ende.json in the current directory"),
-    ArgDef::new("dry-run").long("dry-run").set_true()
+    ArgDef::new("dry-run")
+      // (Ende only.) `-n` is --dry-run wherever there is one.
+      .short('n')
+      .long("dry-run")
+      .set_true()
 .help("Print the planned changes without writing any files"),
     ArgDef::new("start")
       .long("start")
@@ -2749,13 +3274,26 @@ pub static BUMP_VERSION_SUBCOMMAND: CommandDef = CommandDef {
 pub static TRANSPILE_SUBCOMMAND: CommandDef = CommandDef {
   name: "transpile",
   about: "Transpile TypeScript/JSX/TSX files to JavaScript",
+  examples: &[
+    Example {
+      about: "Transpile one file",
+      command: "ende transpile main.ts -o dist/main.js",
+    },
+    Example {
+      about: "Transpile several files into a folder",
+      command: "ende transpile src/main.ts src/util.ts --outdir dist",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/transpile/"),
   aliases: &[],
   args: &[
     ArgDef::new("file")
       .positional()
       .action(ArgAction::Append)
       .num_args(NumArgs::OneOrMore)
-      .required(),
+      .required()
+      // (Ende only.) A name users know.
+      .value_name("FILES"),
     ArgDef::new("output")
       .long("output")
       .short('o')
@@ -2774,7 +3312,8 @@ pub static TRANSPILE_SUBCOMMAND: CommandDef = CommandDef {
       .num_args(NumArgs::Exact(1))
       .default_value("none")
       .value_parser(ValueParser::Choices(&["none", "inline", "separate"]))
-      .help("Source map mode: none, inline, or separate"),
+      // (Ende only.) The values are listed by the help.
+      .help("Source map mode"),
     ArgDef::new("declaration")
       .long("declaration")
       .set_true()
@@ -2798,6 +3337,13 @@ pub static TRANSPILE_SUBCOMMAND: CommandDef = CommandDef {
 pub static WHY_SUBCOMMAND: CommandDef = CommandDef {
   name: "why",
   about: "Show why a package is installed",
+  examples: &[
+    Example {
+      about: "Show what depends on a package (in a project)",
+      command: "ende why @ende/path",
+    },
+  ],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/why/"),
   aliases: &[],
   args: &[
     ArgDef::new("package").positional().required()
@@ -2823,6 +3369,21 @@ pub static WHY_SUBCOMMAND: CommandDef = CommandDef {
 pub static GRANTS_SUBCOMMAND: CommandDef = CommandDef {
   name: "grants",
   about: "Show which dependencies run sandboxed and what each may do\n\nThe approval shown for each rule is judged with the permission flags you pass to this command, so pass the same ones as `ende run`.",
+  examples: &[
+    Example {
+      about: "Show what each sandboxed dependency may do",
+      command: "ende grants main.ts",
+    },
+    Example {
+      about: "Judge the rules with the flags you run with",
+      command: "ende grants --allow-net main.ts",
+    },
+    Example {
+      about: "Print the report as JSON",
+      command: "ende grants --json main.ts",
+    },
+  ],
+  docs: None,
   aliases: &["audit"],
   args: &[
     ArgDef::new("files")
@@ -2851,6 +3412,11 @@ pub static GRANTS_SUBCOMMAND: CommandDef = CommandDef {
 pub static LINK_SUBCOMMAND: CommandDef = CommandDef {
   name: "link",
   about: "Link a local JSR package into the current project for development",
+  examples: &[Example {
+    about: "Use a local copy of a JSR package (in a project)",
+    command: "ende link ../my-local-pkg",
+  }],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/link/"),
   aliases: &[],
   args: &[
     ArgDef::new("paths")
@@ -2874,6 +3440,11 @@ pub static LINK_SUBCOMMAND: CommandDef = CommandDef {
 pub static UNLINK_SUBCOMMAND: CommandDef = CommandDef {
   name: "unlink",
   about: "Remove a linked local package from the current project",
+  examples: &[Example {
+    about: "Stop using the local copy (in a project)",
+    command: "ende unlink ../my-local-pkg",
+  }],
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/unlink/"),
   aliases: &[],
   args: &[
     ArgDef::new("names_or_paths")
@@ -2881,6 +3452,8 @@ pub static UNLINK_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Append)
       .num_args(NumArgs::OneOrMore)
       .required()
+      // (Ende only.) A name users know.
+      .value_name("PACKAGES")
       .help("Linked package names or paths to remove"),
     ArgDef::new("lockfile-only")
       .long("lockfile-only")
@@ -2897,6 +3470,21 @@ pub static UNLINK_SUBCOMMAND: CommandDef = CommandDef {
 pub static ENDE_ROOT: CommandDef = CommandDef {
   name: "ende",
   about: "A modern JavaScript and TypeScript runtime",
+  examples: &[
+    Example {
+      about: "Run a program",
+      command: "ende main.ts",
+    },
+    Example {
+      about: "Run a task from ende.json (in a project)",
+      command: "ende task dev",
+    },
+    Example {
+      about: "Start a new project",
+      command: "ende init my_project",
+    },
+  ],
+  docs: None,
   aliases: &[],
   args: GLOBAL_ARGS,
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],

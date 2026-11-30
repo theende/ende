@@ -1,4 +1,4 @@
 error: unknown command 'intall'
 
-  tip: some similar commands exist: 'uninstall', 'install'
+  tip: some similar commands exist: 'install', 'uninstall'
   tip: to run a file named 'intall', use `ende ./intall` or `ende run intall`

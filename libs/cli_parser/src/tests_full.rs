@@ -6849,6 +6849,8 @@ fn run_with_frozen_lockfile() {
 #[test]
 fn x_install_alias() {
   let cases = [
+    // (Ende only.) No name means `dx`, as the help says.
+    (svec!["ende", "x", "--install-alias"], EndeXShimName::Dx),
     (svec!["ende", "x", "--install-alias=dx"], EndeXShimName::Dx),
     (
       svec!["ende", "x", "--install-alias=endex"],
@@ -9486,7 +9488,7 @@ fn an_unknown_command_suggests_a_close_one() {
   assert!(
     err
       .to_string()
-      .contains("tip: some similar commands exist: 'uninstall', 'install'"),
+      .contains("tip: some similar commands exist: 'install', 'uninstall'"),
     "{err}"
   );
 }

@@ -48,7 +48,7 @@
     "needs_an_entry_module": {
       // (Ende only.) A usage error exits 2.
       "args": "grants",
-      "output": "error: the following required arguments were not provided: files\n",
+      "output": "error: ende grants needs <FILES>.\n  Usage: ende grants [OPTIONS] <FILES>...\n  Example: ende grants main.ts\n  See `ende grants --help` for the options.\n",
       "exitCode": 2
     }
   }

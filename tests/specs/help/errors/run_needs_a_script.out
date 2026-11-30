@@ -1,0 +1,4 @@
+error: ende run needs a script or a task name.
+  Usage: ende run [OPTIONS] <SCRIPT> [ARGS]...
+  Example: ende run main.ts
+  See `ende run --help` for the options.

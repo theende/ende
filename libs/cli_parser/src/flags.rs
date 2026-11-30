@@ -498,7 +498,6 @@ impl EndeXShimName {
 pub enum XFlagsKind {
   InstallAlias(EndeXShimName),
   Command(XCommandFlags),
-  Print,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

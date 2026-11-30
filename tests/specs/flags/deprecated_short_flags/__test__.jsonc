@@ -1,0 +1,36 @@
+// (Ende only.) A short flag that moved still works for a release, with a
+// warning. Each case also checks that the old letter reached the long flag.
+{
+  "tempDir": true,
+  "tests": {
+    "task_f_is_filter": {
+      "cwd": "workspace",
+      "args": "task -f @x/a build",
+      "output": "task_f_is_filter.out"
+    },
+    "quiet_hides_the_warning": {
+      "cwd": "workspace",
+      "args": "task -q -f @x/a build",
+      "output": "built a\n"
+    },
+    "install_n_is_name": {
+      "args": "install -g -n hello --root ./root hello.ts",
+      "output": "install_n_is_name.out"
+    },
+    "x_p_is_package": {
+      "args": "x -y -p jsr:@endetest/bin-package foo",
+      "output": "x_p_is_package.out",
+      "exitCode": 1
+    },
+    "clean_e_is_except": {
+      "envs": { "ENDE_DIR": "./ende_dir" },
+      "args": "clean -e --dry-run hello.ts",
+      "output": "clean_e_is_except.out"
+    },
+    "outdated_u_is_update": {
+      "cwd": "project",
+      "args": "outdated -u",
+      "output": "outdated_u_is_update.out"
+    }
+  }
+}

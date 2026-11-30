@@ -616,6 +616,7 @@ fn lint_stdin(
     file_path.set_extension(ext);
   }
   let mut source_code = String::new();
+  crate::util::console::note_reading_stdin();
   if stdin().read_to_string(&mut source_code).is_err() {
     return Err(anyhow!("Failed to read from stdin"));
   }

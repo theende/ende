@@ -1,0 +1,2 @@
+Warning `-n` for `--name` is deprecated and will stop working in a later release; use `--name`.
+[WILDCARD]Successfully installed hello[WILDCARD]

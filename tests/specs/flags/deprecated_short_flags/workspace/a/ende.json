@@ -1,0 +1,7 @@
+{
+  "name": "@x/a",
+  "tasks": {
+    "build": "echo built a"
+  },
+  "exports": {}
+}

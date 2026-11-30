@@ -77,6 +77,22 @@ pub fn apply_color_settings(no_color_flag: bool) {
   ende_runtime::color_settings::apply(no_color_flag);
 }
 
+/// (Ende only.) Before reading a program or a file from stdin: when stdin is
+/// a terminal, say so, or `ende fmt -` looks like it hangs. To stderr, and
+/// `-q` hides it.
+pub fn note_reading_stdin() {
+  use std::io::IsTerminal;
+  // Both, so the note never lands in a log file.
+  if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+    let to_finish = if cfg!(windows) {
+      "Ctrl-Z, then Enter, to finish"
+    } else {
+      "Ctrl-D to finish"
+    };
+    log::info!("Reading from stdin ({to_finish})");
+  }
+}
+
 /// Gets the console size.
 pub fn console_size() -> Option<ConsoleSize> {
   ende_runtime::ops::tty::console_size_of_stderr().ok()

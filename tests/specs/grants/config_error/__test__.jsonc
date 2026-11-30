@@ -11,7 +11,7 @@
     // (Ende only.) The help says what the approval line depends on.
     "help_names_the_flags": {
       "args": "grants --help",
-      "output": "[WILDCARD]The approval shown for each rule is judged with the permission flags you pass to this command, so pass the same ones as `ende run`.[WILDCARD]"
+      "output": "[WILDCARD]The approval shown for each rule is judged with the permission flags you pass to\nthis command, so pass the same ones as `ende run`.[WILDCARD]"
     },
     // (Ende only.) `ende audit` is the old name of `ende grants`: it still
     // works, and says so.

@@ -111,6 +111,7 @@ pub async fn run_from_stdin(
     .create_cli_main_worker_factory_with_roots(roots)
     .await?;
   let mut source = Vec::new();
+  crate::util::console::note_reading_stdin();
   std::io::stdin().read_to_end(&mut source)?;
   // Save a fake file into file fetcher cache
   // to allow module access by TS compiler

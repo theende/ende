@@ -1,0 +1,4 @@
+error: ende add needs <PACKAGES>.
+  Usage: ende add [OPTIONS] <PACKAGES>...
+  Example: ende add jsr:@ende/path
+  See `ende add --help` for the options.

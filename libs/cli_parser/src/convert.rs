@@ -124,6 +124,26 @@ pub fn flags_from_vec(args: Vec<String>) -> Result<Flags, CliError> {
     })
     .collect();
   let mut parsed = crate::parse::parse(&crate::defs::ENDE_ROOT, &args)?;
+  init_flags_after_dir(&mut parsed)?;
+
+  // If --help was set, generate help text. (Ende only.) Before any other
+  // check, so help wins; `--help=<CONTEXT>` takes `unstable` or `full`.
+  if let Some(values) = parsed.get_many("help") {
+    let context = crate::help::HelpContext::from_values(values)?;
+    let root = &crate::defs::ENDE_ROOT;
+    let cmd = if let Some(ref sub) = parsed.subcommand {
+      root.find_subcommand(sub).unwrap_or(root)
+    } else {
+      root
+    };
+    let help_text =
+      crate::help::render_help_for(cmd, context, crate::help::help_width());
+    let mut flags = Flags::default();
+    global_args_parse(&parsed, &mut flags);
+    flags.subcommand = EndeSubcommand::Help(HelpFlags { help: help_text });
+    return Ok(flags);
+  }
+
   lock_path_without_equals(&parsed, &args)?;
   // (Ende only.) See `ParseResult::script_after_double_dash`.
   if parsed.subcommand.is_none()
@@ -143,21 +163,6 @@ pub fn flags_from_vec(args: Vec<String>) -> Result<Flags, CliError> {
     return Err(CliError::new(CliErrorKind::DisplayVersion, "version"));
   }
 
-  // If --help was set, generate help text
-  if parsed.contains("help") {
-    let root = &crate::defs::ENDE_ROOT;
-    let cmd = if let Some(ref sub) = parsed.subcommand {
-      root.find_subcommand(sub).unwrap_or(root)
-    } else {
-      root
-    };
-    let help_text = crate::help::render_help(cmd);
-    let mut flags = Flags::default();
-    global_args_parse(&parsed, &mut flags);
-    flags.subcommand = EndeSubcommand::Help(HelpFlags { help: help_text });
-    return Ok(flags);
-  }
-
   convert(parsed)
 }
 
@@ -171,6 +176,23 @@ pub fn convert(result: ParseResult) -> Result<Flags, CliError> {
 
   // Global flags (log-level, quiet)
   global_args_parse(&result, &mut flags);
+
+  // (Ende only.) A short flag that moved still works, for a release.
+  if flags
+    .log_level
+    .is_none_or(|level| level >= log::Level::Warn)
+  {
+    for (short, long) in &result.deprecated_shorts {
+      // use eprintln instead of log::warn because logging hasn't been initialized yet
+      #[allow(clippy::print_stderr, reason = "can't use log crate yet")]
+      {
+        eprintln!(
+          "{} `-{short}` for `--{long}` is deprecated and will stop working in a later release; use `--{long}`.",
+          ende_runtime::colors::yellow("Warning")
+        );
+      }
+    }
+  }
 
   // --env-file is accepted globally; parse it here so every subcommand that
   // supports it picks it up (no-op when absent).
@@ -334,6 +356,41 @@ pub(crate) fn removed_flag_tip(
     );
   }
   Some(format!("`{flag}` is not supported in Ende"))
+}
+
+/// (Ende only.) `init`'s positional takes everything after the folder, for
+/// `--jsr`'s initializer. Without --jsr, what follows the folder is init's
+/// own flags: parse them, so `ende init app -h` shows help and
+/// `ende init app --bogus` is an error.
+fn init_flags_after_dir(parsed: &mut ParseResult) -> Result<(), CliError> {
+  if parsed.subcommand.as_deref() != Some("init") || parsed.get_bool("jsr") {
+    return Ok(());
+  }
+  let Some(arg) = parsed.args.iter_mut().find(|a| a.name == "args") else {
+    return Ok(());
+  };
+  if arg.values.len() < 2 {
+    return Ok(());
+  }
+  let rest = arg.values.split_off(1);
+  let after = crate::parse::parse(
+    &crate::defs::INIT_AFTER_DIR,
+    &std::iter::once("init".to_string())
+      .chain(rest)
+      .collect::<Vec<_>>(),
+  )?;
+  for found in after.args {
+    match parsed.args.iter_mut().find(|a| a.name == found.name) {
+      Some(existing) => {
+        existing.is_present |= found.is_present;
+        existing.count += found.count;
+        existing.values.extend(found.values);
+      }
+      None => parsed.args.push(found),
+    }
+  }
+  parsed.deprecated_shorts.extend(after.deprecated_shorts);
+  Ok(())
 }
 
 /// (Ende only.) `--lock old.lock` was the old spelling. `--lock` now takes
@@ -1408,6 +1465,13 @@ fn run_parse(
       coverage_dir: None,
       print_task_list: false,
     });
+  } else if force_hmr {
+    // (Ende only.) `ende watch` has no task list to show.
+    let watch = &crate::defs::WATCH_SUBCOMMAND;
+    return Err(CliError::new(
+      CliErrorKind::MissingRequired,
+      crate::parse::missing_argument_message(watch, "a script to run"),
+    ));
   } else {
     // `ende run` with no script - show available tasks
     flags.subcommand = EndeSubcommand::Run(RunFlags {
@@ -1479,13 +1543,9 @@ fn eval_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
   cpu_prof_parse(result, flags);
 
   let print = result.get_bool("print");
-  // (Ende only.) No code is a usage error, not an empty program.
-  let Some(code) = result.get_one("code_arg").map(|s| s.to_string()) else {
-    return Err(CliError::new(
-      CliErrorKind::MissingRequired,
-      "ende eval needs code to run.\n  Usage: ende eval [OPTIONS] <CODE_ARG> [ARGS]...\n  Example: ende eval \"console.log(1 + 2)\"\n  See `ende eval --help` for the options.",
-    ));
-  };
+  // (Ende only.) No code is a usage error, not an empty program: the parser
+  // requires `code_arg` (see `missing_argument` in parse.rs).
+  let code = result.get_one("code_arg").unwrap_or_default().to_string();
 
   flags.subcommand = EndeSubcommand::Eval(EvalFlags { print, code });
   Ok(())
@@ -1663,10 +1723,19 @@ fn test_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
     None
   };
 
-  let include = result
+  let include: Vec<String> = result
     .get_many("files")
     .map(|v| v.iter().map(|s| s.to_string()).collect())
     .unwrap_or_default();
+  // (Ende only.) A test module has to be a file: reports, filters, coverage
+  // and --watch all name tests by their file. It used to fail as an import
+  // of a file named `-`.
+  if include.iter().any(|file| file == "-") {
+    return Err(CliError::new(
+      CliErrorKind::InvalidValue,
+      "ende test can't read tests from stdin ('-'). Save them to a file, such as main_test.ts, and pass its path.",
+    ));
+  }
 
   let junit_path = result.get_one("junit-path").map(|s| s.to_string());
 
@@ -2400,10 +2469,10 @@ fn completions_parse(result: &ParseResult, flags: &mut Flags) {
 }
 
 fn init_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
-  let mut lib = result.get_bool("lib");
-  let mut serve = result.get_bool("serve");
-  let mut empty = result.get_bool("empty");
-  let mut yes = result.get_bool("yes");
+  let lib = result.get_bool("lib");
+  let serve = result.get_bool("serve");
+  let empty = result.get_bool("empty");
+  let yes = result.get_bool("yes");
 
   let use_jsr = result.get_bool("jsr");
 
@@ -2424,19 +2493,9 @@ fn init_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
       ));
       package_args = rest;
     } else {
+      // (Ende only.) Init's own flags after the folder were parsed by
+      // `init_flags_after_dir`.
       dir = Some(name);
-      // Per-positional trailing captures flags like --lib after
-      // the dir positional. Re-parse them as init flags
-      // (matching the original clap sub-parse behavior).
-      for extra in &rest {
-        match extra.as_str() {
-          "--lib" => lib = true,
-          "--serve" => serve = true,
-          "--empty" => empty = true,
-          "--yes" | "-y" => yes = true,
-          _ => {}
-        }
-      }
     }
   } else if use_jsr {
     return Err(CliError::new(
@@ -2861,46 +2920,32 @@ fn vendor_parse(flags: &mut Flags) {
 }
 
 fn x_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
-  let kind = if let Some(alias) = result.get_one("install-alias") {
-    if !result.contains("install-alias") {
-      // Not provided, check for script_arg
-      goto_script(result, flags)?
-    } else {
-      let name = match alias {
-        "dx" => EndeXShimName::Dx,
-        "endex" => EndeXShimName::Endex,
-        "dnx" => EndeXShimName::Dnx,
-        other => EndeXShimName::Other(other.to_string()),
-      };
-      XFlagsKind::InstallAlias(name)
-    }
+  // (Ende only.) A bare `--install-alias` means `dx`, as its help says (the
+  // parser applies no default to a flag given without a value).
+  let kind = if result.contains("install-alias") {
+    let name = match result.get_one("install-alias").unwrap_or("dx") {
+      "dx" => EndeXShimName::Dx,
+      "endex" => EndeXShimName::Endex,
+      "dnx" => EndeXShimName::Dnx,
+      other => EndeXShimName::Other(other.to_string()),
+    };
+    XFlagsKind::InstallAlias(name)
   } else {
-    goto_script(result, flags)?
-  };
-
-  fn goto_script(
-    result: &ParseResult,
-    flags: &mut Flags,
-  ) -> Result<XFlagsKind, CliError> {
-    Ok(if let Some(args) = result.get_many("script_arg") {
-      if !args.is_empty() {
-        let command = args[0].clone();
-        let yes = result.get_bool("yes");
-        runtime_args_parse(result, flags, true, true)?;
-        permission_args_parse(result, flags)?;
-        flags.argv.extend(args[1..].iter().cloned());
-        XFlagsKind::Command(XCommandFlags {
-          yes,
-          command,
-          package: result.get_one("package").map(|s| s.to_string()),
-        })
-      } else {
-        XFlagsKind::Print
-      }
-    } else {
-      XFlagsKind::Print
+    let (command, rest) = result
+      .get_many("script_arg")
+      .unwrap_or_default()
+      .split_first()
+      .expect("the parser requires the package unless --install-alias");
+    let yes = result.get_bool("yes");
+    runtime_args_parse(result, flags, true, true)?;
+    permission_args_parse(result, flags)?;
+    flags.argv.extend(rest.iter().cloned());
+    XFlagsKind::Command(XCommandFlags {
+      yes,
+      command: command.clone(),
+      package: result.get_one("package").map(|s| s.to_string()),
     })
-  }
+  };
 
   if !flags.permissions.has_permission() && flags.permission_set.is_none() {
     flags.permissions.allow_all = true;

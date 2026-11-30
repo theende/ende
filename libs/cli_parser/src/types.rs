@@ -8,6 +8,10 @@ use crate::error::CliErrorKind;
 pub struct CommandDef {
   pub name: &'static str,
   pub about: &'static str,
+  /// (Ende only.) Shown first in the command's help, after `about`.
+  pub examples: &'static [Example],
+  /// (Ende only.) The command's page, shown at the end of its help.
+  pub docs: Option<&'static str>,
   pub aliases: &'static [&'static str],
   pub args: &'static [ArgDef],
   /// Arg groups that share arguments across commands (e.g. permission args,
@@ -31,6 +35,8 @@ impl CommandDef {
     Self {
       name,
       about: "",
+      examples: &[],
+      docs: None,
       aliases: &[],
       args: &[],
       arg_groups: &[],
@@ -69,7 +75,27 @@ impl CommandDef {
     self
       .all_args()
       .find(|a| a.short == Some(short) || a.short_aliases.contains(&short))
+      // (Ende only.) A short flag that moved still works, for a release.
+      .or_else(|| self.all_args().find(|a| a.deprecated_short == Some(short)))
   }
+
+  /// (Ende only.) The short flag that reaches `arg` on this command. A
+  /// shared arg's short is shadowed when the command's own arg has the same
+  /// letter (`-r` is `--recursive` on `ende outdated`, not `--reload`).
+  pub fn visible_short(&self, arg: &ArgDef) -> Option<char> {
+    let short = arg.short?;
+    let found = self.find_arg_short(short)?;
+    (found.name == arg.name).then_some(short)
+  }
+}
+
+/// (Ende only.) An example in a command's help: what it does, then the
+/// command line. `about` says "(network)" when it reaches a registry or a
+/// URL, and "(in a project)" when it needs an ende.json.
+#[derive(Debug, Clone, Copy)]
+pub struct Example {
+  pub about: &'static str,
+  pub command: &'static str,
 }
 
 /// Definition of a single CLI argument/flag.
@@ -80,6 +106,15 @@ pub struct ArgDef {
   pub short: Option<char>,
   pub long: Option<&'static str>,
   pub short_aliases: &'static [char],
+  /// (Ende only.) A short flag this arg had before it moved or went away.
+  /// It still works for a release, with a warning, and help doesn't show it.
+  pub deprecated_short: Option<char>,
+  /// (Ende only.) What the command needs, when this required arg is
+  /// missing: "code to run" reads better than `<CODE>`.
+  pub needs: Option<&'static str>,
+  /// (Ende only.) Required, but the command checks it rather than the
+  /// parser (`ende run` lists the tasks first). The usage shows `<NAME>`.
+  pub required_by_command: bool,
   pub long_aliases: &'static [&'static str],
   pub help: &'static str,
   pub action: ArgAction,
@@ -119,6 +154,9 @@ impl ArgDef {
       short: None,
       long: None,
       short_aliases: &[],
+      deprecated_short: None,
+      needs: None,
+      required_by_command: false,
       long_aliases: &[],
       help: "",
       action: ArgAction::Set,
@@ -224,6 +262,21 @@ impl ArgDef {
 
   pub const fn short_aliases(mut self, aliases: &'static [char]) -> Self {
     self.short_aliases = aliases;
+    self
+  }
+
+  pub const fn needs(mut self, needs: &'static str) -> Self {
+    self.needs = Some(needs);
+    self
+  }
+
+  pub const fn required_by_command(mut self) -> Self {
+    self.required_by_command = true;
+    self
+  }
+
+  pub const fn deprecated_short(mut self, short: char) -> Self {
+    self.deprecated_short = Some(short);
     self
   }
 
@@ -348,6 +401,12 @@ pub struct ParseResult {
   /// (Ende only.) A bare `ende ... -- <script>`: the word after `--` is a
   /// script, whatever it looks like.
   pub script_after_double_dash: bool,
+  /// (Ende only.) Each deprecated short flag used, as (short, long), so the
+  /// CLI can warn about it.
+  pub deprecated_shorts: Vec<(char, &'static str)>,
+  /// (Ende only.) The first bad flag or value. Parsing goes on past it, so
+  /// that a `-h` anywhere still shows help.
+  pub(crate) deferred_error: Option<CliError>,
 }
 
 impl ParseResult {
@@ -358,7 +417,14 @@ impl ParseResult {
       args: Vec::new(),
       trailing: Vec::new(),
       script_after_double_dash: false,
+      deprecated_shorts: Vec::new(),
+      deferred_error: None,
     }
+  }
+
+  /// (Ende only.) Keep `err` unless an earlier error is already kept.
+  pub(crate) fn defer_error(&mut self, err: CliError) {
+    self.deferred_error.get_or_insert(err);
   }
 
   /// Check if a boolean flag was set.

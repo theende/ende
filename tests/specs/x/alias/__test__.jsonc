@@ -16,6 +16,23 @@
         }
       ]
     },
+    // (Ende only.) With no name, the alias is `dx`, as the help says. It
+    // writes the same `dx` link next to the binary as the case above.
+    "bare_is_dx": {
+      "if": "${IF}",
+      "steps": [
+        {
+          "args": "x --install-alias",
+          "output": ""
+        },
+        {
+          "commandName": "dx${COMMAND_SUFFIX}",
+          "args": "",
+          "output": "alias.out",
+          "exitCode": 2
+        }
+      ]
+    },
     "endex": {
       "if": "${IF}",
       "steps": [

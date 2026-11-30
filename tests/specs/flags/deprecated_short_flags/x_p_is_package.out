@@ -1,0 +1,2 @@
+Warning `-p` for `--package` is deprecated and will stop working in a later release; use `--package`.
+[WILDCARD]error: Unknown export './foo' for '@endetest/bin-package@1.0.0'.[WILDCARD]

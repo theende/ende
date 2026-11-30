@@ -48,7 +48,12 @@ fn help_output() {
     .arg("--help")
     .run();
 
-  let stdout = output.combined_output();
+  // (Ende only.) The help wraps, so a description may span lines.
+  let stdout = output
+    .combined_output()
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
   let subcommand_descriptions = vec![
     "Run a JavaScript or TypeScript program, or a task",
     "Run a server",

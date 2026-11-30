@@ -1,0 +1,192 @@
+A modern JavaScript and TypeScript runtime
+
+Examples:
+  Run a program:
+    ende main.ts
+  Run a task from ende.json (in a project):
+    ende task dev
+  Start a new project:
+    ende init my_project
+
+Usage: ende [OPTIONS] [COMMAND]
+       ende [OPTIONS] [SCRIPT] [ARGS]...
+
+Commands:
+  Execution:
+    run           Run a JavaScript or TypeScript program, or a task
+    serve         Run a server
+    watch         Run a JavaScript or TypeScript program, watching for file
+                  changes and hot-replacing modules
+    task          Run a task defined in the configuration file
+    repl          Start an interactive Read-Eval-Print Loop (REPL) for Ende
+    eval          Evaluate a script from the command line
+    x             Run a package from JSR or a URL, like npx
+  Dependency management:
+    add           Add dependencies
+    remove        Remove dependencies
+    install       Installs dependencies either in the local project or globally
+                  to a bin directory
+    uninstall     Uninstalls a dependency or an executable script in the
+                  installation root's bin directory
+    ci            Install dependencies from a lockfile in a frozen state
+    outdated      Find outdated dependencies
+    update        Update outdated dependencies
+    list          List the dependencies declared in ende.json
+    why           Show why a package is installed
+    link          Link a local JSR package into the current project for
+                  development
+    unlink        Remove a linked local package from the current project
+    grants        Show which dependencies run sandboxed and what each may do
+    publish       Publish the current working directory's package or workspace
+    bump-version  Update version in the configuration file
+  Tooling:
+    bench         Run benchmarks
+    cache         Cache the dependencies
+    check         Type-check the dependencies
+    clean         Remove the cache directory
+    compile       Compile the script into a self contained executable
+    completions   Generate shell completions
+    coverage      Print coverage reports
+    create        Create a project from a template
+    desktop       Compile a script into a desktop application
+    doc           Generate and show documentation for a module or built-ins
+    fmt           Format source files
+    help          Show help for a command
+    info          Show info about cache or info related to source file
+    init          Initialize a new project
+    lint          Lint source files
+    lsp           Start the language server
+    test          Run tests
+    transpile     Transpile TypeScript/JSX/TSX files to JavaScript
+    types         Print runtime TypeScript declarations
+    upgrade       Upgrade ende executable to given version
+
+Options:
+      --env-file[=<VALUE>]
+                          Load environment variables from local file
+                            Only the first environment variable with a given key
+                            is used.
+                            Existing process environment variables are not
+                            overwritten, so if variables with the same names
+                            already exist in the environment, their values will
+                            be preserved.
+                            Where multiple declarations for the same environment
+                            variable exist in your .env file, the first one
+                            encountered is applied. This is determined by the
+                            order of the files you pass as arguments.
+  -h, --help[=<CONTEXT>]  Print help. --help=unstable also lists the
+                          --unstable-* flags; --help=full lists every flag
+  -V, --version           Print version
+  -L, --log-level <LEVEL>
+                          Set log level [possible values: trace, debug, info]
+  -q, --quiet             Suppress diagnostic output
+      --no-color          Turn off colored output, even with FORCE_COLOR set (as
+                          ENDE_NO_COLOR does). NO_COLOR and FORCE_COLOR=0 also
+                          turn it off, but FORCE_COLOR wins over NO_COLOR
+      --http-timeout <SECONDS>
+                          How long to wait on a server when fetching modules and
+                          packages: to connect, and for each piece of data (not
+                          the whole download). 0 waits forever. Defaults to 30
+                          seconds to connect and 60 for data (also set by
+                          ENDE_HTTP_TIMEOUT)
+
+Environment variables:
+Docs: https://docs.ende.sh/go/env-vars
+The deprecated DENO_* names are still accepted.
+
+  ENDE_ALLOW_<KIND>                 Narrow a binary built with `ende compile` to
+                                    a subset of its --allow-<kind> list (KIND:
+                                    NET, READ, WRITE, ENV, RUN, SYS, FFI,
+                                    IMPORT). Same syntax as the flag; empty
+                                    means no access. Entries it wasn't compiled
+                                    with are an error.
+                                     (e.g. ENDE_ALLOW_READ=/var/lib/app)
+  ENDE_AUTH_TOKENS                  A semi-colon separated list of bearer tokens
+                                    and hostnames to use when fetching remote
+                                    modules from private repositories
+                                     (e.g. "abcde12345@deno.land;54321edcba@github.com")
+  ENDE_CACHE_DB_MODE                Controls whether Web cache should use disk
+                                    based or in-memory database.
+  ENDE_CERT                         Load certificate authorities from PEM
+                                    encoded file.
+  ENDE_COVERAGE_DIR                 Set the directory for collecting code
+                                    coverage profiles. Equivalent to using the
+                                    --coverage flag.
+  ENDE_DIR                          Set the cache directory
+  ENDE_INSTALL_ROOT                 Set ende install's output directory
+                                     (defaults to $HOME/.ende/bin)
+  ENDE_JOBS                         Number of parallel workers used for the
+                                    --parallel flag with the test subcommand.
+                                    Defaults to the number of available CPUs.
+  ENDE_EMIT_CACHE_MODE              Control if the transpiled sources should be
+                                    cached.
+  ENDE_HTTP_TIMEOUT                 Seconds to wait on a server when fetching
+                                    modules and packages: to connect, and for
+                                    each piece of data. 0 waits forever.
+                                    Defaults to 30 seconds to connect and 60 for
+                                    data. --http-timeout takes precedence.
+  ENDE_NO_COLOR                     Set to turn off colored output, even with
+                                    FORCE_COLOR set (as --no-color does).
+  ENDE_NO_PROMPT                    Set to disable permission prompts on access
+                                    (alternative to passing --no-prompt on
+                                    invocation).
+  ENDE_NO_UPDATE_CHECK              Set to disable checking if a newer Ende
+                                    version is available (0, false or empty keep
+                                    the check on).
+  ENDE_PATCH_REACT_CVE              Enable load-time source patches mitigating
+                                    known React Server Components CVEs
+                                    (CVE-2025-55182, CVE-2025-55184).
+  ENDE_SERVE_ADDRESS                Override address for the first Ende.serve
+                                    (not in Workers)
+                                     ("tcp:0.0.0.0:8080", "unix:/tmp/ende.sock",
+                                     or "vsock:1234:5678")
+  ENDE_SERVE_AUTOMATIC_COMPRESSION  Set to 1 or true to enable automatic
+                                    response body compression in Ende.serve by
+                                    default.
+  ENDE_AUTO_SERVE                   If the entrypoint contains export default {
+                                    fetch }, `ende run` behaves like `ende
+                                    serve`.
+  ENDE_TLS_CA_STORE                 Comma-separated list of order dependent
+                                    certificate stores. Possible values:
+                                    "system", "mozilla" (defaults to "mozilla")
+  ENDE_TRACE_PERMISSIONS            Environmental variable to enable stack
+                                    traces in permission prompts.
+  ENDE_TSC_BIN                      Path to a TypeScript 7 `tsc` to use with
+                                    `--unstable-tsc7` instead of the bundled
+                                    one.
+  ENDE_USE_CGROUPS                  Use cgroups to determine V8 memory limit.
+  ENDE_V8_FLAGS                     Set V8 command line options. Equivalent to
+                                    using the --v8-flags flag; flags passed via
+                                    --v8-flags are appended after these.
+  FORCE_COLOR                       Set to color output even when it isn't a
+                                    terminal, and even with NO_COLOR or
+                                    TERM=dumb set. --no-color and ENDE_NO_COLOR
+                                    still turn it off; FORCE_COLOR=0 turns color
+                                    off.
+  HTTP_PROXY                        Proxy address for HTTP requests.
+                                     (module downloads, fetch)
+  HTTPS_PROXY                       Proxy address for HTTPS requests.
+                                     (module downloads, fetch)
+  NO_COLOR                          Set to turn off colored output, unless
+                                    FORCE_COLOR is set.
+  NO_PROXY                          Comma-separated list of hosts which do not
+                                    use a proxy.
+                                     (module downloads, fetch)
+  SSLKEYLOGFILE                     Write TLS session keys to the specified file
+                                    in NSS Key Log format for debugging
+                                    encrypted traffic with tools like Wireshark.
+  ENDE_USR2_MEMORY_TRIM             If specified, listen for SIGUSR2 signal to
+                                    try and free memory (Linux only).
+
+Exit codes:
+  0    Success
+  1    A failure while running: an uncaught error, failed tests, lint or
+       format problems, or type errors
+  2    A usage error: an unknown command or flag, or a missing or bad value
+  70   An unstable API was used without its --unstable-* flag
+  130  Interrupted (Ctrl-C)
+A program's own exit code (Ende.exit(n)) and a task's exit code pass
+through unchanged.
+
+Docs: https://docs.ende.sh
+Bugs: https://github.com/theende/ende/issues
