@@ -208,7 +208,7 @@ Docs: https://docs.ende.sh/go/permissions
                                             Optionally specify allowed IP
                                             addresses and host names, with ports
                                             as necessary.
-                                            Default value: deno.land:443,jsr.io:443,esm.sh:443,raw.esm.sh:443,cdn.jsdelivr.net:443,raw.githubusercontent.com:443,gist.githubusercontent.com:443
+                                            Default value: jsr.io:443,esm.sh:443,raw.esm.sh:443,cdn.jsdelivr.net:443,raw.githubusercontent.com:443,gist.githubusercontent.com:443
                                             --allow-import  |  --allow-import="example.com,github.com"
   -N, --allow-net[=<IP_OR_HOSTNAME>...]     Allow network access. Optionally
                                             specify allowed IP addresses and

@@ -1373,7 +1373,6 @@ impl CliOptions {
       let cli_arg_urls = self.get_cli_arg_urls();
       let builtin_allowed_import_hosts = [
         "jsr.io:443",
-        "deno.land:443",
         "esm.sh:443",
         "raw.esm.sh:443",
         "cdn.jsdelivr.net:443",
