@@ -1,20 +1,18 @@
 // Copyright 2018-2026 the Ende authors. MIT license.
 
-//! Loads a `.civet` file with an installed Civet compiler.
+//! Compiles `.civet` modules with the Civet compiler embedded in this binary.
 //!
-//! Civet is not vendored. Like Civet's own optional TypeScript peer, the
-//! compiler is expected on the machine:
+//! [`browser.min.js`](browser.min.js) is Civet's browser build, vendored beside
+//! this module and compiled in with `include_str!`; its MIT notice is in
+//! `browser.min.js.LICENSE`. It is self-contained plain JavaScript, so it runs
+//! in a dedicated `ende_core` runtime rather than in Node: it needs no Node
+//! globals, and one runtime amortizes the compiler's start-up across every
+//! module. `ENDE_CIVET` may name a different bundle (a `browser.min.js`, its
+//! `dist/` directory, or the Civet package directory) to try a compiler
+//! without rebuilding.
 //!
-//! - `ENDE_CIVET` names the compiler bundle, its `dist/` directory, or the
-//!   Civet package directory.
-//! - otherwise `<ancestor>/node_modules/@danielx/civet/dist/browser.min.js`
-//!   is searched from the current directory upward.
-//! - otherwise a `civet` executable on `PATH` is resolved and its sibling
-//!   `dist/browser.min.js` is used.
-//!
-//! The browser build is loaded into a dedicated `ende_core` runtime rather
-//! than into Node: it is plain JavaScript, it needs no Node globals, and one
-//! runtime amortizes the compiler's start-up across every module.
+//! To refresh the embedded compiler, replace `browser.min.js` with a new
+//! `@danielx/civet` `dist/browser.min.js` and update the version below.
 //!
 //! Compilation is synchronous (`sync: true`). Civet's synchronous mode cannot
 //! evaluate `comptime` that awaits, so async `comptime` is not supported yet.
@@ -38,6 +36,10 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 const BUNDLE_NAME: &str = "browser.min.js";
+
+/// Civet's browser build, vendored as `cli/civet/browser.min.js`.
+const EMBEDDED_BUNDLE: &str = include_str!("browser.min.js");
+const EMBEDDED_CIVET_VERSION: &str = "0.11.17";
 
 #[derive(Debug, Clone)]
 pub struct CivetOptions {
@@ -80,21 +82,25 @@ impl CivetError {
 /// Resolves and lazily starts the compiler. A project without `.civet` files
 /// never touches it.
 pub struct CivetResolver {
-  start_dir: PathBuf,
   compiler: OnceLock<Result<Arc<CivetCompiler>, String>>,
 }
 
+impl Default for CivetResolver {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl CivetResolver {
-  pub fn new(start_dir: PathBuf) -> Self {
+  pub fn new() -> Self {
     Self {
-      start_dir,
       compiler: OnceLock::new(),
     }
   }
 
   pub fn compiler(&self) -> Result<Arc<CivetCompiler>, CivetError> {
     let compiler = self.compiler.get_or_init(|| {
-      let bundle = find_bundle(&self.start_dir)?;
+      let bundle = load_bundle()?;
       CivetCompiler::start(bundle).map(Arc::new)
     });
     compiler.clone().map_err(CivetError::new)
@@ -113,16 +119,11 @@ pub struct CivetCompiler {
 }
 
 impl CivetCompiler {
-  fn start(bundle: PathBuf) -> Result<Self, String> {
-    let source = std::fs::read_to_string(&bundle).map_err(|err| {
-      format!(
-        "Failed reading Civet compiler \"{}\": {err}",
-        bundle.display()
-      )
-    })?;
+  fn start(bundle: Bundle) -> Result<Self, String> {
+    let Bundle { source, name } = bundle;
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let thread_bundle = bundle.clone();
+    let origin = name;
     std::thread::Builder::new()
       .name("ende-civet".to_string())
       .spawn(move || {
@@ -149,8 +150,7 @@ impl CivetCompiler {
         log::debug!("Civet compiler runtime created");
         if let Err(err) = runtime.execute_script("civet:browser", source) {
           let _ = ready_sender.send(Err(format!(
-            "Failed evaluating Civet compiler \"{}\": {err}",
-            thread_bundle.display()
+            "Failed evaluating Civet compiler \"{origin}\": {err}"
           )));
           return;
         }
@@ -333,51 +333,38 @@ fn display_json(value: &Value) -> String {
   }
 }
 
-fn find_bundle(start_dir: &Path) -> Result<PathBuf, String> {
+/// A Civet compiler bundle and the name to show in diagnostics.
+struct Bundle {
+  source: String,
+  name: String,
+}
+
+/// The compiler ships inside the binary; `ENDE_CIVET` may override it.
+fn load_bundle() -> Result<Bundle, String> {
   if let Some(configured) = std::env::var_os("ENDE_CIVET") {
     let configured = PathBuf::from(configured);
-    if let Some(bundle) = bundle_from_path(&configured) {
-      return Ok(bundle);
-    }
-    return Err(format!(
-      "ENDE_CIVET=\"{}\" does not name a Civet compiler bundle (expected `{BUNDLE_NAME}` or a directory holding it)",
-      configured.display()
-    ));
+    let path = bundle_from_path(&configured).ok_or_else(|| {
+      format!(
+        "ENDE_CIVET=\"{}\" does not name a Civet compiler bundle (expected `{BUNDLE_NAME}` or a directory holding it)",
+        configured.display()
+      )
+    })?;
+    let source = std::fs::read_to_string(&path).map_err(|err| {
+      format!(
+        "Failed reading Civet compiler \"{}\": {err}",
+        path.display()
+      )
+    })?;
+    return Ok(Bundle {
+      source,
+      name: path.display().to_string(),
+    });
   }
 
-  let mut dir = Some(start_dir);
-  while let Some(current) = dir {
-    let candidate = current
-      .join("node_modules")
-      .join("@danielx")
-      .join("civet")
-      .join("dist")
-      .join(BUNDLE_NAME);
-    if candidate.is_file() {
-      return Ok(candidate);
-    }
-    dir = current.parent();
-  }
-
-  if let Some(paths) = std::env::var_os("PATH") {
-    for directory in std::env::split_paths(&paths) {
-      for name in ["civet", "civet.exe", "civet.cmd"] {
-        let executable = directory.join(name);
-        if executable.is_file()
-          && let Some(bundle) = bundle_from_path(&executable)
-        {
-          return Ok(bundle);
-        }
-      }
-    }
-  }
-
-  Err(format!(
-    "Civet is not installed: no `{}` found under `{}` or on PATH. Install `@danielx/civet`, or point ENDE_CIVET at its `dist/` directory or `{}` file.",
-    BUNDLE_NAME,
-    start_dir.display(),
-    BUNDLE_NAME
-  ))
+  Ok(Bundle {
+    source: EMBEDDED_BUNDLE.to_string(),
+    name: format!("embedded Civet {EMBEDDED_CIVET_VERSION}"),
+  })
 }
 
 fn bundle_from_path(path: &Path) -> Option<PathBuf> {

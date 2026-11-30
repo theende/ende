@@ -905,8 +905,7 @@ impl ModuleGraphBuilder {
     sys: CliSys,
     load_reporter: Option<GraphLoaderReporterRc>,
   ) -> Self {
-    let civet =
-      Arc::new(CivetResolver::new(cli_options.initial_cwd().to_path_buf()));
+    let civet = Arc::new(CivetResolver::new());
     Self {
       caches,
       civet,
