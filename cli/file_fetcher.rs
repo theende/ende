@@ -138,9 +138,9 @@ fn auth_tokens_file_path(sys: &CliSys) -> Option<PathBuf> {
   .map(|dir| dir.join("auth_tokens"))
 }
 
-/// The tokens to send: `ENDE_AUTH_TOKENS`'s, then the tokens file's (the
-/// other way round when the variable came from a project's env file). The
-/// file is read once per process, and any error about it shows once.
+/// The tokens to send: `ENDE_AUTH_TOKENS`'s, then the tokens file's, then
+/// env files' (see `ENV_FILE_AUTH_TOKENS`). The file is read once per
+/// process, and any error about it shows once.
 fn auth_tokens(sys: &CliSys) -> AuthTokens {
   static FILE: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
   let file = FILE.get_or_init(|| {
@@ -158,12 +158,11 @@ fn auth_tokens(sys: &CliSys) -> AuthTokens {
     file
       .as_ref()
       .map(|(path, text)| (path.as_path(), text.as_str())),
-    // From a project's env file, after the user's tokens file.
     sys_traits::EnvVar::env_var_os(
       sys,
-      crate::util::env::AUTH_TOKENS_FROM_ENV_FILE,
+      ende_cache_dir::file_fetcher::ENV_FILE_AUTH_TOKENS,
     )
-    .is_some(),
+    .and_then(|value| value.into_string().ok()),
   )
 }
 

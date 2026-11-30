@@ -657,7 +657,10 @@ impl TestCommandBuilder {
     // environment here for the pty tests or else I get dns errors
     if !self.env_clear {
       for (key, value) in std::env::vars() {
-        envs.entry(key).or_insert(value);
+        // (Ende only.) Not what the test removed.
+        if !self.envs_remove.contains(&key) {
+          envs.entry(key).or_insert(value);
+        }
       }
     }
 
@@ -896,6 +899,10 @@ impl TestCommandBuilder {
     }
     let envs = self.build_envs(&cwd);
     command.envs(envs);
+    // (Ende only.) Also when the test process has it.
+    for key in &self.envs_remove {
+      command.env_remove(key);
+    }
     command.stdin(Stdio::piped());
     command
   }

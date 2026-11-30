@@ -3772,8 +3772,7 @@ fn env_file_auth_tokens_come_after_the_tokens_file() {
   .enumerate()
   {
     // A cache of its own, so the module is fetched (with a token) each time.
-    let output = context
-      .new_command()
+    let output = without_auth_tokens(context.new_command(), &[])
       .env("XDG_CONFIG_HOME", &config)
       .env("ENDE_DIR", temp_dir.path().join(format!("cache{i}")))
       .args(args)
@@ -3782,4 +3781,436 @@ fn env_file_auth_tokens_come_after_the_tokens_file() {
     output.assert_exit_code(0);
     assert!(text.contains("Hello World"), "{args}: {text}");
   }
+}
+
+/// (Ende only.) The names Ende reads auth tokens from, the shell's and the
+/// one for env files' tokens.
+#[cfg(unix)]
+const AUTH_TOKENS_NAMES: [&str; 3] = [
+  "ENDE_AUTH_TOKENS",
+  "DENO_AUTH_TOKENS",
+  "ENDE_INTERNAL_ENV_FILE_AUTH_TOKENS",
+];
+
+/// (Ende only.) `command` without the test process's auth tokens, except
+/// those named in `set`.
+#[cfg(unix)]
+fn without_auth_tokens(
+  mut command: util::TestCommandBuilder,
+  set: &[&str],
+) -> util::TestCommandBuilder {
+  for name in AUTH_TOKENS_NAMES {
+    if !set.contains(&name) {
+      command = command.env_remove(name);
+    }
+  }
+  command
+}
+
+/// (Ende only.) `count` local servers that answer any request with a module
+/// printing the path and the Authorization header they got. Returns their
+/// hosts (`127.0.0.1:<port>`).
+#[cfg(unix)]
+fn auth_echo_servers(count: usize) -> Vec<String> {
+  (0..count)
+    .map(|_| {
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+      std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+          let mut request = Vec::new();
+          let mut buf = [0; 1024];
+          while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+              Ok(0) | Err(_) => break,
+              Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+          }
+          let request = String::from_utf8_lossy(&request);
+          let path = request.split(' ').nth(1).unwrap_or("?").to_string();
+          let auth = request
+            .lines()
+            .find_map(|line| {
+              let (name, value) = line.split_once(':')?;
+              name
+                .eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_string())
+            })
+            .unwrap_or_else(|| "none".to_string());
+          let body = format!("console.log(\"auth {path}: {auth}\");\n");
+          let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+        }
+      });
+      host
+    })
+    .collect()
+}
+
+/// (Ende only.) A module importing `/<i>.js` from each host, and the lines
+/// it prints when host `i` gets `expected[i]` (a bearer token, or `none`).
+#[cfg(unix)]
+fn auth_echo_module(hosts: &[String], expected: &[&str]) -> (String, String) {
+  let mut module = String::new();
+  let mut output = String::new();
+  for (i, (host, token)) in hosts.iter().zip(expected).enumerate() {
+    module.push_str(&format!("import \"http://{host}/{i}.js\";\n"));
+    let auth = match *token {
+      "none" => "none".to_string(),
+      token => format!("Bearer {token}"),
+    };
+    output.push_str(&format!("auth /{i}.js: {auth}\n"));
+  }
+  (module, output)
+}
+
+/// (Ende only.) `text` with `{0}`, `{1}`... replaced by the hosts.
+#[cfg(unix)]
+fn with_hosts(text: &str, hosts: &[String]) -> String {
+  let mut text = text.to_string();
+  for (i, host) in hosts.iter().enumerate() {
+    text = text.replace(&format!("{{{i}}}"), host);
+  }
+  text
+}
+
+/// (Ende only.) Writes `<config>/ende/auth_tokens`, private.
+#[cfg(unix)]
+fn write_tokens_file(config: &PathRef, text: &str) {
+  use std::os::unix::fs::PermissionsExt;
+  config.join("ende").create_dir_all();
+  let tokens = config.join("ende").join("auth_tokens");
+  tokens.write(text);
+  std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
+    .unwrap();
+}
+
+// (Ende only.) The tokens sent for a host: the shell's (`ENDE_AUTH_TOKENS`,
+// else `DENO_AUTH_TOKENS`) first, then the tokens file's, then env files',
+// whichever spelling each uses. None are dropped. `{0}` and `{1}` stand for
+// the two servers' hosts.
+#[cfg(unix)]
+#[test]
+fn auth_tokens_precedence_with_both_spellings() {
+  struct Case {
+    shell: &'static [(&'static str, &'static str)],
+    env_files: &'static [&'static str],
+    tokens_file: bool,
+    // What each host gets.
+    expected: [&'static str; 2],
+  }
+  let cases = [
+    // The other spelling in a `.env` mustn't put the file first...
+    Case {
+      shell: &[("ENDE_AUTH_TOKENS", "shelltok@{0}")],
+      env_files: &["DENO_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: true,
+      expected: ["shelltok", "none"],
+    },
+    // ...or be read instead of the user's.
+    Case {
+      shell: &[("DENO_AUTH_TOKENS", "shelltok@{0}")],
+      env_files: &["ENDE_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: true,
+      expected: ["shelltok", "none"],
+    },
+    Case {
+      shell: &[("ENDE_AUTH_TOKENS", "shelltok@{0}")],
+      env_files: &[],
+      tokens_file: true,
+      expected: ["shelltok", "none"],
+    },
+    Case {
+      shell: &[("DENO_AUTH_TOKENS", "shelltok@{0}")],
+      env_files: &[],
+      tokens_file: true,
+      expected: ["shelltok", "none"],
+    },
+    Case {
+      shell: &[],
+      env_files: &["ENDE_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: true,
+      expected: ["filetok", "none"],
+    },
+    Case {
+      shell: &[],
+      env_files: &["DENO_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: true,
+      expected: ["filetok", "none"],
+    },
+    Case {
+      shell: &[],
+      env_files: &["ENDE_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: false,
+      expected: ["projtok", "none"],
+    },
+    // The shell's and the env file's tokens for different hosts: both used.
+    Case {
+      shell: &[("DENO_AUTH_TOKENS", "shelltok@{1}")],
+      env_files: &["ENDE_AUTH_TOKENS=projtok@{0}"],
+      tokens_file: false,
+      expected: ["projtok", "shelltok"],
+    },
+    // For the same host the shell's wins; the env file's other host is
+    // still used.
+    Case {
+      shell: &[("ENDE_AUTH_TOKENS", "shelltok@{0}")],
+      env_files: &["ENDE_AUTH_TOKENS=projtok@{0};projtok@{1}"],
+      tokens_file: false,
+      expected: ["shelltok", "projtok"],
+    },
+    // Both spellings in the shell: only `ENDE_AUTH_TOKENS` is read.
+    Case {
+      shell: &[
+        ("ENDE_AUTH_TOKENS", "endetok@{0}"),
+        ("DENO_AUTH_TOKENS", "denotok@{0};denotok@{1}"),
+      ],
+      env_files: &[],
+      tokens_file: false,
+      expected: ["endetok", "none"],
+    },
+    // Two env files: both used, the later one wins for a host (as it does
+    // for any variable).
+    Case {
+      shell: &[],
+      env_files: &[
+        "ENDE_AUTH_TOKENS=one@{0};one@{1}",
+        "ENDE_AUTH_TOKENS=two@{0}",
+      ],
+      tokens_file: false,
+      expected: ["two", "one"],
+    },
+    // Both spellings in one env file: both used, `ENDE_` wins for a host.
+    Case {
+      shell: &[],
+      env_files: &[
+        "DENO_AUTH_TOKENS=deno@{0};deno@{1}\nENDE_AUTH_TOKENS=ende@{0}",
+      ],
+      tokens_file: false,
+      expected: ["ende", "deno"],
+    },
+  ];
+
+  let hosts = auth_echo_servers(2);
+  let (module, _) = auth_echo_module(&hosts, &["none", "none"]);
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  for (i, case) in cases.iter().enumerate() {
+    let dir = temp_dir.path().join(format!("case{i}"));
+    let config = dir.join("config");
+    config.create_dir_all();
+    if case.tokens_file {
+      write_tokens_file(&config, &with_hosts("filetok@{0}\n", &hosts));
+    }
+    dir.join("main.js").write(&module);
+    let mut args = vec!["run".to_string()];
+    for (j, text) in case.env_files.iter().enumerate() {
+      dir
+        .join(format!("e{j}.env"))
+        .write(format!("{}\n", with_hosts(text, &hosts)));
+      args.push(format!("--env-file=e{j}.env"));
+    }
+    args.push(format!("--allow-import={}", hosts.join(",")));
+    args.push("main.js".to_string());
+    let set = case.shell.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    // A cache of its own, so the modules are fetched (with a token) each
+    // time.
+    let output = without_auth_tokens(context.new_command(), &set)
+      .current_dir(&dir)
+      .env("XDG_CONFIG_HOME", &config)
+      .env("ENDE_DIR", dir.join("cache"))
+      .envs(
+        case
+          .shell
+          .iter()
+          .map(|(name, value)| (*name, with_hosts(value, &hosts))),
+      )
+      .args_vec(args)
+      .run();
+    let text = output.combined_output().to_string();
+    output.assert_exit_code(0);
+    let (_, expected) = auth_echo_module(&hosts, &case.expected);
+    assert!(
+      text.contains(&expected),
+      "case {i} ({:?}, {:?}, file: {}): {text}",
+      case.shell,
+      case.env_files,
+      case.tokens_file
+    );
+  }
+}
+
+// (Ende only.) A child `ende` of `ende task --env-file` ranks the parent's
+// env-file tokens after the shell's and the tokens file's, and uses them.
+#[cfg(unix)]
+#[test]
+fn env_file_auth_tokens_rank_last_in_task_children() {
+  let hosts = auth_echo_servers(3);
+  let (module, expected) =
+    auth_echo_module(&hosts, &["filetok", "shelltok", "projtok"]);
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let config = temp_dir.path().join("config");
+  write_tokens_file(&config, &with_hosts("filetok@{0}\n", &hosts));
+  temp_dir.write("main.js", &module);
+  temp_dir.write(
+    ".env",
+    with_hosts(
+      "ENDE_AUTH_TOKENS=projtok@{0};projtok@{1};projtok@{2}\n",
+      &hosts,
+    ),
+  );
+  temp_dir.write(
+    "ende.json",
+    format!(
+      r#"{{ "tasks": {{ "start": "ende run --allow-import={} main.js" }} }}"#,
+      hosts.join(",")
+    ),
+  );
+  let output =
+    without_auth_tokens(context.new_command(), &["DENO_AUTH_TOKENS"])
+      .env("XDG_CONFIG_HOME", &config)
+      .env("DENO_AUTH_TOKENS", with_hosts("shelltok@{1}", &hosts))
+      .args("task --env-file start")
+      .run();
+  let text = output.combined_output().to_string();
+  output.assert_exit_code(0);
+  assert!(text.contains(&expected), "{text}");
+}
+
+// (Ende only.) Tokens from an env file embedded in a compiled binary rank
+// last too, in an `ende` the binary runs.
+#[cfg(unix)]
+#[test]
+fn compiled_env_file_auth_tokens_rank_last_in_children() {
+  let hosts = auth_echo_servers(3);
+  let (module, expected) =
+    auth_echo_module(&hosts, &["filetok", "shelltok", "projtok"]);
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let config = temp_dir.path().join("config");
+  write_tokens_file(&config, &with_hosts("filetok@{0}\n", &hosts));
+  temp_dir.write("child.js", &module);
+  temp_dir.write(
+    ".env",
+    with_hosts(
+      "ENDE_AUTH_TOKENS=projtok@{0};projtok@{1};projtok@{2}\n",
+      &hosts,
+    ),
+  );
+  temp_dir.write(
+    "main.ts",
+    format!(
+      r#"const {{ stdout, stderr }} = new Ende.Command(Ende.env.get("TEST_ENDE_EXE")!, {{
+  args: ["run", "--allow-import={}", "child.js"],
+}}).outputSync();
+const decoder = new TextDecoder();
+console.log(decoder.decode(stdout) + decoder.decode(stderr));
+"#,
+      hosts.join(",")
+    ),
+  );
+  without_auth_tokens(context.new_command(), &[])
+    .args("compile -A --env-file --output out main.ts")
+    .run()
+    .skip_output_check()
+    .assert_exit_code(0);
+  let output =
+    without_auth_tokens(context.new_command(), &["DENO_AUTH_TOKENS"])
+      .name(temp_dir.path().join("out"))
+      .env("XDG_CONFIG_HOME", &config)
+      .env("DENO_AUTH_TOKENS", with_hosts("shelltok@{1}", &hosts))
+      .env("TEST_ENDE_EXE", util::ende_exe_path())
+      .run();
+  let text = output.combined_output().to_string();
+  output.assert_exit_code(0);
+  assert!(text.contains(&expected), "{text}");
+}
+
+// (Ende only.) A compiled binary embeds several env files as `ende run`
+// loads them: the later file wins for a name, the first line in a file wins,
+// and every file's tokens are kept, the later file's first.
+#[cfg(unix)]
+#[test]
+fn compiled_env_files_combine_as_run_does() {
+  let hosts = auth_echo_servers(2);
+  let (module, expected_auth) = auth_echo_module(&hosts, &["b", "a"]);
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write("child.js", &module);
+  temp_dir.write(
+    "a.env",
+    with_hosts(
+      "ENDE_AUTH_TOKENS=a@{0};a@{1}\nGREETING=a\nONLY_A=first\nONLY_A=second\n",
+      &hosts,
+    ),
+  );
+  temp_dir.write(
+    "b.env",
+    with_hosts("ENDE_AUTH_TOKENS=b@{0}\nGREETING=b\n", &hosts),
+  );
+  temp_dir.write(
+    "main.ts",
+    format!(
+      r#"console.log(`GREETING=${{Ende.env.get("GREETING")}} ONLY_A=${{Ende.env.get("ONLY_A")}}`);
+const {{ stdout, stderr }} = new Ende.Command(Ende.env.get("TEST_ENDE_EXE")!, {{
+  args: ["run", "--allow-import={}", "child.js"],
+}}).outputSync();
+const decoder = new TextDecoder();
+console.log(decoder.decode(stdout) + decoder.decode(stderr));
+"#,
+      hosts.join(",")
+    ),
+  );
+  let expected = format!("GREETING=b ONLY_A=first\n{expected_auth}");
+  let env_files = "--env-file=a.env --env-file=b.env";
+  let run = without_auth_tokens(context.new_command(), &[])
+    .env("TEST_ENDE_EXE", util::ende_exe_path())
+    .env("ENDE_DIR", temp_dir.path().join("cache_run"))
+    .args(format!("run -A {env_files} main.ts"))
+    .run();
+  let text = run.combined_output().to_string();
+  run.assert_exit_code(0);
+  assert!(text.contains(&expected), "run: {text}");
+
+  without_auth_tokens(context.new_command(), &[])
+    .args(format!("compile -A {env_files} --output out main.ts"))
+    .run()
+    .skip_output_check()
+    .assert_exit_code(0);
+  let output = without_auth_tokens(context.new_command(), &[])
+    .name(temp_dir.path().join("out"))
+    .env("TEST_ENDE_EXE", util::ende_exe_path())
+    .env("ENDE_DIR", temp_dir.path().join("cache_compiled"))
+    .run();
+  let text = output.combined_output().to_string();
+  output.assert_exit_code(0);
+  assert!(text.contains(&expected), "compiled: {text}");
+}
+
+// (Ende only.) A variable a test removes is gone in the child even when the
+// test process has it, on both spawn paths. Cargo sets CARGO_MANIFEST_DIR
+// for test runs.
+#[test]
+fn env_remove_reaches_the_child_on_both_spawn_paths() {
+  assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+  let context = TestContextBuilder::new().build();
+  let script =
+    "console.log('dir: ' + (Ende.env.get('CARGO_MANIFEST_DIR') ?? 'absent'))";
+  let output = context
+    .new_command()
+    .env_remove("CARGO_MANIFEST_DIR")
+    .args_vec(["eval", script])
+    .run();
+  output.assert_matches_text("dir: absent\n");
+  context
+    .new_command()
+    .env_remove("CARGO_MANIFEST_DIR")
+    .args_vec(["eval", script])
+    .with_pty(|mut console| {
+      console.expect("dir: absent");
+    });
 }

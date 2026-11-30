@@ -48,6 +48,13 @@
       "envs": { "FORCE_COLOR": "1" },
       "args": "run --no-color main.ts",
       "output": "true\n"
+    },
+    // (Ende only.) Colour is decided before env files load, so a `.env`
+    // can't turn it off: the name is refused with the usual warning.
+    "env_file_is_refused": {
+      "envs": { "FORCE_COLOR": "1" },
+      "args": "run --env-file=no_color.env main.ts",
+      "output": "env_file_refused.out"
     }
   }
 }

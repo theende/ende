@@ -51,6 +51,19 @@
         "output": "read inside: ok\nread outside: NotCapable\nenv: ok\n"
       }]
     },
+    // (Ende only.) Narrowing embedded from an env file applies even when the
+    // shell has `DENO_ALLOW_READ`, which Ende doesn't read.
+    "env_file_narrows_despite_a_deno_spelling_in_the_shell": {
+      "steps": [{
+        "args": "compile --allow-read --allow-env --env-file=narrow.env --output main main.ts",
+        "output": "[WILDCARD]"
+      }, {
+        "commandName": "./main",
+        "args": [],
+        "envs": { "DENO_ALLOW_READ": "outside" },
+        "output": "read inside: ok\nread outside: NotCapable\nenv: ok\n"
+      }]
+    },
     // A kind the binary was compiled without can't be granted.
     "uncompiled_kind_refused": {
       "steps": [{

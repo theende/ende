@@ -55,12 +55,43 @@ fn unwrap_or_exit<T>(result: Result<T, AnyError>) -> T {
 }
 
 pub fn load_env_vars(env_vars: &IndexMap<String, String>) {
+  use ende_cache_dir::file_fetcher::ENV_FILE_AUTH_TOKENS;
+  use ende_cache_dir::file_fetcher::auth_tokens_name_rank;
+  use ende_cache_dir::file_fetcher::join_env_file_auth_tokens;
+
+  // (Ende only.) Token entries go into `ENV_FILE_AUTH_TOKENS`, as when
+  // `ende` loads an env file, so an `ende` this program runs ranks them
+  // after the user's. By the rank of their name.
+  let mut auth_tokens: [Vec<&str>; 2] = Default::default();
+  // (Ende only.) Decided before any is set, against what the program
+  // started with, under either spelling (see
+  // `ende_env::either_spelling_is_set`).
+  let mut to_set = Vec::new();
   env_vars.iter().for_each(|env_var| {
-    if env::var(env_var.0).is_err() {
-      // SAFETY: called during single-threaded startup before tokio runtime
-      unsafe { std::env::set_var(env_var.0, env_var.1) };
+    if let Some(rank) = auth_tokens_name_rank(env_var.0) {
+      auth_tokens[rank].push(env_var.1);
+      return;
     }
-  })
+    // Windows looks names up in any case itself.
+    if !ende_env::either_spelling_is_set(env_var.0, cfg!(windows), |name| {
+      env::var(name).is_ok()
+    }) {
+      to_set.push(env_var);
+    }
+  });
+  for env_var in to_set {
+    // SAFETY: called during single-threaded startup before tokio runtime
+    unsafe { std::env::set_var(env_var.0, env_var.1) };
+  }
+  // (Ende only.) What this program's parent passed down comes first.
+  let inherited = env::var(ENV_FILE_AUTH_TOKENS).ok();
+  if let Some(value) = join_env_file_auth_tokens(
+    inherited.as_deref(),
+    auth_tokens.into_iter().flatten(),
+  ) {
+    // SAFETY: called during single-threaded startup before tokio runtime
+    unsafe { std::env::set_var(ENV_FILE_AUTH_TOKENS, value) };
+  }
 }
 
 #[inline(always)]
@@ -127,4 +158,45 @@ pub fn init_logging(
     on_log_start: || {},
     on_log_end: || {},
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use indexmap::IndexMap;
+
+  use super::load_env_vars;
+
+  // (Ende only.) An embedded env file can't set the other spelling of a
+  // name Ende reads with the `DENO_` fallback when the program started
+  // with it, but `ENDE_ALLOW_*`, read under that name only, still narrows.
+  // Names no other test uses.
+  #[test]
+  fn embedded_env_vars_cant_set_the_other_spelling() {
+    // SAFETY: names no other test reads or writes.
+    unsafe {
+      std::env::set_var("DENO_TESTONLY_RT_A", "user");
+      std::env::set_var("ENDE_TESTONLY_RT_B", "user");
+      std::env::set_var("DENO_ALLOW_TESTONLY_RT_D", "user");
+    }
+    let env_vars = IndexMap::from([
+      ("ENDE_TESTONLY_RT_A".to_string(), "project".to_string()),
+      ("DENO_TESTONLY_RT_B".to_string(), "project".to_string()),
+      ("ENDE_TESTONLY_RT_C".to_string(), "project".to_string()),
+      (
+        "ENDE_ALLOW_TESTONLY_RT_D".to_string(),
+        "project".to_string(),
+      ),
+    ]);
+    load_env_vars(&env_vars);
+    assert_eq!(std::env::var_os("ENDE_TESTONLY_RT_A"), None);
+    assert_eq!(std::env::var_os("DENO_TESTONLY_RT_B"), None);
+    assert_eq!(
+      std::env::var("ENDE_TESTONLY_RT_C").as_deref(),
+      Ok("project")
+    );
+    assert_eq!(
+      std::env::var("ENDE_ALLOW_TESTONLY_RT_D").as_deref(),
+      Ok("project")
+    );
+  }
 }

@@ -433,12 +433,17 @@ fn run_in_pty_impl(
   let fdm = fdm_guard.0;
   let fds = fds_guard.0;
 
+  // (Ende only.) As on Windows, variables given are the whole environment,
+  // so what a test removed stays removed.
+  let mut command = std::process::Command::new(program);
+  if let Some(env_vars) = env_vars {
+    command.env_clear().envs(env_vars);
+  }
   // SAFETY: Posix APIs
   let mut child = unsafe {
-    std::process::Command::new(program)
+    command
       .current_dir(cwd)
       .args(args)
-      .envs(env_vars.unwrap_or_default())
       .pre_exec(move || {
         // Create a new session
         if libc::setsid() == -1 {
@@ -594,11 +599,16 @@ fn create_pty_with_stdin(
 
   // SAFETY: Posix APIs
   unsafe {
+    // (Ende only.) As on Windows, variables given are the whole
+    // environment, so what a test removed stays removed.
+    let mut command = std::process::Command::new(program);
+    if let Some(env_vars) = env_vars {
+      command.env_clear().envs(env_vars);
+    }
     #[allow(clippy::zombie_processes, reason = "necessary for pty")]
-    let cmd = std::process::Command::new(program)
+    let cmd = command
       .current_dir(cwd)
       .args(args)
-      .envs(env_vars.unwrap_or_default())
       .pre_exec(move || {
         set_winsize(fds, PTY_ROWS_COLS.0, PTY_ROWS_COLS.1)?;
 

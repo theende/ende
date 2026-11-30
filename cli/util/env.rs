@@ -11,6 +11,9 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use deno_terminal::colors;
+use ende_cache_dir::file_fetcher::ENV_FILE_AUTH_TOKENS;
+use ende_cache_dir::file_fetcher::auth_tokens_name_rank;
+use ende_cache_dir::file_fetcher::join_env_file_auth_tokens;
 
 use crate::sys::CliSys;
 
@@ -27,25 +30,34 @@ use crate::sys::CliSys;
 const ENDE_PREFIXES: &[&str] = &["ENDE_", "DENO_", "ENDERT_", "DENORT_"];
 
 /// (Ende only.) Ende's variables that a project may set, each harmless there:
-/// - `ENDE_AUTH_TOKENS`, `ENDE_PUBLISH_TOKEN`: add credentials of the
-///   project's own; they can't redirect the user's.
+/// - `ENDE_AUTH_TOKENS`: the project's own registry tokens. They aren't set
+///   under that name but kept apart, ranked after the user's (see
+///   `ENV_FILE_AUTH_TOKENS`).
+/// - `ENDE_PUBLISH_TOKEN`: the project's own publish token, used when
+///   neither a flag nor the shell (under either spelling) gives one.
 /// - `ENDE_ALLOW_*` (a prefix): can only narrow what a compiled binary may do.
-/// - `ENDE_NO_COLOR`, `ENDE_NO_PROMPT`, `ENDE_NO_UPDATE_CHECK`: turn
-///   something off for this run (no prompt means a refusal, not a grant).
+/// - `ENDE_NO_PROMPT`, `ENDE_NO_UPDATE_CHECK`: turn something off for this
+///   run (no prompt means a refusal, not a grant).
 /// - `ENDE_HTTP_TIMEOUT`, `ENDE_JOBS`: how long to wait, how many at once.
 /// - `ENDE_TRACE_PERMISSIONS`, `ENDE_NO_FILTER_FRAMES`: what is printed to
 ///   this terminal.
-///
-/// Not `ENDE_LOG` or `ENDE_LOG_STYLE`: the logger starts before env files
-/// load, so from one they'd do nothing; they get the warning instead.
 /// - `ENDE_TEST_SANITIZE_OPS`, `ENDE_TEST_SANITIZE_RESOURCES`,
 ///   `ENDE_SLOW_TEST_TIMEOUT`: stricter or more verbose test runs.
 ///
-/// The `DENO_` spellings of these are allowed too.
+/// The `DENO_` spellings of these are allowed too. For the names above,
+/// read with the `DENO_` fallback, neither spelling is set when the shell
+/// set either (see `started_with`), so the user's value wins. `ENDE_ALLOW_*`
+/// is read under that name only, so a shell's `DENO_ALLOW_*` doesn't stop
+/// an env file's narrowing.
+///
+/// Not `ENDE_LOG`, `ENDE_LOG_STYLE` or `ENDE_NO_COLOR`: the logger starts,
+/// and colour is decided, before env files load, so from one they'd do
+/// nothing; they get the warning instead. Being refused, they don't reach
+/// child processes either, so a child `ende` (a task's) doesn't get them
+/// from an env file.
 const ENDE_NAMES_ALLOWED: &[&str] = &[
   "ENDE_AUTH_TOKENS",
   "ENDE_PUBLISH_TOKEN",
-  "ENDE_NO_COLOR",
   "ENDE_NO_PROMPT",
   "ENDE_NO_UPDATE_CHECK",
   "ENDE_HTTP_TIMEOUT",
@@ -121,16 +133,81 @@ const OTHER_NAMES_REFUSED: &[&str] = &[
   "DEVELOPER_DIR",
 ];
 
-/// (Ende only.) Set by Ende, in this process's environment, when an env file
-/// set `ENDE_AUTH_TOKENS`: then this process and its children (which inherit
-/// both) rank those tokens after the user's tokens file. An env file can't
-/// set it itself (it's an `ENDE_` name).
-pub const AUTH_TOKENS_FROM_ENV_FILE: &str =
-  "ENDE_INTERNAL_AUTH_TOKENS_FROM_ENV_FILE";
+/// (Ende only.) Whether Ende started with `key`, given the names it started
+/// with (`original`): the same name, or the other spelling Ende reads for it
+/// (see [`ende_env::either_spelling_is_set`]). Then an env file can't set it,
+/// so the user's value wins; the value is skipped silently, as upstream
+/// skips a name the shell set. Names match in any case when `ignore_case`
+/// (pass `cfg!(windows)`, where names do).
+fn started_with<'a>(
+  key: &std::ffi::OsStr,
+  mut original: impl Iterator<Item = &'a OsString> + Clone,
+  ignore_case: bool,
+) -> bool {
+  let Some(key) = key.to_str() else {
+    return original.any(|name| name == key);
+  };
+  ende_env::either_spelling_is_set(key, ignore_case, |name| {
+    original.clone().any(|original| {
+      original.to_str().is_some_and(|original| {
+        ende_env::same_name(original, name, ignore_case)
+      })
+    })
+  })
+}
 
-fn is_auth_tokens_name(key: &std::ffi::OsStr) -> bool {
-  let key = key.to_string_lossy().to_ascii_uppercase();
-  key == "ENDE_AUTH_TOKENS" || key == "DENO_AUTH_TOKENS"
+/// (Ende only.) The entries env files give for `ENDE_AUTH_TOKENS` or
+/// `DENO_AUTH_TOKENS`. They go into [`ENV_FILE_AUTH_TOKENS`], never under
+/// those names, so they rank after the user's tokens and none is dropped.
+/// They're kept in the order they rank, as the first entry for a host wins:
+/// files in the order they're loaded (the later file first, as it wins for
+/// any variable), and within a file `ENDE_AUTH_TOKENS`'s before
+/// `DENO_AUTH_TOKENS`'s (as `ende_env` reads them), each in line order.
+#[derive(Default)]
+pub(crate) struct EnvFileAuthTokens {
+  entries: Vec<String>,
+  /// The current file's, by the rank of their name.
+  file: [Vec<String>; 2],
+}
+
+impl EnvFileAuthTokens {
+  /// Takes `value` when `key` is a tokens name; says whether it did.
+  pub(crate) fn take(&mut self, key: &std::ffi::OsStr, value: &str) -> bool {
+    let Some(rank) = key.to_str().and_then(auth_tokens_name_rank) else {
+      return false;
+    };
+    self.file[rank].push(value.to_string());
+    true
+  }
+
+  /// After each file.
+  pub(crate) fn end_file(&mut self) {
+    for entries in &mut self.file {
+      self.entries.append(entries);
+    }
+  }
+
+  /// All the entries, in the variable's syntax; `None` when there are none.
+  pub(crate) fn joined(&self) -> Option<String> {
+    join_env_file_auth_tokens(None, self.entries.iter().map(String::as_str))
+  }
+
+  /// Sets [`ENV_FILE_AUTH_TOKENS`] to `inherited` (what Ende started with)
+  /// and these entries, or removes it when there are none, so a reload
+  /// leaves nothing stale.
+  fn apply(
+    &self,
+    process_env: &ende_os::ProcessEnvGuard,
+    inherited: Option<&str>,
+  ) {
+    match join_env_file_auth_tokens(
+      inherited,
+      self.entries.iter().map(String::as_str),
+    ) {
+      Some(value) => process_env.set_var(ENV_FILE_AUTH_TOKENS, value),
+      None => process_env.remove_var(ENV_FILE_AUTH_TOKENS),
+    }
+  }
 }
 
 /// (Ende only.) Whether an env file may not set `key` (see
@@ -275,6 +352,8 @@ impl WatchEnvTracker {
     env_file: &str,
     log_level: Option<log::Level>,
     inner: &mut WatchEnvTrackerInner,
+    // (Ende only.)
+    auth_tokens: &mut EnvFileAuthTokens,
   ) {
     let (file_path, content) = match ende_dotenv::find_path_and_content(
       &CliSys::default(),
@@ -305,17 +384,31 @@ impl WatchEnvTracker {
             Ok((key, value)) => {
               // Convert to OsString for consistency
               let key_os = OsString::from(key);
+              // (Ende only.) Ranked, not skipped, when Ende started with
+              // tokens of its own.
+              if auth_tokens.take(&key_os, &value) {
+                continue;
+              }
               let value_os = OsString::from(value);
 
               // Process-level env vars should always take precedence over env files.
-              if inner.original_env.contains_key(&key_os) {
+              // (Ende only.) Under the other spelling, or in another case
+              // on Windows, too.
+              if started_with(&key_os, inner.original_env.keys(), cfg!(windows))
+              {
                 #[allow(
                   clippy::print_stderr,
                   reason = "can't use log crate yet"
                 )]
                 if log_level.map(|l| l >= log::Level::Debug).unwrap_or(false) {
+                  // (Ende only.) Says when it's under another name.
+                  let how = if inner.original_env.contains_key(&key_os) {
+                    ""
+                  } else {
+                    " under another spelling or case"
+                  };
                   eprintln!(
-                    "{} Variable '{}' already exists in the process environment, skipping value from '{}'",
+                    "{} Variable '{}' already exists in the process environment{how}, skipping value from '{}'",
                     colors::yellow("Debug"),
                     key_os.to_string_lossy(),
                     file_path.display()
@@ -357,10 +450,6 @@ impl WatchEnvTracker {
               // isolate has not been created yet and has no cached timezone to
               // invalidate.
               process_env.set_var(&key_os, &value_os);
-              // (Ende only.)
-              if is_auth_tokens_name(&key_os) {
-                process_env.set_var(AUTH_TOKENS_FROM_ENV_FILE, "1");
-              }
 
               // Track this variable
               inner.loaded_variables.insert(key_os.clone());
@@ -376,6 +465,8 @@ impl WatchEnvTracker {
         handle_dotenv_error(&e, &file_path, log_level);
       }
     }
+    // (Ende only.)
+    auth_tokens.end_file();
   }
 
   /// Clean up variables that are no longer present in any loaded file
@@ -428,12 +519,28 @@ impl WatchEnvTracker {
     inner.unused_variables = std::mem::take(&mut inner.loaded_variables);
     inner.loaded_variables = HashSet::new();
 
+    // (Ende only.)
+    let mut auth_tokens = EnvFileAuthTokens::default();
     for env_file_path in env_files.iter().rev() {
-      self.load_env_file_inner(cwd, env_file_path, log_level, &mut inner);
+      self.load_env_file_inner(
+        cwd,
+        env_file_path,
+        log_level,
+        &mut inner,
+        &mut auth_tokens,
+      );
     }
 
     let process_env = ende_os::ProcessEnvGuard::lock();
     self._cleanup_removed_variables(&mut inner, log_level, &process_env);
+    // (Ende only.)
+    auth_tokens.apply(
+      &process_env,
+      inner
+        .original_env
+        .get(std::ffi::OsStr::new(ENV_FILE_AUTH_TOKENS))
+        .and_then(|value| value.to_str()),
+    );
   }
 }
 
@@ -455,6 +562,8 @@ pub fn load_env_variables_from_env_files(
       .collect()
   };
   let mut loaded_keys = HashSet::new();
+  // (Ende only.)
+  let mut auth_tokens = EnvFileAuthTokens::default();
 
   for env_file_name in env_file_names.iter().rev() {
     let (env_file_path, content) = match ende_dotenv::find_path_and_content(
@@ -508,7 +617,16 @@ pub fn load_env_variables_from_env_files(
       };
 
       let key_os = OsString::from(key);
-      if original_env_keys.contains(&key_os) || loaded_keys.contains(&key_os) {
+      // (Ende only.) Ranked, not skipped, when Ende started with tokens of
+      // its own.
+      if auth_tokens.take(&key_os, &value) {
+        continue;
+      }
+      // (Ende only.) `started_with`: under the other spelling, or in another
+      // case on Windows, too.
+      if started_with(&key_os, original_env_keys.iter(), cfg!(windows))
+        || loaded_keys.contains(&key_os)
+      {
         continue;
       }
       // (Ende only.)
@@ -517,13 +635,17 @@ pub fn load_env_variables_from_env_files(
       }
 
       process_env.set_var(&key_os, value);
-      // (Ende only.)
-      if is_auth_tokens_name(&key_os) {
-        process_env.set_var(AUTH_TOKENS_FROM_ENV_FILE, "1");
-      }
       loaded_keys.insert(key_os);
     }
+    // (Ende only.)
+    auth_tokens.end_file();
   }
+  // (Ende only.) What a parent `ende` passed down comes first.
+  let process_env = ende_os::ProcessEnvGuard::lock();
+  let inherited = process_env
+    .var_os(ENV_FILE_AUTH_TOKENS)
+    .and_then(|value| value.into_string().ok());
+  auth_tokens.apply(&process_env, inherited.as_deref());
   Ok(())
 }
 
@@ -630,6 +752,8 @@ mod tests {
       "ENDE_SOMETHING_NEW",
       "ENDE_LOG",
       "DENO_LOG",
+      "ENDE_NO_COLOR",
+      "DENO_NO_COLOR",
       "ende_dir",
     ] {
       assert!(refused(name), "{name}");
@@ -638,7 +762,6 @@ mod tests {
       "ENDE_AUTH_TOKENS",
       "ENDE_PUBLISH_TOKEN",
       "ENDE_ALLOW_READ",
-      "ENDE_NO_COLOR",
       "DENO_NO_PROMPT",
       "ENDE_HTTP_TIMEOUT",
       "ENDE_JOBS",
@@ -651,5 +774,187 @@ mod tests {
     ] {
       assert!(!refused(name), "{name}");
     }
+  }
+
+  // (Ende only.) A reload replaces the env files' tokens and clears them
+  // once no file has any. They never appear under the public names.
+  #[test]
+  fn watch_reloads_update_and_clear_env_file_auth_tokens() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use super::WatchEnvTracker;
+    use super::WatchEnvTrackerInner;
+
+    let internal = "ENDE_INTERNAL_ENV_FILE_AUTH_TOKENS";
+    let read = |name: &str| {
+      ende_os::ProcessEnvGuard::lock()
+        .var_os(name)
+        .map(|value| value.to_string_lossy().into_owned())
+    };
+    let public = || (read("ENDE_AUTH_TOKENS"), read("DENO_AUTH_TOKENS"));
+    let public_before = public();
+    let dir = tempfile::TempDir::new().unwrap();
+    // As if Ende started without the internal variable.
+    let tracker = WatchEnvTracker {
+      inner: Arc::new(Mutex::new(WatchEnvTrackerInner {
+        loaded_variables: Default::default(),
+        unused_variables: Default::default(),
+        original_env: HashMap::new(),
+      })),
+    };
+    let load = |text: &str| {
+      std::fs::write(dir.path().join(".env"), text).unwrap();
+      tracker.load_env_variables_from_env_files(
+        dir.path(),
+        &[".env".to_string()],
+        None,
+      );
+    };
+
+    load("ENDE_AUTH_TOKENS=a@one.example\n");
+    assert_eq!(read(internal).as_deref(), Some("a@one.example"));
+    load("DENO_AUTH_TOKENS=b@two.example\nENDE_AUTH_TOKENS=c@two.example\n");
+    assert_eq!(
+      read(internal).as_deref(),
+      Some("c@two.example;b@two.example")
+    );
+    load("\n");
+    assert_eq!(read(internal), None);
+    assert_eq!(public(), public_before);
+  }
+
+  // (Ende only.) Which names Ende started with block an env file's value:
+  // the same name, or the other spelling of a name Ende reads with the
+  // `DENO_` fallback. Not `ENDE_ALLOW_*`, read under that name only. In
+  // any case on Windows, which both runs check.
+  #[test]
+  fn what_ende_started_with_blocks_an_env_file() {
+    let started_with = |key: &str, original: &[&str], ignore_case: bool| {
+      let original = original
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+      super::started_with(
+        std::ffi::OsStr::new(key),
+        original.iter(),
+        ignore_case,
+      )
+    };
+    for ignore_case in [false, true] {
+      assert!(started_with("FOO", &["FOO"], ignore_case));
+      assert!(!started_with("FOO", &["BAR"], ignore_case));
+      assert!(started_with(
+        "ENDE_PUBLISH_TOKEN",
+        &["DENO_PUBLISH_TOKEN"],
+        ignore_case
+      ));
+      assert!(started_with(
+        "DENO_PUBLISH_TOKEN",
+        &["ENDE_PUBLISH_TOKEN"],
+        ignore_case
+      ));
+      // Ende never reads DENO_ALLOW_READ, so it doesn't block narrowing.
+      assert!(!started_with(
+        "ENDE_ALLOW_READ",
+        &["DENO_ALLOW_READ"],
+        ignore_case
+      ));
+      assert!(started_with(
+        "ENDE_ALLOW_READ",
+        &["ENDE_ALLOW_READ"],
+        ignore_case
+      ));
+    }
+    // Windows matches names in any case.
+    assert!(started_with("foo", &["FOO"], true));
+    assert!(!started_with("foo", &["FOO"], false));
+    assert!(started_with(
+      "ende_publish_token",
+      &["DENO_PUBLISH_TOKEN"],
+      true
+    ));
+    assert!(!started_with(
+      "ende_publish_token",
+      &["DENO_PUBLISH_TOKEN"],
+      false
+    ));
+    assert!(started_with(
+      "ende_publish_token",
+      &["ENDE_PUBLISH_TOKEN"],
+      true
+    ));
+    assert!(!started_with("ende_allow_read", &["DENO_ALLOW_READ"], true));
+  }
+
+  // (Ende only.) An env file's `ENDE_ALLOW_*` narrows even when the shell
+  // has the `DENO_` spelling, which Ende doesn't read. Names no other test
+  // uses.
+  #[test]
+  fn env_files_narrow_despite_a_deno_allow_in_the_shell() {
+    let read = |name: &str| {
+      ende_os::ProcessEnvGuard::lock()
+        .var_os(name)
+        .map(|value| value.to_string_lossy().into_owned())
+    };
+    ende_os::ProcessEnvGuard::lock()
+      .set_var("DENO_ALLOW_TESTONLY_PLAIN_A", "user");
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+      dir.path().join(".env"),
+      "ENDE_ALLOW_TESTONLY_PLAIN_A=project\nENDE_ALLOW_TESTONLY_PLAIN_C=project\n",
+    )
+    .unwrap();
+    super::load_env_variables_from_env_files(
+      dir.path(),
+      &[".env".to_string()],
+      None,
+      false,
+    )
+    .unwrap();
+    assert_eq!(
+      read("ENDE_ALLOW_TESTONLY_PLAIN_A").as_deref(),
+      Some("project")
+    );
+    assert_eq!(
+      read("ENDE_ALLOW_TESTONLY_PLAIN_C").as_deref(),
+      Some("project")
+    );
+  }
+
+  // (Ende only.) The same in watch mode.
+  #[test]
+  fn watch_env_files_narrow_despite_a_deno_allow_in_the_shell() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use super::WatchEnvTracker;
+    use super::WatchEnvTrackerInner;
+
+    let read = |name: &str| ende_os::ProcessEnvGuard::lock().var_os(name);
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+      dir.path().join(".env"),
+      "ENDE_ALLOW_TESTONLY_WATCH_A=project\n",
+    )
+    .unwrap();
+    // As if Ende started with this.
+    let original_env =
+      HashMap::from([("DENO_ALLOW_TESTONLY_WATCH_A".into(), "user".into())]);
+    let tracker = WatchEnvTracker {
+      inner: Arc::new(Mutex::new(WatchEnvTrackerInner {
+        loaded_variables: Default::default(),
+        unused_variables: Default::default(),
+        original_env,
+      })),
+    };
+    tracker.load_env_variables_from_env_files(
+      dir.path(),
+      &[".env".to_string()],
+      None,
+    );
+    assert!(read("ENDE_ALLOW_TESTONLY_WATCH_A").is_some());
   }
 }

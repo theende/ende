@@ -117,9 +117,60 @@ impl AuthDomain {
   }
 }
 
+/// (Ende only.) The names the user's tokens are read from, in the order
+/// they rank: `ENDE_AUTH_TOKENS`, else `DENO_AUTH_TOKENS` (see `ende_env`).
+pub const AUTH_TOKENS_NAMES: [&str; 2] =
+  ["ENDE_AUTH_TOKENS", "DENO_AUTH_TOKENS"];
+
+/// (Ende only.) Where Ende puts the entries an env file gives for either of
+/// [`AUTH_TOKENS_NAMES`], in their syntax, instead of setting those names:
+/// tokens from a project rank after the user's (the shell's, then the
+/// tokens file's) and are still used. Children inherit it, so a child `ende`
+/// ranks them last too. A program therefore doesn't see an env file's
+/// `ENDE_AUTH_TOKENS` under that name. An env file can't set this name
+/// itself (it refuses `ENDE_` names that aren't allowed).
+pub const ENV_FILE_AUTH_TOKENS: &str = "ENDE_INTERNAL_ENV_FILE_AUTH_TOKENS";
+
+/// (Ende only.) Where `name` ranks in [`AUTH_TOKENS_NAMES`], if it's one of
+/// them. Matched as the platform matches environment variable names: in any
+/// case on Windows.
+pub fn auth_tokens_name_rank(name: &str) -> Option<usize> {
+  AUTH_TOKENS_NAMES.iter().position(|candidate| {
+    if cfg!(windows) {
+      candidate.eq_ignore_ascii_case(name)
+    } else {
+      *candidate == name
+    }
+  })
+}
+
+/// (Ende only.) The value of [`ENV_FILE_AUTH_TOKENS`]: `inherited` (what
+/// Ende started with, which comes first as any variable Ende started with
+/// does), then `entries`, joined with `;`. `None` when there are none.
+pub fn join_env_file_auth_tokens<'a>(
+  inherited: Option<&'a str>,
+  entries: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+  let joined = inherited
+    .into_iter()
+    .chain(entries)
+    .map(str::trim)
+    .filter(|entry| !entry.is_empty())
+    .collect::<Vec<_>>()
+    .join(";");
+  (!joined.is_empty()).then_some(joined)
+}
+
 impl AuthTokens {
+  /// (Ende only.) Includes env files' tokens, after the variable's.
   pub fn new_from_sys<TSys: EnvVar>(sys: &TSys) -> Self {
-    Self::new(ende_env::env_var(sys, "ENDE_AUTH_TOKENS").ok())
+    Self::new_with_file(
+      ende_env::env_var(sys, "ENDE_AUTH_TOKENS").ok(),
+      None,
+      sys
+        .env_var_os(ENV_FILE_AUTH_TOKENS)
+        .and_then(|value| value.into_string().ok()),
+    )
   }
 
   /// Create a new set of tokens based on the provided string. It is intended
@@ -127,34 +178,23 @@ impl AuthTokens {
   /// parsed for token values.  The string is expected to be a semi-colon
   /// separated string, where each value is `{token}@{hostname}`.
   pub fn new(maybe_tokens_str: Option<String>) -> Self {
-    Self::new_with_file(maybe_tokens_str, None, false)
+    Self::new_with_file(maybe_tokens_str, None, None)
   }
 
-  /// (Ende only.) The tokens of `ENDE_AUTH_TOKENS` and of the tokens file
-  /// (`file` is its path and text). The file has one `{token}@{hostname}`
-  /// entry per line, in the variable's syntax; blank lines and lines that
-  /// start with `#` are skipped. The variable's entries are tried first, so
-  /// they win for a host that both name, unless `variable_after_file` (the
-  /// variable came from a project's env file, which mustn't override the
-  /// user's tokens). No message includes a token.
+  /// (Ende only.) The tokens of `ENDE_AUTH_TOKENS`, then those of the tokens
+  /// file (`file` is its path and text), then env files' (`env_file_tokens`,
+  /// the value of [`ENV_FILE_AUTH_TOKENS`]). The first entry for a host
+  /// wins, so a project's tokens never override the user's. The file has one
+  /// `{token}@{hostname}` entry per line, in the variable's syntax; blank
+  /// lines and lines that start with `#` are skipped. No message includes a
+  /// token.
   pub fn new_with_file(
     maybe_tokens_str: Option<String>,
     file: Option<(&std::path::Path, &str)>,
-    variable_after_file: bool,
+    env_file_tokens: Option<String>,
   ) -> Self {
     let mut tokens = Vec::new();
-    let mut variable_tokens = Vec::new();
-    if let Some(tokens_str) = maybe_tokens_str {
-      for token_str in tokens_str.trim().split(';') {
-        match parse_auth_token(token_str) {
-          Some(token) => variable_tokens.push(token),
-          None => error!("Badly formed auth token discarded."),
-        }
-      }
-    }
-    if !variable_after_file {
-      tokens.append(&mut variable_tokens);
-    }
+    push_variable_tokens(&mut tokens, maybe_tokens_str);
     if let Some((path, text)) = file {
       for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -171,7 +211,7 @@ impl AuthTokens {
         }
       }
     }
-    tokens.append(&mut variable_tokens);
+    push_variable_tokens(&mut tokens, env_file_tokens);
     debug!("Parsed {} auth token(s).", tokens.len());
 
     Self(tokens)
@@ -190,6 +230,22 @@ impl AuthTokens {
       return None;
     }
     Some(token)
+  }
+}
+
+/// (Ende only.) Parses a variable's `;`-separated entries onto `tokens`.
+fn push_variable_tokens(
+  tokens: &mut Vec<AuthToken>,
+  tokens_str: Option<String>,
+) {
+  let Some(tokens_str) = tokens_str else {
+    return;
+  };
+  for token_str in tokens_str.trim().split(';') {
+    match parse_auth_token(token_str) {
+      Some(token) => tokens.push(token),
+      None => error!("Badly formed auth token discarded."),
+    }
   }
 }
 
@@ -285,8 +341,7 @@ mod tests {
     let path = std::path::Path::new("auth_tokens");
     let file =
       "# a comment\n\n  abc123@deno.land  \nuser:pass@example.com\nbad\n";
-    let auth_tokens =
-      AuthTokens::new_with_file(None, Some((path, file)), false);
+    let auth_tokens = AuthTokens::new_with_file(None, Some((path, file)), None);
     let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
     assert_eq!(
       auth_tokens.get(&fixture).unwrap().to_string(),
@@ -301,7 +356,7 @@ mod tests {
     let auth_tokens = AuthTokens::new_with_file(
       Some("fromenv@deno.land".to_string()),
       Some((path, file)),
-      false,
+      None,
     );
     let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
     assert_eq!(
@@ -311,19 +366,50 @@ mod tests {
     // and both are used
     let fixture = Url::parse("https://example.com/x/mod.ts").unwrap();
     assert!(auth_tokens.get(&fixture).is_some());
-    // From a project's env file, the variable comes after the file
+    // Env files' tokens come after the variable's and the file's, and are
+    // used for other hosts
     let auth_tokens = AuthTokens::new_with_file(
-      Some("fromenv@deno.land;other@other.com".to_string()),
+      Some("fromvar@example.com".to_string()),
       Some((path, file)),
-      true,
+      Some("project@deno.land;project@example.com;other@other.com".to_string()),
     );
-    let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
+    let get = |url: &str| {
+      auth_tokens
+        .get(&Url::parse(url).unwrap())
+        .map(|token| token.to_string())
+    };
+    assert_eq!(get("https://deno.land/x/mod.ts").unwrap(), "Bearer abc123");
     assert_eq!(
-      auth_tokens.get(&fixture).unwrap().to_string(),
-      "Bearer abc123"
+      get("https://example.com/x/mod.ts").unwrap(),
+      "Bearer fromvar"
     );
-    let fixture = Url::parse("https://other.com/x/mod.ts").unwrap();
-    assert!(auth_tokens.get(&fixture).is_some());
+    assert_eq!(get("https://other.com/x/mod.ts").unwrap(), "Bearer other");
+  }
+
+  // (Ende only.)
+  #[test]
+  fn test_auth_tokens_name_rank() {
+    assert_eq!(auth_tokens_name_rank("ENDE_AUTH_TOKENS"), Some(0));
+    assert_eq!(auth_tokens_name_rank("DENO_AUTH_TOKENS"), Some(1));
+    assert_eq!(auth_tokens_name_rank("ENDE_AUTH_TOKEN"), None);
+    assert_eq!(auth_tokens_name_rank(ENV_FILE_AUTH_TOKENS), None);
+    let lower = auth_tokens_name_rank("ende_auth_tokens");
+    assert_eq!(lower, if cfg!(windows) { Some(0) } else { None });
+  }
+
+  // (Ende only.)
+  #[test]
+  fn test_join_env_file_auth_tokens() {
+    assert_eq!(join_env_file_auth_tokens(None, []), None);
+    assert_eq!(join_env_file_auth_tokens(Some(""), [" "]), None);
+    assert_eq!(
+      join_env_file_auth_tokens(Some("a@x"), ["b@y", " c@z "]).as_deref(),
+      Some("a@x;b@y;c@z")
+    );
+    assert_eq!(
+      join_env_file_auth_tokens(None, ["b@y"]).as_deref(),
+      Some("b@y")
+    );
   }
 
   #[test]

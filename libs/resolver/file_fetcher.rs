@@ -139,8 +139,10 @@ type PermissionedFileFetcherRc<TBlobStore, TSys, THttpClient> =
 pub struct PermissionedFileFetcherOptions {
   pub allow_remote: bool,
   pub cache_setting: CacheSetting,
-  /// (Ende only.) When `None`, the tokens of `ENDE_AUTH_TOKENS`. The CLI
-  /// passes those and the tokens file's.
+  /// (Ende only.) When `None`, the tokens of `ENDE_AUTH_TOKENS`, then env
+  /// files' (`ENDE_INTERNAL_ENV_FILE_AUTH_TOKENS`, see
+  /// `AuthTokens::new_from_sys`). The CLI passes those with the tokens
+  /// file's between them.
   pub auth_tokens: Option<AuthTokens>,
 }
 

@@ -77,6 +77,13 @@
       "output": "rejected.out",
       "exitCode": 1
     },
+    // (Ende only.) The user's token wins over an env file's under either
+    // spelling; the env file's would be refused.
+    "token_env_file_loses_to_the_shells_other_spelling": {
+      "args": "publish --env-file=rejected_token.env",
+      "envs": { "DENO_PUBLISH_TOKEN": "sadfasdf" },
+      "output": "[WILDCARD]Successfully published @foo/bar@1.0.0\n[WILDCARD]"
+    },
     "token_file_missing": {
       "args": "publish --token-file nothing.txt",
       "output": "token_file_missing.out",

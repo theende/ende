@@ -1,0 +1,27 @@
+{
+  // (Ende only.) A name an env file can't set is left out of the binary with
+  // a warning, which `-q` hides.
+  "tempDir": true,
+  "tests": {
+    "warns": {
+      "steps": [{
+        "args": "compile -A --output out --env-file=refused.env main.ts",
+        "output": "Warning ENDE_SOMETHING_NEW in [WILDLINE]refused.env is ignored: [WILDCARD]"
+      }, {
+        "commandName": "./out",
+        "args": [],
+        "output": "hi absent\n"
+      }]
+    },
+    "quiet": {
+      "steps": [{
+        "args": "compile -q -A --output out --env-file=refused.env main.ts",
+        "output": ""
+      }, {
+        "commandName": "./out",
+        "args": [],
+        "output": "hi absent\n"
+      }]
+    }
+  }
+}

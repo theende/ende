@@ -134,6 +134,64 @@ pub fn var_with(
   into_string(read(name, get))
 }
 
+/// (Ende only.) Prefixes of names Ende reads under the `ENDE_` name only,
+/// without this crate: `ENDE_ALLOW_*`, a compiled binary's narrowing
+/// (`Permissions::narrow_from_env`). Their `DENO_` spellings mean nothing.
+const ENDE_ONLY_PREFIXES: [&str; 1] = ["ENDE_ALLOW_"];
+
+/// (Ende only.) Whether two environment variable names are the same name:
+/// in any case when `ignore_case`, as on Windows (pass `cfg!(windows)`).
+pub fn same_name(a: &str, b: &str, ignore_case: bool) -> bool {
+  if ignore_case {
+    a.eq_ignore_ascii_case(b)
+  } else {
+    a == b
+  }
+}
+
+/// (Ende only.) Whether `is_set` says `name` is set, or the other spelling
+/// Ende reads for it: `DENO_X` for `ENDE_X` and back, when `ENDE_X` is read
+/// with the `DENO_` fallback (not a folder name, see [`FOLDER_NAMES`], nor
+/// [`ENDE_ONLY_PREFIXES`]). An env file can't set a name then: Ende reads
+/// `ENDE_X` before `DENO_X`, so a project's `ENDE_X` would be read over the
+/// user's `DENO_X`. Names are compared by [`same_name`] with `ignore_case`,
+/// and `is_set` must compare them the same way.
+pub fn either_spelling_is_set(
+  name: &str,
+  ignore_case: bool,
+  is_set: impl Fn(&str) -> bool,
+) -> bool {
+  if is_set(name) {
+    return true;
+  }
+  let has_prefix = |name: &str, prefix: &str| {
+    name
+      .get(..prefix.len())
+      .is_some_and(|head| same_name(head, prefix, ignore_case))
+  };
+  let Some(own_prefix) =
+    ["ENDE_", "DENO_"].into_iter().find(|p| has_prefix(name, p))
+  else {
+    return false;
+  };
+  let rest = &name[own_prefix.len()..];
+  let ende_name = format!("ENDE_{rest}");
+  let falls_back = !FOLDER_NAMES
+    .iter()
+    .any(|folder| same_name(folder, &ende_name, ignore_case))
+    && !ENDE_ONLY_PREFIXES
+      .iter()
+      .any(|prefix| has_prefix(&ende_name, prefix));
+  if !falls_back {
+    return false;
+  }
+  if own_prefix == "ENDE_" {
+    is_set(&format!("DENO_{rest}"))
+  } else {
+    is_set(&ende_name)
+  }
+}
+
 fn read(
   name: &str,
   get: impl Fn(&str) -> Option<OsString>,
@@ -342,6 +400,48 @@ mod test {
     // Only a whole `ENDE` segment is replaced.
     assert_eq!(deprecated_name("OTEL_EXPORTER_ENDPOINT"), None);
     assert_eq!(deprecated_name("LEGENDE_X"), None);
+  }
+
+  // (Ende only.)
+  #[test]
+  fn either_spelling() {
+    for ignore_case in [false, true] {
+      let set = |names: &'static [&'static str]| {
+        move |name: &str| {
+          names.iter().any(|set| same_name(set, name, ignore_case))
+        }
+      };
+      let either = |name: &str, names: &'static [&'static str]| {
+        either_spelling_is_set(name, ignore_case, set(names))
+      };
+      assert!(either("ENDE_X", &["DENO_X"]));
+      assert!(either("DENO_X", &["ENDE_X"]));
+      assert!(either("PLAIN", &["PLAIN"]));
+      assert!(!either("ENDE_Y", &["DENO_X"]));
+      assert!(!either("OTHER", &["PLAIN"]));
+      // Only the `ENDE_` and `DENO_` prefixes have two spellings.
+      assert!(!either("ENDERT_X", &["DENORT_X"]));
+      assert!(!either("X_ENDE", &["X_DENO"]));
+      // Names read without the fallback have one spelling.
+      assert!(!either("ENDE_ALLOW_READ", &["DENO_ALLOW_READ"]));
+      assert!(!either("DENO_ALLOW_READ", &["ENDE_ALLOW_READ"]));
+      assert!(!either("ENDE_DIR", &["DENO_DIR"]));
+      assert!(either("ENDE_ALLOW_READ", &["ENDE_ALLOW_READ"]));
+      // Any case only when ignoring case, as on Windows.
+      assert_eq!(either("ende_x", &["DENO_X"]), ignore_case);
+      assert_eq!(either("deno_x", &["ENDE_X"]), ignore_case);
+      assert_eq!(either("plain", &["PLAIN"]), ignore_case);
+      assert!(!either("ende_allow_read", &["DENO_ALLOW_READ"]));
+    }
+  }
+
+  // (Ende only.)
+  #[test]
+  fn same_names() {
+    assert!(same_name("A_B", "A_B", false));
+    assert!(!same_name("a_b", "A_B", false));
+    assert!(same_name("a_b", "A_B", true));
+    assert!(!same_name("A_C", "A_B", true));
   }
 
   #[test]

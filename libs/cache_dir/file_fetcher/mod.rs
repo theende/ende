@@ -46,6 +46,10 @@ pub use auth_tokens::AuthDomain;
 pub use auth_tokens::AuthToken;
 pub use auth_tokens::AuthTokenData;
 pub use auth_tokens::AuthTokens;
+// (Ende only.)
+pub use auth_tokens::ENV_FILE_AUTH_TOKENS;
+pub use auth_tokens::auth_tokens_name_rank;
+pub use auth_tokens::join_env_file_auth_tokens;
 pub use http::HeaderMap;
 pub use http::HeaderName;
 pub use http::HeaderValue;

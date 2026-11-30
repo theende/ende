@@ -108,12 +108,15 @@ DENO_AUDIT_PERMISSIONS, which are ignored.
                                     modules from private repositories. Child
                                     processes inherit it. Tokens can also go in
                                     the auth_tokens file of Ende's config
-                                    folder, one per line (mode 600), which child
-                                    processes don't get (a program with read
-                                    access to that folder can still read the
-                                    file); this variable wins for a host both
-                                    name. The config folder is
-                                    $XDG_CONFIG_HOME/ende, else
+                                    folder, one per line (mode 600), which stays
+                                    out of the environment (an ende you start
+                                    still reads it, and so can any program with
+                                    read access to that folder); this variable
+                                    wins for a host both name. Tokens from an
+                                    env file (--env-file) rank after this
+                                    variable's and the auth_tokens file's, and
+                                    aren't visible under this name. The config
+                                    folder is $XDG_CONFIG_HOME/ende, else
                                     ~/Library/Application Support/ende on macOS,
                                     %APPDATA%\ende on Windows (a roaming profile
                                     folder) or ~/.config/ende. Tokens aren't

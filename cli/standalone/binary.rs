@@ -786,6 +786,8 @@ impl<'a> EndeCompileBinaryWriter<'a> {
 
     let env_vars_from_env_file = {
       let mut aggregated_env_vars = IndexMap::new();
+      // (Ende only.) Every file's tokens, as `ende run` ranks them.
+      let mut auth_tokens = crate::util::env::EnvFileAuthTokens::default();
       for env_file_name in self.cli_options.env_file_names().rev() {
         match ende_dotenv::find_path_and_content(
           &CliSys::default(),
@@ -793,9 +795,18 @@ impl<'a> EndeCompileBinaryWriter<'a> {
           env_file_name,
         ) {
           Ok(Some((env_file_path, content))) => {
-            match get_file_env_vars(&env_file_path, &content) {
+            match get_file_env_vars(
+              &env_file_path,
+              &content,
+              self.cli_options.log_level(),
+              &mut auth_tokens,
+            ) {
               Ok(env_vars) => {
-                aggregated_env_vars.extend(env_vars);
+                // (Ende only.) The files come last first, and the first value
+                // seen wins, so the later file wins, as in `ende run`.
+                for (key, value) in env_vars {
+                  aggregated_env_vars.entry(key).or_insert(value);
+                }
                 log::info!(
                   "{} Environment variables from the file \"{}\" were embedded in the generated executable file",
                   crate::colors::yellow("Warning"),
@@ -821,6 +832,11 @@ impl<'a> EndeCompileBinaryWriter<'a> {
             handle_dotenv_io_error(&e, self.cli_options.log_level());
           }
         };
+      }
+      // (Ende only.) Under one name; the binary puts them with env files'
+      // tokens again (see `endert::load_env_vars`).
+      if let Some(tokens) = auth_tokens.joined() {
+        aggregated_env_vars.insert("ENDE_AUTH_TOKENS".to_string(), tokens);
       }
       aggregated_env_vars
     };
@@ -1216,6 +1232,10 @@ fn get_dev_desktop_binary_path() -> Option<OsString> {
 fn get_file_env_vars(
   file_path: &Path,
   content: &str,
+  // (Ende only.) So `-q` hides the warning for a refused name.
+  log_level: Option<log::Level>,
+  // (Ende only.) Takes the file's tokens.
+  auth_tokens: &mut crate::util::env::EnvFileAuthTokens,
 ) -> Result<IndexMap<String, String>, ende_dotenv::ParseError> {
   let mut file_env_vars = IndexMap::new();
   for item in ende_dotenv::from_content_sanitized_iter_with_substitution(
@@ -1225,17 +1245,24 @@ fn get_file_env_vars(
     let Ok((key, val)) = item else {
       continue; // this failure will be warned about on load
     };
+    // (Ende only.)
+    if auth_tokens.take(std::ffi::OsStr::new(&key), &val) {
+      continue;
+    }
     // (Ende only.) As when loading env files: not Ende's folder or registry
     // variables.
     if !crate::util::env::may_set_from_env_file(
       std::ffi::OsStr::new(&key),
       file_path,
-      None,
+      log_level,
     ) {
       continue;
     }
-    file_env_vars.insert(key, val);
+    // (Ende only.) The first in a file wins, as in `ende run`.
+    file_env_vars.entry(key).or_insert(val);
   }
+  // (Ende only.)
+  auth_tokens.end_file();
   Ok(file_env_vars)
 }
 
