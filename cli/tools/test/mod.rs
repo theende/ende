@@ -101,6 +101,7 @@ use fmt::format_sanitizer_diff;
 pub use fmt::format_test_error;
 use reporters::CompoundTestReporter;
 use reporters::DotTestReporter;
+use reporters::JsonTestReporter;
 use reporters::JunitTestReporter;
 use reporters::PrettyTestReporter;
 use reporters::TapTestReporter;
@@ -730,6 +731,12 @@ fn get_test_reporter(options: &TestSpecifiersOptions) -> Box<dyn TestReporter> {
     TestReporterConfig::Tap => Box::new(TapTestReporter::new(
       options.cwd.clone(),
       options.concurrent_jobs > NonZeroUsize::new(1).unwrap(),
+      failure_format_options,
+    )),
+    // (Ende only.)
+    TestReporterConfig::Json => Box::new(JsonTestReporter::new(
+      options.cwd.clone(),
+      options.specifier.filter.clone(),
       failure_format_options,
     )),
   };

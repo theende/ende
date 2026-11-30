@@ -1,0 +1,4 @@
+error: Uncaught (in promise) NotCapable: Requires read access to "./utils.ts", run again with the --allow-read flag
+await Ende.readTextFile("./utils.ts");
+           ^
+    at file:///[WILDCARD]/not_capable.ts:1:12

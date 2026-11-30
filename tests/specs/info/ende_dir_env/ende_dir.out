@@ -3,5 +3,5 @@ ENDE_DIR location: [WILDLINE]ende_cache
 Remote modules cache: [WILDLINE]ende_cache[WILDLINE]
 Emitted modules cache: [WILDLINE]ende_cache[WILDLINE]
 Language server registries cache: [WILDLINE]ende_cache[WILDLINE]
-Origin storage: [WILDLINE]ende_cache[WILDLINE]
-Web cache storage: [WILDLINE]ende_cache[WILDLINE]
+Origin storage: [WILDLINE]location_data
+Web cache storage: [WILDLINE]location_data[WILDCHAR]web_cache

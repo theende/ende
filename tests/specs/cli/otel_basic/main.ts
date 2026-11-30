@@ -1,5 +1,14 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+// (Ende only.) In the child's environment, not an env file: env files can't
+// set Ende's own variables (OTEL_*, ENDE_*).
+const OTEL_ENV = {
+  OTEL_ENDE: "true",
+  ENDE_UNSTABLE_OTEL_DETERMINISTIC: "0",
+  OTEL_EXPORTER_OTLP_PROTOCOL: "http/json",
+  OTEL_EXPORTER_OTLP_CERTIFICATE: "../../../testdata/tls/RootCA.crt",
+};
+
 const data = {
   spans: [],
   logs: [],
@@ -79,13 +88,13 @@ function onListen({ port }) {
   const command = new Deno.Command(Deno.execPath(), {
     args: [
       "run",
-      "--env-file=env_file",
       "-A",
       "-q",
       "--unstable-cron",
       Deno.args[0],
     ],
     env: {
+      ...OTEL_ENV,
       OTEL_EXPORTER_OTLP_ENDPOINT: endpoint,
       OTEL_EXPORTER_OTLP_PROTOCOL: protocol,
     },

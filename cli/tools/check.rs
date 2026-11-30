@@ -14,6 +14,19 @@ use crate::tsc::tsc7;
 use crate::util::extract;
 use crate::util::file_watcher;
 
+/// (Ende only.) What `ende check --json` prints on stdout: every diagnostic
+/// of the type check, in the shape [`crate::tsc::Diagnostics::to_json_values`]
+/// gives.
+pub fn print_json_diagnostics(
+  diagnostics: Vec<ende_core::serde_json::Value>,
+) -> Result<(), AnyError> {
+  const JSON_SCHEMA_VERSION: u8 = 1;
+  crate::util::display::write_json_to_stdout(&ende_core::serde_json::json!({
+    "version": JSON_SCHEMA_VERSION,
+    "diagnostics": diagnostics,
+  }))
+}
+
 pub async fn check(
   flags: Arc<Flags>,
   check_flags: CheckFlags,
@@ -61,6 +74,10 @@ async fn check_with_factory(
   )?;
   if specifiers.is_empty() {
     log::warn!("{} No matching files found.", colors::yellow("Warning"));
+    // (Ende only.) Nothing is type-checked, so this is the whole report.
+    if check_flags.json {
+      return print_json_diagnostics(Vec::new());
+    }
   }
 
   let specifiers_for_typecheck = if check_flags.doc || check_flags.doc_only {

@@ -124,8 +124,13 @@ pub async fn publish(
 
   validate_publish_configs(&publish_configs)?;
 
-  let auth_method =
-    get_auth_method(publish_flags.token, publish_flags.dry_run)?;
+  let auth_method = get_auth_method(
+    publish_flags.token,
+    publish_flags.token_file,
+    publish_flags.dry_run,
+  )?;
+  // (Ende only.)
+  auth::check_registry_url(publish_flags.dry_run)?;
 
   // Bail out early if the version is already published, before doing the
   // expensive type checking and tarball preparation. Already-published

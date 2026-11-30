@@ -55,7 +55,9 @@ Options:
                           Exclude provided files/patterns from watch mode
       --no-clear-screen   Do not clear terminal screen when under watch mode
       --reporter <VALUE>  Select reporter to use. Default to 'pretty' [possible
-                          values: pretty, dot, junit, tap]
+                          values: pretty, dot, junit, tap, json]
+      --json              Print the results as versioned JSON on stdout (the
+                          same as --reporter=json)
       --junit-path <VALUE>
                           Write a JUnit XML test report to PATH. Use '-' to
                           write to stdout which is the default when PATH is not

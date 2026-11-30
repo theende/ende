@@ -1745,11 +1745,31 @@ fn test_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
       "junit" => TestReporterConfig::Junit,
       "dot" => TestReporterConfig::Dot,
       "tap" => TestReporterConfig::Tap,
+      "json" => TestReporterConfig::Json,
       _ => TestReporterConfig::Pretty,
     }
+  } else if result.get_bool("json") {
+    // (Ende only.)
+    TestReporterConfig::Json
   } else {
     TestReporterConfig::Pretty
   };
+
+  // (Ende only.) The JSON report is the whole of stdout, one document.
+  if reporter == TestReporterConfig::Json {
+    if junit_path.as_deref() == Some("-") {
+      return Err(CliError::new(
+        CliErrorKind::InvalidValue,
+        "--json writes the report to stdout, so --junit-path can't be '-' with it; give it a file path.",
+      ));
+    }
+    if result.contains("watch") {
+      return Err(CliError::new(
+        CliErrorKind::InvalidValue,
+        "--json can't be used with --watch: a report is one document, and --watch would print one per run.",
+      ));
+    }
+  }
 
   if matches!(reporter, TestReporterConfig::Dot | TestReporterConfig::Tap) {
     flags.log_level = Some(log::Level::Error);
@@ -1961,6 +1981,7 @@ fn check_parse(result: &ParseResult, flags: &mut Flags) {
     doc: result.get_bool("doc"),
     doc_only: result.get_bool("doc-only"),
     check_js: result.get_bool("check-js"),
+    json: result.get_bool("json"),
   });
   flags.code_cache_enabled = !result.get_bool("no-code-cache");
   allow_and_deny_import_parse(result, flags);
@@ -2110,6 +2131,7 @@ fn task_parse(result: &ParseResult, flags: &mut Flags) -> Result<(), CliError> {
     no_prefix: result.get_bool("no-prefix"),
     concurrency,
     if_present: result.get_bool("if-present"),
+    output: output_format_parse(result),
   });
   Ok(())
 }
@@ -2579,6 +2601,7 @@ fn publish_parse(result: &ParseResult, flags: &mut Flags) {
 
   flags.subcommand = EndeSubcommand::Publish(PublishFlags {
     token: result.get_one("token").map(|s| s.to_string()),
+    token_file: result.get_one("token-file").map(|s| s.to_string()),
     dry_run: result.get_bool("dry-run"),
     allow_slow_types: result.get_bool("allow-slow-types"),
     allow_dirty: result.get_bool("allow-dirty"),
@@ -2759,6 +2782,7 @@ fn why_parse(result: &ParseResult, flags: &mut Flags) {
   let package = result.get_one("package").map(|s| s.to_string());
   flags.subcommand = EndeSubcommand::Why(WhyFlags {
     package: package.unwrap_or_default(),
+    output: output_format_parse(result),
   });
 }
 
@@ -2846,6 +2870,7 @@ fn outdated_parse(result: &ParseResult, flags: &mut Flags, is_update: bool) {
     filters,
     recursive,
     kind,
+    output: output_format_parse(result),
   });
 
   lock_args_parse(result, flags);
@@ -2882,7 +2907,19 @@ fn list_parse(result: &ParseResult, flags: &mut Flags) {
       .and_then(|s| s.parse::<u16>().ok())
       .unwrap_or(0),
     filters,
+    output: output_format_parse(result),
   });
+}
+
+/// (Ende only.) `--json` or `--plain`, for the commands that have them.
+fn output_format_parse(result: &ParseResult) -> OutputFormat {
+  if result.get_bool("json") {
+    OutputFormat::Json
+  } else if result.get_bool("plain") {
+    OutputFormat::Plain
+  } else {
+    OutputFormat::Human
+  }
 }
 
 fn link_parse(result: &ParseResult, flags: &mut Flags) {

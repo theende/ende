@@ -18,6 +18,10 @@ Options:
       --latest            Consider the latest version, regardless of semver
                           constraints
   -i, --interactive       Interactively select which dependencies to update
+      --json              Print the outdated dependencies as versioned JSON on
+                          stdout (the installed version is `resolved`)
+      --plain             Print one dependency per line, tab-separated, with no
+                          table or colour
       --lockfile-only     Install only updating the lockfile
       --env-file[=<VALUE>]
                           Load environment variables from local file

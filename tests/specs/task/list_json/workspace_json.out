@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "name": "dev",
+      "package": "@ende/bar",
+      "fromWorkspaceRoot": false,
+      "description": null,
+      "command": "echo '@ende/bar'",
+      "dependencies": []
+    },
+    {
+      "name": "dev",
+      "package": "@ende/foo",
+      "fromWorkspaceRoot": false,
+      "description": null,
+      "command": "echo '@ende/foo'",
+      "dependencies": []
+    }
+  ]
+}

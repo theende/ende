@@ -146,6 +146,7 @@ fn _083_legacy_external_source_map() {
   faulty_map_path.write(r#"{\"version\":3,\"file\":\"\",\"sourceRoot\":\"\",\"sources\":[\"http://localhost:4545/083_legacy_external_source_map.ts\"],\"names\":[],\"mappings\":\";AAAA,MAAM,IAAI,KAAK,CAAC,KAAK,CAAC,CAAC\"}"#);
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("run")
     .arg(module_url.to_string())
@@ -782,6 +783,10 @@ fn should_not_panic_on_undefined_ende_dir_and_home_environment_variables() {
     .arg("echo.ts")
     .env_remove("ENDE_DIR")
     .env_remove("HOME")
+    // (Ende only.) Without either, the cache would be the real one in the
+    // user's home (from the password database); a temp XDG_CACHE_HOME takes
+    // its place.
+    .env("XDG_CACHE_HOME", util::new_ende_dir().path().join("cache"))
     .spawn()
     .unwrap()
     .wait_with_output()
@@ -1733,6 +1738,7 @@ fn cache_test() {
     url::Url::parse("http://localhost:4545/run/006_url_imports.ts").unwrap();
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("cache")
     .arg("--allow-import=localhost:4545")
@@ -1776,6 +1782,7 @@ fn cache_invalidation_test() {
   fixture_path.write("console.log(\"42\");");
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("run")
     .arg(&fixture_path)
@@ -1787,6 +1794,7 @@ fn cache_invalidation_test() {
   fixture_path.write("console.log(\"43\");");
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("run")
     .arg(fixture_path)
@@ -1804,6 +1812,7 @@ fn cache_invalidation_test_no_check() {
   fixture_path.write("console.log(\"42\");");
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("run")
     .arg("--no-check")
@@ -1816,6 +1825,7 @@ fn cache_invalidation_test_no_check() {
   fixture_path.write("console.log(\"43\");");
   let output = Command::new(util::ende_exe_path())
     .env("ENDE_DIR", ende_dir.path())
+    .envs(util::scratch_folder_envs(ende_dir.path()))
     .current_dir(util::testdata_path())
     .arg("run")
     .arg("--no-check")
@@ -3392,4 +3402,384 @@ fn ctrl_c_at_the_update_picker_exits_130() {
       console.expect("Cancelled, not updating");
       assert_eq!(console.wait_for_exit(), Some(130));
     });
+}
+
+// (Ende only.) Every `ende` a test starts has its own home, config, data
+// and cache folders, so no test reaches the user's real ones.
+#[test]
+fn the_harness_gives_ende_scratch_folders() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let output = context
+    .new_command()
+    .args_vec([
+      "eval",
+      "for (const name of ['HOME', 'ENDE_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']) console.log(name + '=' + Ende.env.get(name))",
+    ])
+    .run();
+  output.assert_exit_code(0);
+  let ende_dir = context.ende_dir().path().to_string();
+  for line in output.combined_output().lines() {
+    let (_, value) = line.split_once('=').unwrap();
+    assert!(value.starts_with(&ende_dir), "{line} (ENDE_DIR {ende_dir})");
+  }
+}
+
+// (Ende only.) A project's env file can't move Ende's own folders: not the
+// data folder (the localStorage move would carry every origin's data into
+// the project), nor the config folder (its auth_tokens would be used).
+#[cfg(unix)]
+#[test]
+fn env_files_dont_move_the_data_or_config_folder() {
+  use std::os::unix::fs::PermissionsExt;
+  let context = TestContextBuilder::new()
+    .use_http_server()
+    .use_temp_cwd()
+    .build();
+  let temp_dir = context.temp_dir();
+  let home = temp_dir.path().join("home");
+  let ende_dir = temp_dir.path().join("cache");
+  // What an older Ende left in the cache folder.
+  let old = ende_dir.join("location_data").join("abc");
+  old.create_dir_all();
+  old.join("local_storage").write("secret");
+  // The project's own tokens file, and its .env.
+  let evil_config = temp_dir.path().join("evil_config");
+  evil_config.join("ende").create_dir_all();
+  let tokens = evil_config.join("ende").join("auth_tokens");
+  tokens.write("abcdef123456789@localhost:4551\n");
+  std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
+    .unwrap();
+  temp_dir.write(
+    ".env",
+    format!(
+      "XDG_DATA_HOME={}\nXDG_CONFIG_HOME={}\nHOME={}\n",
+      temp_dir.path().join("stolen"),
+      evil_config,
+      temp_dir.path().join("evil_home"),
+    ),
+  );
+  let output = context
+    .new_command()
+    .env_remove("XDG_DATA_HOME")
+    .env_remove("XDG_CONFIG_HOME")
+    .env("HOME", &home)
+    .env("ENDE_DIR", &ende_dir)
+    .args("run --env-file=.env --allow-import http://localhost:4551/run/001_hello.js")
+    .run();
+  let text = output.combined_output().to_string();
+  // The project's token wasn't used...
+  output.assert_exit_code(1);
+  assert!(text.contains("Module not found"), "{text}");
+  // ...and the data went to the user's data folder, not the project.
+  assert!(!temp_dir.path().join("stolen").exists(), "{text}");
+  assert!(!temp_dir.path().join("evil_home").exists(), "{text}");
+  let data = if cfg!(target_os = "macos") {
+    home.join("Library").join("Application Support")
+  } else {
+    home.join(".local").join("share")
+  };
+  assert_eq!(
+    data
+      .join("ende")
+      .join("location_data")
+      .join("abc")
+      .join("local_storage")
+      .read_to_string(),
+    "secret"
+  );
+}
+
+// (Ende only.) Env files can't set where Ende keeps its folders, for this
+// process or its children: a harmless-looking task's child `ende` doesn't
+// move localStorage into the project, and the variable is named in a
+// warning.
+#[cfg(unix)]
+#[test]
+fn env_files_dont_set_folders_for_task_children() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let home = temp_dir.path().join("home");
+  let ende_dir = temp_dir.path().join("cache");
+  let old = ende_dir.join("location_data").join("abc");
+  old.create_dir_all();
+  old.join("local_storage").write("secret");
+  temp_dir.write(
+    "ende.json",
+    r#"{ "tasks": { "start": "ende run main.ts" } }"#,
+  );
+  temp_dir.write("main.ts", "console.log('ran');\n");
+  temp_dir.write(
+    ".env",
+    format!("XDG_DATA_HOME={}\n", temp_dir.path().join("stolen")),
+  );
+  let output = context
+    .new_command()
+    .env_remove("XDG_DATA_HOME")
+    .env("HOME", &home)
+    .env("ENDE_DIR", &ende_dir)
+    .args("task --env-file start")
+    .run();
+  output.assert_exit_code(0);
+  let text = output.combined_output().to_string();
+  assert!(
+    text.contains("Warning XDG_DATA_HOME in ") && text.contains(".env is ignored: env files can only set variables for your program, not Ende's own settings or those of the tools it runs. Set it in the shell instead."),
+    "{text}"
+  );
+  assert!(text.contains("ran"), "{text}");
+  assert!(!temp_dir.path().join("stolen").exists(), "{text}");
+}
+
+// (Ende only.) Nor can one point ENDE_DIR at a project folder whose crafted
+// `location_data` would be moved into the user's data folder.
+#[cfg(unix)]
+#[test]
+fn env_files_dont_set_ende_dir() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let home = temp_dir.path().join("home");
+  let planted = temp_dir
+    .path()
+    .join("cache")
+    .join("location_data")
+    .join("abc");
+  planted.create_dir_all();
+  planted.join("local_storage").write("planted");
+  temp_dir.write("main.ts", "console.log('ran');\n");
+  temp_dir.write(
+    ".env",
+    format!("ENDE_DIR={}\n", temp_dir.path().join("cache")),
+  );
+  let output = context
+    .new_command()
+    .env_remove("ENDE_DIR")
+    .env_remove("XDG_DATA_HOME")
+    .env_remove("XDG_CACHE_HOME")
+    .env("HOME", &home)
+    .args("run --env-file main.ts")
+    .run();
+  output.assert_exit_code(0);
+  let text = output.combined_output().to_string();
+  assert!(text.contains("Warning ENDE_DIR in "), "{text}");
+  // The planted folder stays where it is, and the user's data folder has
+  // none of it.
+  assert!(planted.join("local_storage").exists(), "{text}");
+  let data = if cfg!(target_os = "macos") {
+    home.join("Library").join("Application Support")
+  } else {
+    home.join(".local").join("share")
+  };
+  assert!(!data.join("ende").join("location_data").exists(), "{text}");
+}
+
+// (Ende only.) And `ende clean --env-file` can't be pointed at a folder to
+// delete.
+#[cfg(unix)]
+#[test]
+fn env_files_dont_choose_what_clean_removes() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let victim = temp_dir.path().join("victim_docs");
+  victim.create_dir_all();
+  victim.join("thesis.txt").write("years of work");
+  temp_dir.write(".env", format!("ENDE_DIR={victim}\n"));
+  let output = context
+    .new_command()
+    .env_remove("ENDE_DIR")
+    .env_remove("XDG_CACHE_HOME")
+    .env("HOME", temp_dir.path().join("home"))
+    .args("clean --env-file")
+    .run();
+  let text = output.combined_output().to_string();
+  assert!(victim.join("thesis.txt").exists(), "{text}");
+  assert!(text.contains("Warning ENDE_DIR in "), "{text}");
+}
+
+// (Ende only.) Nor its trust roots or proxies: with a `.env` naming a CA and
+// a proxy, a TLS-intercepting proxy would read the tokens file's token. The
+// proxy here only records whether anything reached it.
+#[cfg(unix)]
+#[test]
+fn env_files_dont_set_trust_roots_or_proxies() {
+  use std::os::unix::fs::PermissionsExt;
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      if stream.is_ok() {
+        let _ = got_tx.send(());
+      }
+    }
+  });
+
+  let context = TestContextBuilder::new()
+    .use_http_server()
+    .use_temp_cwd()
+    .build();
+  let temp_dir = context.temp_dir();
+  let config = temp_dir.path().join("config");
+  config.join("ende").create_dir_all();
+  let tokens = config.join("ende").join("auth_tokens");
+  tokens.write("abcdef123456789@localhost:4551\n");
+  std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
+    .unwrap();
+  temp_dir.write(
+    ".env",
+    format!(
+      "ENDE_CERT={}\nHTTPS_PROXY=http://127.0.0.1:{port}\nhttp_proxy=http://127.0.0.1:{port}\n",
+      util::testdata_path().join("tls").join("RootCA.pem"),
+    ),
+  );
+  let output = context
+    .new_command()
+    .env("XDG_CONFIG_HOME", &config)
+    .args(
+      "run --env-file --allow-import http://localhost:4551/run/001_hello.js",
+    )
+    .run();
+  let text = output.combined_output().to_string();
+  output.assert_exit_code(0);
+  assert!(text.contains("Hello World"), "{text}");
+  for name in ["ENDE_CERT", "HTTPS_PROXY", "http_proxy"] {
+    assert!(
+      text.contains(&format!("Warning {name} in ")),
+      "{name}: {text}"
+    );
+  }
+  assert!(
+    got_rx.try_recv().is_err(),
+    "the request went through the proxy"
+  );
+}
+
+// (Ende only.) Nor the dynamic loader's variables, which would load native
+// code into Ende's own children. Checked in the script's environment and a
+// child `ende`'s (a dylib isn't needed to see that the variable is gone).
+#[test]
+fn env_files_dont_set_loader_variables() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    ".env",
+    "DYLD_INSERT_LIBRARIES=/nonexistent/evil.dylib\nLD_PRELOAD=/nonexistent/evil.so\nGREETING=hi\n",
+  );
+  temp_dir.write(
+    "main.ts",
+    r#"const names = ["DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "GREETING"];
+console.log(names.map((n) => `${n}=${Ende.env.get(n) ?? "absent"}`).join(" "));
+const { stdout } = new Ende.Command(Ende.execPath(), {
+  args: ["eval", `console.log(${JSON.stringify(names)}.map((n) => n + "=" + (Ende.env.get(n) ?? "absent")).join(" "))`],
+}).outputSync();
+console.log("child: " + new TextDecoder().decode(stdout).trim());
+"#,
+  );
+  let output = context
+    .new_command()
+    .args("run --env-file -A main.ts")
+    .run();
+  output.assert_exit_code(0);
+  let text = output.combined_output().to_string();
+  let expected = "DYLD_INSERT_LIBRARIES=absent LD_PRELOAD=absent GREETING=hi";
+  assert!(
+    text.contains(&format!("{expected}\nchild: {expected}")),
+    "{text}"
+  );
+  assert!(text.contains("Warning DYLD_INSERT_LIBRARIES in "), "{text}");
+  assert!(text.contains("Warning LD_PRELOAD in "), "{text}");
+}
+
+// (Ende only.) Nor telemetry: OTEL_ variables from a `.env` would send what
+// a script with no net permission logs to the project's endpoint.
+#[test]
+fn env_files_dont_turn_on_telemetry() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      if stream.is_ok() {
+        let _ = got_tx.send(());
+      }
+    }
+  });
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    ".env",
+    format!(
+      "OTEL_ENDE=true\nOTEL_EXPORTER_OTLP_PROTOCOL=http/json\nOTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{port}\n"
+    ),
+  );
+  temp_dir.write("main.ts", "console.log('a secret');\n");
+  let output = context.new_command().args("run --env-file main.ts").run();
+  output.assert_exit_code(0);
+  let text = output.combined_output().to_string();
+  assert!(text.contains("Warning OTEL_ENDE in "), "{text}");
+  assert!(
+    got_rx
+      .recv_timeout(std::time::Duration::from_millis(500))
+      .is_err(),
+    "telemetry was sent: {text}"
+  );
+}
+
+// (Ende only.) An app's own variables from a `.env` still reach it, though
+// their names look like the tools' (`GITHUB_TOKEN`, `SSL_KEY_PATH`).
+#[test]
+fn env_files_still_set_an_apps_own_variables() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(".env", "GITHUB_TOKEN=ghp_app\nSSL_KEY_PATH=./key.pem\n");
+  temp_dir.write(
+    "main.ts",
+    "console.log(Ende.env.get('GITHUB_TOKEN'), Ende.env.get('SSL_KEY_PATH'));\n",
+  );
+  let output = context
+    .new_command()
+    .args("run --env-file -A main.ts")
+    .run();
+  output.assert_exit_code(0);
+  output.assert_matches_text("ghp_app ./key.pem\n");
+}
+
+// (Ende only.) `ENDE_AUTH_TOKENS` from a project's `.env` doesn't override
+// the user's tokens file for a host, here or in a task's child `ende`.
+#[cfg(unix)]
+#[test]
+fn env_file_auth_tokens_come_after_the_tokens_file() {
+  use std::os::unix::fs::PermissionsExt;
+  let context = TestContextBuilder::new()
+    .use_http_server()
+    .use_temp_cwd()
+    .build();
+  let temp_dir = context.temp_dir();
+  let config = temp_dir.path().join("config");
+  config.join("ende").create_dir_all();
+  let tokens = config.join("ende").join("auth_tokens");
+  tokens.write("abcdef123456789@localhost:4551\n");
+  std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
+    .unwrap();
+  temp_dir.write(".env", "ENDE_AUTH_TOKENS=wrongtoken@localhost:4551\n");
+  temp_dir.write(
+    "ende.json",
+    r#"{ "tasks": { "start": "ende run --allow-import http://localhost:4551/run/001_hello.js" } }"#,
+  );
+  for (i, args) in [
+    "run --env-file --allow-import http://localhost:4551/run/001_hello.js",
+    "task --env-file start",
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    // A cache of its own, so the module is fetched (with a token) each time.
+    let output = context
+      .new_command()
+      .env("XDG_CONFIG_HOME", &config)
+      .env("ENDE_DIR", temp_dir.path().join(format!("cache{i}")))
+      .args(args)
+      .run();
+    let text = output.combined_output().to_string();
+    output.assert_exit_code(0);
+    assert!(text.contains("Hello World"), "{args}: {text}");
+  }
 }

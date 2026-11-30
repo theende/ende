@@ -164,6 +164,9 @@ pub struct Diagnostic {
   /// from the original source.
   #[serde(skip_serializing)]
   pub original_source_start: Option<Position>,
+  /// (Ende only.) The same for `end`, for `ende check --json`.
+  #[serde(skip_serializing, default)]
+  pub original_source_end: Option<Position>,
   pub message_text: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub message_chain: Option<DiagnosticMessageChain>,
@@ -216,6 +219,7 @@ impl Diagnostic {
       start: maybe_range.map(|r| Position::from_deno_graph(r.range.start)),
       end: maybe_range.map(|r| Position::from_deno_graph(r.range.end)),
       original_source_start: None, // will be applied later
+      original_source_end: None,
       message_text: Some(message),
       message_chain: None,
       source: None,
@@ -437,6 +441,34 @@ impl Diagnostics {
     self.0.push(diagnostic);
   }
 
+  /// (Ende only.) The diagnostics as `ende check --json` prints them. Lines
+  /// and characters count from 0, as in the language server.
+  pub fn to_json_values(&self) -> Vec<ende_core::serde_json::Value> {
+    self
+      .0
+      .iter()
+      .map(|d| {
+        let message = match &d.message_chain {
+          Some(chain) => chain.format_message(0),
+          None => d.message_text.clone().unwrap_or_default(),
+        };
+        ende_core::serde_json::json!({
+          "specifier": d.file_name,
+          "code": d.code,
+          "category": match d.category {
+            DiagnosticCategory::Warning => "warning",
+            DiagnosticCategory::Error => "error",
+            DiagnosticCategory::Suggestion => "suggestion",
+            DiagnosticCategory::Message => "message",
+          },
+          "message": message,
+          "start": d.original_source_start.as_ref().or(d.start.as_ref()),
+          "end": d.original_source_end.as_ref().or(d.end.as_ref()),
+        })
+      })
+      .collect()
+  }
+
   pub fn extend(&mut self, diagnostic: Diagnostics) {
     self.0.extend(diagnostic.0);
   }
@@ -478,6 +510,16 @@ impl Diagnostics {
             source_map.lookup_token(start.line as u32, start.character as u32);
           if let Some(token) = maybe_token {
             d.original_source_start = Some(Position {
+              line: token.get_src_line() as u64,
+              character: token.get_src_col() as u64,
+            });
+          }
+          // (Ende only.)
+          if let Some(end) = d.end.as_ref()
+            && let Some(token) =
+              source_map.lookup_token(end.line as u32, end.character as u32)
+          {
+            d.original_source_end = Some(Position {
               line: token.get_src_line() as u64,
               character: token.get_src_col() as u64,
             });

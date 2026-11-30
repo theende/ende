@@ -1,0 +1,30 @@
+[WILDCARD]{
+  "version": 1,
+  "ok": false,
+  "interrupted": false,
+  "tests": [
+    {
+      "name": "only this",
+      "specifier": "file:///[WILDCARD]/only_test.ts",
+      "line": 2,
+      "status": "passed",
+      "durationMs": [WILDCARD],
+      "error": null,
+      "steps": []
+    }
+  ],
+  "uncaughtErrors": [],
+  "summary": {
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "cancelled": 0,
+    "pending": 0,
+    "filteredOut": 1,
+    "usedOnly": true,
+    "uncaughtErrors": 0,
+    "durationMs": [WILDCARD]
+  },
+  "reason": "A test used the \"only\" option, which fails the run so that it isn't committed by mistake."
+}
+error: Test failed because the "only" option was used

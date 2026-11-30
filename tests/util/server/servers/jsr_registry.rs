@@ -137,6 +137,24 @@ async fn registry_server_handler(
 ) -> Result<Response<UnsyncBoxBody<Bytes, Infallible>>, anyhow::Error> {
   let path = req.uri().path();
 
+  // (Ende only.) A token the registry refuses, so tests can see which token
+  // `ende publish` sent, and that it doesn't print it.
+  //
+  // Consumers of this simulation (rename these fixtures and this match
+  // together):
+  //   - tests/specs/publish/token_sources
+  if authorization_header(&req) == "Bearer rejected-publish-token-4711" {
+    let body = serde_json::to_string_pretty(&json!({
+      "code": "invalidBearerToken",
+      "message": "The provided token is invalid",
+    }))
+    .unwrap();
+    let res = Response::builder()
+      .status(StatusCode::UNAUTHORIZED)
+      .body(UnsyncBoxBody::new(Full::from(body)))?;
+    return Ok(res);
+  }
+
   // TODO(bartlomieju): add a proper router here
   if path.starts_with("/api/scope/") {
     let body = serde_json::to_string_pretty(&json!({})).unwrap();

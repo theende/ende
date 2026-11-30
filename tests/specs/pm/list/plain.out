@@ -1,0 +1,2 @@
+jsr:@endetest/add	^0.2.0	0.2.1	-	jsr:@endetest/add@0.2.1
+jsr:@endetest/deps	1	1.0.0	-	jsr:@endetest/deps@1.0.0

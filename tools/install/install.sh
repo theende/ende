@@ -88,6 +88,24 @@ else
 	*) cache_dir="$HOME/.cache/ende" ;;
 	esac
 fi
+# And its data (localStorage) and config (auth_tokens) folders:
+# XDG_DATA_HOME and XDG_CONFIG_HOME, else the system's (one folder on a Mac).
+case "$target" in
+*-apple-darwin)
+	data_dir="${XDG_DATA_HOME:+$XDG_DATA_HOME/ende}"
+	data_dir="${data_dir:-$HOME/Library/Application Support/ende}"
+	config_dir="${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/ende}"
+	config_dir="${config_dir:-$HOME/Library/Application Support/ende}"
+	;;
+*)
+	data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ende"
+	config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ende"
+	;;
+esac
+folders="$cache_dir, $data_dir"
+if [ "$config_dir" != "$data_dir" ]; then
+	folders="$folders, $config_dir"
+fi
 
 path_note=""
 case ":$PATH:" in
@@ -106,8 +124,8 @@ esac
 echo
 # Only what Ende put there: a custom install root may be a shared folder.
 if [ "$root" = "$HOME/.ende" ]; then
-	echo "To uninstall Ende, remove $root and $cache_dir$path_note."
+	echo "To uninstall Ende, remove $root, $folders$path_note."
 else
 	echo "To uninstall Ende, remove $bin_dir/ende (and the shims \`ende install -g\` put in"
-	echo "$bin_dir) and $cache_dir$path_note."
+	echo "$bin_dir), $folders$path_note."
 fi

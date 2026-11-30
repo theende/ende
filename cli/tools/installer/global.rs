@@ -1795,6 +1795,11 @@ mod tests {
       .env_clear()
       // use the ende binary in the target directory
       .env("PATH", test_util::target_dir())
+      // (Ende only.) With the environment cleared, ende would find the
+      // user's real home folder (from the password database), and with it
+      // the real cache, config and data folders.
+      .env("ENDE_DIR", temp_dir.path().join("cache"))
+      .envs(test_util::scratch_folder_envs(temp_dir.path()))
       .env("RUST_BACKTRACE", "1")
       .spawn()
       .unwrap()

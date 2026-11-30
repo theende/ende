@@ -45,6 +45,19 @@ pub struct AddFlags {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WhyFlags {
   pub package: String,
+  /// (Ende only.)
+  pub output: OutputFormat,
+}
+
+/// (Ende only.) How a command prints its results: for people (the default),
+/// as versioned JSON on stdout (`--json`), or as one record per line with
+/// no colour and no wrapping (`--plain`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OutputFormat {
+  #[default]
+  Human,
+  Json,
+  Plain,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -120,6 +133,8 @@ pub struct CheckFlags {
   pub doc: bool,
   pub doc_only: bool,
   pub check_js: bool,
+  /// (Ende only.) Print the diagnostics as JSON on stdout.
+  pub json: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -355,6 +370,8 @@ pub struct ListFlags {
   pub recursive: bool,
   pub depth: u16,
   pub filters: Vec<String>,
+  /// (Ende only.)
+  pub output: OutputFormat,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -560,6 +577,8 @@ pub struct TaskFlags {
   pub concurrency: Option<NonZeroUsize>,
   /// Exit with code 0 instead of an error when the named task is not found.
   pub if_present: bool,
+  /// (Ende only.) How the list of tasks is printed (with no task name).
+  pub output: OutputFormat,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -569,6 +588,8 @@ pub enum TestReporterConfig {
   Dot,
   Junit,
   Tap,
+  /// (Ende only.)
+  Json,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -639,7 +660,10 @@ pub struct UpgradeFlags {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublishFlags {
+  /// `-` means stdin.
   pub token: Option<String>,
+  /// (Ende only.)
+  pub token_file: Option<String>,
   pub dry_run: bool,
   pub allow_slow_types: bool,
   pub allow_dirty: bool,
@@ -719,6 +743,8 @@ pub struct OutdatedFlags {
   pub filters: Vec<String>,
   pub recursive: bool,
   pub kind: OutdatedKind,
+  /// (Ende only.) Only for printing; `--update` prints as before.
+  pub output: OutputFormat,
 }
 
 impl EndeSubcommand {

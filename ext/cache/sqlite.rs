@@ -63,7 +63,7 @@ fn create_cache_storage_dir(
     });
   }
 
-  std::fs::create_dir_all(cache_storage_dir).map_err(|source| {
+  create_private_dir_all(cache_storage_dir).map_err(|source| {
     CacheError::CacheStorageDirectory {
       dir: cache_storage_dir.to_path_buf(),
       source,
@@ -179,11 +179,7 @@ impl SqliteBackedCache {
         },
       )?;
       let responses_dir = get_responses_dir(cache_storage_dir, cache_id);
-      #[allow(
-        clippy::disallowed_methods,
-        reason = "cache storage manages its own directory"
-      )]
-      std::fs::create_dir_all(responses_dir)?;
+      create_private_dir_all(&responses_dir)?;
       Ok::<i64, CacheError>(cache_id)
     })
     .await?
@@ -558,4 +554,18 @@ mod tests {
       .mode();
     assert_eq!(mode & 0o777, 0o700);
   }
+}
+
+/// (Ende only.) Like `create_dir_all`, but the folders it creates can be
+/// opened by their owner only (0700 on Unix): they hold app data.
+#[allow(
+  clippy::disallowed_methods,
+  reason = "cache storage manages its own directory"
+)]
+fn create_private_dir_all(path: &std::path::Path) -> std::io::Result<()> {
+  let mut builder = std::fs::DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+  builder.create(path)
 }

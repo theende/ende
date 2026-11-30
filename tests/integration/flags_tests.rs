@@ -128,9 +128,13 @@ fn output_printed_while_parsing_follows_the_colour_settings() {
   // The test harness strips colour from what it captures, so this runs the
   // binary itself.
   let colored = |args: &[&str], envs: &[(&str, &str)]| {
+    let dir = util::TempDir::new();
     let mut cmd = std::process::Command::new(util::ende_exe_path().as_path());
     cmd
       .args(args)
+      // (Ende only.) Not the user's real folders.
+      .env("ENDE_DIR", dir.path().join("cache").as_path())
+      .envs(util::scratch_folder_envs(dir.path().as_path()))
       .env_remove("NO_COLOR")
       .env("FORCE_COLOR", "1")
       .env("ENDE_NO_UPDATE_CHECK", "1");
@@ -168,6 +172,8 @@ fn a_no_color_that_is_a_flags_value_leaves_colour_on() {
       .env("FORCE_COLOR", "1")
       .env("ENDE_NO_UPDATE_CHECK", "1")
       .env("ENDE_DIR", dir.path().join("cache").as_path())
+      // (Ende only.) Not the user's real folders.
+      .envs(util::scratch_folder_envs(dir.path().as_path()))
       .output()
       .unwrap();
     String::from_utf8_lossy(&[output.stdout, output.stderr].concat())

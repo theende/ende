@@ -1,0 +1,3 @@
+error: Import "chalk/source" not a dependency
+  hint: Map "chalk" in the "imports" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/chalk` if it's on JSR. Ende doesn't install npm packages.
+    at file:///[WILDCARD]/bare.ts:1:19

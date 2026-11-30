@@ -139,6 +139,9 @@ type PermissionedFileFetcherRc<TBlobStore, TSys, THttpClient> =
 pub struct PermissionedFileFetcherOptions {
   pub allow_remote: bool,
   pub cache_setting: CacheSetting,
+  /// (Ende only.) When `None`, the tokens of `ENDE_AUTH_TOKENS`. The CLI
+  /// passes those and the tokens file's.
+  pub auth_tokens: Option<AuthTokens>,
 }
 
 /// A structure for resolving, fetching and caching source files.
@@ -167,7 +170,9 @@ impl<
     sys: TSys,
     options: PermissionedFileFetcherOptions,
   ) -> Self {
-    let auth_tokens = AuthTokens::new_from_sys(&sys);
+    let auth_tokens = options
+      .auth_tokens
+      .unwrap_or_else(|| AuthTokens::new_from_sys(&sys));
     let file_fetcher = ende_cache_dir::file_fetcher::FileFetcher::new(
       blob_store,
       sys,
@@ -924,6 +929,7 @@ mod test {
       PermissionedFileFetcherOptions {
         allow_remote: false,
         cache_setting: CacheSetting::Use,
+        auth_tokens: None,
       },
     ));
     DenoGraphLoader::new(

@@ -14907,16 +14907,18 @@ fn lsp_testing_api_test_task_env_file_conflicting_scopes_first_wins() {
       })
       .to_string(),
     );
+    // (Ende only.) Not a `DENO_` name: env files can't set Ende's own
+    // variables, and `DENO_` names are their fallback spellings.
     temp_dir.write(
       format!("./{dir}/.env.test"),
-      format!("DENO_LSP_TEST_SHARED_ENV={value}\n"),
+      format!("LSP_TEST_SHARED_ENV={value}\n"),
     );
     temp_dir.write(
       format!("./{dir}/test.ts"),
       format!(
         r#"
           Deno.test("uses env {dir}", () => {{
-            if (Deno.env.get("DENO_LSP_TEST_SHARED_ENV") !== "{value}") {{
+            if (Deno.env.get("LSP_TEST_SHARED_ENV") !== "{value}") {{
               throw new Error("wrong env value");
             }}
           }});
@@ -18941,7 +18943,7 @@ fn lsp_push_diagnostics() {
             "severity": 1,
             "code": "import-prefix-missing",
             "source": "ende",
-            "message": "Import \"foo\" not a dependency",
+            "message": "Import \"foo\" not a dependency\n  hint: Map \"foo\" in the \"imports\" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/foo` if it's on JSR. Ende doesn't install npm packages.",
           },
         ],
         "version": 1,
@@ -19034,7 +19036,7 @@ fn lsp_force_push_based_diagnostics_setting() {
             "severity": 1,
             "code": "import-prefix-missing",
             "source": "ende",
-            "message": "Import \"foo\" not a dependency",
+            "message": "Import \"foo\" not a dependency\n  hint: Map \"foo\" in the \"imports\" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/foo` if it's on JSR. Ende doesn't install npm packages.",
           },
         ],
         "version": 1,
@@ -19094,7 +19096,7 @@ fn lsp_dts_entrypoint_unresolved_import() {
         "severity": 1,
         "code": "import-prefix-missing",
         "source": "ende",
-        "message": "Import \"some-non-existent-package\" not a dependency",
+        "message": "Import \"some-non-existent-package\" not a dependency\n  hint: Map \"some-non-existent-package\" in the \"imports\" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/some-non-existent-package` if it's on JSR. Ende doesn't install npm packages.",
       },
     ]),
   );

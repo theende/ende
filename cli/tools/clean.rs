@@ -31,10 +31,33 @@ use crate::util::progress_bar::ProgressBar;
 use crate::util::progress_bar::ProgressBarStyle;
 use crate::util::progress_bar::ProgressMessagePrompt;
 
+/// (Ende only.) localStorage data still in the cache folder is moved out
+/// first (see [`crate::origin_data`]); if any stays there, nothing is
+/// removed. A dry run moves nothing. Says where the data is kept.
+fn keep_origin_data(flags: &Arc<Flags>, dry_run: bool) -> Result<(), AnyError> {
+  let factory = CliFactory::from_flags(flags.clone());
+  let ende_dir = factory.ende_dir()?;
+  let kept = if dry_run {
+    let folder = crate::origin_data::origin_data_folder_for_display(ende_dir);
+    folder.exists().then_some(folder)
+  } else {
+    crate::origin_data::origin_data_folder_before_clean(ende_dir)?
+  };
+  if let Some(folder) = kept {
+    log::info!(
+      "{} localStorage data in {}",
+      colors::green("Keeping"),
+      folder.display()
+    );
+  }
+  Ok(())
+}
+
 pub async fn clean(
   flags: Arc<Flags>,
   clean_flags: CleanFlags,
 ) -> Result<(), AnyError> {
+  keep_origin_data(&flags, clean_flags.dry_run)?;
   if !clean_flags.except_paths.is_empty() {
     return clean_except(flags, &clean_flags.except_paths, clean_flags.dry_run)
       .await;

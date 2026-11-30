@@ -1,0 +1,34 @@
+// (Ende only.) `ende task --json` and `--plain` list the tasks for scripts.
+{
+  "tests": {
+    "json": {
+      "args": "task --json",
+      "output": "json.out"
+    },
+    "plain": {
+      "args": "task --plain",
+      "output": "build\techo build\ntest\techo test\\tdone\nall\t\n"
+    },
+    "workspace_json": {
+      "cwd": "../filter/deno",
+      "args": "task --filter * --json",
+      "output": "workspace_json.out"
+    },
+    "workspace_plain": {
+      "cwd": "../filter/deno",
+      "args": "task --filter * --plain",
+      "output": "@ende/bar#dev\techo '@ende/bar'\n@ende/foo#dev\techo '@ende/foo'\n"
+    },
+    // A task's own output is the task's: these only list.
+    "json_with_task_name": {
+      "args": "task --json build",
+      "output": "error: the argument '--json' cannot be used with '<TASK>'\n[WILDCARD]",
+      "exitCode": 2
+    },
+    "json_and_plain": {
+      "args": "task --json --plain",
+      "output": "error: the argument '--json' cannot be used with '--plain'\n[WILDCARD]",
+      "exitCode": 2
+    }
+  }
+}

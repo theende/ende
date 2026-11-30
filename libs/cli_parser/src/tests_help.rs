@@ -539,7 +539,7 @@ fn choices_are_listed_in_the_help() {
   // Wide enough not to wrap.
   let help = render_help_for(command("test"), HelpContext::Default, 200);
   assert!(
-    help.contains("[possible values: pretty, dot, junit, tap]"),
+    help.contains("[possible values: pretty, dot, junit, tap, json]"),
     "{help}"
   );
 }

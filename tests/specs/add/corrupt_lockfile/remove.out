@@ -1,4 +1,2 @@
-error: Failed reading lockfile at '[WILDLINE]ende.lock'
-
-Caused by:
-    Failed parsing. Lockfile may be corrupt
+error: Failed reading lockfile at '[WILDCARD]ende.lock': Failed parsing. Lockfile may be corrupt
+  hint: Restore it from version control, or delete it and run `ende install` to write a new one (extension and isolate approvals are then asked for again).

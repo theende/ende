@@ -309,10 +309,14 @@ impl std::fmt::Display for EnhancedGraphError {
 impl std::error::Error for EnhancedGraphError {}
 
 pub fn enhance_graph_error(
-  sys: &(impl sys_traits::FsMetadata + Clone),
+  sys: &(impl sys_traits::FsMetadata + sys_traits::FsReadDir + Clone),
   error: ModuleGraphError,
   mode: EnhanceGraphErrorMode,
   allow_sloppy_imports_hints: bool,
+  // (Ende only.) Whether a missing file's error may name similar files in
+  // its folder; false for errors the program sees (its read access may not
+  // cover that folder).
+  allow_folder_hints: bool,
   // Names of packages importable by bare specifier (workspace members and
   // packages linked via the "links" field). Used to produce a better hint
   // when a bare import almost matches one of them.
@@ -344,6 +348,13 @@ pub fn enhance_graph_error(
           }
         })
         .or_else(|| enhanced_unsupported_import_attribute(error))
+        .or_else(|| {
+          if allow_folder_hints {
+            enhanced_missing_file_message(sys, error)
+          } else {
+            None
+          }
+        })
         .unwrap_or_else(|| format_deno_graph_error(error))
     }
   };
@@ -392,23 +403,28 @@ pub fn enhanced_resolution_error_message(
   let mut message = format_deno_graph_error(error);
 
   let maybe_hint =
-    get_import_prefix_missing_error(error).and_then(|specifier| {
+    get_import_prefix_missing_error(error).map(|specifier| {
       // If the specifier looks like a workspace member or linked package whose
       // declared name is scoped (e.g. importing "foo" when "@scope/foo" is
       // linked), point at the real name instead of suggesting `ende add`.
       if let Some(name) =
         maybe_matching_bare_pkg_name(specifier, bare_importable_pkg_names)
       {
-        Some(format!(
+        format!(
           "\"{name}\" is available in this workspace (via a workspace member or the \"links\" field). Import it by its full name.",
-        ))
+        )
       } else if specifier.starts_with('@') {
-        Some(format!(
+        format!(
           "If you want to use the JSR package, try running `ende add jsr:{}`",
           specifier
-        ))
+        )
       } else {
-        None
+        // (Ende only.) There are no npm packages to suggest: say where a
+        // bare name gets its meaning.
+        let name = specifier.split('/').next().unwrap_or(specifier);
+        format!(
+          "Map \"{name}\" in the \"imports\" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/{name}` if it's on JSR. Ende doesn't install npm packages."
+        )
       }
     });
 
@@ -421,6 +437,74 @@ pub fn enhanced_resolution_error_message(
   }
 
   message
+}
+
+/// (Ende only.) For a local file that isn't there, a file in the same
+/// folder whose name is a typo away (`utils.ts` for `util.ts`): the stems
+/// (names without the extension) are compared, a stem needs 3 characters or
+/// more, and the edit distance must be under a third of it. Only files of a
+/// known media type, and not the importing file, are suggested. Ties go to
+/// the same extension, then by name.
+fn enhanced_missing_file_message(
+  sys: &impl sys_traits::FsReadDir,
+  error: &ModuleError,
+) -> Option<String> {
+  use sys_traits::FsDirEntry;
+  let ModuleErrorKind::Missing {
+    specifier,
+    maybe_referrer,
+  } = error.as_kind()
+  else {
+    return None;
+  };
+  if specifier.scheme() != "file" {
+    return None;
+  }
+  let path = deno_path_util::url_to_file_path(specifier).ok()?;
+  let referrer = maybe_referrer
+    .as_ref()
+    .and_then(|r| deno_path_util::url_to_file_path(&r.specifier).ok());
+  let split = |name: &str| -> (String, String) {
+    match name.rfind('.') {
+      Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+      _ => (name.to_string(), String::new()),
+    }
+  };
+  let (stem, ext) = split(path.file_name()?.to_str()?);
+  let stem_len = stem.chars().count();
+  if stem_len < 3 {
+    return None;
+  }
+  // (distance, other extension, name)
+  let mut best: Option<(usize, bool, String)> = None;
+  for entry in sys.fs_read_dir(path.parent()?).ok()? {
+    let Ok(entry) = entry else { continue };
+    if !entry.file_type().is_ok_and(|t| t.is_file())
+      || referrer.as_deref() == Some(entry.path().as_ref())
+    {
+      continue;
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    // Only what could be imported (not `main.out` for `main.ts`).
+    if MediaType::from_path(std::path::Path::new(&name)) == MediaType::Unknown {
+      continue;
+    }
+    let (candidate_stem, candidate_ext) = split(&name);
+    let distance = strsim::osa_distance(&stem, &candidate_stem);
+    if distance * 3 >= stem_len {
+      continue;
+    }
+    let key = (distance, candidate_ext != ext, name);
+    if best.as_ref().is_none_or(|best| key < *best) {
+      best = Some(key);
+    }
+  }
+  let (_, _, candidate) = best?;
+  Some(format!(
+    "{}\n  {} Did you mean \"{candidate}\", in the same folder?",
+    format_deno_graph_error(error),
+    deno_terminal::colors::cyan("hint:"),
+  ))
 }
 
 static RUN_WITH_SLOPPY_IMPORTS_MSG: &str = "or run with --sloppy-imports";

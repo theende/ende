@@ -319,12 +319,30 @@ impl TypeChecker {
       all_diagnostics.push(result?);
     }
     let mut failed = false;
+    // (Ende only.) `ende check --json` prints them all, warnings included,
+    // as one JSON document on stdout instead.
+    let json = matches!(
+      self.cli_options.sub_command(),
+      EndeSubcommand::Check(flags) if flags.json
+    );
+    let mut json_diagnostics = Vec::new();
     for mut diagnostics in all_diagnostics {
+      if json {
+        json_diagnostics.extend(diagnostics.to_json_values());
+        diagnostics.retain(|d| d.category != tsc::DiagnosticCategory::Warning);
+        failed |= diagnostics.has_diagnostic();
+        continue;
+      }
       diagnostics.emit_warnings();
       if diagnostics.has_diagnostic() {
         failed = true;
         log::error!("{}\n", diagnostics);
       }
+    }
+    if json {
+      crate::tools::check::print_json_diagnostics(json_diagnostics).map_err(
+        |err| CheckErrorKind::Other(JsErrorBox::generic(err.to_string())),
+      )?;
     }
     if failed {
       Err(
@@ -1270,6 +1288,7 @@ impl<'a> GraphWalker<'a> {
         start: Some(position(import.start)),
         end: Some(position(import.end)),
         original_source_start: None,
+        original_source_end: None,
         message_text: Some(import.message),
         message_chain: None,
         source: None,

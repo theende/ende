@@ -1,4 +1,5 @@
 TS2307 [ERROR]: Import "asdfsdf" not a dependency
+  hint: Map "asdfsdf" in the "imports" of ende.json to a jsr: package or a URL, or run `ende add jsr:@<scope>/asdfsdf` if it's on JSR. Ende doesn't install npm packages.
     at file:///[WILDCARD]/foo.d.ts:1:17
 
 error: Type checking failed.

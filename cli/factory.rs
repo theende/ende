@@ -1263,7 +1263,10 @@ impl CliFactory {
       auto_serve: ende_env::var("ENDE_AUTO_SERVE").is_ok(),
       is_inspecting: cli_options.is_inspecting(),
       location: cli_options.location_flag().clone(),
-      origin_data_folder_path: Some(self.ende_dir()?.origin_data_folder_path()),
+      // (Ende only.) In the data folder, not the cache folder.
+      origin_data_folder_path: Some(crate::origin_data::origin_data_folder(
+        self.ende_dir()?,
+      )),
       seed: cli_options.seed(),
       unsafely_ignore_certificate_errors: cli_options
         .unsafely_ignore_certificate_errors()

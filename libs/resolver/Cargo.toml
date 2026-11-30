@@ -16,7 +16,7 @@ path = "lib.rs"
 
 [features]
 deno_ast = ["dep:deno_ast", "deno_graph/swc"]
-graph = ["deno_graph", "http", "ende_permissions"]
+graph = ["deno_graph", "http", "ende_permissions", "strsim"]
 sync = [
   "dashmap",
   "deno_unsync/tokio",
@@ -60,6 +60,7 @@ phf = { workspace = true, features = ["macros"] }
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+strsim = { workspace = true, optional = true }
 sys_traits.workspace = true
 thiserror.workspace = true
 twox-hash.workspace = true

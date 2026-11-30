@@ -12,6 +12,15 @@ import {
   decodeExportTraceRequest,
 } from "./proto_decode.ts";
 
+// (Ende only.) In the child's environment, not an env file: env files can't
+// set Ende's own variables (OTEL_*, ENDE_*).
+const OTEL_ENV = {
+  OTEL_ENDE: "true",
+  ENDE_UNSTABLE_OTEL_DETERMINISTIC: "0",
+  OTEL_EXPORTER_OTLP_PROTOCOL: "http/json",
+  OTEL_EXPORTER_OTLP_CERTIFICATE: "../../../testdata/tls/RootCA.crt",
+};
+
 const collector = "https://localhost:4267";
 const session = crypto.randomUUID();
 const grpcStatus = Ende.env.get("GRPC_TRAILER_STATUS") ?? "0";
@@ -28,13 +37,13 @@ if (grpcMessage) {
 const status = await new Ende.Command(Ende.execPath(), {
   args: [
     "run",
-    "--env-file=env_file",
     "-A",
     "-q",
     "--unstable-cron",
     Ende.args[0],
   ],
   env: {
+    ...OTEL_ENV,
     OTEL_EXPORTER_OTLP_ENDPOINT: collector,
     OTEL_EXPORTER_OTLP_PROTOCOL: "grpc",
     OTEL_EXPORTER_OTLP_HEADERS: headers.join(","),

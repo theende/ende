@@ -252,12 +252,15 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
       }
     };
     let mut base = self.base.lock();
+    // (Ende only.) For the "Created" line.
+    let mut created = false;
     if !lockfile.overwrite {
       let on_disk = match self.sys.fs_read_to_string(&write_path) {
         Ok(text) => Some(text.into_owned()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(LockfileWriteError::Io(err)),
       };
+      created = on_disk.is_none();
       let theirs = match &on_disk {
         Some(text) if base.text.as_deref() == Some(text.as_str()) => None,
         Some(text) => match read_on_disk(text) {
@@ -304,6 +307,25 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
     const CACHE_PERM: u32 = 0o644;
     atomic_write_file_with_retries(&self.sys, &write_path, &bytes, CACHE_PERM)
       .map_err(LockfileWriteError::Io)?;
+    // (Ende only.) A new file in the project is worth a line, for a person
+    // watching; scripts and logs don't need it, so only on a terminal.
+    if created && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+      // Relative to the current folder when it's in it.
+      #[allow(
+        clippy::disallowed_methods,
+        reason = "only to shorten a path in a message"
+      )]
+      let cwd = std::env::current_dir().ok();
+      let shown = cwd
+        .as_deref()
+        .and_then(|cwd| write_path.strip_prefix(cwd).ok())
+        .unwrap_or(&write_path);
+      log::info!(
+        "{} {}",
+        deno_terminal::colors::green("Created"),
+        shown.display()
+      );
+    }
     lockfile.has_content_changed = false;
     *base = LockfileBase {
       text: String::from_utf8(bytes).ok(),
@@ -446,7 +468,8 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
           },
           &NoNpmPackageInfoProvider,
         )
-        .await?;
+        .await
+        .map_err(with_regenerate_hint)?;
         // Dropping stale npm entries is not a change by itself: the file is
         // left as is (and `--frozen` passes) until something else causes a
         // write, which then omits them.
@@ -504,8 +527,9 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
           diff.to_string()
         }
       };
+      // (Ende only.) The fix comes last, after the diff, where it's seen.
       Err(JsErrorBox::generic(format!(
-        "The lockfile is out of date. Run `ende install --frozen=false`, or rerun with `--frozen=false` to update it.\nchanges:\n{truncated_diff}"
+        "The lockfile is out of date.\nchanges:\n{truncated_diff}\nRun `ende install --frozen=false`, or rerun with `--frozen=false`, to update it."
       )))
     } else {
       Ok(())
@@ -587,6 +611,30 @@ enum OnDisk {
   Emptied,
   /// Something this version mustn't overwrite, and why.
   Refuse(String),
+}
+
+/// (Ende only.) A lockfile that can't be read as one says how to get a
+/// working one back.
+fn with_regenerate_hint(err: Box<ende_lockfile::LockfileError>) -> AnyError {
+  use ende_lockfile::LockfileErrorReason;
+  match &err.source {
+    LockfileErrorReason::Empty
+    | LockfileErrorReason::ParseError(_)
+    | LockfileErrorReason::DeserializationError(_)
+    | LockfileErrorReason::TransformError(_) => {
+      let mut message = err.to_string();
+      let mut source = std::error::Error::source(err.as_ref());
+      while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+      }
+      anyhow::anyhow!(
+        "{message}\n  {} Restore it from version control, or delete it and run `ende install` to write a new one (extension and isolate approvals are then asked for again).",
+        deno_terminal::colors::cyan("hint:"),
+      )
+    }
+    LockfileErrorReason::UnsupportedVersion { .. } => err.into(),
+  }
 }
 
 fn read_on_disk(text: &str) -> OnDisk {

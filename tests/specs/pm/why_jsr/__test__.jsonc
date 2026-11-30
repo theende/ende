@@ -12,6 +12,19 @@
       "args": "why @std/crypto",
       "output": "transitive_jsr.out"
     },
+    // (Ende only.)
+    "json": {
+      "args": "why --json @std/encoding",
+      "output": "json.out"
+    },
+    "plain": {
+      "args": "why --plain @std/encoding",
+      "output": "plain.out"
+    },
+    "plain_direct": {
+      "args": "why --plain @oak/oak",
+      "output": "plain_direct.out"
+    },
     "diamond_jsr": {
       "args": "why @std/encoding",
       "output": "diamond_jsr.out"

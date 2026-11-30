@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "packages": [
+    {
+      "kind": "jsr",
+      "name": "@endetest/multiple-exports",
+      "resolved": "0.2.0",
+      "update": "0.2.0",
+      "latest": "1.0.0"
+    },
+    {
+      "kind": "jsr",
+      "name": "@endetest/subtract",
+      "resolved": "0.2.0",
+      "update": "0.2.0",
+      "latest": "1.0.0"
+    },
+    {
+      "kind": "jsr",
+      "name": "@endetest/add",
+      "resolved": "0.2.0",
+      "update": "0.2.1",
+      "latest": "1.0.0"
+    }
+  ],
+  "skipped": []
+}

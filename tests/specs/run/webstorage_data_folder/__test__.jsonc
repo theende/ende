@@ -1,0 +1,150 @@
+// (Ende only.) localStorage lives in the data folder, not the cache folder:
+// it's moved from the cache folder once, and `ende clean` leaves it alone.
+{
+  "tempDir": true,
+  "envs": {
+    "ENDE_DIR": "$PWD/cache",
+    "XDG_DATA_HOME": "$PWD/data"
+  },
+  "tests": {
+    "moves_once": {
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          // Only its owner can open it.
+          "if": "unix",
+          "args": "run -A mode.ts",
+          "output": "700\n"
+        },
+        {
+          "args": "run -A where.ts",
+          "output": "in the data folder: true\nin the cache folder: false\n"
+        },
+        {
+          // What an older Ende left: the data in the cache folder.
+          "args": [
+            "eval",
+            "Ende.renameSync('data/ende/location_data', 'cache/location_data')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "greeting: hello\n"
+        },
+        {
+          "args": "run -A where.ts",
+          "output": "in the data folder: true\nin the cache folder: false\n"
+        },
+        {
+          "args": "clean",
+          "output": "Keeping localStorage data in [WILDCARD]data[WILDCHAR]ende[WILDCHAR]location_data\nRemoved [WILDCARD]"
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "greeting: hello\n"
+        },
+        {
+          "args": "info --json --location https://example.com",
+          "output": "[WILDCARD]\"originStorage\": \"[WILDCARD]data[WILDCHAR]ende[WILDCHAR]location_data[WILDCHAR][WILDCARD]\",\n[WILDCARD]"
+        }
+      ]
+    },
+    // `ende info` only says where the data is: it moves nothing.
+    "info_moves_nothing": {
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          "args": [
+            "eval",
+            "Ende.renameSync('data/ende/location_data', 'cache/location_data')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "info",
+          "output": "[WILDCARD]Origin storage: [WILDCARD]data[WILDCHAR]ende[WILDCHAR]location_data\n[WILDCARD]"
+        },
+        {
+          // Not an `ende` command: that would move the data.
+          "if": "unix",
+          "commandName": "test",
+          "args": ["-d", "cache/location_data"],
+          "output": ""
+        }
+      ]
+    },
+    // localStorage an older Ende wrote again, after the move: `ende clean`
+    // doesn't delete it.
+    "clean_keeps_data_an_older_ende_wrote": {
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          "args": "run -A older_ende.ts",
+          "output": ""
+        },
+        {
+          "args": "clean",
+          "output": "older_ende_clean.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run -A where.ts",
+          "output": "in the data folder: true\nin the cache folder: true\n"
+        }
+      ]
+    },
+    // When the data can't be moved, it's used where it is, and `ende clean`
+    // removes nothing.
+    "clean_keeps_unmoved_data": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          "args": [
+            "eval",
+            "Ende.renameSync('data/ende/location_data', 'cache/location_data'); Ende.chmodSync('data/ende', 0o500)"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "not_moved.out"
+        },
+        {
+          "args": "clean",
+          "output": "clean_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": [
+            "eval",
+            "Ende.chmodSync('data/ende', 0o700)"
+          ],
+          // No second warning: at most one a day.
+          "output": ""
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "greeting: hello\n"
+        },
+        {
+          "args": "run -A where.ts",
+          "output": "in the data folder: true\nin the cache folder: false\n"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+error: [WILDCARD]cache[WILDCHAR]location_data is localStorage data an older Ende wrote after it moved to [WILDCARD]data[WILDCHAR]ende[WILDCHAR]location_data, and the two aren't merged, so nothing was removed. Move it with `mv "[WILDCARD]" "[WILDCARD]"` if [WILDCARD] doesn't exist yet, or delete it if you don't need it, then run `ende clean` again.

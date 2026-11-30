@@ -245,6 +245,8 @@ impl ModuleLoadPreparer {
           allow_unknown_media_types,
           allow_unknown_jsr_exports: false,
           allow_sloppy_imports_hints_for_unreferenced_roots,
+          // (Ende only.)
+          allow_folder_hints: !is_dynamic,
         },
       )?;
     }
@@ -313,6 +315,8 @@ impl ModuleLoadPreparer {
         allow_unknown_media_types: false,
         allow_unknown_jsr_exports: false,
         allow_sloppy_imports_hints_for_unreferenced_roots: false,
+        // (Ende only.) A dynamic import's error reaches the program.
+        allow_folder_hints: false,
       },
     )?;
     // (Ende only.) It doesn't write the lockfile: `ende grants` builds these
@@ -1917,6 +1921,8 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
                   allow_unknown_jsr_exports: false,
                   allow_sloppy_imports_hints_for_unreferenced_roots:
                     has_prepared_dynamic_import,
+                  // (Ende only.) A dynamic import's error reaches the program.
+                  allow_folder_hints: false,
                 },
               )?;
             }
@@ -2005,6 +2011,8 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
             allow_unknown_media_types: false,
             allow_unknown_jsr_exports: false,
             allow_sloppy_imports_hints_for_unreferenced_roots,
+            // (Ende only.) A dynamic import's error reaches the program.
+            allow_folder_hints: false,
           },
         )?;
       }

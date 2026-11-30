@@ -16,6 +16,7 @@ use super::deps::DepManagerArgs;
 use super::outdated::filter::FilterSet;
 use crate::args::Flags;
 use crate::args::ListFlags;
+use crate::args::OutputFormat;
 use crate::factory::CliFactory;
 use crate::file_fetcher::CreateCliFileFetcherOptions;
 use crate::file_fetcher::create_cli_file_fetcher;
@@ -205,6 +206,141 @@ fn print_tree(roots: &[Root], graph: &DepGraph, max_depth: u16) {
 }
 
 // ---------------------------------------------------------------------------
+// (Ende only.) `--json` and `--plain`
+// ---------------------------------------------------------------------------
+
+/// A package's dependencies, `max_depth` levels down, for `--json`.
+fn tree_json(
+  id: &PkgId,
+  graph: &DepGraph,
+  depth: u16,
+  max_depth: u16,
+  on_path: &mut Vec<PkgId>,
+) -> Vec<ende_core::serde_json::Value> {
+  if depth >= max_depth {
+    return Vec::new();
+  }
+  let mut children: Vec<&PkgId> = graph.children(id).iter().collect();
+  children.sort();
+  children.dedup();
+  children
+    .into_iter()
+    .map(|child| {
+      let (name, version) = split_name_version(child);
+      let cycle = on_path.contains(child);
+      let dependencies = if cycle {
+        Vec::new()
+      } else {
+        on_path.push(child.clone());
+        let deps = tree_json(child, graph, depth + 1, max_depth, on_path);
+        on_path.pop();
+        deps
+      };
+      ende_core::serde_json::json!({
+        "kind": "jsr",
+        "name": name,
+        "resolved": version,
+        "cycle": cycle,
+        "dependencies": dependencies,
+      })
+    })
+    .collect()
+}
+
+fn print_json(
+  roots: &[Root],
+  graph: Option<&DepGraph>,
+  max_depth: u16,
+) -> Result<(), AnyError> {
+  const JSON_SCHEMA_VERSION: u8 = 1;
+  let dependencies = roots
+    .iter()
+    .map(|root| {
+      let mut value = ende_core::serde_json::json!({
+        "kind": "jsr",
+        "name": root.name,
+        "alias": root.alias,
+        "required": root.required,
+        "resolved": root.resolved,
+      });
+      if let Some(graph) = graph {
+        let id = root
+          .resolved
+          .as_ref()
+          .and_then(|v| graph.root_id(&format!("{}@{}", root.name, v)));
+        value["dependencies"] = match id {
+          Some(id) => {
+            let mut on_path = vec![id.clone()];
+            tree_json(&id, graph, 0, max_depth, &mut on_path).into()
+          }
+          None => Vec::<ende_core::serde_json::Value>::new().into(),
+        };
+      }
+      value
+    })
+    .collect::<Vec<_>>();
+  crate::util::display::write_json_to_stdout(&ende_core::serde_json::json!({
+    "version": JSON_SCHEMA_VERSION,
+    "dependencies": dependencies,
+  }))
+}
+
+/// One record per line, the same five tab-separated columns with or
+/// without `--depth`: `jsr:<name>`, the required version (`-` below the
+/// direct dependencies), the resolved one (`-` if none), the alias (`-` if
+/// none), and the path from the direct dependency, its packages
+/// (`jsr:<name>@<version>`) joined by ` > `.
+#[allow(clippy::print_stdout, reason = "list output")]
+fn print_plain(roots: &[Root], graph: Option<&DepGraph>, max_depth: u16) {
+  fn walk(
+    id: &PkgId,
+    graph: &DepGraph,
+    path: &str,
+    depth: u16,
+    max_depth: u16,
+    on_path: &mut Vec<PkgId>,
+  ) {
+    if depth >= max_depth {
+      return;
+    }
+    let mut children: Vec<&PkgId> = graph.children(id).iter().collect();
+    children.sort();
+    children.dedup();
+    for child in children {
+      let (name, version) = split_name_version(child);
+      let path = format!("{path} > jsr:{child}");
+      println!("jsr:{name}\t-\t{version}\t-\t{path}");
+      if !on_path.contains(child) {
+        on_path.push(child.clone());
+        walk(child, graph, &path, depth + 1, max_depth, on_path);
+        on_path.pop();
+      }
+    }
+  }
+
+  for root in roots {
+    let path = match &root.resolved {
+      Some(resolved) => format!("jsr:{}@{}", root.name, resolved),
+      None => format!("jsr:{}", root.name),
+    };
+    println!(
+      "jsr:{}\t{}\t{}\t{}\t{}",
+      root.name,
+      root.required,
+      root.resolved.as_deref().unwrap_or("-"),
+      root.alias.as_deref().unwrap_or("-"),
+      path,
+    );
+    if let (Some(graph), Some(resolved)) = (graph, &root.resolved)
+      && let Some(id) = graph.root_id(&format!("{}@{}", root.name, resolved))
+    {
+      let mut on_path = vec![id.clone()];
+      walk(&id, graph, &path, 0, max_depth, &mut on_path);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 pub async fn list(
   flags: Arc<Flags>,
@@ -295,22 +431,36 @@ pub async fn list(
   }
   roots.sort_by(|a, b| (&a.name, &a.required).cmp(&(&b.name, &b.required)));
 
-  if roots.is_empty() {
+  if roots.is_empty() && list_flags.output != OutputFormat::Json {
     log::info!("No matching dependencies.");
     return Ok(());
   }
 
   // Tree output requires the resolved dependency graph from the lockfile.
-  if list_flags.depth >= 1 {
+  let graph = if list_flags.depth >= 1 {
     let lockfile = factory.maybe_lockfile().await?.cloned();
-    let graph = match &lockfile {
+    Some(match &lockfile {
       Some(lockfile) => {
         let guard = lockfile.lock();
         DepGraph::from_lockfile_content(&guard.content.packages)
       }
       None => DepGraph::from_lockfile_content(&Default::default()),
-    };
-    print_tree(&roots, &graph, list_flags.depth);
+    })
+  } else {
+    None
+  };
+  match list_flags.output {
+    OutputFormat::Json => {
+      return print_json(&roots, graph.as_ref(), list_flags.depth);
+    }
+    OutputFormat::Plain => {
+      print_plain(&roots, graph.as_ref(), list_flags.depth);
+      return Ok(());
+    }
+    OutputFormat::Human => {}
+  }
+  if let Some(graph) = &graph {
+    print_tree(&roots, graph, list_flags.depth);
     return Ok(());
   }
 

@@ -11,6 +11,7 @@ use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 
 use crate::args::Flags;
+use crate::args::OutputFormat;
 use crate::args::WhyFlags;
 use crate::colors;
 use crate::factory::CliFactory;
@@ -135,6 +136,15 @@ pub async fn why(
       .push(req.to_string());
   }
 
+  if why_flags.output != OutputFormat::Human {
+    return print_why_records(
+      why_flags.output,
+      &matching,
+      &reverse_deps,
+      &root_specifier_to_pkg,
+    );
+  }
+
   for id in &matching {
     log::info!("{}", colors::bold(id));
 
@@ -176,6 +186,89 @@ pub async fn why(
     log::info!("");
   }
 
+  Ok(())
+}
+
+/// (Ende only.) For `--json` (versioned, on stdout) and `--plain` (one
+/// record per line: `jsr:<name>@<version>`, a tab, and the path to it from a
+/// direct dependency, its packages written `jsr:<name>@<version>` and joined
+/// by ` > `, as `ende list --plain` writes them). At most
+/// `MAX_PATHS_PER_VERSION` paths are found per version; `truncated` says
+/// when that cap was reached.
+#[allow(clippy::print_stdout, reason = "the paths are the output")]
+fn print_why_records(
+  output: OutputFormat,
+  matching: &[&PkgId],
+  reverse_deps: &BTreeMap<PkgId, Vec<PkgId>>,
+  root_specifier_to_pkg: &HashMap<PkgId, Vec<String>>,
+) -> Result<(), AnyError> {
+  const JSON_SCHEMA_VERSION: u8 = 1;
+  let mut packages = Vec::new();
+  for id in matching {
+    let specifiers =
+      root_specifier_to_pkg.get(*id).cloned().unwrap_or_default();
+    let mut paths = find_paths_to_root(
+      id,
+      reverse_deps,
+      root_specifier_to_pkg,
+      MAX_PATHS_PER_VERSION,
+    );
+    paths.sort_by_key(|p| p.len());
+    if output == OutputFormat::Plain {
+      // A direct dependency is its own path.
+      if !specifiers.is_empty() {
+        println!("jsr:{id}\tjsr:{id}");
+      }
+      for path in &paths {
+        let path = path
+          .iter()
+          .map(|id| format!("jsr:{id}"))
+          .collect::<Vec<_>>()
+          .join(" > ");
+        println!("jsr:{id}\t{path}");
+      }
+      continue;
+    }
+    let (name, version) = split_name_version(id).unwrap_or((id, ""));
+    let truncated = paths.len() >= MAX_PATHS_PER_VERSION;
+    let paths = paths
+      .iter()
+      .map(|path| {
+        ende_core::serde_json::json!({
+          "specifier": root_specifier_to_pkg
+            .get(path[0])
+            .and_then(|specs| specs.first()),
+          "packages": path
+            .iter()
+            .map(|id| {
+              let (name, version) = split_name_version(id).unwrap_or((id, ""));
+              ende_core::serde_json::json!({
+                "kind": "jsr",
+                "name": name,
+                "resolved": version,
+              })
+            })
+            .collect::<Vec<_>>(),
+        })
+      })
+      .collect::<Vec<_>>();
+    packages.push(ende_core::serde_json::json!({
+      "kind": "jsr",
+      "name": name,
+      "resolved": version,
+      "specifiers": specifiers,
+      "paths": paths,
+      "truncated": truncated,
+    }));
+  }
+  if output == OutputFormat::Json {
+    crate::util::display::write_json_to_stdout(
+      &ende_core::serde_json::json!({
+        "version": JSON_SCHEMA_VERSION,
+        "packages": packages,
+      }),
+    )?;
+  }
   Ok(())
 }
 

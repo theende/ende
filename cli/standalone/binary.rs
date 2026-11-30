@@ -793,7 +793,7 @@ impl<'a> EndeCompileBinaryWriter<'a> {
           env_file_name,
         ) {
           Ok(Some((env_file_path, content))) => {
-            match get_file_env_vars(&content) {
+            match get_file_env_vars(&env_file_path, &content) {
               Ok(env_vars) => {
                 aggregated_env_vars.extend(env_vars);
                 log::info!(
@@ -1214,6 +1214,7 @@ fn get_dev_desktop_binary_path() -> Option<OsString> {
 /// This function returns the environment variables specified
 /// in the passed environment file.
 fn get_file_env_vars(
+  file_path: &Path,
   content: &str,
 ) -> Result<IndexMap<String, String>, ende_dotenv::ParseError> {
   let mut file_env_vars = IndexMap::new();
@@ -1224,6 +1225,15 @@ fn get_file_env_vars(
     let Ok((key, val)) = item else {
       continue; // this failure will be warned about on load
     };
+    // (Ende only.) As when loading env files: not Ende's folder or registry
+    // variables.
+    if !crate::util::env::may_set_from_env_file(
+      std::ffi::OsStr::new(&key),
+      file_path,
+      None,
+    ) {
+      continue;
+    }
     file_env_vars.insert(key, val);
   }
   Ok(file_env_vars)

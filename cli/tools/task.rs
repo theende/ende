@@ -33,6 +33,7 @@ use regex::Regex;
 
 use crate::args::CliOptions;
 use crate::args::Flags;
+use crate::args::OutputFormat;
 use crate::args::TaskFlags;
 use crate::colors;
 use crate::factory::CliFactory;
@@ -77,6 +78,7 @@ pub async fn execute_script(
         filter,
         task_flags.recursive,
         task_flags.members,
+        task_flags.output,
       )?;
 
       return Ok(0);
@@ -144,6 +146,11 @@ pub async fn execute_script(
     let tasks_config = start_dir.to_tasks_config()?;
 
     let Some(task_name) = &task_flags.task else {
+      if task_flags.output != OutputFormat::Human {
+        let tasks = get_available_tasks(&cli_options.start_dir, &tasks_config)?;
+        print_task_records(task_flags.output, vec![(None, tasks)])?;
+        return Ok(0);
+      }
       // (Ende only.) For `ende run` with no script, the list is part of a
       // usage error, so it goes to stderr.
       let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
@@ -1044,11 +1051,13 @@ fn print_available_tasks_workspace(
   filter: &str,
   recursive: bool,
   members: bool,
+  output: OutputFormat,
 ) -> Result<(), AnyError> {
   let workspace = cli_options.workspace();
   let root_dir_url = workspace.root_dir_url();
 
   let mut matched = false;
+  let mut records = Vec::new();
   for (folder_url, folder) in workspace.config_folders() {
     if members && folder_url == root_dir_url {
       continue;
@@ -1074,12 +1083,22 @@ fn print_available_tasks_workspace(
       .as_ref()
       .and_then(|ende| ende.json.name.clone());
 
+    if output != OutputFormat::Human {
+      records.push((
+        pkg_name,
+        get_available_tasks(&cli_options.start_dir, &tasks_config)?,
+      ));
+      continue;
+    }
     print_available_tasks(
       &mut std::io::stdout(),
       &cli_options.start_dir,
       &tasks_config,
       pkg_name,
     )?;
+  }
+  if output != OutputFormat::Human {
+    print_task_records(output, records)?;
   }
 
   if !matched {
@@ -1236,6 +1255,56 @@ fn print_available_tasks(
     }
   }
 
+  Ok(())
+}
+
+/// (Ende only.) The task list as versioned JSON, or one task per line
+/// (`<name>\t<command>`, the name prefixed with `<package>#` in a workspace
+/// listing), for `--json` and `--plain`.
+#[allow(clippy::print_stdout, reason = "the task list is the output")]
+fn print_task_records(
+  output: OutputFormat,
+  lists: Vec<(Option<String>, Vec<AvailableTaskDescription>)>,
+) -> Result<(), AnyError> {
+  const JSON_SCHEMA_VERSION: u8 = 1;
+  if output == OutputFormat::Json {
+    let tasks = lists
+      .into_iter()
+      .flat_map(|(package, tasks)| {
+        tasks.into_iter().map(move |desc| {
+          ende_core::serde_json::json!({
+            "name": desc.name,
+            "package": package,
+            "fromWorkspaceRoot": desc.is_root,
+            "description": desc.task.description,
+            "command": desc.task.command,
+            "dependencies": desc.task.dependencies,
+          })
+        })
+      })
+      .collect::<Vec<_>>();
+    return crate::util::display::write_json_to_stdout(
+      &ende_core::serde_json::json!({
+        "version": JSON_SCHEMA_VERSION,
+        "tasks": tasks,
+      }),
+    );
+  }
+  for (package, tasks) in lists {
+    for desc in tasks {
+      let name = match &package {
+        Some(package) => format!("{package}#{}", desc.name),
+        None => desc.name,
+      };
+      println!(
+        "{}\t{}",
+        strip_ansi_codes_and_escape_control_chars(&name),
+        strip_ansi_codes_and_escape_control_chars(
+          desc.task.command.as_deref().unwrap_or_default()
+        ),
+      );
+    }
+  }
   Ok(())
 }
 

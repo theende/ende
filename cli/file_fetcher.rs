@@ -1,10 +1,13 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use deno_ast::MediaType;
 use deno_error::JsErrorClass;
 use ende_cache_dir::GlobalOrLocalHttpCache;
+use ende_cache_dir::file_fetcher::AuthTokens;
 use ende_cache_dir::file_fetcher::BlobData;
 use ende_cache_dir::file_fetcher::CacheSetting;
 use ende_cache_dir::file_fetcher::File;
@@ -89,6 +92,7 @@ pub fn create_cli_file_fetcher(
   sys: CliSys,
   options: CreateCliFileFetcherOptions,
 ) -> CliFileFetcher {
+  let sys_for_tokens = sys.clone();
   CliFileFetcher::new(
     BlobStoreAdapter(blob_store),
     Arc::new(http_cache),
@@ -102,8 +106,119 @@ pub fn create_cli_file_fetcher(
     PermissionedFileFetcherOptions {
       allow_remote: options.allow_remote,
       cache_setting: options.cache_setting,
+      auth_tokens: Some(auth_tokens(&sys_for_tokens)),
     },
   )
+}
+
+/// (Ende only.) The tokens file, `<config dir>/auth_tokens` (see
+/// [`ende_cache_dir::resolve_ende_user_dir`]): `ENDE_AUTH_TOKENS`'s syntax,
+/// one entry per line, `#` comments. An env file can't move the config
+/// folder (see `NOT_FROM_ENV_FILES` in cli/util/env.rs), so a project can't
+/// substitute a tokens file of its own.
+///
+/// The tokens are read into this process only and never put in the
+/// environment, so child processes don't get them (`ENDE_AUTH_TOKENS` itself
+/// is inherited as before). That is no protection from the program itself:
+/// a script run with read access to the config folder can read the file.
+///
+/// On Unix the file is refused, with an error, unless it is a regular file
+/// (a symlink to one is fine, as dotfile managers make them), owned by the
+/// current user, that its group and others can't read or write; then only
+/// `ENDE_AUTH_TOKENS` is used. On Windows there are no mode bits to check:
+/// the file is protected by the permissions of the user's profile, which
+/// `%APPDATA%` is part of (by default only the user, administrators and
+/// SYSTEM can open it). `%APPDATA%` is the roaming profile, so on a domain
+/// with roaming profiles the file is copied to the profile server too.
+fn auth_tokens_file_path(sys: &CliSys) -> Option<PathBuf> {
+  ende_cache_dir::resolve_ende_user_dir(
+    sys,
+    ende_cache_dir::EndeUserDirKind::Config,
+  )
+  .map(|dir| dir.join("auth_tokens"))
+}
+
+/// The tokens to send: `ENDE_AUTH_TOKENS`'s, then the tokens file's (the
+/// other way round when the variable came from a project's env file). The
+/// file is read once per process, and any error about it shows once.
+fn auth_tokens(sys: &CliSys) -> AuthTokens {
+  static FILE: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
+  let file = FILE.get_or_init(|| {
+    let path = auth_tokens_file_path(sys)?;
+    match read_auth_tokens_file(&path) {
+      Ok(text) => text.map(|text| (path, text)),
+      Err(message) => {
+        log::error!("{} {message}", colors::red_bold("error:"));
+        None
+      }
+    }
+  });
+  AuthTokens::new_with_file(
+    ende_env::env_var(sys, "ENDE_AUTH_TOKENS").ok(),
+    file
+      .as_ref()
+      .map(|(path, text)| (path.as_path(), text.as_str())),
+    // From a project's env file, after the user's tokens file.
+    sys_traits::EnvVar::env_var_os(
+      sys,
+      crate::util::env::AUTH_TOKENS_FROM_ENV_FILE,
+    )
+    .is_some(),
+  )
+}
+
+/// `Ok(None)` when there's no file. It's opened once, without blocking (a
+/// FIFO there mustn't hang every command), and the checks are made on what
+/// was opened, so it can't be swapped in between.
+fn read_auth_tokens_file(
+  path: &std::path::Path,
+) -> Result<Option<String>, String> {
+  use std::io::Read;
+  let not_used = "so its tokens are not used";
+  let cant_read = |err: std::io::Error| {
+    format!("Can't read {}: {err}; {not_used}.", path.display())
+  };
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::custom_flags(
+    &mut options,
+    libc::O_NONBLOCK,
+  );
+  let mut file = match options.open(path) {
+    Ok(file) => file,
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(err) => return Err(cant_read(err)),
+  };
+  let metadata = file.metadata().map_err(cant_read)?;
+  if !metadata.is_file() {
+    return Err(format!(
+      "{} is not a regular file, {not_used}.",
+      path.display()
+    ));
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid {
+      return Err(format!(
+        "{} is owned by another user, {not_used}.",
+        path.display()
+      ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+      return Err(format!(
+        "{} can be read or changed by other users, {not_used}. Make it private with `chmod 600 \"{}\"`.",
+        path.display(),
+        path.display(),
+      ));
+    }
+  }
+  let mut text = String::new();
+  file.read_to_string(&mut text).map_err(cant_read)?;
+  Ok(Some(text))
 }
 
 #[derive(Debug)]
@@ -232,6 +347,8 @@ impl ende_cache_dir::file_fetcher::HttpClient for HttpClientAdapter {
 
         match body_result {
           Ok((headers, body)) => {
+            // (Ende only.)
+            crate::util::progress_bar::record_download(url);
             return Ok(SendResponse::Success(headers, body));
           }
           // (Ende only.) Nor does one that went quiet mid-body.

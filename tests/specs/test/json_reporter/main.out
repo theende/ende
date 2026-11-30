@@ -1,0 +1,66 @@
+[WILDCARD]output goes to stderr
+[WILDCARD]{
+  "version": 1,
+  "ok": false,
+  "interrupted": false,
+  "tests": [
+    {
+      "name": "passes",
+      "specifier": "file:///[WILDCARD]/main_test.ts",
+      "line": 1,
+      "status": "passed",
+      "durationMs": [WILDCARD],
+      "error": null,
+      "steps": []
+    },
+    {
+      "name": "fails",
+      "specifier": "file:///[WILDCARD]/main_test.ts",
+      "line": 5,
+      "status": "failed",
+      "durationMs": [WILDCARD],
+      "error": "Error: boom\n  throw new Error(\"boom\");\n        ^\n    at file:///[WILDCARD]/main_test.ts:6:9",
+      "steps": []
+    },
+    {
+      "name": "ignored",
+      "specifier": "file:///[WILDCARD]/main_test.ts",
+      "line": 9,
+      "status": "ignored",
+      "durationMs": [WILDCARD],
+      "error": null,
+      "steps": []
+    },
+    {
+      "name": "has steps",
+      "specifier": "file:///[WILDCARD]/main_test.ts",
+      "line": 11,
+      "status": "passed",
+      "durationMs": [WILDCARD],
+      "error": null,
+      "steps": [
+        {
+          "name": "step one",
+          "level": 1,
+          "line": 12,
+          "status": "passed",
+          "durationMs": [WILDCARD],
+          "error": null
+        }
+      ]
+    }
+  ],
+  "uncaughtErrors": [],
+  "summary": {
+    "passed": 2,
+    "failed": 1,
+    "ignored": 1,
+    "cancelled": 0,
+    "pending": 0,
+    "filteredOut": 0,
+    "usedOnly": false,
+    "uncaughtErrors": 0,
+    "durationMs": [WILDCARD]
+  }
+}
+error: Test failed

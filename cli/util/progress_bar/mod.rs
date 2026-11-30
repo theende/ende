@@ -360,3 +360,42 @@ impl ProgressBar {
     }
   }
 }
+
+/// (Ende only.) The "Downloaded N files from <hosts>" line: the files that
+/// downloaded in full while a progress bar showed (so on a terminal), for
+/// the one line printed when Ende's own work is done (see
+/// `print_download_summary`).
+static DOWNLOADS: std::sync::Mutex<(usize, Vec<String>)> =
+  std::sync::Mutex::new((0, Vec::new()));
+
+/// Counts a download that succeeded, if the progress bar is drawn.
+pub fn record_download(url: &ende_core::url::Url) {
+  if !ProgressBar::are_supported() {
+    return;
+  }
+  let Some(host) = url.host_str() else {
+    return;
+  };
+  let host = match url.port() {
+    Some(port) => format!("{host}:{port}"),
+    None => host.to_string(),
+  };
+  let mut downloads = DOWNLOADS.lock().unwrap();
+  downloads.0 += 1;
+  if !downloads.1.contains(&host) {
+    downloads.1.push(host);
+  }
+}
+
+/// Prints the line, once per process, if anything was downloaded.
+pub fn print_download_summary() {
+  let (count, hosts) = std::mem::take(&mut *DOWNLOADS.lock().unwrap());
+  if count > 0 {
+    log::info!(
+      "{} {count} {} from {}",
+      colors::green("Downloaded"),
+      if count == 1 { "file" } else { "files" },
+      hosts.join(", "),
+    );
+  }
+}

@@ -234,6 +234,7 @@ pub async fn cache_top_level_deps(
           allow_unknown_media_types: true,
           allow_unknown_jsr_exports: true,
           allow_sloppy_imports_hints_for_unreferenced_roots: true,
+          allow_folder_hints: true,
         },
       )
       .and_then(|()| {

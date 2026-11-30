@@ -80,6 +80,11 @@ pub struct GraphValidOptions<'a> {
   /// system for sloppy-import suggestions. Runtime-created dynamic roots set
   /// this to false because they were not part of the prepared module graph.
   pub allow_sloppy_imports_hints_for_unreferenced_roots: bool,
+  /// (Ende only.) Whether a missing file's error may name files of a
+  /// similar name in its folder. Only for errors reported before the
+  /// program runs: an error from a dynamic import reaches the program, which
+  /// may not have read access to that folder.
+  pub allow_folder_hints: bool,
   /// Lazily collects the names of packages importable by bare specifier
   /// (workspace members and packages linked via the "links" field), used to
   /// enhance import errors. Only called when a resolution error is actually
@@ -121,6 +126,7 @@ pub fn graph_valid(
       allow_unknown_jsr_exports: options.allow_unknown_jsr_exports,
       allow_sloppy_imports_hints_for_unreferenced_roots: options
         .allow_sloppy_imports_hints_for_unreferenced_roots,
+      allow_folder_hints: options.allow_folder_hints,
       collect_bare_importable_pkg_names: options
         .collect_bare_importable_pkg_names,
     },
@@ -139,6 +145,11 @@ pub struct GraphWalkErrorsOptions<'a> {
   pub allow_unknown_media_types: bool,
   pub allow_unknown_jsr_exports: bool,
   pub allow_sloppy_imports_hints_for_unreferenced_roots: bool,
+  /// (Ende only.) Whether a missing file's error may name files of a
+  /// similar name in its folder. Only for errors reported before the
+  /// program runs: an error from a dynamic import reaches the program, which
+  /// may not have read access to that folder.
+  pub allow_folder_hints: bool,
   /// Lazily collects the names of packages importable by bare specifier
   /// (workspace members and packages linked via the "links" field), used to
   /// enhance import errors. Only called when a resolution error is actually
@@ -151,6 +162,11 @@ pub struct GraphRootsValidOptions {
   pub allow_unknown_media_types: bool,
   pub allow_unknown_jsr_exports: bool,
   pub allow_sloppy_imports_hints_for_unreferenced_roots: bool,
+  /// (Ende only.) Whether a missing file's error may name files of a
+  /// similar name in its folder. Only for errors reported before the
+  /// program runs: an error from a dynamic import reaches the program, which
+  /// may not have read access to that folder.
+  pub allow_folder_hints: bool,
 }
 
 /// Walks the errors found in the module graph that should be surfaced to users
@@ -247,6 +263,7 @@ pub fn graph_walk_errors<'a>(
           EnhanceGraphErrorMode::ShowRange
         },
         allow_sloppy_imports_hints,
+        options.allow_folder_hints,
         bare_importable_pkg_names
           .get_or_insert_with(&collect_bare_importable_pkg_names),
       );
@@ -1188,6 +1205,7 @@ impl ModuleGraphBuilder {
         allow_unknown_media_types: false,
         allow_unknown_jsr_exports: false,
         allow_sloppy_imports_hints_for_unreferenced_roots: true,
+        allow_folder_hints: true,
       },
     )
   }
@@ -1226,6 +1244,7 @@ impl ModuleGraphBuilder {
         allow_unknown_jsr_exports: options.allow_unknown_jsr_exports,
         allow_sloppy_imports_hints_for_unreferenced_roots: options
           .allow_sloppy_imports_hints_for_unreferenced_roots,
+        allow_folder_hints: options.allow_folder_hints,
         collect_bare_importable_pkg_names: &collect_bare_importable_pkg_names,
       },
     )
@@ -1267,6 +1286,7 @@ impl ModuleGraphBuilder {
         allow_unknown_media_types,
         allow_unknown_jsr_exports,
         allow_sloppy_imports_hints_for_unreferenced_roots: true,
+        allow_folder_hints: true,
         collect_bare_importable_pkg_names: &collect_bare_importable_pkg_names,
       },
     )

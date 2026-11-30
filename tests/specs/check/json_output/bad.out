@@ -1,0 +1,21 @@
+Check [WILDCARD]bad.ts
+{
+  "version": 1,
+  "diagnostics": [
+    {
+      "specifier": "file:///[WILDCARD]/json_output/bad.ts",
+      "code": 2322,
+      "category": "error",
+      "message": "Type 'number' is not assignable to type 'string'.",
+      "start": {
+        "line": 0,
+        "character": 6
+      },
+      "end": {
+        "line": 0,
+        "character": 7
+      }
+    }
+  ]
+}
+error: Type checking failed.

@@ -1746,3 +1746,84 @@ fn every_subcommand_accepts_unstable_flags() {
       .hidden
   );
 }
+
+// (Ende only.) `--json` and `--plain` where scripts read the output, and
+// publish's token sources.
+#[test]
+fn output_formats_and_token_file() {
+  use crate::flags::*;
+  let output_of =
+    |args: Vec<String>| match flags_from_vec(args).unwrap().subcommand {
+      EndeSubcommand::List(f) => f.output,
+      EndeSubcommand::Why(f) => f.output,
+      EndeSubcommand::Outdated(f) => f.output,
+      EndeSubcommand::Task(f) => f.output,
+      other => panic!("unexpected {other:?}"),
+    };
+  assert_eq!(
+    output_of(svec!["ende", "list", "--json"]),
+    OutputFormat::Json
+  );
+  assert_eq!(
+    output_of(svec!["ende", "list", "--plain"]),
+    OutputFormat::Plain
+  );
+  assert_eq!(output_of(svec!["ende", "list"]), OutputFormat::Human);
+  assert_eq!(
+    output_of(svec!["ende", "why", "--json", "@std/path"]),
+    OutputFormat::Json
+  );
+  assert_eq!(
+    output_of(svec!["ende", "outdated", "--plain"]),
+    OutputFormat::Plain
+  );
+  assert_eq!(
+    output_of(svec!["ende", "task", "--json"]),
+    OutputFormat::Json
+  );
+  // after the task name, it's the task's own argument
+  let flags = flags_from_vec(svec!["ende", "task", "build", "--json"]).unwrap();
+  assert_eq!(flags.argv, svec!["--json"]);
+  assert!(flags_from_vec(svec!["ende", "task", "--json", "build"]).is_err());
+  assert!(
+    flags_from_vec(svec!["ende", "outdated", "--json", "--update"]).is_err()
+  );
+  assert!(flags_from_vec(svec!["ende", "list", "--json", "--plain"]).is_err());
+
+  let EndeSubcommand::Check(check) =
+    flags_from_vec(svec!["ende", "check", "--json"])
+      .unwrap()
+      .subcommand
+  else {
+    panic!()
+  };
+  assert!(check.json);
+  let EndeSubcommand::Test(test) =
+    flags_from_vec(svec!["ende", "test", "--json"])
+      .unwrap()
+      .subcommand
+  else {
+    panic!()
+  };
+  assert_eq!(test.reporter, TestReporterConfig::Json);
+
+  let EndeSubcommand::Publish(publish) =
+    flags_from_vec(svec!["ende", "publish", "--token-file", "t.txt"])
+      .unwrap()
+      .subcommand
+  else {
+    panic!()
+  };
+  assert_eq!(publish.token_file.as_deref(), Some("t.txt"));
+  assert!(
+    flags_from_vec(svec![
+      "ende",
+      "publish",
+      "--token",
+      "-",
+      "--token-file",
+      "t"
+    ])
+    .is_err()
+  );
+}

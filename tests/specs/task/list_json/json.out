@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "name": "build",
+      "package": null,
+      "fromWorkspaceRoot": false,
+      "description": "Builds it",
+      "command": "echo build",
+      "dependencies": []
+    },
+    {
+      "name": "test",
+      "package": null,
+      "fromWorkspaceRoot": false,
+      "description": null,
+      "command": "echo test\tdone",
+      "dependencies": [
+        "build"
+      ]
+    },
+    {
+      "name": "all",
+      "package": null,
+      "fromWorkspaceRoot": false,
+      "description": null,
+      "command": null,
+      "dependencies": [
+        "build",
+        "test"
+      ]
+    }
+  ]
+}

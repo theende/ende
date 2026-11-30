@@ -1,0 +1,112 @@
+// (Ende only.) The auth tokens file, <config dir>/auth_tokens. The server on
+// localhost:4551 answers only with the bearer token abcdef123456789.
+{
+  // A FIFO used to hang every command.
+  "timeout": 60,
+  "tempDir": true,
+  "envs": {
+    "XDG_CONFIG_HOME": "$PWD/config"
+  },
+  "tests": {
+    "private_file_is_used": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 600 abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "[WILDCARD]Hello World\n"
+      }]
+    },
+    "readable_file_is_refused": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 644 abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "refused.out",
+        "exitCode": 1
+      }]
+    },
+    "env_wins_over_file": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 600 abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "envs": { "ENDE_AUTH_TOKENS": "wrongtoken@localhost:4551" },
+        "output": "[WILDCARD]error: Module not found \"http://localhost:4551/run/001_hello.js\".\n",
+        "exitCode": 1
+      }]
+    },
+    "env_and_file_both_used": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 600 abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "envs": { "ENDE_AUTH_TOKENS": "othertoken@example.com" },
+        "output": "[WILDCARD]Hello World\n"
+      }]
+    },
+    // The file's tokens stay in the process that read them; the variable
+    // is inherited as before.
+    "file_tokens_not_in_children": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 600 abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run -A child_env.ts",
+        "envs": { "ENDE_AUTH_TOKENS": "othertoken@example.com" },
+        "output": "[WILDCARD]Hello World\nfile token in child: false\nfile token in Ende.env: false\nENDE_AUTH_TOKENS in child: true\n"
+      }]
+    },
+    // A FIFO there must not hang the command.
+    "fifo_is_refused": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A special_file.ts fifo",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "error: [WILDCARD]/config/ende/auth_tokens is not a regular file, so its tokens are not used.\n[WILDCARD]error: Module not found [WILDCARD]",
+        "exitCode": 1
+      }]
+    },
+    "directory_is_refused": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A special_file.ts dir",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "error: [WILDCARD]/config/ende/auth_tokens is not a regular file, so its tokens are not used.\n[WILDCARD]error: Module not found [WILDCARD]",
+        "exitCode": 1
+      }]
+    },
+    "symlink_to_a_private_file_is_used": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A special_file.ts symlink",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "[WILDCARD]Hello World\n"
+      }]
+    },
+    "bad_line_is_skipped": {
+      "if": "unix",
+      "steps": [{
+        "args": "run -A write_tokens.ts 600 no-host-here abcdef123456789@localhost:4551",
+        "output": ""
+      }, {
+        "args": "run --allow-import http://localhost:4551/run/001_hello.js",
+        "output": "bad_line.out"
+      }]
+    }
+  }
+}

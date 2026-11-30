@@ -333,8 +333,20 @@ fn format_js_error_inner(
 
     let at_dimmed = Cow::Owned(colors::dimmed_gray("at ").to_string());
     let at_normal = Cow::Borrowed("at ");
+    // (Ende only.) A permission error is about the user's call, not Ende's
+    // own code, so its internal frames are left out (ENDE_NO_FILTER_FRAMES
+    // shows them).
+    let is_not_capable = js_error.name.as_deref() == Some("NotCapable");
     for frame in &js_error.frames {
       let is_ext = stack_frame_is_ext(frame);
+      // Native frames too (`new Promise (<anonymous>)`).
+      let is_native = frame
+        .file_name
+        .as_deref()
+        .is_none_or(|name| name == "<anonymous>");
+      if filter_frames && is_not_capable && (is_ext || is_native) {
+        continue;
+      }
       if filter_frames
         && is_ext
         && let Some(fn_name) = &frame.function_name

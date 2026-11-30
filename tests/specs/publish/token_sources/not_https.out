@@ -1,0 +1,2 @@
+Registry: example.com (from JSR_URL), not jsr.io
+error: JSR_URL is http://example.com/, which isn't https, so ende publish won't send a token there. Use an https registry (http is allowed only on this machine).

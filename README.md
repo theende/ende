@@ -25,7 +25,7 @@ irm https://ende.sh/install.ps1 | iex
 
 ### Uninstall
 
-Ende puts files in two places and may add a line to your PATH. Remove them to
+Ende puts files in a few places and may add a line to your PATH. Remove them to
 uninstall it.
 
 Shell (Mac, Linux):
@@ -33,6 +33,9 @@ Shell (Mac, Linux):
 ```sh
 rm -rf ~/.ende                # the binary, and what `ende install -g` installed
 rm -rf ~/Library/Caches/ende  # the cache on a Mac (on Linux: ~/.cache/ende)
+# localStorage data and the auth_tokens file, on a Mac (on Linux:
+# ~/.local/share/ende and ~/.config/ende)
+rm -rf ~/"Library/Application Support/ende"
 ```
 
 Then delete the `ENDE_INSTALL_ROOT` and `PATH` lines for Ende from your shell
@@ -41,15 +44,16 @@ profile (for example `~/.zshrc` or `~/.bashrc`), if you added them.
 PowerShell (Windows):
 
 ```powershell
-Remove-Item -Recurse -Force "$HOME\.ende", "$env:LOCALAPPDATA\ende"
+Remove-Item -Recurse -Force "$HOME\.ende", "$env:LOCALAPPDATA\ende", "$env:APPDATA\ende"
 ```
 
 Then remove `%USERPROFILE%\.ende\bin` from your user PATH (Settings, System,
 About, Advanced system settings, Environment Variables).
 
-If you set `ENDE_INSTALL_ROOT`, `ENDE_DIR` or `XDG_CACHE_HOME`, the folders are
-those instead. Don't delete a shared folder: with a custom install root, remove
-only `bin/ende` and the shims `ende install -g` put in `bin`.
+If you set `ENDE_INSTALL_ROOT`, `ENDE_DIR`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` or
+`XDG_CONFIG_HOME`, the folders are those instead. Don't delete a shared folder:
+with a custom install root, remove only `bin/ende` and the shims
+`ende install -g` put in `bin`.
 
 ### Build and install from source
 

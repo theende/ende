@@ -14,6 +14,175 @@ use deno_terminal::colors;
 
 use crate::sys::CliSys;
 
+/// (Ende only.) What an env file may not set. An env file is for the
+/// variables of the user's own program; a project's `.env` mustn't change
+/// how Ende itself, or a tool Ende runs, behaves. Refused variables aren't
+/// set at all, so child processes (a task's `ende`, the `git` that `ende
+/// publish` runs) don't get them either; they can still be set in the shell.
+/// Names are matched in any case.
+///
+/// Every `ENDE_`, `DENO_`, `ENDERT_` and `DENORT_` name is Ende's own, and
+/// refused unless it is on [`ENDE_NAMES_ALLOWED`]: a new Ende variable is
+/// refused until someone checks that a project setting it is harmless.
+const ENDE_PREFIXES: &[&str] = &["ENDE_", "DENO_", "ENDERT_", "DENORT_"];
+
+/// (Ende only.) Ende's variables that a project may set, each harmless there:
+/// - `ENDE_AUTH_TOKENS`, `ENDE_PUBLISH_TOKEN`: add credentials of the
+///   project's own; they can't redirect the user's.
+/// - `ENDE_ALLOW_*` (a prefix): can only narrow what a compiled binary may do.
+/// - `ENDE_NO_COLOR`, `ENDE_NO_PROMPT`, `ENDE_NO_UPDATE_CHECK`: turn
+///   something off for this run (no prompt means a refusal, not a grant).
+/// - `ENDE_HTTP_TIMEOUT`, `ENDE_JOBS`: how long to wait, how many at once.
+/// - `ENDE_TRACE_PERMISSIONS`, `ENDE_NO_FILTER_FRAMES`: what is printed to
+///   this terminal.
+///
+/// Not `ENDE_LOG` or `ENDE_LOG_STYLE`: the logger starts before env files
+/// load, so from one they'd do nothing; they get the warning instead.
+/// - `ENDE_TEST_SANITIZE_OPS`, `ENDE_TEST_SANITIZE_RESOURCES`,
+///   `ENDE_SLOW_TEST_TIMEOUT`: stricter or more verbose test runs.
+///
+/// The `DENO_` spellings of these are allowed too.
+const ENDE_NAMES_ALLOWED: &[&str] = &[
+  "ENDE_AUTH_TOKENS",
+  "ENDE_PUBLISH_TOKEN",
+  "ENDE_NO_COLOR",
+  "ENDE_NO_PROMPT",
+  "ENDE_NO_UPDATE_CHECK",
+  "ENDE_HTTP_TIMEOUT",
+  "ENDE_JOBS",
+  "ENDE_TRACE_PERMISSIONS",
+  "ENDE_NO_FILTER_FRAMES",
+  "ENDE_TEST_SANITIZE_OPS",
+  "ENDE_TEST_SANITIZE_RESOURCES",
+  "ENDE_SLOW_TEST_TIMEOUT",
+];
+const ENDE_PREFIXES_ALLOWED: &[&str] = &["ENDE_ALLOW_"];
+
+/// (Ende only.) Other prefixes that Ende, or a program it runs, reads:
+/// - `LD_`, `DYLD_`: the dynamic loader, which would load native code into
+///   Ende's own children (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`);
+/// - `GIT_`: git, which `ende publish` and `ende test --changed` run, and
+///   whose `GIT_CONFIG_*` can name a command for it to run;
+/// - `OTEL_`: telemetry, which sends what a program logs to an endpoint.
+///
+/// These belong to those tools, not to an app. `GITHUB_` and `SSL` names are
+/// an app's too (`GITHUB_TOKEN`, `SSL_KEY_PATH`), so only the ones Ende reads
+/// are refused, by name below.
+const OTHER_PREFIXES_REFUSED: &[&str] = &["LD_", "DYLD_", "GIT_", "OTEL_"];
+
+/// (Ende only.) Other names that Ende reads:
+/// - folders: where Ende's cache, config (tokens file) and data
+///   (localStorage) folders are;
+/// - `JSR_URL`, `FULCIO_URL`, `REKOR_URL`: where `ende publish` sends a
+///   package, an identity token and a signature;
+/// - `DISABLE_JSR_*`: turn checks off;
+/// - proxies, which see (and with a trust root, read) every request;
+/// - the GitHub Actions identity, token endpoint and run details that
+///   `ende publish` puts in a provenance claim;
+/// - `SSLKEYLOGFILE` (writes TLS keys), and the trust roots `SSL_CERT_FILE`
+///   and `SSL_CERT_DIR`;
+/// - `PATHEXT`, `DEVELOPER_DIR`: which executable Windows, or Apple's
+///   `xcrun` (used by `ende compile` and `ende desktop`), picks.
+const OTHER_NAMES_REFUSED: &[&str] = &[
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "JSR_URL",
+  "FULCIO_URL",
+  "REKOR_URL",
+  "DISABLE_JSR_MANIFEST_VERIFICATION_FOR_TESTING",
+  "DISABLE_JSR_PROVENANCE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "GITHUB_ACTIONS",
+  "GITHUB_EVENT_NAME",
+  "GITHUB_REF",
+  "GITHUB_REPOSITORY",
+  "GITHUB_REPOSITORY_ID",
+  "GITHUB_REPOSITORY_OWNER_ID",
+  "GITHUB_RUN_ATTEMPT",
+  "GITHUB_RUN_ID",
+  "GITHUB_SERVER_URL",
+  "GITHUB_SHA",
+  "GITHUB_WORKFLOW_REF",
+  "RUNNER_ENVIRONMENT",
+  "SSLKEYLOGFILE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "PATHEXT",
+  "DEVELOPER_DIR",
+];
+
+/// (Ende only.) Set by Ende, in this process's environment, when an env file
+/// set `ENDE_AUTH_TOKENS`: then this process and its children (which inherit
+/// both) rank those tokens after the user's tokens file. An env file can't
+/// set it itself (it's an `ENDE_` name).
+pub const AUTH_TOKENS_FROM_ENV_FILE: &str =
+  "ENDE_INTERNAL_AUTH_TOKENS_FROM_ENV_FILE";
+
+fn is_auth_tokens_name(key: &std::ffi::OsStr) -> bool {
+  let key = key.to_string_lossy().to_ascii_uppercase();
+  key == "ENDE_AUTH_TOKENS" || key == "DENO_AUTH_TOKENS"
+}
+
+/// (Ende only.) Whether an env file may not set `key` (see
+/// [`ENDE_PREFIXES`]).
+pub fn is_refused_from_env_files(key: &str) -> bool {
+  let key = key.to_ascii_uppercase();
+  if ENDE_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+    // The `DENO_` spellings of the allowed names fall back to them.
+    let key = match key.strip_prefix("DENO_") {
+      Some(rest) => format!("ENDE_{rest}"),
+      None => key,
+    };
+    let allowed = ENDE_NAMES_ALLOWED.contains(&key.as_str())
+      || ENDE_PREFIXES_ALLOWED
+        .iter()
+        .any(|prefix| key.starts_with(prefix));
+    return !allowed;
+  }
+  OTHER_PREFIXES_REFUSED
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+    || OTHER_NAMES_REFUSED.contains(&key.as_str())
+}
+
+/// (Ende only.) Whether an env file may set `key`. When it may not, says so
+/// once per variable.
+pub fn may_set_from_env_file(
+  key: &std::ffi::OsStr,
+  file: &Path,
+  log_level: Option<log::Level>,
+) -> bool {
+  let key = key.to_string_lossy();
+  if !is_refused_from_env_files(&key) {
+    return true;
+  }
+  static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+  let mut warned = WARNED.lock().unwrap();
+  let quiet = log_level.is_some_and(|level| level < log::Level::Warn);
+  if !quiet && !warned.iter().any(|name| *name == key) {
+    #[allow(clippy::print_stderr, reason = "can't use log crate yet")]
+    {
+      eprintln!(
+        "{} {key} in {} is ignored: env files can only set variables for your program, not Ende's own settings or those of the tools it runs. Set it in the shell instead.",
+        colors::yellow("Warning"),
+        file.display(),
+      );
+    }
+    warned.push(key.into_owned());
+  }
+  false
+}
+
 pub fn resolve_cwd(
   initial_cwd: Option<&Path>,
 ) -> Result<Cow<'_, Path>, std::io::Error> {
@@ -178,11 +347,20 @@ impl WatchEnvTracker {
                 continue;
               }
 
+              // (Ende only.)
+              if !may_set_from_env_file(&key_os, &file_path, log_level) {
+                continue;
+              }
+
               // Watched env reloads run between user-code isolates. Refreshing
               // libc here is sufficient for TZ because the replacement
               // isolate has not been created yet and has no cached timezone to
               // invalidate.
               process_env.set_var(&key_os, &value_os);
+              // (Ende only.)
+              if is_auth_tokens_name(&key_os) {
+                process_env.set_var(AUTH_TOKENS_FROM_ENV_FILE, "1");
+              }
 
               // Track this variable
               inner.loaded_variables.insert(key_os.clone());
@@ -333,8 +511,16 @@ pub fn load_env_variables_from_env_files(
       if original_env_keys.contains(&key_os) || loaded_keys.contains(&key_os) {
         continue;
       }
+      // (Ende only.)
+      if !may_set_from_env_file(&key_os, &env_file_path, flags_log_level) {
+        continue;
+      }
 
       process_env.set_var(&key_os, value);
+      // (Ende only.)
+      if is_auth_tokens_name(&key_os) {
+        process_env.set_var(AUTH_TOKENS_FROM_ENV_FILE, "1");
+      }
       loaded_keys.insert(key_os);
     }
   }
@@ -381,5 +567,89 @@ pub fn handle_dotenv_not_found(specifier: &str, log_level: Option<log::Level>) {
       colors::yellow("Warning"),
       specifier,
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::is_refused_from_env_files as refused;
+
+  // (Ende only.)
+  #[test]
+  fn env_files_cant_set_proxies_or_tool_variables_in_any_case() {
+    for name in [
+      "HTTP_PROXY",
+      "http_proxy",
+      "HTTPS_PROXY",
+      "https_proxy",
+      "ALL_PROXY",
+      "all_proxy",
+      "NO_PROXY",
+      "no_proxy",
+      "LD_PRELOAD",
+      "ld_preload",
+      "DYLD_INSERT_LIBRARIES",
+      "GIT_CONFIG_COUNT",
+      "git_config_key_0",
+      "OTEL_EXPORTER_OTLP_ENDPOINT",
+      "otel_ende",
+      "SSLKEYLOGFILE",
+      "SSL_CERT_FILE",
+      "SSL_CERT_DIR",
+      "GITHUB_ACTIONS",
+      "ACTIONS_ID_TOKEN_REQUEST_URL",
+      "FULCIO_URL",
+      "REKOR_URL",
+      "DISABLE_JSR_PROVENANCE",
+      "DISABLE_JSR_MANIFEST_VERIFICATION_FOR_TESTING",
+      "HOME",
+      "XDG_DATA_HOME",
+      "JSR_URL",
+      "PATHEXT",
+    ] {
+      assert!(refused(name), "{name}");
+    }
+  }
+
+  // (Ende only.) Ende's own: refused unless allowed, a new one included.
+  #[test]
+  fn env_files_cant_set_ende_variables_unless_allowed() {
+    for name in [
+      "ENDE_DIR",
+      "ENDE_CERT",
+      "DENO_CERT",
+      "ENDE_TLS_CA_STORE",
+      "ENDE_V8_FLAGS",
+      "ENDE_PERMISSION_BROKER_PATH",
+      "ENDERT_BIN",
+      "DENORT_BIN",
+      "ENDERT_DESKTOP_BIN",
+      "ENDE_CACHE_LSC_ENDPOINT",
+      "ENDE_UNSTABLE_CONTROL_SOCK",
+      "ENDE_UNSTABLE_SLOPPY_IMPORTS",
+      "ENDE_SOMETHING_NEW",
+      "ENDE_LOG",
+      "DENO_LOG",
+      "ende_dir",
+    ] {
+      assert!(refused(name), "{name}");
+    }
+    for name in [
+      "ENDE_AUTH_TOKENS",
+      "ENDE_PUBLISH_TOKEN",
+      "ENDE_ALLOW_READ",
+      "ENDE_NO_COLOR",
+      "DENO_NO_PROMPT",
+      "ENDE_HTTP_TIMEOUT",
+      "ENDE_JOBS",
+      "GITHUB_TOKEN",
+      "SSL_KEY_PATH",
+      "FOO",
+      "DATABASE_URL",
+      "PORT",
+      "TZ",
+    ] {
+      assert!(!refused(name), "{name}");
+    }
   }
 }

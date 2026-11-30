@@ -1,3 +1,5 @@
+Warning Other processes on this machine can read the value of --token. Use --token-file <PATH>, --token - (stdin) or ENDE_PUBLISH_TOKEN instead.
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
 Check [WILDCARD]mod.ts
 Warning Publishing a library with slow types is not recommended. This may lead to poor type checking performance for users of your package, may affect the quality of automatic documentation generation, and your package will not be shipped with a .d.ts file for Node.js users.
 Publishing @foo/bar@1.1.0 ...

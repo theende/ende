@@ -16,7 +16,8 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "ENDE_AUTH_TOKENS",
-    description: "A semi-colon separated list of bearer tokens and hostnames\nto use when fetching remote modules from private repositories",
+    // (Ende only.) The tokens file.
+    description: "A semi-colon separated list of bearer tokens and hostnames\nto use when fetching remote modules from private repositories.\nChild processes inherit it. Tokens can also go in the auth_tokens\nfile of Ende's config folder, one per line (mode 600), which child\nprocesses don't get (a program with read access to that folder can\nstill read the file); this variable wins for a host both name. The\nconfig folder is $XDG_CONFIG_HOME/ende, else ~/Library/Application\nSupport/ende on macOS, %APPDATA%\\ende on Windows (a roaming profile\nfolder) or ~/.config/ende. Tokens aren't sent over plain http, except\nto this machine.",
     example: Some(r#"(e.g. "abcde12345@deno.land;54321edcba@github.com")"#),
   },
   EnvVar {
@@ -78,6 +79,12 @@ pub static ENV_VARS: &[EnvVar] = &[
   EnvVar {
     name: "ENDE_PATCH_REACT_CVE",
     description: "Enable load-time source patches mitigating known React Server\nComponents CVEs (CVE-2025-55182, CVE-2025-55184).",
+    example: None,
+  },
+  // (Ende only.)
+  EnvVar {
+    name: "ENDE_PUBLISH_TOKEN",
+    description: "The API token for `ende publish`, when neither --token nor\n--token-file is given.",
     example: None,
   },
   EnvVar {

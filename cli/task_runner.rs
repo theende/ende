@@ -590,7 +590,7 @@ async fn listen_ctrl_c(
   kill_signal: KillSignal,
   saved_terminal_mode: crate::util::console::SavedTerminalMode,
 ) {
-  while let Ok(()) = ende_signals::ctrl_c().await {
+  let interrupt = || {
     // On windows, ctrl+c is sent to the process group, so the signal would
     // have already been sent to the child process. We still want to listen
     // for ctrl+c here to keep the process alive when receiving it, but no
@@ -605,6 +605,36 @@ async fn listen_ctrl_c(
     } else {
       kill_signal.send(deno_task_shell::SignalKind::SIGINT)
     }
+  };
+  if ende_signals::ctrl_c().await.is_err() {
+    return;
+  }
+  interrupt();
+  // (Ende only.) A process that ignores Ctrl-C would keep the task running.
+  // The second Ctrl-C kills what the task runs; if the task is still running
+  // a second after the first, the user is told so.
+  #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+  {
+    tokio::select! {
+      result = ende_signals::ctrl_c() => {
+        if result.is_err() {
+          return;
+        }
+      }
+      _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+        eprintln!(
+          "Waiting for the task to stop. Press Ctrl-C again to kill it."
+        );
+        if ende_signals::ctrl_c().await.is_err() {
+          return;
+        }
+      }
+    }
+    eprintln!("Killing the task.");
+  }
+  kill_signal.send(deno_task_shell::SignalKind::SIGKILL);
+  while let Ok(()) = ende_signals::ctrl_c().await {
+    interrupt();
   }
 }
 

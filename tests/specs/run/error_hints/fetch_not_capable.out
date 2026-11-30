@@ -1,0 +1,4 @@
+error: Uncaught (in promise) NotCapable: Requires net access to "localhost:4545", run again with the --allow-net flag
+await fetch("http://localhost:4545/");
+      ^
+    at file:///[WILDCARD]/fetch_not_capable.ts:1:7

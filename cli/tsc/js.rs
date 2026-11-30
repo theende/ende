@@ -835,6 +835,7 @@ mod tests {
           start: None,
           end: None,
           original_source_start: None,
+          original_source_end: None,
           message_text: Some(
             "Unknown compiler option \'invalid\'.".to_string()
           ),

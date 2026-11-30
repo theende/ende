@@ -422,6 +422,8 @@ impl<TSys: ModuleLoaderSys> PreparedModuleLoader<TSys> {
         deno_graph::ModuleGraphError::ModuleError(err.clone()),
         EnhanceGraphErrorMode::ShowRange,
         true,
+        // (Ende only.) This error reaches the program.
+        false,
         // This is the post-build module-load path; bare-specifier resolution
         // hints don't apply here.
         &[],

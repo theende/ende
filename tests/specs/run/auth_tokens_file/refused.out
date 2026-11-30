@@ -1,0 +1,2 @@
+error: [WILDCARD]/config/ende/auth_tokens can be read or changed by other users, so its tokens are not used. Make it private with `chmod 600 "[WILDCARD]/config/ende/auth_tokens"`.
+[WILDCARD]error: Module not found "http://localhost:4551/run/001_hello.js".

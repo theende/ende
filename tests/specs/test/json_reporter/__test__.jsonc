@@ -1,0 +1,57 @@
+// (Ende only.) `ende test --json` is the JSON reporter: one versioned
+// document on stdout; what the tests print goes to stderr.
+{
+  "tests": {
+    "json": {
+      "args": "test --json main_test.ts",
+      "output": "main.out",
+      "exitCode": 1
+    },
+    "reporter_json": {
+      "args": "test --reporter=json main_test.ts",
+      "output": "main.out",
+      "exitCode": 1
+    },
+    // Tests left out aren't listed; the summary counts them.
+    "filtered": {
+      "args": "test --json --filter passes main_test.ts",
+      "output": "filtered.out"
+    },
+    // Why an `only` run fails.
+    "only": {
+      "args": "test --json only_test.ts",
+      "output": "only.out",
+      "exitCode": 1
+    },
+    // stdout is the report alone.
+    "junit_to_stdout": {
+      "args": "test --json --junit-path=- main_test.ts",
+      "output": "error: --json writes the report to stdout, so --junit-path can't be '-' with it; give it a file path.\n[WILDCARD]",
+      "exitCode": 2
+    },
+    "junit_to_a_file": {
+      "tempDir": true,
+      "steps": [{
+        "args": "test --json --junit-path=report.xml main_test.ts",
+        "output": "main.out",
+        "exitCode": 1
+      }, {
+        "args": [
+          "eval",
+          "console.log(Ende.readTextFileSync('report.xml').startsWith('<?xml'))"
+        ],
+        "output": "true\n"
+      }]
+    },
+    "watch": {
+      "args": "test --json --watch main_test.ts",
+      "output": "error: --json can't be used with --watch: a report is one document, and --watch would print one per run.\n[WILDCARD]",
+      "exitCode": 2
+    },
+    "json_and_reporter": {
+      "args": "test --json --reporter=dot main_test.ts",
+      "output": "error: the argument '--json' cannot be used with '--reporter <reporter>'\n[WILDCARD]",
+      "exitCode": 2
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "tasks": {
+    "build": {
+      "description": "Builds it",
+      "command": "echo build"
+    },
+    "test": {
+      "command": "echo test\tdone",
+      "dependencies": ["build"]
+    },
+    "all": {
+      "dependencies": ["build", "test"]
+    }
+  }
+}

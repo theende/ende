@@ -141,7 +141,8 @@ fn print_cache_info(
   let modules_cache = factory.global_http_cache()?.dir_path();
   let typescript_cache = &dir.gen_cache.location;
   let registry_cache = dir.registries_folder_path();
-  let mut origin_dir = dir.origin_data_folder_path();
+  // (Ende only.) In the data folder, not the cache folder.
+  let mut origin_dir = crate::origin_data::origin_data_folder_for_display(dir);
   let ende_dir = dir.root_path_for_display().to_string();
   let web_cache_dir = ende_lib::worker::get_cache_storage_dir(&origin_dir);
 

@@ -515,6 +515,26 @@ pub fn new_ende_dir() -> TempDir {
   TempDir::new()
 }
 
+/// (Ende only.) For an `ende` a test starts without the command builders:
+/// a home, config and data folder under `dir`, so it can't reach the user's
+/// real ones (set ENDE_DIR as well, for the cache).
+pub fn scratch_folder_envs(
+  dir: impl AsRef<std::path::Path>,
+) -> Vec<(&'static str, PathBuf)> {
+  let dir = dir.as_ref();
+  let home = dir.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let mut envs = vec![
+    ("HOME", home.clone()),
+    ("XDG_CONFIG_HOME", dir.join("xdg_config")),
+    ("XDG_DATA_HOME", dir.join("xdg_data")),
+  ];
+  if cfg!(windows) {
+    envs.push(("USERPROFILE", home));
+  }
+  envs
+}
+
 pub fn ende_cmd() -> TestCommandBuilder {
   let ende_dir = new_ende_dir();
   ende_cmd_with_ende_dir(&ende_dir)
@@ -535,6 +555,8 @@ pub fn run_powershell_script_file(
 
   command
     .env("ENDE_DIR", ende_dir.path())
+    // (Ende only.)
+    .envs(scratch_folder_envs(ende_dir.path()))
     .current_dir(testdata_path())
     .arg("-file")
     .arg(script_file_path);

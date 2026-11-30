@@ -15,6 +15,7 @@ mod jsr;
 mod lsp;
 mod module_loader;
 mod ops;
+mod origin_data;
 mod pins;
 mod registry;
 mod resolver;
@@ -40,6 +41,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use args::OutputFormat;
 use args::TaskFlags;
 use deno_terminal::colors;
 use ende_core::anyhow::Context;
@@ -116,11 +118,34 @@ fn spawn_subcommand<F: Future<Output = T> + 'static, T: SubcommandOutput>(
   )
 }
 
+/// (Ende only.) A Ctrl-C while Ende itself is working (caching, installing,
+/// compiling: no user code runs) leaves a short line, instead of the
+/// command vanishing mid-progress-bar, and exits 130.
+async fn cancel_on_ctrl_c<T>(
+  work: impl Future<Output = Result<T, AnyError>>,
+) -> Result<T, AnyError> {
+  let mut sigint = ende_signals::signal_stream(ende_signals::SIGINT)?;
+  tokio::select! {
+    biased;
+    result = work => result,
+    _ = sigint.recv() => {
+      DrawThread::hide();
+      #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+      {
+        eprintln!("Cancelled.");
+      }
+      // 128 + SIGINT, as if the interrupt had not been caught.
+      ende_runtime::exit(130)
+    }
+  }
+}
+
 async fn run_subcommand(
   flags: Flags,
   unconfigured_runtime: Option<UnconfiguredRuntime>,
   roots: LibWorkerFactoryRoots,
 ) -> Result<i32, AnyError> {
+  let subcommand = flags.subcommand.clone();
   let handle = match flags.subcommand.clone() {
     EndeSubcommand::Add(add_flags) => spawn_subcommand(async {
       tools::pm::add(Arc::new(flags), add_flags, tools::pm::AddCommandName::Add)
@@ -152,14 +177,14 @@ async fn run_subcommand(
       tools::run::eval_command(Arc::new(flags), eval_flags).await
     }),
     EndeSubcommand::Cache(cache_flags) => spawn_subcommand(async move {
-      tools::installer::install_from_entrypoints(
+      cancel_on_ctrl_c(tools::installer::install_from_entrypoints(
         Arc::new(flags),
         self::args::InstallEntrypointsFlags {
           entrypoints: cache_flags.files,
           lockfile_only: false,
           approve: None,
         },
-      )
+      ))
       .await
     }),
     EndeSubcommand::Check(check_flags) => spawn_subcommand(async move {
@@ -169,7 +194,7 @@ async fn run_subcommand(
       tools::clean::clean(Arc::new(flags), clean_flags).await
     }),
     EndeSubcommand::Compile(compile_flags) => spawn_subcommand(async {
-      tools::compile::compile(flags, compile_flags).await
+      cancel_on_ctrl_c(tools::compile::compile(flags, compile_flags)).await
     }),
     EndeSubcommand::Desktop(desktop_flags) => spawn_subcommand(async {
       Box::pin(tools::desktop::desktop(flags, desktop_flags)).await
@@ -215,7 +240,20 @@ async fn run_subcommand(
       tools::pm::list(Arc::new(flags), list_flags).await
     }),
     EndeSubcommand::Install(install_flags) => spawn_subcommand(async {
-      tools::installer::install_command(Arc::new(flags), install_flags).await
+      // `ende install <package>` is `ende add`, which handles Ctrl-C itself
+      // (it puts the config back).
+      if matches!(
+        install_flags,
+        args::InstallFlags::Local(args::InstallFlagsLocal::Add(_))
+      ) {
+        tools::installer::install_command(Arc::new(flags), install_flags).await
+      } else {
+        cancel_on_ctrl_c(tools::installer::install_command(
+          Arc::new(flags),
+          install_flags,
+        ))
+        .await
+      }
     }),
     EndeSubcommand::Ci(ci_flags) => spawn_subcommand(async {
       tools::installer::ci_command(Arc::new(flags), ci_flags).await
@@ -276,6 +314,7 @@ async fn run_subcommand(
           no_prefix: false,
           concurrency: None,
           if_present: false,
+          output: OutputFormat::Human,
         };
         let mut flags = flags;
         flags.subcommand = EndeSubcommand::Task(task_flags.clone());
@@ -341,6 +380,7 @@ async fn run_subcommand(
                   no_prefix: false,
                   concurrency: None,
                   if_present: false,
+                  output: OutputFormat::Human,
                 };
                 new_flags.subcommand = EndeSubcommand::Task(task_flags.clone());
                 let result = tools::task::execute_script(
@@ -449,7 +489,7 @@ async fn run_subcommand(
       1,
     ),
     EndeSubcommand::Publish(publish_flags) => spawn_subcommand(async {
-      tools::publish::publish(Arc::new(flags), publish_flags).await
+      Box::pin(tools::publish::publish(Arc::new(flags), publish_flags)).await
     }),
     EndeSubcommand::Help(help_flags) => spawn_subcommand(async move {
       use std::io::Write;
@@ -473,7 +513,26 @@ async fn run_subcommand(
     }),
   };
 
-  handle.await?
+  let result = handle.await?;
+  // (Ende only.) Once, when Ende's own work is done. Not for commands that
+  // run the user's code: the line would land after that code's output.
+  let runs_user_code = matches!(
+    subcommand,
+    EndeSubcommand::Run(_)
+      | EndeSubcommand::Serve(_)
+      | EndeSubcommand::Test(_)
+      | EndeSubcommand::Bench(_)
+      | EndeSubcommand::Eval(_)
+      | EndeSubcommand::Repl(_)
+      | EndeSubcommand::Task(_)
+      | EndeSubcommand::X(_)
+      | EndeSubcommand::Desktop(_)
+      | EndeSubcommand::Lsp
+  );
+  if result.is_ok() && !runs_user_code {
+    util::progress_bar::print_download_summary();
+  }
+  result
 }
 
 /// Determines whether a error encountered during `ende run`

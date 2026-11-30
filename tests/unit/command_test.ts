@@ -8,6 +8,17 @@ import {
   assertThrows,
 } from "./test_util.ts";
 
+// (Ende only.) A child `ende` with a cleared environment would fall back to
+// the user's real home folder (from the password database), and with it to
+// their real cache, config and data folders. These keep it in the test's.
+const SCRATCH_FOLDERS: Record<string, string> = Object.fromEntries(
+  ["HOME", "USERPROFILE", "ENDE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+    .flatMap((name) => {
+      const value = Deno.env.get(name);
+      return value === undefined ? [] : [[name, value]];
+    }),
+);
+
 Deno.test(
   { permissions: { write: true, run: true, read: true } },
   async function commandWithCwdIsAsync() {
@@ -777,7 +788,7 @@ Deno.test(
         new Deno.Command(Deno.execPath(), {
           args: ["eval", ""],
           clearEnv: true,
-          env: { [name]: value },
+          env: { ...SCRATCH_FOLDERS, [name]: value },
         });
 
       assertEquals(command("").outputSync().success, true);
@@ -839,6 +850,7 @@ Deno.test(
       ],
       clearEnv: true,
       env: {
+        ...SCRATCH_FOLDERS,
         FOO: "23147",
       },
     }).output();
@@ -866,6 +878,7 @@ Deno.test(
       ],
       clearEnv: true,
       env: {
+        ...SCRATCH_FOLDERS,
         FOO: "23147",
       },
     }).outputSync();

@@ -64,11 +64,7 @@ fn get_webstorage(
       let path = state
         .try_borrow::<OriginStorageDir>()
         .ok_or(WebStorageError::ContextNotSupported)?;
-      #[allow(
-        clippy::disallowed_methods,
-        reason = "web storage manages its own directory"
-      )]
-      std::fs::create_dir_all(&path.0).map_err(WebStorageError::Io)?;
+      create_private_dir_all(&path.0).map_err(WebStorageError::Io)?;
       let conn = Connection::open(path.0.join("local_storage"))?;
       // Enable write-ahead-logging and tweak some other stuff.
       let initial_pragmas = "
@@ -253,4 +249,18 @@ fn op_webstorage_iterate_keys(
     .collect();
 
   Ok(keys)
+}
+
+/// (Ende only.) Like `create_dir_all`, but the folders it creates can be
+/// opened by their owner only (0700 on Unix): they hold app data.
+#[allow(
+  clippy::disallowed_methods,
+  reason = "web storage manages its own directory"
+)]
+fn create_private_dir_all(path: &std::path::Path) -> std::io::Result<()> {
+  let mut builder = std::fs::DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+  builder.create(path)
 }

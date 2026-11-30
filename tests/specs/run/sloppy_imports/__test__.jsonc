@@ -9,8 +9,11 @@
       "args": "run --sloppy-imports --check main.ts",
       "output": "sloppy.out"
     },
+    // (Ende only.) From the environment: env files can't set Ende's own
+    // variables.
     "sloppy_env": {
-      "args": "run --env-file=env_file --check main.ts",
+      "args": "run --check main.ts",
+      "envs": { "ENDE_UNSTABLE_SLOPPY_IMPORTS": "1" },
       "output": "sloppy.out"
     }
   }

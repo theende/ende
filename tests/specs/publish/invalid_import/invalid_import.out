@@ -1,3 +1,5 @@
+Warning Other processes on this machine can read the value of --token. Use --token-file <PATH>, --token - (stdin) or ENDE_PUBLISH_TOKEN instead.
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
 [# notice that the remote module is not downloaded here. This is so we do not need to add an --allow-import permission here]
 Checking for slow types in the public API...
 error[invalid-external-import]: invalid import to a non-JSR 'http' specifier

@@ -1,0 +1,25 @@
+// (Ende only.) `ende check --json`: the diagnostics as one versioned JSON
+// document on stdout. Lines and characters count from 0.
+{
+  "tests": {
+    "errors": {
+      "args": "check --json bad.ts",
+      "output": "bad.out",
+      "exitCode": 1
+    },
+    // One document, also when there is nothing to check.
+    "no_files": {
+      "args": "check --json no_ts",
+      "output": "Warning No matching files found.\n{\n  \"version\": 1,\n  \"diagnostics\": []\n}\n"
+    },
+    "watch": {
+      "args": "check --json --watch bad.ts",
+      "output": "error: the argument '--json' cannot be used with '--watch <watch>'\n[WILDCARD]",
+      "exitCode": 2
+    },
+    "none": {
+      "args": "check --json good.ts",
+      "output": "Check [WILDCARD]good.ts\n{\n  \"version\": 1,\n  \"diagnostics\": []\n}\n"
+    }
+  }
+}

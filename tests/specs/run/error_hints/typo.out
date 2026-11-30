@@ -1,0 +1,3 @@
+error: Module not found "file:///[WILDCARD]/util.ts".
+  hint: Did you mean "utils.ts", in the same folder?
+    at file:///[WILDCARD]/typo.ts:1:8

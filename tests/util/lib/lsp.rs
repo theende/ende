@@ -698,6 +698,10 @@ impl LspClientBuilder {
     }
     command
       .env("ENDE_DIR", ende_dir.path())
+      // (Ende only.) Not the user's real config and data folders.
+      .env("XDG_CONFIG_HOME", ende_dir.path().join("xdg_config"))
+      .env("XDG_DATA_HOME", ende_dir.path().join("xdg_data"))
+      .env("HOME", ende_dir.path().join("home"))
       .env("JSR_URL", jsr_registry_url())
       // turn on diagnostic synchronization communication
       .env("ENDE_INTERNAL_DIAGNOSTIC_BATCH_NOTIFICATIONS", "1")

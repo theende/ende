@@ -48,6 +48,19 @@
         }
       ]
     },
+    // (Ende only.)
+    "print_outdated_json": {
+      "steps": [
+        { "args": "install", "output": "[WILDCARD]" },
+        { "args": "outdated --json", "output": "outdated_json.out" },
+        { "args": "outdated --plain", "output": "outdated_plain.out" },
+        {
+          "args": "outdated --json --update",
+          "output": "error: the argument '--json' cannot be used with '--update'\n[WILDCARD]",
+          "exitCode": 2
+        }
+      ]
+    },
     "print_outdated": {
       "steps": [
         {

@@ -62,3 +62,66 @@ fn ende_task_control_chars() {
       console.expect("    echo hello");
     });
 }
+
+// (Ende only.) A process that ignores Ctrl-C doesn't keep `ende task`
+// running: a second Ctrl-C kills it, and both are explained first. The
+// signals go to `ende task` alone (a test's pty sends none), which forwards
+// the first.
+#[cfg(unix)]
+#[test]
+fn ende_task_second_ctrl_c_kills() {
+  use std::io::BufRead;
+
+  use nix::sys::signal::Signal;
+  use nix::sys::signal::kill;
+  use nix::unistd::Pid;
+
+  let context = TestContextBuilder::default().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write(
+    "ende.json",
+    r#"{ "tasks": { "stubborn": "ende run stubborn.ts" } }"#,
+  );
+  temp_dir.write(
+    "stubborn.ts",
+    r#"Ende.addSignalListener("SIGINT", () => console.log("ignored"));
+console.log("ready");
+setInterval(() => {}, 1000);
+"#,
+  );
+
+  let mut child = context
+    .new_command()
+    .args_vec(["task", "stubborn"])
+    .spawn_with_piped_output();
+  let pid = Pid::from_raw(child.id() as i32);
+  let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+  let mut wait_for = |text: &str| {
+    for line in lines.by_ref() {
+      if line.unwrap() == text {
+        return;
+      }
+    }
+    panic!("no {text:?} line");
+  };
+  wait_for("ready");
+  kill(pid, Signal::SIGINT).unwrap();
+  // The task forwarded it, and the process ignored it.
+  wait_for("ignored");
+  // Past the second after which `ende task` says what a second Ctrl-C does.
+  std::thread::sleep(std::time::Duration::from_millis(1500));
+  kill(pid, Signal::SIGINT).unwrap();
+  let output = child
+    .wait_with_output_and_timeout(std::time::Duration::from_secs(60))
+    .unwrap();
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  let waiting = stderr
+    .find("Waiting for the task to stop. Press Ctrl-C again to kill it.")
+    .unwrap_or_else(|| panic!("{stderr}"));
+  let killing = stderr
+    .find("Killing the task.")
+    .unwrap_or_else(|| panic!("{stderr}"));
+  assert!(waiting < killing, "{stderr}");
+  // 128 + SIGKILL: what the task ran was killed.
+  assert_eq!(output.status.code(), Some(137), "{stderr}");
+}

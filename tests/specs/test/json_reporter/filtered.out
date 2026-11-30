@@ -1,0 +1,28 @@
+[WILDCARD]{
+  "version": 1,
+  "ok": true,
+  "interrupted": false,
+  "tests": [
+    {
+      "name": "passes",
+      "specifier": "file:///[WILDCARD]/main_test.ts",
+      "line": 1,
+      "status": "passed",
+      "durationMs": [WILDCARD],
+      "error": null,
+      "steps": []
+    }
+  ],
+  "uncaughtErrors": [],
+  "summary": {
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "cancelled": 0,
+    "pending": 0,
+    "filteredOut": 3,
+    "usedOnly": false,
+    "uncaughtErrors": 0,
+    "durationMs": [WILDCARD]
+  }
+}

@@ -1,0 +1,17 @@
+// (Ende only.) Without a terminal, `ende cache` lists each download as
+// before, with no "Downloaded N files" summary and no "Created ende.lock"
+// (those are for a person watching; tests/integration/cache_tests.rs has
+// the terminal side). The lockfile is still written.
+{
+  "tempDir": true,
+  "steps": [
+    {
+      "args": "cache --allow-import main.ts",
+      "output": "Download http://localhost:4545/subdir/print_hello.ts\n"
+    },
+    {
+      "args": ["eval", "console.log(Ende.statSync('ende.lock').isFile)"],
+      "output": "true\n"
+    }
+  ]
+}

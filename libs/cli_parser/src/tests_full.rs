@@ -1582,6 +1582,7 @@ fn check() {
         doc: false,
         doc_only: false,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -1598,6 +1599,7 @@ fn check() {
         doc: false,
         doc_only: false,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -1614,6 +1616,7 @@ fn check() {
         doc: true,
         doc_only: false,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -1630,6 +1633,7 @@ fn check() {
         doc: false,
         doc_only: true,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -1652,6 +1656,7 @@ fn check() {
           doc: false,
           doc_only: false,
           check_js: false,
+          json: false,
         }),
         type_check_mode: TypeCheckMode::All,
         code_cache_enabled: true,
@@ -1678,6 +1683,7 @@ fn check() {
         doc: false,
         doc_only: false,
         check_js: true,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -1694,6 +1700,7 @@ fn check() {
         doc: false,
         doc_only: false,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -5482,6 +5489,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["hello", "world"],
       ..Flags::default()
@@ -5503,6 +5511,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5523,6 +5532,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5543,6 +5553,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5563,6 +5574,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5583,6 +5595,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5603,6 +5616,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5630,6 +5644,7 @@ fn task_subcommand() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5663,6 +5678,7 @@ fn task_subcommand_jobs() {
           no_prefix: false,
           concurrency: Some(NonZeroUsize::new(1).unwrap()),
           if_present: false,
+          output: OutputFormat::Human,
         }),
         ..Flags::default()
       },
@@ -5703,6 +5719,7 @@ fn task_subcommand_double_hyphen() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["--", "hello", "world"],
       config_flag: ConfigFlag::Path("ende.json".to_owned()),
@@ -5727,6 +5744,7 @@ fn task_subcommand_double_hyphen() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["--", "hello", "world"],
       ..Flags::default()
@@ -5752,6 +5770,7 @@ fn task_subcommand_double_hyphen_only() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["--"],
       ..Flags::default()
@@ -5776,6 +5795,7 @@ fn task_following_arg() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["-1", "--test"],
       ..Flags::default()
@@ -5800,6 +5820,7 @@ fn task_following_double_hyphen_arg() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       argv: svec!["--test"],
       ..Flags::default()
@@ -5825,6 +5846,7 @@ fn task_with_global_flags() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       log_level: Some(log::Level::Error),
       ..Flags::default()
@@ -5849,6 +5871,7 @@ fn task_subcommand_empty() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -5872,6 +5895,7 @@ fn task_subcommand_config() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       config_flag: ConfigFlag::Path("ende.jsonc".to_string()),
       ..Flags::default()
@@ -5896,6 +5920,7 @@ fn task_subcommand_config_short() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       config_flag: ConfigFlag::Path("ende.jsonc".to_string()),
       ..Flags::default()
@@ -5926,6 +5951,7 @@ fn task_subcommand_env_file() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       env_file: Some(vec![".env".to_owned()]),
       env_file_default: true,
@@ -5954,6 +5980,7 @@ fn task_subcommand_env_file() {
         no_prefix: false,
         concurrency: None,
         if_present: false,
+        output: OutputFormat::Human,
       }),
       env_file: Some(vec![".env.dev".to_owned(), ".env.local".to_owned()]),
       ..Flags::default()
@@ -5978,6 +6005,7 @@ fn task_subcommand_if_present() {
         no_prefix: false,
         concurrency: None,
         if_present: true,
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -6581,6 +6609,7 @@ fn publish_args() {
     Flags {
       subcommand: EndeSubcommand::Publish(PublishFlags {
         token: Some("asdf".to_string()),
+        token_file: None,
         dry_run: true,
         allow_slow_types: true,
         allow_dirty: true,
@@ -7197,6 +7226,7 @@ fn outdated_subcommand() {
         filters: vec![],
         kind: OutdatedKind::PrintOutdated { compatible: false },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7205,6 +7235,7 @@ fn outdated_subcommand() {
         filters: vec![],
         kind: OutdatedKind::PrintOutdated { compatible: false },
         recursive: true,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7213,6 +7244,7 @@ fn outdated_subcommand() {
         filters: vec![],
         kind: OutdatedKind::PrintOutdated { compatible: true },
         recursive: true,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7225,6 +7257,7 @@ fn outdated_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7237,6 +7270,7 @@ fn outdated_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7249,6 +7283,7 @@ fn outdated_subcommand() {
           lockfile_only: false,
         },
         recursive: true,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7261,6 +7296,7 @@ fn outdated_subcommand() {
           lockfile_only: true,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7273,6 +7309,7 @@ fn outdated_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7281,6 +7318,7 @@ fn outdated_subcommand() {
         filters: svec![],
         kind: OutdatedKind::PrintOutdated { compatible: false },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7293,6 +7331,7 @@ fn outdated_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
   ];
@@ -7331,6 +7370,7 @@ fn list_subcommand() {
       svec!["@foo/bar", "react*"],
       ListFlags {
         filters: svec!["@foo/bar", "react*"],
+        output: OutputFormat::Human,
         ..Default::default()
       },
     ),
@@ -7361,6 +7401,7 @@ fn update_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7373,6 +7414,7 @@ fn update_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7385,6 +7427,7 @@ fn update_subcommand() {
           lockfile_only: false,
         },
         recursive: true,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7397,6 +7440,7 @@ fn update_subcommand() {
           lockfile_only: true,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7409,6 +7453,7 @@ fn update_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
     (
@@ -7421,6 +7466,7 @@ fn update_subcommand() {
           lockfile_only: false,
         },
         recursive: false,
+        output: OutputFormat::Human,
       },
     ),
   ];
@@ -7531,6 +7577,7 @@ fn check_with_v8_flags() {
         doc: false,
         doc_only: false,
         check_js: false,
+        json: false,
       }),
       type_check_mode: TypeCheckMode::Local,
       code_cache_enabled: true,
@@ -7977,6 +8024,7 @@ fn why_package() {
     Flags {
       subcommand: EndeSubcommand::Why(WhyFlags {
         package: "express".to_string(),
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -7991,6 +8039,7 @@ fn why_package_with_version() {
     Flags {
       subcommand: EndeSubcommand::Why(WhyFlags {
         package: "express@4.18.2".to_string(),
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -8005,6 +8054,7 @@ fn why_scoped_package() {
     Flags {
       subcommand: EndeSubcommand::Why(WhyFlags {
         package: "@scope/pkg".to_string(),
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }
@@ -8019,6 +8069,7 @@ fn why_scoped_package_with_version() {
     Flags {
       subcommand: EndeSubcommand::Why(WhyFlags {
         package: "@scope/pkg@1.0.0".to_string(),
+        output: OutputFormat::Human,
       }),
       ..Flags::default()
     }

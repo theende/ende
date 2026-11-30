@@ -988,6 +988,31 @@ impl TestCommandBuilder {
     if !envs.contains_key("ENDE_NO_UPDATE_CHECK") {
       envs.insert("ENDE_NO_UPDATE_CHECK".to_string(), "1".to_string());
     }
+    // (Ende only.) Nor are Ende's config and data folders (the auth tokens
+    // file, localStorage), nor the home folder they and the platform folders
+    // fall back to, so a test that removes ENDE_DIR or an XDG variable still
+    // can't reach the user's real ones. `git` keeps the real home, for the
+    // user's identity; it doesn't start Ende.
+    let mut folders = vec![
+      ("XDG_CONFIG_HOME", "xdg_config"),
+      ("XDG_DATA_HOME", "xdg_data"),
+    ];
+    if self.command_name != "git" {
+      folders.push(("HOME", "home"));
+      if cfg!(windows) {
+        folders.push(("USERPROFILE", "home"));
+      }
+    }
+    for (key, folder) in folders {
+      if !envs.contains_key(key) {
+        let path = self.ende_dir.path().join(folder);
+        // A test may have made ENDE_DIR read-only; HOME needn't exist.
+        if folder == "home" {
+          let _ = std::fs::create_dir_all(&path);
+        }
+        envs.insert(key.to_string(), path.to_string());
+      }
+    }
     if !envs.contains_key("JSR_URL") {
       envs.insert("JSR_URL".to_string(), jsr_registry_unset_url());
     }

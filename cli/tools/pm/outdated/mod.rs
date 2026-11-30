@@ -23,6 +23,7 @@ use super::deps::DepManagerArgs;
 use super::deps::PackageLatestVersion;
 use crate::args::Flags;
 use crate::args::OutdatedFlags;
+use crate::args::OutputFormat;
 use crate::factory::CliFactory;
 use crate::file_fetcher::CreateCliFileFetcherOptions;
 use crate::file_fetcher::create_cli_file_fetcher;
@@ -131,9 +132,67 @@ fn print_suggestion(compatible: bool) {
   );
 }
 
+/// (Ende only.) For `--json` (versioned, on stdout; the installed version
+/// is `resolved`, as in `list` and `why`, the table's "Current") and
+/// `--plain` (`jsr:<name>\t<resolved>\t<update>\t<latest>`, `-` for
+/// none).
+#[allow(clippy::print_stdout, reason = "print method")]
+fn print_outdated_records(
+  output: OutputFormat,
+  packages: &[OutdatedPackage],
+  skipped: &SkippedPackages,
+) -> Result<(), AnyError> {
+  const JSON_SCHEMA_VERSION: u8 = 1;
+  let or_none = |s: &str| {
+    if s.is_empty() {
+      None
+    } else {
+      Some(s.to_string())
+    }
+  };
+  if output == OutputFormat::Json {
+    let packages = packages
+      .iter()
+      .map(|package| {
+        ende_core::serde_json::json!({
+          "kind": "jsr",
+          "name": package.name.as_str(),
+          "resolved": package.current,
+          "update": or_none(&package.semver_compatible),
+          "latest": or_none(&package.latest),
+        })
+      })
+      .collect::<Vec<_>>();
+    let skipped = skipped
+      .keys()
+      .map(|name| ende_core::serde_json::json!({ "kind": "jsr", "name": name.as_str() }))
+      .collect::<Vec<_>>();
+    return crate::util::display::write_json_to_stdout(
+      &ende_core::serde_json::json!({
+        "version": JSON_SCHEMA_VERSION,
+        "packages": packages,
+        "skipped": skipped,
+      }),
+    );
+  }
+  for package in packages {
+    println!(
+      "jsr:{}\t{}\t{}\t{}",
+      package.name,
+      package.current,
+      or_none(&package.semver_compatible)
+        .as_deref()
+        .unwrap_or("-"),
+      or_none(&package.latest).as_deref().unwrap_or("-"),
+    );
+  }
+  Ok(())
+}
+
 fn print_outdated(
   deps: &mut DepManager,
   compatible: bool,
+  output: OutputFormat,
 ) -> Result<(), AnyError> {
   let mut outdated = Vec::new();
   let mut seen = std::collections::BTreeSet::new();
@@ -178,8 +237,14 @@ fn print_outdated(
     }
   }
 
+  outdated.sort();
+  if output != OutputFormat::Human {
+    print_outdated_records(output, &outdated, &skipped)?;
+    // The skipped ones are in the JSON; a warning still says so on stderr.
+    print_skipped_warning(&skipped);
+    return Ok(());
+  }
   if !outdated.is_empty() {
-    outdated.sort();
     print_outdated_table(&outdated);
   }
 
@@ -317,7 +382,7 @@ pub async fn outdated(
       .await?;
     }
     crate::args::OutdatedKind::PrintOutdated { compatible } => {
-      print_outdated(&mut deps, compatible)?;
+      print_outdated(&mut deps, compatible, update_flags.output)?;
     }
   }
 

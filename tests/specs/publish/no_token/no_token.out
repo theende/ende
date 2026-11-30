@@ -1,1 +1,1 @@
-error: No means to authenticate. Pass a token to `--token`[WILDCARD]
+error: No means to authenticate. Pass a token with --token-file <PATH>, --token - (stdin) or ENDE_PUBLISH_TOKEN[WILDCARD]

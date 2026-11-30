@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "packages": [
+    {
+      "kind": "jsr",
+      "name": "@std/encoding",
+      "resolved": "1.0.10",
+      "specifiers": [],
+      "paths": [
+        {
+          "specifier": "jsr:@oak/oak@17",
+          "packages": [
+            {
+              "kind": "jsr",
+              "name": "@oak/oak",
+              "resolved": "17.2.0"
+            },
+            {
+              "kind": "jsr",
+              "name": "@oak/commons",
+              "resolved": "1.0.1"
+            },
+            {
+              "kind": "jsr",
+              "name": "@std/encoding",
+              "resolved": "1.0.10"
+            }
+          ]
+        },
+        {
+          "specifier": "jsr:@oak/oak@17",
+          "packages": [
+            {
+              "kind": "jsr",
+              "name": "@oak/oak",
+              "resolved": "17.2.0"
+            },
+            {
+              "kind": "jsr",
+              "name": "@std/http",
+              "resolved": "1.1.0"
+            },
+            {
+              "kind": "jsr",
+              "name": "@std/encoding",
+              "resolved": "1.0.10"
+            }
+          ]
+        },
+        {
+          "specifier": "jsr:@oak/oak@17",
+          "packages": [
+            {
+              "kind": "jsr",
+              "name": "@oak/oak",
+              "resolved": "17.2.0"
+            },
+            {
+              "kind": "jsr",
+              "name": "@oak/commons",
+              "resolved": "1.0.1"
+            },
+            {
+              "kind": "jsr",
+              "name": "@std/http",
+              "resolved": "1.1.0"
+            },
+            {
+              "kind": "jsr",
+              "name": "@std/encoding",
+              "resolved": "1.0.10"
+            }
+          ]
+        }
+      ],
+      "truncated": false
+    }
+  ]
+}

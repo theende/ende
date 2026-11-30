@@ -25,6 +25,25 @@
         { "args": "list --depth 2", "output": "depth.out" }
       ]
     },
+    // (Ende only.)
+    "json": {
+      "steps": [
+        { "args": "install", "output": "[WILDCARD]" },
+        { "args": "list --json", "output": "json.out" },
+        { "args": "list --json --depth 2", "output": "json_depth.out" },
+        {
+          "args": "list --json nonexistent-package",
+          "output": "{\n  \"version\": 1,\n  \"dependencies\": []\n}\n"
+        }
+      ]
+    },
+    "plain": {
+      "steps": [
+        { "args": "install", "output": "[WILDCARD]" },
+        { "args": "list --plain", "output": "plain.out" },
+        { "args": "list --plain --depth 2", "output": "plain_depth.out" }
+      ]
+    },
     "no_match": {
       "steps": [
         { "args": "install", "output": "[WILDCARD]" },

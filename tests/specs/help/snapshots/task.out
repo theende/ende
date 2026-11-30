@@ -29,6 +29,10 @@ Options:
                           not found
       --no-prefix         Disable prefixing the output of concurrently-executing
                           tasks with the task name
+      --json              List the tasks as versioned JSON on stdout, instead of
+                          running one
+      --plain             List one task per line, tab-separated, with no colour,
+                          instead of running one
   -j, --jobs <VALUE>      Maximum number of tasks to run concurrently. Overrides
                           the ENDE_JOBS environment variable; defaults to the
                           number of available CPUs. Use 1 to force sequential

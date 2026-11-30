@@ -1,2 +1,4 @@
+Warning Other processes on this machine can read the value of --token. Use --token-file <PATH>, --token - (stdin) or ENDE_PUBLISH_TOKEN instead.
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
 Warning: Skipping, already published @already-published/pkg@1.0.0
 Success All packages are already published

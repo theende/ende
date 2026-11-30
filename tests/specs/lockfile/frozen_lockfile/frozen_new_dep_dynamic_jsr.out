@@ -1,4 +1,4 @@
-[WILDCARD]error: Uncaught (in promise) TypeError: The lockfile is out of date. Run `ende install --frozen=false`, or rerun with `--frozen=false` to update it.
+[WILDCARD]error: Uncaught (in promise) TypeError: The lockfile is out of date.
 changes:
 [WILDCARD]
 const { add } = await import(scheme + "@endetest/add@1");

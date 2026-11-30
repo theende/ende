@@ -1,0 +1,97 @@
+// (Ende only.) Where `ende publish` takes its token from, and that it never
+// prints one. The local registry refuses `rejected-publish-token-4711`, so a
+// refusal shows which token was sent.
+{
+  "tests": {
+    "token_flag_warns": {
+      "args": "publish --token sadfasdf",
+      "output": "token_flag_warns.out"
+    },
+    // token.txt is checked in with mode 644: a warning, not a refusal.
+    "token_file": {
+      "if": "unix",
+      "args": "publish --token-file token.txt",
+      "output": "token_file_readable.out"
+    },
+    "token_file_private": {
+      "if": "unix",
+      "tempDir": true,
+      "steps": [{
+        "args": ["eval", "Ende.chmodSync('token.txt', 0o600)"],
+        "output": ""
+      }, {
+        "args": "publish --token-file token.txt",
+        "output": "published.out"
+      }]
+    },
+    "token_file_windows": {
+      "if": "windows",
+      "args": "publish --token-file token.txt",
+      "output": "published.out"
+    },
+    "token_file_two_lines": {
+      "args": "publish --token-file two_tokens.txt",
+      "output": "[WILDCARD]error: Expected one token in the token file two_tokens.txt, found 2 lines.\n",
+      "exitCode": 1
+    },
+    "token_flag_empty": {
+      "args": ["publish", "--token", ""],
+      "output": "error: No token in --token.\n",
+      "exitCode": 1
+    },
+    // Only to this machine in the clear.
+    "registry_not_https_refused": {
+      "args": "publish",
+      "envs": {
+        "JSR_URL": "http://example.com/",
+        "ENDE_PUBLISH_TOKEN": "sadfasdf"
+      },
+      "output": "not_https.out",
+      "exitCode": 1
+    },
+    "token_stdin": {
+      "args": "publish --token -",
+      "input": "sadfasdf\n",
+      "output": "published.out"
+    },
+    "token_stdin_is_sent": {
+      "args": "publish --token -",
+      "input": "rejected-publish-token-4711\n",
+      "output": "rejected.out",
+      "exitCode": 1
+    },
+    "token_stdin_empty": {
+      "args": "publish --token -",
+      "input": "",
+      "output": "error: No token in stdin.\n",
+      "exitCode": 1
+    },
+    "token_env": {
+      "args": "publish",
+      "envs": { "ENDE_PUBLISH_TOKEN": "sadfasdf" },
+      "output": "published.out"
+    },
+    "token_env_is_sent": {
+      "args": "publish",
+      "envs": { "ENDE_PUBLISH_TOKEN": "rejected-publish-token-4711" },
+      "output": "rejected.out",
+      "exitCode": 1
+    },
+    "token_file_missing": {
+      "args": "publish --token-file nothing.txt",
+      "output": "token_file_missing.out",
+      "exitCode": 1
+    },
+    // The token is in argv here; still, no output repeats it.
+    "token_flag_is_not_printed": {
+      "args": "publish --token rejected-publish-token-4711",
+      "output": "token_flag_rejected.out",
+      "exitCode": 1
+    },
+    "token_and_token_file": {
+      "args": "publish --token sadfasdf --token-file token.txt",
+      "output": "[WILDCARD]'--token <TOKEN>' cannot be used with '--token-file <PATH>'[WILDCARD]",
+      "exitCode": 2
+    }
+  }
+}

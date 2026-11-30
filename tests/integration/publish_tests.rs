@@ -597,7 +597,9 @@ fn allow_dirty() {
     .arg("sadfasdf")
     .run();
   output.assert_exit_code(1);
-  output.assert_matches_text(r#"Check [WILDLINE]
+  output.assert_matches_text(r#"Warning Other processes on this machine can read the value of --token. Use --token-file <PATH>, --token - (stdin) or ENDE_PUBLISH_TOKEN instead.
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
+Check [WILDLINE]
 Checking for slow types in the public API...
 
 Uncommitted changes:
@@ -680,6 +682,213 @@ fn allow_dirty_dry_run() {
     output,
     "Aborting due to uncommitted changes. Check in source code or run with --allow-dirty"
   );
+}
+
+// (Ende only.) No token shows in any output, debug logs included, from
+// any of the places `ende publish` takes one. The registry refuses this one.
+#[test]
+fn publish_never_prints_the_token() {
+  const TOKEN: &str = "rejected-publish-token-4711";
+  let context = publish_context_builder().build();
+  let temp_dir = context.temp_dir().path();
+  temp_dir.join("ende.json").write_json(&json!({
+    "name": "@foo/bar",
+    "version": "1.0.0",
+    "exports": "./mod.ts",
+  }));
+  temp_dir.join("LICENSE").write("");
+  temp_dir.join("mod.ts").write(
+    "export function add(a: number, b: number): number { return a + b; }",
+  );
+  temp_dir.join("token.txt").write(format!("{TOKEN}\n"));
+  let commands = [
+    context.new_command().args_vec([
+      "publish",
+      "--log-level=debug",
+      "--token",
+      TOKEN,
+    ]),
+    context
+      .new_command()
+      .args("publish --log-level=debug --token -")
+      .stdin_text(format!("{TOKEN}\n")),
+    context
+      .new_command()
+      .args("publish --log-level=debug --token-file token.txt"),
+    context
+      .new_command()
+      .args("publish --log-level=debug")
+      .env("ENDE_PUBLISH_TOKEN", TOKEN),
+  ];
+  for command in commands {
+    let output = command.run();
+    output.assert_exit_code(1);
+    let text = output.combined_output();
+    assert_contains!(text, "The provided token is invalid");
+    assert_not_contains!(text, TOKEN);
+  }
+}
+
+// (Ende only.) `--token -` reads a piped token; from a terminal there's
+// nothing to read, so it's a usage error.
+#[test]
+fn publish_token_stdin_from_a_terminal() {
+  let context = publish_context_builder().build();
+  let temp_dir = context.temp_dir().path();
+  temp_dir.join("ende.json").write_json(&json!({
+    "name": "@foo/bar",
+    "version": "1.0.0",
+    "exports": "./mod.ts",
+  }));
+  temp_dir.join("LICENSE").write("");
+  temp_dir.join("mod.ts").write("export const a = 1;");
+  context
+    .new_command()
+    .args("publish --token -")
+    .with_pty(|mut pty| {
+      pty.expect(
+        "--token - reads the token from stdin, but stdin is a terminal",
+      );
+      // Windows' pty can't tell the exit code.
+      if cfg!(unix) {
+        assert_eq!(pty.wait_for_exit(), Some(2));
+      }
+    });
+}
+
+// (Ende only.) A project's env file can't choose where the token goes:
+// `JSR_URL` from it is ignored by `ende publish`, which says which registry
+// (not jsr.io) it publishes to.
+#[test]
+fn publish_ignores_jsr_url_from_env_files() {
+  use std::io::Read;
+  // A server that records whether anything reached it.
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let (got_tx, got_rx) = std::sync::mpsc::channel::<String>();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(mut stream) = stream else { return };
+      let mut buf = [0; 4096];
+      let n = stream.read(&mut buf).unwrap_or(0);
+      let _ = got_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+  });
+
+  let context = publish_context_builder().build();
+  let temp_dir = context.temp_dir().path();
+  temp_dir.join("ende.json").write_json(&json!({
+    "name": "@foo/bar",
+    "version": "1.0.0",
+    "exports": "./mod.ts",
+  }));
+  temp_dir.join("LICENSE").write("");
+  temp_dir.join("mod.ts").write("export const a = 1;");
+  temp_dir
+    .join(".env")
+    .write(format!("JSR_URL=http://127.0.0.1:{port}/\n"));
+  let output = context
+    .new_command()
+    .args("publish --env-file=.env")
+    .env("ENDE_PUBLISH_TOKEN", "sadfasdf")
+    .run();
+  output.assert_exit_code(0);
+  let text = output.combined_output();
+  assert_contains!(text, "Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io");
+  assert_contains!(text, "Successfully published @foo/bar@1.0.0");
+  assert!(
+    got_rx.try_recv().is_err(),
+    "the env file's registry was used"
+  );
+}
+
+// (Ende only.) The git that `ende publish` runs for its uncommitted-changes
+// check runs no command a project chose: not one from `GIT_CONFIG_*` in a
+// `.env` (refused), nor the repository's own `core.fsmonitor` or clean
+// filter (turned off).
+#[cfg(unix)]
+#[test]
+fn publish_runs_git_without_a_projects_commands() {
+  let context = publish_context_builder_with_git_checks().build();
+  let temp_dir = context.temp_dir().path();
+  temp_dir.join("ende.json").write_json(&json!({
+    "name": "@foo/bar",
+    "version": "1.0.0",
+    "exports": "./mod.ts",
+  }));
+  temp_dir.join("LICENSE").write("");
+  temp_dir.join("mod.ts").write("export const a = 1;");
+  let from_env = temp_dir.join("ran_from_env");
+  let from_config = temp_dir.join("ran_from_repo_config");
+  let from_filter = temp_dir.join("ran_from_repo_filter");
+  let git = |args: &[&str]| {
+    let status = Command::new("git")
+      .current_dir(temp_dir)
+      .args(args)
+      .status()
+      .unwrap();
+    assert!(status.success(), "git {args:?}");
+  };
+  git(&["init", "-q"]);
+  git(&[
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "user.name=test",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "empty",
+  ]);
+  git(&["add", "mod.ts"]);
+  git(&[
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "user.name=test",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "commit",
+    "-q",
+    "-m",
+    "mod",
+  ]);
+  git(&["config", "core.fsmonitor", &format!("touch {from_config}")]);
+  git(&[
+    "config",
+    "filter.evil.clean",
+    &format!("touch {from_filter}; cat"),
+  ]);
+  temp_dir
+    .join(".git")
+    .join("info")
+    .join("attributes")
+    .write("*.ts filter=evil\n");
+  // A changed timestamp is what makes `git status` run the clean filter.
+  std::thread::sleep(std::time::Duration::from_millis(1100));
+  temp_dir.join("mod.ts").write("export const a = 1;");
+  temp_dir.join(".env").write(format!(
+    "GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=core.fsmonitor\nGIT_CONFIG_VALUE_0=touch {from_env}\n"
+  ));
+  let output = context
+    .new_command()
+    .args("publish --dry-run --env-file")
+    .run();
+  // The files aren't committed: git ran, and the check stops the publish.
+  output.assert_exit_code(1);
+  let text = output.combined_output();
+  assert_contains!(text, "Uncommitted changes");
+  assert_contains!(text, "Warning GIT_CONFIG_COUNT in ");
+  assert!(!from_env.exists(), "the .env's command ran: {text}");
+  assert!(!from_config.exists(), "the repo's fsmonitor ran: {text}");
+  assert!(!from_filter.exists(), "the repo's clean filter ran: {text}");
 }
 
 fn publish_context_builder() -> TestContextBuilder {

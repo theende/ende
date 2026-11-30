@@ -103,7 +103,20 @@ The deprecated DENO_* names are still accepted.
                                      (e.g. ENDE_ALLOW_READ=/var/lib/app)
   ENDE_AUTH_TOKENS                  A semi-colon separated list of bearer tokens
                                     and hostnames to use when fetching remote
-                                    modules from private repositories
+                                    modules from private repositories. Child
+                                    processes inherit it. Tokens can also go in
+                                    the auth_tokens file of Ende's config
+                                    folder, one per line (mode 600), which child
+                                    processes don't get (a program with read
+                                    access to that folder can still read the
+                                    file); this variable wins for a host both
+                                    name. The config folder is
+                                    $XDG_CONFIG_HOME/ende, else
+                                    ~/Library/Application Support/ende on macOS,
+                                    %APPDATA%\ende on Windows (a roaming profile
+                                    folder) or ~/.config/ende. Tokens aren't
+                                    sent over plain http, except to this
+                                    machine.
                                      (e.g. "abcde12345@deno.land;54321edcba@github.com")
   ENDE_CACHE_DB_MODE                Controls whether Web cache should use disk
                                     based or in-memory database.
@@ -136,6 +149,8 @@ The deprecated DENO_* names are still accepted.
   ENDE_PATCH_REACT_CVE              Enable load-time source patches mitigating
                                     known React Server Components CVEs
                                     (CVE-2025-55182, CVE-2025-55184).
+  ENDE_PUBLISH_TOKEN                The API token for `ende publish`, when
+                                    neither --token nor --token-file is given.
   ENDE_SERVE_ADDRESS                Override address for the first Ende.serve
                                     (not in Workers)
                                      ("tcp:0.0.0.0:8080", "unix:/tmp/ende.sock",

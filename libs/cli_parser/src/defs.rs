@@ -1220,8 +1220,16 @@ pub static TEST_SUBCOMMAND: CommandDef = CommandDef {
       .long("reporter")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-      .value_parser(ValueParser::Choices(&["pretty", "dot", "junit", "tap"]))
+      // (Ende only.) `json` too.
+      .value_parser(ValueParser::Choices(&["pretty", "dot", "junit", "tap", "json"]))
 .help("Select reporter to use. Default to 'pretty'"),
+    // (Ende only.) The JSON reporter by another name, as the other commands
+    // that print JSON spell it.
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["reporter"])
+      .help("Print the results as versioned JSON on stdout (the same as --reporter=json)"),
     ArgDef::new("junit-path")
       .long("junit-path")
       .action(ArgAction::Set)
@@ -1506,6 +1514,12 @@ pub static CHECK_SUBCOMMAND: CommandDef = CommandDef {
       .long("no-code-cache")
       .set_true()
 .help("Disable V8 code cache feature"),
+    // (Ende only.)
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["watch"])
+      .help("Print the diagnostics (errors, warnings and suggestions) as versioned JSON on stdout"),
     ArgDef::new("watch")
       .long("watch")
       .action(ArgAction::Append)
@@ -1717,6 +1731,17 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
 .help("Exit with code 0 instead of an error when the task is not found"),
     ArgDef::new("no-prefix").long("no-prefix").set_true()
 .help("Disable prefixing the output of concurrently-executing tasks with the task name"),
+    // (Ende only.) For the list of tasks; a task's own output is its own.
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["task_name", "plain"])
+      .help("List the tasks as versioned JSON on stdout, instead of running one"),
+    ArgDef::new("plain")
+      .long("plain")
+      .set_true()
+      .conflicts_with(&["task_name"])
+      .help("List one task per line, tab-separated, with no colour, instead of running one"),
     ArgDef::new("jobs")
       .long("jobs")
       .short('j')
@@ -2457,7 +2482,18 @@ pub static PUBLISH_SUBCOMMAND: CommandDef = CommandDef {
       .long("token")
       .action(ArgAction::Set)
       .num_args(NumArgs::Exact(1))
-.help("The API token to use when publishing. If unset, interactive authentication is be used"),
+      // (Ende only.)
+      .value_name("TOKEN")
+      .conflicts_with(&["token-file"])
+// (Ende only.) A token in argv can be read by other processes.
+.help("The API token to use when publishing; `-` reads it from stdin. Other processes on this machine can read a token given here, so prefer --token-file or ENDE_PUBLISH_TOKEN. If none is given, interactive authentication is used"),
+    // (Ende only.)
+    ArgDef::new("token-file")
+      .long("token-file")
+      .action(ArgAction::Set)
+      .num_args(NumArgs::Exact(1))
+      .value_name("PATH")
+      .help("Read the API token to use when publishing from this file"),
     ArgDef::new("dry-run")
       // (Ende only.) `-n` is --dry-run wherever there is one.
       .short('n')
@@ -2654,6 +2690,17 @@ pub static OUTDATED_SUBCOMMAND: CommandDef = CommandDef {
       .set_true()
       .requires(&["update"])
 .help("Interactively select which dependencies to update"),
+    // (Ende only.)
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["update", "plain"])
+      .help("Print the outdated dependencies as versioned JSON on stdout (the installed version is `resolved`)"),
+    ArgDef::new("plain")
+      .long("plain")
+      .set_true()
+      .conflicts_with(&["update"])
+      .help("Print one dependency per line, tab-separated, with no table or colour"),
     ArgDef::new("lockfile-only")
       .long("lockfile-only")
       .set_true()
@@ -2816,6 +2863,16 @@ pub static LIST_SUBCOMMAND: CommandDef = CommandDef {
       .short('r')
       .set_true()
 .help("Include all workspace members"),
+    // (Ende only.)
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["plain"])
+      .help("Print the dependencies as versioned JSON on stdout"),
+    ArgDef::new("plain")
+      .long("plain")
+      .set_true()
+      .help("Print one package per line, with no table or colour: package, required version, resolved version, alias and its path from the direct dependency, tab-separated (`-` when there's none)"),
   ],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
   subcommands: &[],
@@ -3348,6 +3405,16 @@ pub static WHY_SUBCOMMAND: CommandDef = CommandDef {
   args: &[
     ArgDef::new("package").positional().required()
 .help("The package name (and optional version) to explain"),
+    // (Ende only.)
+    ArgDef::new("json")
+      .long("json")
+      .set_true()
+      .conflicts_with(&["plain"])
+      .help("Print the dependency paths as versioned JSON on stdout"),
+    ArgDef::new("plain")
+      .long("plain")
+      .set_true()
+      .help("Print one dependency path per line, with no colour: the package (`jsr:<name>@<version>`), a tab, then the path to it from a direct dependency"),
     ArgDef::new("env-file")
       .long("env-file")
       .long_aliases(&["env"])

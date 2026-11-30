@@ -1,0 +1,56 @@
+// (Ende only.) Errors that say what to do next.
+{
+  "tests": {
+    // No npm packages to suggest: where a bare name gets its meaning.
+    "bare_specifier": {
+      "args": "run bare.ts",
+      "output": "bare.out",
+      "exitCode": 1
+    },
+    // A file a typo away, in the same folder.
+    "near_match": {
+      "args": "run typo.ts",
+      "output": "typo.out",
+      "exitCode": 1
+    },
+    "no_near_match": {
+      "args": "run far.ts",
+      "output": "error: Module not found \"file:///[WILDCARD]/nothing_like_it.ts\".\n    at file:///[WILDCARD]/far.ts:1:8\n",
+      "exitCode": 1
+    },
+    // Short names, and the importing file itself, aren't suggested.
+    "no_near_match_for_a_short_name": {
+      "args": "run short.ts",
+      "output": "error: Module not found \"file:///[WILDCARD]/a.ts\".\n    at file:///[WILDCARD]/short.ts:1:8\n",
+      "exitCode": 1
+    },
+    "no_near_match_for_the_importer": {
+      "args": "run refer.ts",
+      "output": "error: Module not found \"file:///[WILDCARD]/refor.ts\".\n    at file:///[WILDCARD]/refer.ts:1:8\n",
+      "exitCode": 1
+    },
+    // The program may not be allowed to list that folder: an error it
+    // catches names no other files.
+    "no_near_match_in_a_dynamic_import": {
+      "args": "run --allow-read=./util.ts dynamic.ts",
+      "output": "no hint\n"
+    },
+    "fetch_not_capable_frames": {
+      "args": "run --no-prompt fetch_not_capable.ts",
+      "output": "fetch_not_capable.out",
+      "exitCode": 1
+    },
+    // A permission error shows the user's own frames only.
+    "not_capable_frames": {
+      "args": "run --no-prompt not_capable.ts",
+      "output": "not_capable.out",
+      "exitCode": 1
+    },
+    "not_capable_frames_unfiltered": {
+      "args": "run --no-prompt not_capable.ts",
+      "envs": { "ENDE_NO_FILTER_FRAMES": "1" },
+      "output": "[WILDCARD]    at [WILDCARD]ext:[WILDCARD]",
+      "exitCode": 1
+    }
+  }
+}

@@ -127,33 +127,52 @@ impl AuthTokens {
   /// parsed for token values.  The string is expected to be a semi-colon
   /// separated string, where each value is `{token}@{hostname}`.
   pub fn new(maybe_tokens_str: Option<String>) -> Self {
+    Self::new_with_file(maybe_tokens_str, None, false)
+  }
+
+  /// (Ende only.) The tokens of `ENDE_AUTH_TOKENS` and of the tokens file
+  /// (`file` is its path and text). The file has one `{token}@{hostname}`
+  /// entry per line, in the variable's syntax; blank lines and lines that
+  /// start with `#` are skipped. The variable's entries are tried first, so
+  /// they win for a host that both name, unless `variable_after_file` (the
+  /// variable came from a project's env file, which mustn't override the
+  /// user's tokens). No message includes a token.
+  pub fn new_with_file(
+    maybe_tokens_str: Option<String>,
+    file: Option<(&std::path::Path, &str)>,
+    variable_after_file: bool,
+  ) -> Self {
     let mut tokens = Vec::new();
+    let mut variable_tokens = Vec::new();
     if let Some(tokens_str) = maybe_tokens_str {
       for token_str in tokens_str.trim().split(';') {
-        if token_str.contains('@') {
-          let mut iter = token_str.rsplitn(2, '@');
-          let host = AuthDomain::from(iter.next().unwrap());
-          let token = iter.next().unwrap();
-          if token.contains(':') {
-            let mut iter = token.rsplitn(2, ':');
-            let password = iter.next().unwrap().to_owned();
-            let username = iter.next().unwrap().to_owned();
-            tokens.push(AuthToken {
-              host,
-              token: AuthTokenData::Basic { username, password },
-            });
-          } else {
-            tokens.push(AuthToken {
-              host,
-              token: AuthTokenData::Bearer(token.to_string()),
-            });
-          }
-        } else {
-          error!("Badly formed auth token discarded.");
+        match parse_auth_token(token_str) {
+          Some(token) => variable_tokens.push(token),
+          None => error!("Badly formed auth token discarded."),
         }
       }
-      debug!("Parsed {} auth token(s).", tokens.len());
     }
+    if !variable_after_file {
+      tokens.append(&mut variable_tokens);
+    }
+    if let Some((path, text)) = file {
+      for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+          continue;
+        }
+        match parse_auth_token(line) {
+          Some(token) => tokens.push(token),
+          None => error!(
+            "Badly formed auth token on line {} of {} discarded.",
+            index + 1,
+            path.display()
+          ),
+        }
+      }
+    }
+    tokens.append(&mut variable_tokens);
+    debug!("Parsed {} auth token(s).", tokens.len());
 
     Self(tokens)
   }
@@ -164,7 +183,61 @@ impl AuthTokens {
   /// with a host value of `deno.land:8080` but not match `www.deno.land`.  The
   /// matching is case insensitive.
   pub fn get(&self, specifier: &Url) -> Option<&AuthToken> {
-    self.0.iter().find(|t| t.host.matches(specifier))
+    let token = self.0.iter().find(|t| t.host.matches(specifier))?;
+    // (Ende only.) A token isn't sent in the clear, except to this machine.
+    if specifier.scheme() == "http" && !is_loopback(specifier) {
+      warn_plain_http_once(specifier);
+      return None;
+    }
+    Some(token)
+  }
+}
+
+/// (Ende only.)
+fn is_loopback(url: &Url) -> bool {
+  match url.host() {
+    Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    None => false,
+  }
+}
+
+/// (Ende only.) Once per host and process.
+fn warn_plain_http_once(url: &Url) {
+  static WARNED: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+  let host = url.host_str().unwrap_or_default().to_string();
+  let mut warned = WARNED.lock().unwrap();
+  if !warned.contains(&host) {
+    log::warn!(
+      "Warning An auth token is set for {host}, but it isn't sent over plain http; use https."
+    );
+    warned.push(host);
+  }
+}
+
+/// One `{token}@{hostname}` or `{username}:{password}@{hostname}` entry.
+fn parse_auth_token(token_str: &str) -> Option<AuthToken> {
+  if !token_str.contains('@') {
+    return None;
+  }
+  let mut iter = token_str.rsplitn(2, '@');
+  let host = AuthDomain::from(iter.next().unwrap());
+  let token = iter.next().unwrap();
+  if token.contains(':') {
+    let mut iter = token.rsplitn(2, ':');
+    let password = iter.next().unwrap().to_owned();
+    let username = iter.next().unwrap().to_owned();
+    Some(AuthToken {
+      host,
+      token: AuthTokenData::Basic { username, password },
+    })
+  } else {
+    Some(AuthToken {
+      host,
+      token: AuthTokenData::Bearer(token.to_string()),
+    })
   }
 }
 
@@ -193,6 +266,66 @@ mod tests {
     assert_eq!(auth_tokens.get(&fixture), None);
   }
 
+  // (Ende only.) Not in the clear, except to this machine.
+  #[test]
+  fn test_auth_tokens_not_over_plain_http() {
+    let auth_tokens = AuthTokens::new(Some(
+      "abc@example.com;def@localhost:4545;ghi@127.0.0.1".to_string(),
+    ));
+    let get = |url: &str| auth_tokens.get(&Url::parse(url).unwrap()).is_some();
+    assert!(get("https://example.com/mod.ts"));
+    assert!(!get("http://example.com/mod.ts"));
+    assert!(get("http://localhost:4545/mod.ts"));
+    assert!(get("http://127.0.0.1/mod.ts"));
+  }
+
+  // (Ende only.)
+  #[test]
+  fn test_auth_tokens_file() {
+    let path = std::path::Path::new("auth_tokens");
+    let file =
+      "# a comment\n\n  abc123@deno.land  \nuser:pass@example.com\nbad\n";
+    let auth_tokens =
+      AuthTokens::new_with_file(None, Some((path, file)), false);
+    let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
+    assert_eq!(
+      auth_tokens.get(&fixture).unwrap().to_string(),
+      "Bearer abc123"
+    );
+    let fixture = Url::parse("https://example.com/x/mod.ts").unwrap();
+    assert_eq!(
+      auth_tokens.get(&fixture).unwrap().to_string(),
+      format!("Basic {}", BASE64_STANDARD.encode("user:pass"))
+    );
+    // the variable's entries win over the file's for a host
+    let auth_tokens = AuthTokens::new_with_file(
+      Some("fromenv@deno.land".to_string()),
+      Some((path, file)),
+      false,
+    );
+    let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
+    assert_eq!(
+      auth_tokens.get(&fixture).unwrap().to_string(),
+      "Bearer fromenv"
+    );
+    // and both are used
+    let fixture = Url::parse("https://example.com/x/mod.ts").unwrap();
+    assert!(auth_tokens.get(&fixture).is_some());
+    // From a project's env file, the variable comes after the file
+    let auth_tokens = AuthTokens::new_with_file(
+      Some("fromenv@deno.land;other@other.com".to_string()),
+      Some((path, file)),
+      true,
+    );
+    let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
+    assert_eq!(
+      auth_tokens.get(&fixture).unwrap().to_string(),
+      "Bearer abc123"
+    );
+    let fixture = Url::parse("https://other.com/x/mod.ts").unwrap();
+    assert!(auth_tokens.get(&fixture).is_some());
+  }
+
   #[test]
   fn test_auth_tokens_multiple() {
     let auth_tokens =
@@ -202,7 +335,7 @@ mod tests {
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer abc123".to_string()
     );
-    let fixture = Url::parse("http://example.com/a/file.ts").unwrap();
+    let fixture = Url::parse("https://example.com/a/file.ts").unwrap();
     assert_eq!(
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer def456".to_string()
@@ -219,7 +352,7 @@ mod tests {
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer abc123".to_string()
     );
-    let fixture = Url::parse("http://example.com/a/file.ts").unwrap();
+    let fixture = Url::parse("https://example.com/a/file.ts").unwrap();
     assert_eq!(
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer def456".to_string()
@@ -236,7 +369,7 @@ mod tests {
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer abc123".to_string()
     );
-    let fixture = Url::parse("http://example.com/a/file.ts").unwrap();
+    let fixture = Url::parse("https://example.com/a/file.ts").unwrap();
     assert_eq!(
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer def456".to_string()
@@ -249,7 +382,7 @@ mod tests {
       AuthTokens::new(Some("abc123@deno.land:8080".to_string()));
     let fixture = Url::parse("https://deno.land/x/mod.ts").unwrap();
     assert_eq!(auth_tokens.get(&fixture), None);
-    let fixture = Url::parse("http://deno.land:8080/x/mod.ts").unwrap();
+    let fixture = Url::parse("https://deno.land:8080/x/mod.ts").unwrap();
     assert_eq!(
       auth_tokens.get(&fixture).unwrap().to_string(),
       "Bearer abc123".to_string()

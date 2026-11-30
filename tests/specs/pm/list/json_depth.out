@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "dependencies": [
+    {
+      "kind": "jsr",
+      "name": "@endetest/add",
+      "alias": null,
+      "required": "^0.2.0",
+      "resolved": "0.2.1",
+      "dependencies": []
+    },
+    {
+      "kind": "jsr",
+      "name": "@endetest/deps",
+      "alias": null,
+      "required": "1",
+      "resolved": "1.0.0",
+      "dependencies": [
+        {
+          "kind": "jsr",
+          "name": "@endetest/module-graph",
+          "resolved": "1.4.0",
+          "cycle": false,
+          "dependencies": []
+        },
+        {
+          "kind": "jsr",
+          "name": "@endetest/no-module-graph",
+          "resolved": "0.1.1",
+          "cycle": false,
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

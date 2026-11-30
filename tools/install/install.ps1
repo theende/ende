@@ -81,9 +81,11 @@ $Cache = if ($env:ENDE_DIR) {
 } else {
   "$env:LOCALAPPDATA\ende"
 }
+# And its data (localStorage) and config (auth_tokens) folder.
+$Data = if ($env:XDG_DATA_HOME) { "$env:XDG_DATA_HOME\ende" } else { "$env:APPDATA\ende" }
 if ($Root -eq "$HOME\.ende") {
-  Write-Output "To uninstall Ende, remove $Root and $Cache, and remove $BinDir from your user PATH."
+  Write-Output "To uninstall Ende, remove $Root, $Cache and $Data, and remove $BinDir from your user PATH."
 } else {
   # A custom install root may be a shared folder: name only what Ende put there.
-  Write-Output "To uninstall Ende, remove $BinDir\ende.exe (and the shims 'ende install -g' put in $BinDir) and $Cache, and remove $BinDir from your user PATH."
+  Write-Output "To uninstall Ende, remove $BinDir\ende.exe (and the shims 'ende install -g' put in $BinDir), $Cache and $Data, and remove $BinDir from your user PATH."
 }

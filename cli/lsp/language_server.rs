@@ -443,6 +443,7 @@ impl LanguageServer {
           allow_unknown_media_types: true,
           allow_unknown_jsr_exports: false,
           allow_sloppy_imports_hints_for_unreferenced_roots: true,
+          allow_folder_hints: true,
           collect_bare_importable_pkg_names: &collect_bare_importable_pkg_names,
         },
       )?;

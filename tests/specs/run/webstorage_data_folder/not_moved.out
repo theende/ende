@@ -1,0 +1,2 @@
+Warning Could not move the localStorage data from [WILDCARD]cache/location_data to [WILDCARD]data/ende/location_data: [WILDCARD]; using [WILDCARD]cache/location_data for now. Move it yourself with: mv "[WILDCARD]cache/location_data" "[WILDCARD]data/ende/location_data"
+greeting: hello
