@@ -137,9 +137,14 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
   if let Some(parent) = dir.parent() {
     std::fs::create_dir_all(parent)?;
   }
-  let mut builder = std::fs::DirBuilder::new();
   #[cfg(unix)]
-  std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+  let builder = {
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+  };
+  #[cfg(not(unix))]
+  let builder = std::fs::DirBuilder::new();
   match builder.create(dir) {
     Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(err),
     _ => Ok(()),
