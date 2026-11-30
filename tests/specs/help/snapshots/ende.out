@@ -92,7 +92,9 @@ Options:
 
 Environment variables:
 Docs: https://docs.ende.sh/go/env-vars
-The deprecated DENO_* names are still accepted.
+Deprecated DENO_* names still work, with a warning, except DENO_DIR,
+DENO_INSTALL_ROOT, DENO_COVERAGE_DIR, DENO_REPL_HISTORY and
+DENO_AUDIT_PERMISSIONS, which are ignored.
 
   ENDE_ALLOW_<KIND>                 Narrow a binary built with `ende compile` to
                                     a subset of its --allow-<kind> list (KIND:

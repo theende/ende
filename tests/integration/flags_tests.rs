@@ -88,12 +88,18 @@ fn help_output() {
 
 /// `ende --help` and `ende <sub> --help` speak "ende". The only remaining
 /// mentions of "deno" are third-party host names, the deprecated `DENO_*`
-/// env var note.
+/// env var note. That note wraps by terminal width, so each of its lines is
+/// matched by one of the names it mentions.
 #[test]
 fn help_output_says_ende() {
   const ALLOWED: &[&str] = &[
     "deno.land",
-    "The deprecated DENO_* names are still accepted.",
+    "DENO_*",
+    "DENO_DIR",
+    "DENO_INSTALL_ROOT",
+    "DENO_COVERAGE_DIR",
+    "DENO_REPL_HISTORY",
+    "DENO_AUDIT_PERMISSIONS",
   ];
   for args in [
     &["--help"][..],

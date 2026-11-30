@@ -3450,7 +3450,7 @@ pub static GRANTS_SUBCOMMAND: CommandDef = CommandDef {
       command: "ende grants --json main.ts",
     },
   ],
-  docs: None,
+  docs: Some("https://docs.ende.sh/runtime/reference/cli/grants/"),
   aliases: &["audit"],
   args: &[
     ArgDef::new("files")

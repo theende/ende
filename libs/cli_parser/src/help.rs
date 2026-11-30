@@ -545,7 +545,7 @@ through unchanged.
 fn render_env_vars() -> String {
   use crate::env_vars::ENV_VARS;
   let mut out = String::from(
-    "\nEnvironment variables:\nDocs: https://docs.ende.sh/go/env-vars\nThe deprecated DENO_* names are still accepted.\n\n",
+    "\nEnvironment variables:\nDocs: https://docs.ende.sh/go/env-vars\nDeprecated DENO_* names still work, with a warning, except DENO_DIR, DENO_INSTALL_ROOT, DENO_COVERAGE_DIR, DENO_REPL_HISTORY and DENO_AUDIT_PERMISSIONS, which are ignored.\n\n",
   );
   // (Ende only.) Two spaces after the longest name, so wrapped lines know
   // where its description starts.
