@@ -14652,7 +14652,9 @@ fn lsp_testing_api_failure() {
       });
     "#,
   );
-  let mut client = context.new_lsp_command().build();
+  // (Ende only.) The message to the editor is plain text even when colour
+  // is forced on.
+  let mut client = context.new_lsp_command().env("FORCE_COLOR", "1").build();
   client.initialize_default();
   client.did_open_file(&file);
   let notification =
@@ -14724,7 +14726,7 @@ fn lsp_testing_api_failure() {
           {
             "message": {
               "kind": "plaintext",
-              "value": format!("Error: Some message.\n        throw new Error(\"Some message.\");\n\u{1b}[0m\u{1b}[31m              ^\u{1b}[0m\n    at \u{1b}[0m\u{1b}[36m{}\u{1b}[0m:\u{1b}[0m\u{1b}[33m3\u{1b}[0m:\u{1b}[0m\u{1b}[33m15\u{1b}[0m", file.url()),
+              "value": format!("Error: Some message.\n        throw new Error(\"Some message.\");\n              ^\n    at {}:3:15", file.url()),
             },
             "location": {
               "uri": file.uri(),

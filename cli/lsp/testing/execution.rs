@@ -106,12 +106,20 @@ fn as_queue_and_filters(
   (queue, filters)
 }
 
+/// (Ende only.) How a failure reads in a message to the editor: plain text,
+/// without the terminal's colours, whatever colour the process has (upstream
+/// colours it, as it colours anything piped).
+fn lsp_failure_format_options() -> TestFailureFormatOptions {
+  TestFailureFormatOptions {
+    strip_ascii_color: true,
+    ..Default::default()
+  }
+}
+
 fn failure_to_test_message(failure: &TestFailure) -> lsp_custom::TestMessage {
   let message = lsp::MarkupContent {
     kind: lsp::MarkupKind::PlainText,
-    value: failure
-      .format(&TestFailureFormatOptions::default())
-      .to_string(),
+    value: failure.format(&lsp_failure_format_options()).to_string(),
   };
   let location = failure.error_location().and_then(|v| {
     let pos = lsp::Position {
@@ -890,10 +898,7 @@ impl LspTestReporter {
     let err_string = format!(
       "Uncaught error from {}: {}\nThis error was not caught from a test and caused the test runner to fail on the referenced module.\nIt most likely originated from a dangling promise, event/timeout handler or top-level code.",
       origin,
-      test::fmt::format_test_error(
-        js_error,
-        &TestFailureFormatOptions::default()
-      )
+      test::fmt::format_test_error(js_error, &lsp_failure_format_options())
     );
     let messages = vec![lsp_custom::TestMessage {
       message: lsp::MarkupContent {

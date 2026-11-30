@@ -487,11 +487,14 @@ declare namespace Ende {
     swapFree: number;
   }
 
-  /** Reflects the `NO_COLOR` environment variable at program start.
+  /** Whether output written to `stdout` should be plain, decided at program
+   * start.
    *
-   * When the value is `true`, the Ende CLI will attempt to not send color codes
-   * to `stderr` or `stdout` and other command line programs should also attempt
-   * to respect this value.
+   * It is `true` when `stdout` isn't a terminal, when `TERM` is `dumb`, or
+   * when colour is turned off with `--no-color`, `ENDE_NO_COLOR`, `NO_COLOR`
+   * or `FORCE_COLOR=0`. Any other `FORCE_COLOR` value makes it `false`, and
+   * `--no-color` and `ENDE_NO_COLOR` win over `FORCE_COLOR`. Programs should
+   * not send color codes to `stdout` while it is `true`. (Ende only.)
    *
    * See: https://no-color.org/
    *

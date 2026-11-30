@@ -8,9 +8,10 @@
     },
     // Watching while reading the program from stdin is not supported, same as
     // `deno run --watch-hmr -`.
+    // (Ende only.) A usage error, so it exits 2.
     "stdin_conflict": {
       "args": "watch -",
-      "exitCode": 1,
+      "exitCode": 2,
       "output": "stdin_conflict.out"
     }
   }
