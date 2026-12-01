@@ -1749,14 +1749,22 @@ fn cache_test() {
     .output()
     .expect("Failed to spawn script");
   assert!(output.status.success());
+  // (Ende only.) The first run fetched it, and the second can't fetch at
+  // all: a proxy from the environment isn't used for localhost, so an
+  // unusable one no longer makes a fetch fail.
+  let stderr = std::str::from_utf8(&output.stderr).unwrap();
+  assert!(
+    stderr.contains(&format!("Download {module_url}")),
+    "{stderr}"
+  );
 
   let prg = util::ende_exe_path();
   let output = Command::new(prg)
     .env("ENDE_DIR", ende_dir.path())
-    .env("HTTP_PROXY", "http://nil")
     .env("NO_COLOR", "1")
     .current_dir(util::testdata_path())
     .arg("run")
+    .arg("--cached-only")
     .arg("--allow-import=localhost:4545")
     .arg(module_url.to_string())
     .output()
@@ -3690,6 +3698,19 @@ fn env_files_dont_set_trust_roots_or_proxies() {
       "{name}: {text}"
     );
   }
+  // A proxy from the environment isn't used for this machine anyway, so ask
+  // for a host that isn't it: a name that doesn't resolve. Going direct, the
+  // lookup fails; through the proxy, the proxy would see the request.
+  let output = context
+    .new_command()
+    .env("XDG_CONFIG_HOME", &config)
+    .args(
+      "run --env-file --allow-import http://proxied.invalid:4551/run/001_hello.js",
+    )
+    .run();
+  let text = output.combined_output().to_string();
+  output.assert_exit_code(1);
+  assert!(text.contains("dns error"), "{text}");
   assert!(
     got_rx.try_recv().is_err(),
     "the request went through the proxy"

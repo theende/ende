@@ -129,6 +129,9 @@ pub(crate) struct Proxies {
 pub(crate) struct Intercept {
   filter: Filter,
   target: Target,
+  /// (Ende only.) From `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY`, not
+  /// configured on the client, so it isn't used for this machine.
+  from_env: bool,
 }
 
 #[derive(Clone)]
@@ -235,7 +238,11 @@ pub fn basic_auth(user: &str, pass: Option<&str>) -> HeaderValue {
 fn parse_env_var(name: &str, filter: Filter) -> Option<Intercept> {
   let val = env::var(name).ok()?;
   let target = Target::parse(&val)?;
-  Some(Intercept { filter, target })
+  Some(Intercept {
+    filter,
+    target,
+    from_env: true,
+  })
 }
 
 impl Intercept {
@@ -243,6 +250,7 @@ impl Intercept {
     Intercept {
       filter: Filter::All,
       target,
+      from_env: false,
     }
   }
 
@@ -526,6 +534,31 @@ impl DomainMatcher {
   }
 }
 
+/// (Ende only.) Whether `host` (a URI's, so an IPv6 address is in brackets)
+/// is this machine: `localhost`, a name under it (which Ende resolves as
+/// `localhost`), or a loopback IP (an IPv4-mapped one too). The same rule as
+/// `is_loopback` in libs/cache_dir/file_fetcher/auth_tokens.rs, which can't
+/// depend on this crate's dependencies.
+fn is_loopback_host(host: &str) -> bool {
+  let name = host.strip_suffix('.').unwrap_or(host);
+  if name.eq_ignore_ascii_case("localhost")
+    || ende_permissions::is_localhost_subdomain(host)
+  {
+    return true;
+  }
+  let ip = host
+    .strip_prefix('[')
+    .and_then(|host| host.strip_suffix(']'))
+    .unwrap_or(host);
+  match ip.parse::<IpAddr>() {
+    Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+    Ok(IpAddr::V6(ip)) => {
+      ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+    }
+    Err(_) => false,
+  }
+}
+
 impl<C> ProxyConnector<C> {
   fn intercept(&self, dst: &Uri) -> Option<&Intercept> {
     self.proxies.intercept(dst)
@@ -553,7 +586,14 @@ impl Proxies {
       return None;
     }
 
+    // (Ende only.)
+    let this_machine = dst.host().is_some_and(is_loopback_host);
     for intercept in &self.intercepts {
+      // (Ende only.) As in browsers, a proxy from the environment isn't used
+      // for this machine. One configured on the client is.
+      if intercept.from_env && this_machine {
+        continue;
+      }
       return match (
         intercept.filter,
         dst.scheme().map(Scheme::as_str).unwrap_or(""),
@@ -1191,4 +1231,55 @@ fn test_no_proxy_ip_ranges() {
   for host in &should_match {
     assert!(no_proxy.contains(host), "should contain {:?}", host);
   }
+}
+
+// (Ende only.) As in browsers, a proxy from the environment isn't used for
+// this machine; one configured on the client is.
+#[test]
+fn test_env_proxy_not_used_for_this_machine() {
+  let target = Target::parse("http://proxy.test:3128").unwrap();
+  let env_proxy = |filter| Proxies {
+    no: None,
+    intercepts: vec![Intercept {
+      filter,
+      target: target.clone(),
+      from_env: true,
+    }],
+  };
+  let uri = |s: &str| s.parse::<Uri>().unwrap();
+  for filter in [Filter::All, Filter::Http] {
+    let proxies = env_proxy(filter);
+    for direct in [
+      "http://localhost:4545/a.js",
+      "http://LocalHost./a.js",
+      "http://app.localhost:4545/a.js",
+      "http://a.b.localhost/a.js",
+      "http://127.0.0.1:4545/a.js",
+      "http://127.1.2.3/a.js",
+      "http://[::1]:4545/a.js",
+      "http://[::ffff:127.0.0.1]/a.js",
+    ] {
+      assert!(proxies.intercept(&uri(direct)).is_none(), "{direct}");
+    }
+    for proxied in [
+      "http://example.com/a.js",
+      "http://localhost.com/a.js",
+      "http://notlocalhost/a.js",
+      "http://10.0.0.1/a.js",
+      "http://[::2]/a.js",
+      "http://[::ffff:10.0.0.1]/a.js",
+      "http://128.0.0.1/a.js",
+    ] {
+      assert!(proxies.intercept(&uri(proxied)).is_some(), "{proxied}");
+    }
+  }
+  // HTTPS_PROXY too
+  let proxies = env_proxy(Filter::Https);
+  assert!(proxies.intercept(&uri("https://localhost/")).is_none());
+  assert!(proxies.intercept(&uri("https://example.com/")).is_some());
+  // a proxy configured on the client is used for this machine too
+  let mut proxies = env_proxy(Filter::All);
+  proxies.prepend(Intercept::all(target.clone()));
+  let intercept = proxies.intercept(&uri("http://localhost:4545/")).unwrap();
+  assert!(!intercept.from_env);
 }

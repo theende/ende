@@ -341,14 +341,19 @@ fn push_variable_tokens(
   }
 }
 
-/// (Ende only.)
+/// (Ende only.) Whether `url`'s host is this machine: `localhost`, a name
+/// under it, or a loopback IP (an IPv4-mapped one too). The same rule as
+/// `is_loopback_host` in ext/fetch/proxy.rs, which this crate can't share
+/// (it's built for wasm32 through ende_resolver).
 fn is_loopback(url: &Url) -> bool {
   match url.host() {
     Some(url::Host::Domain(domain)) => {
       domain.eq_ignore_ascii_case("localhost") || is_localhost_subdomain(domain)
     }
     Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    Some(url::Host::Ipv6(ip)) => {
+      ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+    }
     None => false,
   }
 }
@@ -940,6 +945,12 @@ mod tests {
     assert!(loopback("http://localhost/"));
     assert!(loopback("http://app.localhost/"));
     assert!(loopback("http://A.B.LocalHost./"));
+    assert!(loopback("http://127.1.2.3/"));
+    assert!(loopback("http://[::1]/"));
+    assert!(loopback("http://[::ffff:127.0.0.1]/"));
+    assert!(!loopback("http://[::ffff:10.0.0.1]/"));
+    assert!(!loopback("http://[::2]/"));
+    assert!(!loopback("http://128.0.0.1/"));
     assert!(!loopback("http://localhost.com/"));
     assert!(!loopback("http://notlocalhost/"));
     let auth_tokens = AuthTokens::new(Some(
