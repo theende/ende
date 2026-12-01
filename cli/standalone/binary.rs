@@ -47,6 +47,7 @@ use ende_resolver::file_fetcher::FetchPermissionsOptionRef;
 use ende_resolver::workspace::WorkspaceResolver;
 use indexmap::IndexMap;
 
+use super::runtime_sums::RELEASE_TARGETS;
 use super::virtual_fs::output_vfs;
 use crate::args::CliOptions;
 use crate::args::CompileFlags;
@@ -65,6 +66,7 @@ use crate::util::env::handle_dotenv_not_found;
 use crate::util::progress_bar::ProgressBar;
 use crate::util::progress_bar::ProgressBarStyle;
 use crate::util::progress_bar::ProgressMessagePrompt;
+use crate::util::sha256sum::parse_sha256sum;
 
 /// A URL that can be designated as the base for relative URLs.
 ///
@@ -435,24 +437,12 @@ impl<'a> EndeCompileBinaryWriter<'a> {
     let target = resolve_compile_target(compile_flags);
     let binary_name =
       runtime_archive_name("endert", &compile_flags.engine, &target);
-
-    let binary_path_suffix =
-      format!("release/v{}/{}", ENDE_VERSION_INFO.ende, binary_name);
-
-    let download_directory = self.ende_dir.dl_folder_path();
-    let binary_path = download_directory.join(&binary_path_suffix);
-    log::debug!("Resolved endert: {}", binary_path.display());
-
+    let archive_data = self
+      .load_runtime_archive(&binary_name)
+      .await
+      .context("Setting up base binary.")?;
     let read_file = |path: &Path| -> Result<Vec<u8>, AnyError> {
       std::fs::read(path).with_context(|| format!("Reading {}", path.display()))
-    };
-    let archive_data = if binary_path.exists() {
-      read_file(&binary_path)?
-    } else {
-      self
-        .download_base_binary(&binary_path, &binary_path_suffix)
-        .await
-        .context("Setting up base binary.")?
     };
     let temp_dir = tempfile::TempDir::new()?;
     let base_binary_path = archive::unpack_into_dir(archive::UnpackArgs {
@@ -504,24 +494,12 @@ impl<'a> EndeCompileBinaryWriter<'a> {
     };
     let binary_name =
       runtime_archive_name("libendert", &compile_flags.engine, &target);
-
-    let binary_path_suffix =
-      format!("release/v{}/{}", ENDE_VERSION_INFO.ende, binary_name);
-
-    let download_directory = self.ende_dir.dl_folder_path();
-    let binary_path = download_directory.join(&binary_path_suffix);
-    log::debug!("Resolved libendert: {}", binary_path.display());
-
+    let archive_data = self
+      .load_runtime_archive(&binary_name)
+      .await
+      .context("Setting up desktop base binary.")?;
     let read_file = |path: &Path| -> Result<Vec<u8>, AnyError> {
       std::fs::read(path).with_context(|| format!("Reading {}", path.display()))
-    };
-    let archive_data = if binary_path.exists() {
-      read_file(&binary_path)?
-    } else {
-      self
-        .download_base_binary(&binary_path, &binary_path_suffix)
-        .await
-        .context("Setting up desktop base binary.")?
     };
     let temp_dir = tempfile::TempDir::new()?;
     let base_binary_path = archive::unpack_into_dir(archive::UnpackArgs {
@@ -535,10 +513,68 @@ impl<'a> EndeCompileBinaryWriter<'a> {
     Ok(base_binary)
   }
 
+  /// Reads the runtime archive `archive_name` of this version from the
+  /// download cache, or downloads it into the cache. (Ende only.) When this
+  /// `ende` has the runtime archive sums (a release build, see
+  /// runtime_sums.rs), the archive must match its sum: a cached archive that
+  /// doesn't is downloaded again, and a download that doesn't is refused and
+  /// not cached. An archive without a sum is refused before any download.
+  async fn load_runtime_archive(
+    &self,
+    archive_name: &str,
+  ) -> Result<Vec<u8>, AnyError> {
+    let sums = runtime_sums()?;
+    let expected = match &sums {
+      Some(sums) => Some(expected_runtime_sum(sums, archive_name)?),
+      None => {
+        log::debug!(
+          "This ende has no runtime archive sums (it isn't a release build), so {archive_name} isn't checked."
+        );
+        None
+      }
+    };
+
+    let binary_path_suffix =
+      format!("release/v{}/{}", ENDE_VERSION_INFO.ende, archive_name);
+    let binary_path = self.ende_dir.dl_folder_path().join(&binary_path_suffix);
+    log::debug!("Resolved runtime archive: {}", binary_path.display());
+
+    if binary_path.exists() {
+      let data = std::fs::read(&binary_path)
+        .with_context(|| format!("Reading {}", binary_path.display()))?;
+      let Some(expected) = &expected else {
+        return Ok(data);
+      };
+      // Not deleted: the download's atomic write replaces it, and another
+      // `ende` may have just written a good one there.
+      match check_runtime_sum(&data, expected) {
+        Ok(()) => return Ok(data),
+        Err(actual) => log::warn!(
+          "{} The cached runtime archive {} does not match the SHA-256 sum embedded in ende, so it is downloaded again.\n  expected: {expected}\n  actual:   {actual}",
+          crate::colors::yellow("Warning"),
+          binary_path.display(),
+        ),
+      }
+    }
+    self
+      .download_base_binary(
+        &binary_path,
+        &binary_path_suffix,
+        archive_name,
+        expected.as_deref(),
+      )
+      .await
+  }
+
+  /// Downloads a runtime archive and caches it at `output_path`. With
+  /// `expected` (Ende only), refuses an archive with another SHA-256 sum
+  /// before caching it.
   async fn download_base_binary(
     &self,
     output_path: &Path,
     binary_path_suffix: &str,
+    archive_name: &str,
+    expected: Option<&str>,
   ) -> Result<Vec<u8>, AnyError> {
     let download_url = runtime_download_url(binary_path_suffix);
     let response = {
@@ -558,6 +594,14 @@ impl<'a> EndeCompileBinaryWriter<'a> {
     let bytes = response
       .into_bytes()
       .with_context(|| format!("Failed downloading '{}'", download_url))?;
+    // (Ende only.)
+    if let Some(expected) = expected
+      && let Err(actual) = check_runtime_sum(&bytes, expected)
+    {
+      bail!(
+        "The runtime archive {archive_name} downloaded from {download_url} does not match the SHA-256 sum embedded in ende, so it was not used or saved.\n  expected: {expected}\n  actual:   {actual}"
+      );
+    }
 
     let create_dir_all = |dir: &Path| {
       std::fs::create_dir_all(dir)
@@ -1154,8 +1198,87 @@ fn get_endert_path(ende_exe: PathBuf) -> Option<OsString> {
   endert.exists().then(|| endert.into_os_string())
 }
 
+/// (Ende only.) Defines `RUNTIME_SUMS`: the contents of the release's
+/// `runtime_sums.txt` (see runtime_sums.rs), or `None` in a build that isn't a
+/// release. Written by `embed_runtime_sums` in cli/build.rs.
+mod embedded_runtime_sums {
+  include!(concat!(env!("OUT_DIR"), "/runtime_sums.rs"));
+}
+use embedded_runtime_sums::RUNTIME_SUMS;
+
+/// (Ende only.) Tests set it to a `runtime_sums.txt` to check runtime
+/// archives in a build without embedded sums; a release build ignores it. It
+/// also turns off the lookup of `endert` and `libendert` next to an `ende` in
+/// `target/`, so `ende compile` reads the cache or downloads.
+const TESTING_RUNTIME_SUMS_ENV: &str = "ENDE_TESTING_RUNTIME_SUMS";
+
+/// (Ende only.) Whether to look for `endert` and `libendert` next to an
+/// `ende` in a `target/` folder. Only dev builds do: a release `ende` uses
+/// only runtimes it checked (or `ENDERT_BIN`/`ENDERT_DESKTOP_BIN`, which the
+/// user names), even when it is installed in a folder called `target`.
+fn may_use_runtime_next_to_ende() -> bool {
+  RUNTIME_SUMS.is_none() && testing_runtime_sums_path().is_none()
+}
+
+/// (Ende only.)
+fn testing_runtime_sums_path() -> Option<OsString> {
+  if RUNTIME_SUMS.is_some() {
+    return None;
+  }
+  env::var_os(TESTING_RUNTIME_SUMS_ENV)
+}
+
+/// (Ende only.) The sums to check runtime archives against, if any.
+fn runtime_sums() -> Result<Option<Cow<'static, str>>, AnyError> {
+  if let Some(sums) = RUNTIME_SUMS {
+    return Ok(Some(Cow::Borrowed(sums)));
+  }
+  let Some(path) = testing_runtime_sums_path() else {
+    return Ok(None);
+  };
+  let sums = std::fs::read_to_string(&path).with_context(|| {
+    format!(
+      "Reading {TESTING_RUNTIME_SUMS_ENV}={}",
+      path.to_string_lossy()
+    )
+  })?;
+  Ok(Some(Cow::Owned(sums)))
+}
+
+/// (Ende only.) The SHA-256 sum `sums` (a `runtime_sums.txt`) lists for the
+/// runtime archive `archive_name`.
+fn expected_runtime_sum(
+  sums: &str,
+  archive_name: &str,
+) -> Result<String, AnyError> {
+  parse_sha256sum(sums, archive_name)
+    .map(|sum| sum.to_ascii_lowercase())
+    .ok_or_else(|| {
+      ende_core::anyhow::anyhow!(
+        "No SHA-256 sum for the runtime archive {archive_name} is embedded in this ende, so it can't be checked. Ende releases publish the V8 runtime archives (not --engine quickjs) for {}.",
+        RELEASE_TARGETS.join(", ")
+      )
+    })
+}
+
+/// (Ende only.) Checks `data` has the SHA-256 sum `expected` (lowercase hex);
+/// when it doesn't, returns its actual sum.
+fn check_runtime_sum(data: &[u8], expected: &str) -> Result<(), String> {
+  let actual = ende_lib::util::checksum::r#gen(&[data]);
+  if actual == expected {
+    Ok(())
+  } else {
+    Err(actual)
+  }
+}
+
 fn runtime_download_url(binary_path_suffix: &str) -> String {
-  format!("https://dl.ende.sh/{binary_path_suffix}")
+  // (Ende only.) Tests point it at the test server, as with
+  // ENDE_DONT_USE_INTERNAL_BASE_UPGRADE_URL in cli/tools/upgrade.rs.
+  let base_url = env::var("ENDE_DONT_USE_INTERNAL_BASE_RUNTIME_URL")
+    .map(Cow::Owned)
+    .unwrap_or(Cow::Borrowed("https://dl.ende.sh"));
+  format!("{}/{binary_path_suffix}", base_url.trim_end_matches('/'))
 }
 
 fn runtime_archive_name(
@@ -1181,6 +1304,10 @@ fn dev_env_var_os(name: &str, legacy_name: &str) -> Option<OsString> {
 
 fn get_dev_binary_path() -> Option<OsString> {
   dev_env_var_os("ENDERT_BIN", "DENORT_BIN").or_else(|| {
+    // (Ende only.)
+    if !may_use_runtime_next_to_ende() {
+      return None;
+    }
     env::current_exe().ok().and_then(|exec_path| {
       if exec_path
         .components()
@@ -1208,6 +1335,10 @@ fn get_libendert_path(ende_exe: PathBuf) -> Option<OsString> {
 
 fn get_dev_desktop_binary_path() -> Option<OsString> {
   dev_env_var_os("ENDERT_DESKTOP_BIN", "DENORT_DESKTOP_BIN").or_else(|| {
+    // (Ende only.)
+    if !may_use_runtime_next_to_ende() {
+      return None;
+    }
     env::current_exe().ok().and_then(|exec_path| {
       if exec_path
         .components()
@@ -1307,10 +1438,82 @@ fn set_windows_binary_to_gui(bin: &mut [u8]) -> Result<(), AnyError> {
 
 #[cfg(test)]
 mod tests {
+  use super::check_runtime_sum;
   use super::default_app_name;
+  use super::expected_runtime_sum;
   use super::runtime_archive_name;
   use super::runtime_download_url;
   use crate::args::JavaScriptEngine;
+
+  // (Ende only.) Abbreviated: a real one lists all 8 archives.
+  const RUNTIME_SUMS: &str = "\
+# version: v2026.11.10
+b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  endert-aarch64-apple-darwin.zip
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  libendert-aarch64-apple-darwin.zip
+";
+
+  // (Ende only.)
+  #[test]
+  fn expected_runtime_sum_finds_the_archive() {
+    assert_eq!(
+      expected_runtime_sum(RUNTIME_SUMS, "endert-aarch64-apple-darwin.zip")
+        .unwrap(),
+      "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    );
+    assert_eq!(
+      expected_runtime_sum(RUNTIME_SUMS, "libendert-aarch64-apple-darwin.zip")
+        .unwrap(),
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+  }
+
+  // (Ende only.)
+  #[test]
+  fn expected_runtime_sum_refuses_an_archive_without_a_sum() {
+    for archive in [
+      "endert-quickjs-aarch64-apple-darwin.zip",
+      "endert-x86_64-unknown-linux-gnu.zip",
+      // not the `# version:` line
+      "v2026.11.10",
+    ] {
+      let error = expected_runtime_sum(RUNTIME_SUMS, archive)
+        .unwrap_err()
+        .to_string();
+      assert!(
+        error.starts_with(&format!(
+          "No SHA-256 sum for the runtime archive {archive} is embedded in this ende"
+        )),
+        "{error}"
+      );
+    }
+  }
+
+  // (Ende only.)
+  #[test]
+  fn check_runtime_sum_accepts_the_expected_sum() {
+    assert_eq!(
+      check_runtime_sum(
+        b"hello world",
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+      ),
+      Ok(())
+    );
+  }
+
+  // (Ende only.)
+  #[test]
+  fn check_runtime_sum_returns_the_actual_sum_of_other_data() {
+    assert_eq!(
+      check_runtime_sum(
+        b"hello world!",
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+      ),
+      Err(
+        "7509e5bda0c762d2bac7f90d758b5b2263fa01ccbc542ab5e3df163be08e6ca9"
+          .to_string()
+      )
+    );
+  }
 
   #[test]
   fn runtime_archive_names_include_engine_suffix() {

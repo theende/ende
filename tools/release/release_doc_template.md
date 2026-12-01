@@ -64,7 +64,9 @@ should land until the release is finished.**
      tagged commit. Delete the tag and redo Phase 2 from the right commit.
   2. A build failed: re-run the failed jobs. To start over, run the workflow by
      hand with the `tag` input set to `v$VERSION`. A re-run replaces the assets
-     of the draft.
+     of the draft. A re-run of a "build runtime" job rebuilds the runtimes and
+     `ende` with new sums; if dl.ende.sh already has the old runtime archives,
+     purge its cache for them (see doc/releasing.md).
   </details>
 
 - ⛔ Verify that:
@@ -78,10 +80,17 @@ should land until the release is finished.**
     - `endert-<target>.zip.sha256sum`
     - `libendert-<target>.zip`
     - `libendert-<target>.zip.sha256sum`
+  - [ ] It also has `runtime_sums.txt`, with `# version: v$VERSION` and a line
+        for each of the 8 `endert-*`/`libendert-*` zips.
   - [ ] If v$PAST_VERSION is published, each target also has a delta patch,
         `ende-<target>.from-$PAST_VERSION.bsdiff`, plus its checksum file.
   - [ ] Downloading the archive for your platform and running `ende --version`
         prints `ende $VERSION`.
+  - [ ] With that `ende` and a fresh `ENDE_DIR`, `ende compile` downloads its
+        runtime from dl.ende.sh without a SHA-256 error and the program runs:
+        `ENDE_DIR="$(mktemp -d)" ./ende compile -o hello main.ts && ./hello`
+        (`main.ts` holding `console.log("hello")`). Needs the dl.ende.sh upload
+        (the `dl_ende_sh` job, or by hand).
   - [ ] If signing is set up: on macOS, `codesign -dv ende` shows the Developer
         ID authority; on Windows, the file properties of `ende.exe` show a valid
         digital signature.

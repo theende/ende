@@ -51,8 +51,8 @@ jobs:
         run: |-
           ende run --allow-read=. tools/release/verify_release_tag.ts "$RELEASE_TAG"
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
-  build:
-    name: 'build ${{ matrix.target }}'
+  build_runtime:
+    name: 'build runtime ${{ matrix.target }}'
     needs:
       - verify
     runs-on: '${{ matrix.runner }}'
@@ -84,10 +84,6 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: full
       TARGET: '${{ matrix.target }}'
-      ENDE_VERSION: '${{ needs.verify.outputs.version }}'
-      HAS_APPLE_CERTIFICATE: '${{ secrets.APPLE_CERTIFICATE_P12 != '''' }}'
-      HAS_APPLE_NOTARY_KEY: '${{ secrets.APPLE_NOTARY_KEY != '''' }}'
-      HAS_WINDOWS_CERTIFICATE: '${{ secrets.WINDOWS_CERTIFICATE_PFX != '''' }}'
     steps:
       - name: Configure git
         run: |-
@@ -265,24 +261,306 @@ jobs:
         run: |-
           dir="$(./tools/release/fetch_tsc7.sh "$TARGET" "$RUNNER_TEMP/tsc7")"
           echo "ENDE_TSC7_DIR=$dir" >> "$GITHUB_ENV"
-      - name: Build release
+      - name: Build runtimes
         env:
           ENDE_SNAPSHOT_MINIFY_SOURCES: '1'
         run: |-
           df -h
-          cargo build --release --locked -p ende -p endert --bin ende --bin endert --features=ende/panic-trace
+          cargo build --release --locked -p ende -p endert --features=ende/panic-trace --bin endert
           cargo build --release --locked -p endert_desktop
           df -h
-      - name: Strip binaries (linux)
+      - name: Strip runtimes (linux)
         if: matrix.os == 'linux'
         run: |-
           cd target/release
-          strip --strip-debug ende endert libendert.so
-      - name: Strip binaries (mac)
+          strip --strip-debug endert libendert.so
+      - name: Strip runtimes (mac)
         if: matrix.os == 'macos'
         run: |-
           cd target/release
-          strip -x -S ende endert libendert.dylib
+          strip -x -S endert libendert.dylib
+      - name: Package runtimes
+        run: ./tools/release/package_release.sh runtime "$TARGET" target/release dist "$ENDE_TSC7_DIR/NOTICE.txt"
+      - name: Upload runtime archives
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: 'runtime-${{ matrix.target }}'
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+  runtime_sums:
+    name: runtime archive sums
+    needs:
+      - build_runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download runtime archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Write runtime_sums.txt
+        run: |-
+          cd dist
+          printf "# version: %s\n" "$RELEASE_TAG" > runtime_sums.txt
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for prefix in endert libendert; do
+              archive="$prefix-$target.zip"
+              sha256sum --check --strict "$archive.sha256sum"
+              sha256sum "$archive" >> runtime_sums.txt
+            done
+          done
+          if [ "$(find . -name "*.zip" | wc -l)" -ne 8 ]; then
+            ls -l
+            echo "::error::Expected an endert and a libendert archive per target, and nothing else"
+            exit 1
+          fi
+          cat runtime_sums.txt
+      - name: Upload runtime_sums.txt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: runtime-sums
+          path: dist/runtime_sums.txt
+          if-no-files-found: error
+          retention-days: 7
+  build:
+    name: 'build ${{ matrix.target }}'
+    needs:
+      - verify
+      - runtime_sums
+    runs-on: '${{ matrix.runner }}'
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+            arch: aarch64
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            os: linux
+            arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            os: linux
+            arch: aarch64
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+            os: windows
+            arch: x86_64
+      fail-fast: false
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: full
+      TARGET: '${{ matrix.target }}'
+      ENDE_VERSION: '${{ needs.verify.outputs.version }}'
+      HAS_APPLE_CERTIFICATE: '${{ secrets.APPLE_CERTIFICATE_P12 != '''' }}'
+      HAS_APPLE_NOTARY_KEY: '${{ secrets.APPLE_NOTARY_KEY != '''' }}'
+      HAS_WINDOWS_CERTIFICATE: '${{ secrets.WINDOWS_CERTIFICATE_PFX != '''' }}'
+    steps:
+      - name: Configure git
+        run: |-
+          git config --global core.symlinks true
+          git config --global fetch.parallel 32
+      - name: Clone repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '${{ inputs.tag && format(''refs/tags/{0}'', inputs.tag) || github.ref }}'
+          fetch-depth: 1
+          submodules: false
+      - name: Remove macOS cURL --ipv4 flag
+        if: matrix.os == 'macos'
+        run: rm ~/.curlrc || true
+      - name: Clone submodule ./tests/util/std
+        run: git submodule update --init --recursive --depth=1 -- ./tests/util/std
+      - if: matrix.os == 'macos'
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+        run: echo $GITHUB_WORKSPACE/third_party/prebuilt/mac >> $GITHUB_PATH
+      - name: Download runtime archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: runtime-*
+          path: '${{ runner.temp }}/runtime'
+          merge-multiple: true
+      - name: Install Ende
+        if: matrix.os == 'macos' && matrix.arch == 'aarch64'
+        shell: bash
+        run: |-
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)   target=x86_64-unknown-linux-gnu ;;
+            Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+            macOS-ARM64) target=aarch64-apple-darwin ;;
+            Windows-X64) target=x86_64-pc-windows-msvc ;;
+            *) echo "No Ende release for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          dir="$(./tools/release/fetch_ende.sh "$target" "$RUNNER_TEMP/ende")"
+          "$dir/ende" --version
+          if command -v cygpath > /dev/null; then dir="$(cygpath -w "$dir")"; fi
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Install macOS aarch64 lld
+        if: matrix.os == 'macos' && matrix.arch == 'aarch64'
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+        run: ende run --allow-write --allow-read --allow-net --allow-env --config=tests/config/ende.json tools/install_prebuilt.js ld64.lld
+      - name: Install Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: 3.11
+      - name: Remove unused versions of Python
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |-
+          $env:PATH -split ";" |
+            Where-Object { Test-Path "$_\python.exe" } |
+            Select-Object -Skip 1 |
+            ForEach-Object { Move-Item "$_" "$_.disabled" }
+      - name: Pre-install rustup 1.28.2 (workaround broken 1.29.0)
+        shell: bash
+        run: |-
+          if command -v rustup >/dev/null 2>&1; then
+            if ! rustup --version 2>&1 | grep -q '1\.29\.0'; then exit 0; fi
+            echo "Detected broken rustup 1.29.0, replacing with 1.28.2"
+          fi
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)     target=x86_64-unknown-linux-gnu; ext= ;;
+            Linux-ARM64)   target=aarch64-unknown-linux-gnu; ext= ;;
+            macOS-X64)     target=x86_64-apple-darwin; ext= ;;
+            macOS-ARM64)   target=aarch64-apple-darwin; ext= ;;
+            Windows-X64)   target=x86_64-pc-windows-msvc; ext=.exe ;;
+            Windows-ARM64) target=aarch64-pc-windows-msvc; ext=.exe ;;
+            *) echo "Unsupported: ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL \
+            "https://static.rust-lang.org/rustup/archive/1.28.2/${target}/rustup-init${ext}" \
+            -o "rustup-init${ext}"
+          chmod +x "rustup-init${ext}"
+          "./rustup-init${ext}" -y --default-toolchain none --no-modify-path
+          rm "rustup-init${ext}"
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+      - uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621
+      - name: Set up incremental LTO and sysroot build
+        if: matrix.os == 'linux'
+        timeout-minutes: 10
+        run: |-
+          # Setting up sysroot
+          export DEBIAN_FRONTEND=noninteractive
+          # Avoid running man-db triggers, which sometimes takes several minutes
+          # to complete.
+          sudo apt-get -qq remove --purge -y man-db > /dev/null 2> /dev/null
+          # Remove older clang before we install
+          sudo apt-get -qq remove   'clang-12*' 'clang-13*' 'clang-14*' 'clang-15*' 'clang-16*' 'clang-17*' 'clang-18*' 'clang-19*' 'clang-20*' 'clang-21*' 'llvm-12*' 'llvm-13*' 'llvm-14*' 'llvm-15*' 'llvm-16*' 'llvm-17*' 'llvm-18*' 'llvm-19*' 'llvm-20*' 'llvm-21*' 'lld-12*' 'lld-13*' 'lld-14*' 'lld-15*' 'lld-16*' 'lld-17*' 'lld-18*' 'lld-19*' 'lld-20*' 'lld-21*' > /dev/null 2> /dev/null
+
+          # Install clang-XXX, lld-XXX, and debootstrap.
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo dd of=/etc/apt/sources.list.d/llvm-toolchain-noble-22.list
+          curl https://apt.llvm.org/llvm-snapshot.gpg.key |
+            gpg --dearmor                                 |
+          sudo dd of=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg
+          sudo apt-get update
+          # this was unreliable sometimes, so try again if it fails
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 clang-tools-22 clang-format-22 clang-tidy-22 || (echo 'Failed. Trying again.' && sudo apt-get clean && sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-22 lld-22 clang-tools-22 clang-format-22 clang-tidy-22)
+          # Fix alternatives
+          (yes '' | sudo update-alternatives --force --all) > /dev/null 2> /dev/null || true
+
+          clang-22 -c -o /tmp/memfd_create_shim.o tools/memfd_create_shim.c -fPIC
+          clang-22 -c -o /tmp/glibc_math_shim.o tools/glibc_math_shim.c -fPIC
+
+          echo "Decompressing sysroot..."
+          wget -q https://github.com/denoland/deno_sysroot_build/releases/download/sysroot-20250207/sysroot-`uname -m`.tar.xz -O /tmp/sysroot.tar.xz
+          cd /
+          xzcat /tmp/sysroot.tar.xz | sudo tar -x
+          sudo mount --rbind /dev /sysroot/dev
+          sudo mount --rbind /sys /sysroot/sys
+          sudo mount --rbind /home /sysroot/home
+          sudo mount -t proc /proc /sysroot/proc
+          cd
+
+          echo "Done."
+
+          # Configure the build environment. Both Rust and Clang will produce
+          # llvm bitcode only, so we can use lld's incremental LTO support.
+
+          # Load the sysroot's env vars
+          echo "sysroot env:"
+          cat /sysroot/.env
+          . /sysroot/.env
+
+          # Important notes:
+          #   1. -ldl seems to be required to avoid a failure in FFI tests. This flag seems
+          #      to be in the Rust default flags in the smoketest, so uncertain why we need
+          #      to be explicit here.
+          #   2. RUSTFLAGS and RUSTDOCFLAGS must be specified, otherwise the doctests fail
+          #      to build because the object formats are not compatible.
+          echo "
+          CARGO_PROFILE_BENCH_INCREMENTAL=false
+          CARGO_PROFILE_RELEASE_INCREMENTAL=false
+          RUSTFLAGS<<__1
+            -C linker-plugin-lto=true
+            -C linker=clang-22
+            -C link-arg=-fuse-ld=lld-22
+            -C link-arg=-Wl,--icf=safe
+            -C link-arg=-ldl
+            -C link-arg=-Wl,--allow-shlib-undefined
+            -C link-arg=-Wl,--thinlto-cache-dir=$(pwd)/target/release/lto-cache
+            -C link-arg=-Wl,--thinlto-cache-policy,cache_size_bytes=700m
+            -C link-arg=/tmp/memfd_create_shim.o
+            -C link-arg=/tmp/glibc_math_shim.o
+            -C link-arg=-Wl,--wrap=expf
+            -C link-arg=-Wl,--wrap=powf
+            -C link-arg=-Wl,--wrap=exp2f
+            -C link-arg=-Wl,--wrap=log2f
+            -C link-arg=-Wl,--wrap=logf
+            --cfg tokio_unstable
+            $RUSTFLAGS
+          __1
+          RUSTDOCFLAGS<<__1
+            -C linker-plugin-lto=true
+            -C linker=clang-22
+            -C link-arg=-fuse-ld=lld-22
+            -C link-arg=-Wl,--icf=safe
+            -C link-arg=-ldl
+            -C link-arg=-Wl,--allow-shlib-undefined
+            -C link-arg=-Wl,--thinlto-cache-dir=$(pwd)/target/release/lto-cache
+            -C link-arg=-Wl,--thinlto-cache-policy,cache_size_bytes=700m
+            -C link-arg=/tmp/memfd_create_shim.o
+            -C link-arg=/tmp/glibc_math_shim.o
+            -C link-arg=-Wl,--wrap=expf
+            -C link-arg=-Wl,--wrap=powf
+            -C link-arg=-Wl,--wrap=exp2f
+            -C link-arg=-Wl,--wrap=log2f
+            -C link-arg=-Wl,--wrap=logf
+            --cfg tokio_unstable
+            $RUSTFLAGS
+          __1
+          CC=/usr/bin/clang-22
+          CFLAGS=$CFLAGS
+          " > $GITHUB_ENV
+      - name: Fetch TypeScript 7 compiler
+        run: |-
+          dir="$(./tools/release/fetch_tsc7.sh "$TARGET" "$RUNNER_TEMP/tsc7")"
+          echo "ENDE_TSC7_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Embed the runtime archive sums
+        run: echo "ENDE_RUNTIME_SUMS=$RUNNER_TEMP/runtime/runtime_sums.txt" >> "$GITHUB_ENV"
+      - name: Build ende
+        env:
+          ENDE_SNAPSHOT_MINIFY_SOURCES: '1'
+        run: |-
+          df -h
+          cargo build --release --locked -p ende -p endert --features=ende/panic-trace --bin ende
+          df -h
+      - name: Strip ende (linux)
+        if: matrix.os == 'linux'
+        run: strip --strip-debug target/release/ende
+      - name: Strip ende (mac)
+        if: matrix.os == 'macos'
+        run: strip -x -S target/release/ende
       - name: Check ende binary runs on an old glibc (linux)
         if: matrix.os == 'linux'
         run: sudo chroot /sysroot "$(pwd)/target/release/ende" --version
@@ -333,6 +611,44 @@ jobs:
           if [ "$actual" != "$ENDE_VERSION" ]; then echo "::error::Ende.version.ende is $actual, expected $ENDE_VERSION"; exit 1; fi
           printf "const n: number = 1;\nconsole.log(n);\n" > "$RUNNER_TEMP/tsc7_smoke.ts"
           if ! ENDE_DIR="$RUNNER_TEMP/tsc7_smoke_ende_dir" target/release/ende check --unstable-tsc7 "$RUNNER_TEMP/tsc7_smoke.ts"; then echo "::error::ende check --unstable-tsc7 failed: is tsc embedded?"; exit 1; fi
+      - name: Smoke test the runtime archives
+        env:
+          NO_COLOR: 1
+        run: |-
+          smoke="$RUNNER_TEMP/runtime_smoke"
+          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=.exe; fi
+          cache="$smoke/ende_dir/dl/release/v$ENDE_VERSION"
+          mkdir -p "$cache"
+          ende="target/release/ende$EXE"
+          printf "not endert" > "target/release/endert$EXE"
+          export ENDE_TESTING_RUNTIME_SUMS=/nonexistent
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            cp "$RUNNER_TEMP/runtime/endert-$target.zip" "$RUNNER_TEMP/runtime/libendert-$target.zip" "$cache/"
+          done
+          printf 'console.log("runtime ok");\n' > "$smoke/main.ts"
+          export ENDE_DIR="$smoke/ende_dir"
+          export ENDE_DONT_USE_INTERNAL_BASE_RUNTIME_URL=http://127.0.0.1:9
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            if ! "$ende" compile --target "$target" --output "$smoke/out-$target" "$smoke/main.ts"; then
+              echo "::error::ende compile --target $target failed with this release's runtime archives"
+              exit 1
+            fi
+          done
+          program="$smoke/out-$TARGET"; if [ -f "$program.exe" ]; then program="$program.exe"; fi
+          actual="$("$program" | tr -d "\r")"
+          if [ "$actual" != "runtime ok" ]; then echo "::error::The compiled program printed: $actual"; exit 1; fi
+          cp "$cache/libendert-$TARGET.zip" "$cache/endert-$TARGET.zip"
+          if out="$("$ende" compile --output "$smoke/swapped" "$smoke/main.ts" 2>&1)"; then
+            echo "$out"
+            echo "::error::ende compile used a swapped endert archive: are the runtime archive sums embedded?"
+            exit 1
+          fi
+          echo "$out"
+          if ! grep -q "does not match the SHA-256 sum embedded in ende" <<< "$out"; then
+            echo "::error::ende compile refused the swapped endert archive, but not for its SHA-256 sum"
+            exit 1
+          fi
+          rm "target/release/endert$EXE"
       - name: Generate delta patch
         env:
           GH_TOKEN: '${{ github.token }}'
@@ -355,7 +671,7 @@ jobs:
           mkdir -p dist
           "target/release/bsdiff_helper$EXE" "prev-release/ende$EXE" "target/release/ende$EXE" "dist/ende-$TARGET.from-${PREV_TAG#v}.bsdiff"
       - name: Package
-        run: ./tools/release/package_release.sh "$TARGET" target/release dist "$ENDE_TSC7_DIR/NOTICE.txt"
+        run: ./tools/release/package_release.sh ende "$TARGET" target/release dist "$ENDE_TSC7_DIR/NOTICE.txt"
       - name: Notarize ende (mac)
         if: matrix.os == 'macos' && env.HAS_APPLE_CERTIFICATE == 'true' && env.HAS_APPLE_NOTARY_KEY == 'true'
         env:
@@ -386,6 +702,8 @@ jobs:
   release:
     name: draft GitHub release
     needs:
+      - build_runtime
+      - runtime_sums
       - build
     runs-on: ubuntu-24.04
     permissions:
@@ -398,6 +716,23 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Download runtime archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Check every archive is there
+        run: |-
+          missing=0
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for prefix in ende endert libendert; do
+              if [ ! -f "dist/$prefix-$target.zip" ]; then echo "::error::dist has no $prefix-$target.zip"; missing=1; fi
+            done
+          done
+          if [ ! -f dist/runtime_sums.txt ]; then echo "::error::dist has no runtime_sums.txt"; missing=1; fi
+          if [ "$(find dist -name "*.zip" | wc -l)" -ne 12 ]; then ls -l dist; echo "::error::dist has other zips than these"; missing=1; fi
+          exit "$missing"
       - name: Create draft release
         env:
           GH_TOKEN: '${{ github.token }}'
@@ -418,17 +753,73 @@ jobs:
   dl_ende_sh:
     name: upload archives to dl.ende.sh
     needs:
+      - build_runtime
+      - runtime_sums
       - build
     if: vars.DL_ENDE_SH_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      HAS_CLOUDFLARE_TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN != '''' }}'
     steps:
+      - name: Clone repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '${{ inputs.tag && format(''refs/tags/{0}'', inputs.tag) || github.ref }}'
+          fetch-depth: 1
+          submodules: false
+      - name: Install Ende
+        shell: bash
+        run: |-
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)   target=x86_64-unknown-linux-gnu ;;
+            Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+            macOS-ARM64) target=aarch64-apple-darwin ;;
+            Windows-X64) target=x86_64-pc-windows-msvc ;;
+            *) echo "No Ende release for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          dir="$(./tools/release/fetch_ende.sh "$target" "$RUNNER_TEMP/ende")"
+          "$dir/ende" --version
+          if command -v cygpath > /dev/null; then dir="$(cygpath -w "$dir")"; fi
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Refuse to replace a published release's archives
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          GH_REPO: '${{ github.repository }}'
+        run: |-
+          if draft="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq .draft 2> gh_error.txt)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::$RELEASE_TAG is already published; refusing to replace its archives on dl.ende.sh"
+              exit 1
+            fi
+          elif ! grep -q "HTTP 404" gh_error.txt; then
+            cat gh_error.txt
+            echo "::error::Could not check whether $RELEASE_TAG is published"
+            exit 1
+          fi
       - name: Download release assets
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Download runtime archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Check every archive is there
+        run: |-
+          missing=0
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for prefix in ende endert libendert; do
+              if [ ! -f "dist/$prefix-$target.zip" ]; then echo "::error::dist has no $prefix-$target.zip"; missing=1; fi
+            done
+          done
+          if [ ! -f dist/runtime_sums.txt ]; then echo "::error::dist has no runtime_sums.txt"; missing=1; fi
+          if [ "$(find dist -name "*.zip" | wc -l)" -ne 12 ]; then ls -l dist; echo "::error::dist has other zips than these"; missing=1; fi
+          exit "$missing"
       - name: 'Upload ende, endert and libendert archives'
         env:
           AWS_ACCESS_KEY_ID: '${{ secrets.DL_S3_ACCESS_KEY_ID }}'
@@ -439,6 +830,32 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           DL_S3_BUCKET: '${{ secrets.DL_S3_BUCKET }}'
         run: 'aws s3 cp dist/ "s3://$DL_S3_BUCKET/release/$RELEASE_TAG/" --recursive --exclude "*" --include "ende-*.zip" --include "ende-*.zip.sha256sum" --include "endert-*" --include "libendert-*"'
+      - name: Purge CDN cache
+        if: env.HAS_CLOUDFLARE_TOKEN == 'true'
+        env:
+          CLOUDFLARE_ZONE_ID: '${{ secrets.CLOUDFLARE_ZONE_ID }}'
+          CLOUDFLARE_API_TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN }}'
+        run: |-
+          files=()
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for archive in ende endert libendert; do
+              files+=("release/$RELEASE_TAG/$archive-$target.zip" "release/$RELEASE_TAG/$archive-$target.zip.sha256sum")
+            done
+          done
+          ende run -A --lock=tools/deno.lock.json tools/release/purge_cdn_cache.ts "${files[@]}"
+      - name: Check dl.ende.sh serves this release's runtime archives
+        run: |-
+          mkdir dl_check
+          cd dl_check
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for prefix in endert libendert; do
+              curl -fsSL --retry 3 -o "$prefix-$target.zip" "https://dl.ende.sh/release/$RELEASE_TAG/$prefix-$target.zip"
+            done
+          done
+          if ! grep -v "^#" ../dist/runtime_sums.txt | sha256sum --check --strict; then
+            echo "::error::dl.ende.sh serves runtime archives other than this release's. If the edge cache holds earlier ones, purge it (tools/release/purge_cdn_cache.ts) and re-run this job."
+            exit 1
+          fi
 
 # gagen:pin actions/checkout@v6 = d23441a48e516b6c34aea4fa41551a30e30af803
 # gagen:pin actions/download-artifact@v7 = 37930b1c2abaa49bbe596cd826c3c89aef350131

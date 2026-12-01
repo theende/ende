@@ -17,6 +17,8 @@ pub mod path;
 pub mod process_tree;
 pub mod progress_bar;
 pub mod retry;
+// (Ende only.)
+pub mod sha256sum;
 pub mod sync;
 pub mod text_encoding;
 pub mod unix;

@@ -12,8 +12,9 @@ const EXECUTABLE_EXTS: &[&str] =
   &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs"];
 
 /// Supported `--target` triples for `compile`/`desktop`. Matches the targets
-/// Ende releases build (.github/workflows/release.ts).
-const SUPPORTED_OS: &[&str] = &[
+/// Ende releases build (.github/workflows/release.ts). (Ende only.) A test in
+/// cli/standalone/runtime_sums.rs checks they are the release targets.
+pub const SUPPORTED_OS: &[&str] = &[
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",

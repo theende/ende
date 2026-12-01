@@ -4,6 +4,7 @@ use test_util as util;
 use test_util::test;
 use util::TestContext;
 use util::TestContextBuilder;
+use util::assert_contains;
 use util::assert_not_contains;
 use util::testdata_path;
 
@@ -86,6 +87,236 @@ fn compile_reports_ende_version() {
     .name(&exe)
     .run()
     .assert_matches_text(format!("{version}\n"));
+}
+
+/// (Ende only.) Checks `ende compile`'s runtime archive check in a build
+/// without embedded sums: `ENDE_TESTING_RUNTIME_SUMS` supplies them and turns
+/// off the `target/` lookup, so `ende compile` reads the cache or downloads
+/// from the test server (`/ende-runtime`, which serves the local `endert`).
+struct RuntimeArchiveTest {
+  context: TestContext,
+  /// The local `endert`, zipped as the test server serves it.
+  archive: Vec<u8>,
+  /// Where `ende compile` caches this host's `endert` archive.
+  cache_path: util::PathRef,
+  sums_path: util::PathRef,
+  version: String,
+  target: String,
+}
+
+impl RuntimeArchiveTest {
+  fn new() -> Self {
+    let context = TestContextBuilder::new()
+      .use_http_server()
+      .use_temp_cwd()
+      .build();
+    let dir = context.temp_dir();
+    dir.write("main.ts", "console.log('hello');");
+    let target = context
+      .new_command()
+      .args_vec(["eval", "console.log(Ende.build.target)"])
+      .run()
+      .combined_output()
+      .trim()
+      .to_string();
+    let version = util::root_path()
+      .join("cli/lib/version.txt")
+      .read_to_string()
+      .trim()
+      .to_string();
+    let cache_path = context
+      .ende_dir()
+      .path()
+      .join(format!("dl/release/v{version}/endert-{target}.zip"));
+    let test = Self {
+      archive: util::endert_runtime_archive(util::endert_exe_path().as_path()),
+      cache_path,
+      sums_path: dir.path().join("runtime_sums.txt"),
+      context,
+      version,
+      target,
+    };
+    test.write_sums(&test.archive_sum());
+    test
+  }
+
+  fn archive_sum(&self) -> String {
+    sha256_hex(&self.archive)
+  }
+
+  /// Where `ende desktop` caches this host's `libendert` archive.
+  fn libendert_cache_path(&self) -> util::PathRef {
+    self
+      .cache_path
+      .parent()
+      .join(format!("libendert-{}.zip", self.target))
+  }
+
+  /// Lists `endert_sum` for every target's `endert` archive.
+  fn write_sums(&self, endert_sum: &str) {
+    let mut sums = format!("# version: v{}\n", self.version);
+    for target in [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "aarch64-apple-darwin",
+    ] {
+      sums.push_str(&format!("{endert_sum}  endert-{target}.zip\n"));
+      sums.push_str(&format!("{}  libendert-{target}.zip\n", "0".repeat(64)));
+    }
+    self.sums_path.write(sums);
+  }
+
+  fn exe(&self) -> util::PathRef {
+    self.context.temp_dir().path().join(if cfg!(windows) {
+      "main.exe"
+    } else {
+      "main"
+    })
+  }
+
+  /// Runs `ende compile` with the given runtime archive base URL.
+  fn compile(&self, base_url: &str, args: &[&str]) -> util::TestCommandOutput {
+    self.run("compile", base_url, args)
+  }
+
+  /// Runs `ende <subcommand>` (`compile` or `desktop`) with the given runtime
+  /// archive base URL.
+  fn run(
+    &self,
+    subcommand: &str,
+    base_url: &str,
+    args: &[&str],
+  ) -> util::TestCommandOutput {
+    let exe = self.exe();
+    let mut all_args =
+      vec![subcommand, "--output", exe.as_path().to_str().unwrap()];
+    all_args.extend_from_slice(args);
+    all_args.push("main.ts");
+    self
+      .context
+      .new_command()
+      // The test context sets it, and it wins over everything.
+      .env_remove("ENDERT_BIN")
+      .env("ENDE_TESTING_RUNTIME_SUMS", self.sums_path.as_path())
+      .env("ENDE_DONT_USE_INTERNAL_BASE_RUNTIME_URL", base_url)
+      .args_vec(all_args)
+      .run()
+  }
+
+  fn assert_exe_runs(&self) {
+    self
+      .context
+      .new_command()
+      .name(self.exe())
+      .run()
+      .assert_matches_text("hello\n");
+  }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+  use sha2::Digest;
+  format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Nothing listens there, so a download attempt fails.
+const NO_RUNTIME_SERVER: &str = "http://127.0.0.1:1/ende-runtime";
+const RUNTIME_SERVER: &str = "http://localhost:4545/ende-runtime";
+
+// (Ende only.)
+#[test]
+fn compile_uses_cached_runtime_archive_that_matches_its_sum() {
+  let test = RuntimeArchiveTest::new();
+  test.cache_path.parent().create_dir_all();
+  test.cache_path.write(&test.archive);
+  let output = test.compile(NO_RUNTIME_SERVER, &[]);
+  output.assert_exit_code(0);
+  assert_not_contains!(output.combined_output(), "Warning");
+  test.assert_exe_runs();
+}
+
+// (Ende only.)
+#[test]
+fn compile_downloads_again_when_cached_runtime_archive_does_not_match() {
+  let test = RuntimeArchiveTest::new();
+  test.cache_path.parent().create_dir_all();
+  test.cache_path.write("tampered");
+  // A trailing slash on the base URL is fine.
+  let output = test.compile(&format!("{RUNTIME_SERVER}/"), &[]);
+  output.assert_exit_code(0);
+  let output = output.combined_output();
+  assert_contains!(
+    output,
+    &format!(
+      "The cached runtime archive {} does not match the SHA-256 sum embedded in ende",
+      test.cache_path
+    )
+  );
+  assert_contains!(output, &test.archive_sum());
+  assert_contains!(output, &sha256_hex(b"tampered"));
+  assert!(test.cache_path.read_to_bytes_if_exists().unwrap() == test.archive);
+  test.assert_exe_runs();
+}
+
+// (Ende only.)
+#[test]
+fn compile_refuses_downloaded_runtime_archive_that_does_not_match() {
+  let test = RuntimeArchiveTest::new();
+  let wrong_sum = sha256_hex(b"another archive");
+  test.write_sums(&wrong_sum);
+  let output = test.compile(RUNTIME_SERVER, &[]);
+  output.assert_exit_code(1);
+  let output = output.combined_output();
+  let archive_name = test.cache_path.file_name().unwrap().to_string_lossy();
+  assert_contains!(
+    output,
+    &format!(
+      "The runtime archive {archive_name} downloaded from {RUNTIME_SERVER}/release/v"
+    )
+  );
+  assert_contains!(output, "does not match the SHA-256 sum embedded in ende");
+  assert_contains!(output, &format!("expected: {wrong_sum}"));
+  assert_contains!(output, &format!("actual:   {}", test.archive_sum()));
+  assert!(!test.cache_path.exists());
+  assert!(!test.exe().exists());
+}
+
+// (Ende only.)
+#[test]
+fn compile_refuses_runtime_archive_without_a_sum() {
+  let test = RuntimeArchiveTest::new();
+  // Refused before any download, which would fail differently.
+  let output = test.compile(NO_RUNTIME_SERVER, &["--engine", "quickjs"]);
+  output.assert_exit_code(1);
+  assert_contains!(
+    output.combined_output(),
+    "No SHA-256 sum for the runtime archive endert-quickjs-"
+  );
+  assert!(!test.exe().exists());
+}
+
+// (Ende only.) `ende desktop` checks its runtime archive (libendert) too. A
+// cached one that doesn't match is kept until a download replaces it, so a
+// process can't delete one another process just wrote. The failed download
+// stops it before it needs anything else (the laufey backends).
+#[test]
+fn desktop_keeps_mismatched_cached_runtime_archive_until_replaced() {
+  let test = RuntimeArchiveTest::new();
+  let cache_path = test.libendert_cache_path();
+  cache_path.parent().create_dir_all();
+  cache_path.write("tampered");
+  let output = test.run("desktop", NO_RUNTIME_SERVER, &[]);
+  output.assert_exit_code(1);
+  let output = output.combined_output();
+  assert_contains!(
+    output,
+    &format!(
+      "The cached runtime archive {cache_path} does not match the SHA-256 sum embedded in ende"
+    )
+  );
+  assert_contains!(output, &format!("expected: {}", "0".repeat(64)));
+  assert_contains!(output, &format!("actual:   {}", sha256_hex(b"tampered")));
+  assert_eq!(cache_path.read_to_string(), "tampered");
 }
 
 #[test]

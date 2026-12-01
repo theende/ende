@@ -64,31 +64,52 @@ Generated from `.github/workflows/release.ts` (regenerate after editing it, as
 with every workflow; see [`ci.md`](./ci.md)). Jobs:
 
 1. **verify** — runs `tools/release/verify_release_tag.ts`.
-2. **build** — one job per target (`aarch64-apple-darwin`,
+2. **build_runtime** — one job per target (`aarch64-apple-darwin`,
    `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-   `x86_64-pc-windows-msvc`), with no shared cache. It fetches the pinned
-   TypeScript 7 compiler for the target (see
-   [TypeScript 7 compiler](#typescript-7-compiler)), builds `ende`, `endert` and
-   the desktop runtime (`endert_desktop`, i.e. libendert), strips them, signs
-   `ende` when the signing secrets exist, smoke tests it (`ende --version`,
-   `Ende.version.ende`, `ende check --unstable-tsc7`), generates a delta patch
-   from the latest published GitHub release (skipped when there is none), and
-   runs `tools/release/package_release.sh`. Linux builds use the same sysroot
-   setup as `ci.ts` (`sysRootConfig` in `.github/workflows/common.ts`), so the
-   binaries link against an old glibc and run on older distributions; the job
-   checks this by running `ende --version` inside the sysroot.
-3. **release** — creates the draft release with
+   `x86_64-pc-windows-msvc`), with no shared cache. It builds `endert` and the
+   desktop runtime (`endert_desktop`, i.e. libendert), strips them and packages
+   them with `tools/release/package_release.sh runtime`. These zips are the
+   exact bytes that ship.
+3. **runtime_sums** — checks each runtime zip against its `.sha256sum` and
+   writes `runtime_sums.txt`: `# version: v<version>`, then `<sha256>  <zip>`
+   for the 8 runtime zips.
+4. **build** — one job per target. It fetches the pinned TypeScript 7 compiler
+   for the target (see [TypeScript 7 compiler](#typescript-7-compiler)), builds
+   `ende` with `ENDE_RUNTIME_SUMS` pointing at `runtime_sums.txt` (see
+   [Runtime archive sums](#runtime-archive-sums)), strips it, signs it when the
+   signing secrets exist, smoke tests it (`ende --version`, `Ende.version.ende`,
+   `ende check --unstable-tsc7`, and `ende compile` for every target from the
+   runtime zips with downloads off, then refusing a swapped zip), generates a
+   delta patch from the latest published GitHub release (skipped when there is
+   none), and runs `tools/release/package_release.sh ende`. Linux builds use the
+   same sysroot setup as `ci.ts` (`sysRootConfig` in
+   `.github/workflows/common.ts`), so the binaries link against an old glibc and
+   run on older distributions; the job checks this by running `ende --version`
+   inside the sysroot.
+5. **release** — creates the draft release with
    `gh release create --draft
    --generate-notes`. A re-run replaces the assets
    of an existing draft and refuses to touch a published release.
-4. **dl_ende_sh** — uploads `endert-*` and `libendert-*` to
+6. **dl_ende_sh** — uploads `endert-*` and `libendert-*` to
    `release/v<version>/` on dl.ende.sh, which `ende compile` and `ende desktop`
    download from, and `ende-<target>.zip` with its `.zip.sha256sum`, which CI's
-   tooling jobs install (`tools/release/fetch_ende.sh`). The delta patches and
-   `ende-<target>.sha256sum` stay on GitHub only.
+   tooling jobs install (`tools/release/fetch_ende.sh`). The delta patches,
+   `ende-<target>.sha256sum` and `runtime_sums.txt` stay on GitHub only. It
+   refuses to run once the tag's GitHub release is published.
+
+Both build phases run `cargo build -p ende -p endert` with the same features and
+differ only in `--bin`, so Cargo resolves the same features for the crates the
+two binaries share as when one command built both. Building `endert` with
+`-p endert` alone would change them.
 
 To rebuild an existing tag (for example after a flaky job), re-run the failed
-jobs, or run the workflow by hand with the `tag` input.
+jobs, or run the workflow by hand with the `tag` input. Re-running only failed
+`build` jobs reuses the runtime zips and `runtime_sums.txt` of the first run.
+Re-running `build_runtime` rebuilds the runtimes, whose bytes differ, so it also
+rebuilds `ende` with new sums; if dl_ende_sh already uploaded the old zips to
+dl.ende.sh, purge its cache for them afterwards
+(`tools/release/purge_cdn_cache.ts`). Once the release is published, don't
+re-run it: its `ende` only accepts the runtime zips it was built with.
 
 Assets per target (`<target>` as above):
 
@@ -102,10 +123,30 @@ Assets per target (`<target>` as above):
 - `ende-<target>.from-<previous version>.bsdiff` and `.bsdiff.sha256sum` — when
   there is a previous published release
 
+and once per release:
+
+- `runtime_sums.txt` — the SHA-256 sums embedded in `ende` (see below)
+
 Every zip also holds the repository's `LICENSE.md` and `NOTICE`: the
 repository's `NOTICE` followed by the `NOTICE.txt` of the embedded TypeScript 7
 compiler. Checksum files read `<sha256>  <file name>`. The QuickJS runtimes
 (`endert-quickjs-*`, used by `ende compile --engine quickjs`) are not built yet.
+
+## Runtime archive sums
+
+`ende compile` and `ende desktop` download `endert-<target>.zip` and
+`libendert-<target>.zip` from dl.ende.sh (or read them from the download cache
+in `<ENDE_DIR>/dl`). A release `ende` embeds the SHA-256 sums of its version's
+runtime zips: `cli/build.rs` reads `runtime_sums.txt` from `ENDE_RUNTIME_SUMS`
+and fails the build unless it is for the version in `cli/lib/version.txt` and
+lists both zips of every release target (`cli/standalone/runtime_sums.rs`).
+`ende` then refuses a downloaded zip that doesn't match, and downloads again a
+cached one that doesn't (the download replaces it). It refuses a runtime it has
+no sum for (such as `--engine quickjs`) before downloading anything. Builds
+without `ENDE_RUNTIME_SUMS` (local, CI, `upgrade --pr`/`--branch`) don't check
+the zips, and use the runtimes next to an `ende` in a `target/` folder when
+there are any; a release `ende` never does. `ENDERT_BIN` and
+`ENDERT_DESKTOP_BIN` are never checked.
 
 ## TypeScript 7 compiler
 
@@ -174,8 +215,8 @@ workflow runs them on every OS when they change.
 
 ## Checking the packaging locally
 
-`tools/release/package_release.sh <target> <bin-dir> <out-dir> <typescript-notice>`
-produces the assets above from a directory of built binaries, so it can be run
-against a local `cargo build --release` to inspect the archives.
-`<typescript-notice>` is the `NOTICE.txt` in the directory `fetch_tsc7.sh`
-unpacked.
+`tools/release/package_release.sh <runtime|ende> <target> <bin-dir> <out-dir> <typescript-notice>`
+produces the assets above from a directory of built binaries (the runtime zips
+or the `ende` ones), so it can be run against a local `cargo build --release` to
+inspect the archives. `<typescript-notice>` is the `NOTICE.txt` in the directory
+`fetch_tsc7.sh` unpacked.

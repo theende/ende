@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 use ende_runtime::*;
 
+// (Ende only.)
+#[path = "standalone/runtime_sums.rs"]
+mod runtime_sums;
+
 /// The lib .d.ts files (in tsc/dts/) that release builds compress into the
 /// binary.
 fn decls() -> &'static [&'static str] {
@@ -522,6 +526,44 @@ fn embed_tsc7(out_dir: &Path) {
   .unwrap();
 }
 
+/// (Ende only.) Embeds the SHA-256 sums of this release's runtime archives,
+/// which `ende compile` and `ende desktop` check their downloads against (see
+/// cli/standalone/runtime_sums.rs), when `ENDE_RUNTIME_SUMS` points at the
+/// release workflow's `runtime_sums.txt`. The file must be for the version in
+/// cli/lib/version.txt and list both archives of every release target. Only
+/// the release workflow sets it; other builds embed no sums and don't check
+/// the archives. Either way it writes `$OUT_DIR/runtime_sums.rs`, which
+/// defines `RUNTIME_SUMS`.
+fn embed_runtime_sums(out_dir: &Path) {
+  const SUMS_ENV: &str = "ENDE_RUNTIME_SUMS";
+  println!("cargo:rerun-if-env-changed={SUMS_ENV}");
+  let generated = out_dir.join("runtime_sums.rs");
+  let Some(path) = env::var_os(SUMS_ENV).map(PathBuf::from) else {
+    std::fs::write(
+      &generated,
+      "pub const RUNTIME_SUMS: Option<&str> = None;\n",
+    )
+    .unwrap();
+    return;
+  };
+
+  println!("cargo:rerun-if-changed={}", path.display());
+  let sums = std::fs::read_to_string(&path)
+    .unwrap_or_else(|e| panic!("{SUMS_ENV}={}: {e}", path.display()));
+  let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+  let version_path = Path::new(&manifest_dir).join("lib/version.txt");
+  println!("cargo:rerun-if-changed={}", version_path.display());
+  let version = std::fs::read_to_string(&version_path).unwrap();
+  if let Err(error) = runtime_sums::validate(&sums, version.trim()) {
+    panic!("{SUMS_ENV}={}: {error}", path.display());
+  }
+  std::fs::write(
+    &generated,
+    format!("pub const RUNTIME_SUMS: Option<&str> = Some({sums:?});\n"),
+  )
+  .unwrap();
+}
+
 fn emit_dts_rerun_if_changed() {
   let dts_dir = Path::new("tsc/dts");
   for entry in std::fs::read_dir(dts_dir).unwrap() {
@@ -644,6 +686,7 @@ fn main() {
   check_decls_unique();
   compress_appimage_runtimes(&out_dir);
   embed_tsc7(&out_dir);
+  embed_runtime_sums(&out_dir);
 
   // Skip building from docs.rs.
   if env::var_os("DOCS_RS").is_some() {

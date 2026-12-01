@@ -2,16 +2,20 @@
 # Copyright 2026 the Ende authors. MIT license.
 #
 # Packages the release binaries for one target into the asset names the
-# clients download:
+# clients download. The release builds the runtimes first, then `ende` with
+# their SHA-256 sums embedded (see .github/workflows/release.ts), so each mode
+# packages one phase:
 #
-#   ende-<target>.zip              `ende upgrade` (cli/tools/upgrade.rs ARCHIVE_NAME)
-#   ende-<target>.sha256sum        SHA-256 of the extracted `ende`, checked after
-#                                  a delta upgrade (`<hash>  <file>` form)
-#   ende-<target>.zip.sha256sum
+# runtime:
 #   endert-<target>.zip            `ende compile` base binary
 #   libendert-<target>.zip         desktop runtime (cli/standalone/binary.rs
 #                                  runtime_archive_name)
 #   <zip>.sha256sum                for each runtime zip
+# ende:
+#   ende-<target>.zip              `ende upgrade` (cli/tools/upgrade.rs ARCHIVE_NAME)
+#   ende-<target>.sha256sum        SHA-256 of the extracted `ende`, checked after
+#                                  a delta upgrade (`<hash>  <file>` form)
+#   ende-<target>.zip.sha256sum
 #   <patch>.sha256sum              for each `*.bsdiff` already in <out-dir>
 #
 # Each zip holds its binary, LICENSE.md and NOTICE at its root. LICENSE.md is
@@ -20,19 +24,28 @@
 # `ende` (in the directory tools/release/fetch_tsc7.sh unpacks). Run it on the
 # binaries exactly as they will ship (stripped and signed).
 #
-# Usage: package_release.sh <target> <bin-dir> <out-dir> <typescript-notice>
+# Usage: package_release.sh <runtime|ende> <target> <bin-dir> <out-dir> <typescript-notice>
 
 set -euo pipefail
 
-if [ $# -ne 4 ]; then
-  echo "Usage: package_release.sh <target> <bin-dir> <out-dir> <typescript-notice>" >&2
+usage="Usage: package_release.sh <runtime|ende> <target> <bin-dir> <out-dir> <typescript-notice>"
+if [ $# -ne 5 ]; then
+  echo "$usage" >&2
   exit 1
 fi
-target=$1
-bin_dir=$(cd "$2" && pwd)
-mkdir -p "$3"
-out_dir=$(cd "$3" && pwd)
-typescript_notice=$4
+mode=$1
+case "$mode" in
+  runtime | ende) ;;
+  *)
+    echo "$usage" >&2
+    exit 1
+    ;;
+esac
+target=$2
+bin_dir=$(cd "$3" && pwd)
+mkdir -p "$4"
+out_dir=$(cd "$4" && pwd)
+typescript_notice=$5
 repo_dir=$(cd "$(dirname "$0")/../.." && pwd)
 if [ ! -f "$typescript_notice" ]; then
   echo "Missing $typescript_notice" >&2
@@ -109,13 +122,16 @@ zip_file() {
   echo "Packaged $archive"
 }
 
+if [ "$mode" = runtime ]; then
+  zip_file "endert-$target.zip" "endert$exe_ext"
+  zip_file "libendert-$target.zip" "$lib_file"
+  exit 0
+fi
+
 ende_file="ende$exe_ext"
 zip_file "ende-$target.zip" "$ende_file"
 # Checksum of the extracted binary, named after the zip without `.zip`.
 write_checksum "$bin_dir/$ende_file" "ende-$target.sha256sum"
-
-zip_file "endert-$target.zip" "endert$exe_ext"
-zip_file "libendert-$target.zip" "$lib_file"
 
 for patch in "$out_dir"/*.bsdiff; do
   [ -e "$patch" ] || continue

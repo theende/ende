@@ -1053,6 +1053,31 @@ console.log("imported", import.meta.url);
           .unwrap(),
       )
     }
+    // (Ende only.) For testing `ende compile`'s runtime archive download (as
+    // dl.ende.sh's `release/v<version>/endert-<target>.zip`): the `endert`
+    // next to this server, zipped. Any version and target get the same zip.
+    (&Method::GET, path)
+      if path.starts_with("/ende-runtime/release/v")
+        && path.rsplit('/').next().unwrap_or("").starts_with("endert-")
+        && path.ends_with(".zip") =>
+    {
+      let endert =
+        env::current_exe()
+          .unwrap()
+          .with_file_name(if cfg!(windows) {
+            "endert.exe"
+          } else {
+            "endert"
+          });
+      let zip_bytes = crate::endert_runtime_archive(&endert);
+      Ok(
+        Response::builder()
+          .status(StatusCode::OK)
+          .header("content-type", "application/zip")
+          .body(UnsyncBoxBody::new(Full::new(Bytes::from(zip_bytes))))
+          .unwrap(),
+      )
+    }
     _ => {
       let uri_path = req.uri().path();
       let mut file_path = testdata_path().to_path_buf();

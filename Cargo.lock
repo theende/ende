@@ -9476,6 +9476,7 @@ dependencies = [
  "crossterm",
  "deno_path_util",
  "file_test_runner",
+ "flate2",
  "fluent-uri",
  "indexmap",
  "inventory",
@@ -9501,6 +9502,7 @@ dependencies = [
  "url",
  "win32job",
  "windows-sys 0.59.0",
+ "zip",
 ]
 
 [[package]]
