@@ -278,6 +278,37 @@ pub fn resolve_cwd(
   }
 }
 
+/// (Ende only.) The current directory as the user reached it, when that
+/// differs from `real` (the real path, as `std::env::current_dir` gives
+/// it): the shell's `$PWD`, after `cd` through a link. Only a `$PWD` that is
+/// absolute, has no `.` or `..` and resolves to the same folder as `real`
+/// is trusted; a stale or unset one gives `None`. Windows has no such
+/// convention.
+#[cfg(unix)]
+pub fn logical_cwd(
+  sys: &(impl sys_traits::EnvVar + sys_traits::FsCanonicalize),
+  real: &Path,
+) -> Option<PathBuf> {
+  use std::os::unix::ffi::OsStrExt;
+
+  let pwd = PathBuf::from(sys.env_var_os("PWD")?);
+  // `Path::components` drops a `.` in the middle, so look at the bytes.
+  let dotted = pwd
+    .as_os_str()
+    .as_bytes()
+    .split(|byte| *byte == b'/')
+    .any(|part| part == b"." || part == b"..");
+  if !pwd.is_absolute() || dotted || pwd == real {
+    return None;
+  }
+  let same = sys.fs_canonicalize(&pwd).ok()?
+    == sys
+      .fs_canonicalize(real)
+      .unwrap_or_else(|_| real.to_path_buf());
+  // Without a trailing `/`, as `real` is.
+  same.then(|| pwd.components().collect())
+}
+
 /// Like `resolve_cwd`, but falls back to a sensible default (the system
 /// root) when the current working directory can't be determined — for
 /// example when it has been unlinked. This matches Node.js semantics where
@@ -695,6 +726,51 @@ pub fn handle_dotenv_not_found(specifier: &str, log_level: Option<log::Level>) {
 #[cfg(test)]
 mod tests {
   use super::is_refused_from_env_files as refused;
+
+  // (Ende only.)
+  #[cfg(unix)]
+  #[test]
+  fn logical_cwd_is_a_pwd_through_a_link_to_the_real_folder() {
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use sys_traits::EnvRemoveVar;
+    use sys_traits::EnvSetVar;
+    use sys_traits::FsCreateDirAll;
+    use sys_traits::FsSymlinkDir;
+    use sys_traits::impls::InMemorySys;
+
+    use super::logical_cwd;
+
+    let sys = InMemorySys::default();
+    sys.fs_create_dir_all("/root/real/m").unwrap();
+    sys.fs_create_dir_all("/root/other").unwrap();
+    sys.fs_symlink_dir("/root/real/m", "/root/link").unwrap();
+    let real = Path::new("/root/real/m");
+    let with_pwd = |pwd: Option<&str>| {
+      match pwd {
+        Some(pwd) => sys.env_set_var("PWD", pwd),
+        None => sys.env_remove_var("PWD"),
+      }
+      logical_cwd(&sys, real)
+    };
+    assert_eq!(
+      with_pwd(Some("/root/link")),
+      Some(PathBuf::from("/root/link"))
+    );
+    assert_eq!(
+      with_pwd(Some("/root/link/")),
+      Some(PathBuf::from("/root/link"))
+    );
+    // the real folder itself, unset, relative, dotted, or another folder
+    assert_eq!(with_pwd(Some("/root/real/m")), None);
+    assert_eq!(with_pwd(None), None);
+    assert_eq!(with_pwd(Some("root/link")), None);
+    assert_eq!(with_pwd(Some("/root/./link")), None);
+    assert_eq!(with_pwd(Some("/root/other/../link")), None);
+    assert_eq!(with_pwd(Some("/root/other")), None);
+    assert_eq!(with_pwd(Some("/root/missing")), None);
+  }
 
   // (Ende only.)
   #[test]

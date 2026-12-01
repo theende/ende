@@ -22,6 +22,7 @@ use deno_semver::package::PackageKind;
 use deno_semver::package::PackageReq;
 use discovery::ConfigFileDiscovery;
 use discovery::ConfigFolder;
+pub use discovery::check_linked_start;
 use discovery::discover_workspace_config_files;
 use ende_maybe_sync::new_rc;
 use indexmap::IndexMap;
@@ -390,6 +391,24 @@ pub enum WorkspaceDiscoverErrorKind {
     keys: &'static str,
     workspace_dir: Url,
     workspace_config: String,
+    reason: String,
+    fix: String,
+  },
+  /// (Ende only.) The folder the user is in was entered through a link, and
+  /// a config only that path passes through declares `isolate` rules or
+  /// `extensions` for code there (see `discovery::check_linked_start`).
+  #[class(type)]
+  #[error(
+    "{ancestor_config} declares {keys} for code in {dir} ({reason}), but {} is a link to {}, and Ende finds config files from the real folder, so they would not apply. {fix}",
+    link.display(),
+    target.display()
+  )]
+  LinkedRulesSkipped {
+    ancestor_config: Url,
+    keys: &'static str,
+    dir: Url,
+    link: PathBuf,
+    target: PathBuf,
     reason: String,
     fix: String,
   },
@@ -3714,6 +3733,120 @@ pub mod test {
         "{nested}"
       );
     }
+  }
+
+  /// (Ende only.) For discovery from `real` when the user reached it as
+  /// `logical`: the config whose rules would be skipped, the folder they
+  /// cover as reached, the link and where it points, and why.
+  #[cfg(unix)]
+  fn linked_rules(
+    sys: &InMemorySys,
+    logical: &str,
+    real: &str,
+  ) -> Option<(Url, Url, PathBuf, PathBuf, String)> {
+    let start = root_dir().join(real);
+    let workspace_dir = workspace_at_start_dir(sys, &start);
+    let result = check_linked_start(
+      sys,
+      &workspace_dir.workspace,
+      &root_dir().join(logical),
+      &start,
+      &Default::default(),
+    );
+    match result {
+      Err(err) => match err.into_kind() {
+        WorkspaceDiscoverErrorKind::LinkedRulesSkipped {
+          ancestor_config,
+          dir,
+          link,
+          target,
+          reason,
+          ..
+        } => Some((ancestor_config, dir, link, target, reason)),
+        other => panic!("unexpected error: {other}"),
+      },
+      Ok(()) => None,
+    }
+  }
+
+  /// (Ende only.) A workspace listing `./link`, a link to `real/m`, and
+  /// `ws`, a workspace that `alias` links to.
+  #[cfg(unix)]
+  fn linked_member_sys() -> InMemorySys {
+    use sys_traits::FsSymlinkDir;
+
+    let sys = InMemorySys::default();
+    sys.fs_insert_json(
+      root_dir().join("root/ende.json"),
+      json!({
+        "workspace": ["./link"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(root_dir().join("real/m/ende.json"), json!({}));
+    sys.fs_insert(root_dir().join("real/m/sub/mod.ts"), "");
+    sys.fs_insert_json(root_dir().join("real/m/examples/ende.json"), json!({}));
+    sys.fs_insert_json(
+      root_dir().join("ws/ende.json"),
+      json!({
+        "workspace": ["./m"],
+        "isolate": { "jsr:@std/csv": { "permissions": [] } },
+      }),
+    );
+    sys.fs_insert_json(root_dir().join("ws/m/ende.json"), json!({}));
+    sys
+      .fs_symlink_dir(root_dir().join("real/m"), root_dir().join("root/link"))
+      .unwrap();
+    sys
+      .fs_symlink_dir(root_dir().join("ws"), root_dir().join("alias"))
+      .unwrap();
+    sys
+  }
+
+  // (Ende only.) A member entered through its link, or a folder in it: the
+  // root's rules would not apply, an error.
+  #[cfg(unix)]
+  #[test]
+  fn test_linked_member_refused() {
+    let sys = linked_member_sys();
+    for (logical, real) in
+      [("root/link", "real/m"), ("root/link/sub", "real/m/sub")]
+    {
+      assert_eq!(
+        linked_rules(&sys, logical, real),
+        Some((
+          file_url("root/ende.json"),
+          dir_url("root/link"),
+          root_dir().join("root/link"),
+          root_dir().join("real/m"),
+          "it lists \"./link\" as a workspace member".to_string(),
+        )),
+        "{logical}"
+      );
+    }
+  }
+
+  // (Ende only.) No refusal for a workspace entered through a link to it
+  // (as /tmp is one to /private/tmp on macOS), a project of its own inside
+  // the linked member, the path as resolved, a start that passes through
+  // the link itself (`ende run link/main.ts` from the root), or when
+  // nothing above the link declares rules.
+  #[cfg(unix)]
+  #[test]
+  fn test_linked_member_unaffected() {
+    let sys = linked_member_sys();
+    assert_eq!(linked_rules(&sys, "alias/m", "ws/m"), None);
+    assert_eq!(
+      linked_rules(&sys, "root/link/examples", "real/m/examples"),
+      None
+    );
+    assert_eq!(linked_rules(&sys, "real/m", "real/m"), None);
+    assert_eq!(linked_rules(&sys, "root/link", "root/link"), None);
+    sys.fs_insert_json(
+      root_dir().join("root/ende.json"),
+      json!({ "workspace": ["./link"] }),
+    );
+    assert_eq!(linked_rules(&sys, "root/link", "real/m"), None);
   }
 
   // (Ende only.) A package a glob link names is linked explicitly: its

@@ -1273,6 +1273,8 @@ impl WorkspaceConfigData {
         frozen_lockfile: None,
         lock_arg: None,
         lockfile_skip_write: true,
+        // (Ende only.) The LSP has no shell `$PWD` to go by.
+        logical_cwd: None,
         no_lock: false,
         vendor: None,
       },

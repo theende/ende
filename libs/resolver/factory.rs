@@ -17,6 +17,7 @@ use ende_config::workspace::WorkspaceDirectoryRc;
 use ende_config::workspace::WorkspaceDiscoverError;
 use ende_config::workspace::WorkspaceDiscoverOptions;
 use ende_config::workspace::WorkspaceDiscoverStart;
+use ende_config::workspace::check_linked_start;
 use ende_maybe_sync::MaybeSend;
 use ende_maybe_sync::MaybeSync;
 use ende_maybe_sync::new_rc;
@@ -116,6 +117,12 @@ pub struct WorkspaceFactoryOptions {
   pub config_discovery: ConfigDiscoveryOption,
   pub frozen_lockfile: Option<bool>,
   pub lock_arg: Option<PathBuf>,
+  /// (Ende only.) The current directory as the user reached it (the
+  /// shell's `$PWD`), when that differs from the real one: discovery
+  /// starts from the real path, so a member entered through a link to it
+  /// is checked against the configs above the link (see
+  /// `check_linked_start`). Only the CLI sets it, on Unix.
+  pub logical_cwd: Option<PathBuf>,
   /// Whether to skip writing to the lockfile.
   pub lockfile_skip_write: bool,
   pub maybe_custom_ende_dir_root: Option<PathBuf>,
@@ -362,6 +369,30 @@ impl<TSys: WorkspaceFactorySys> WorkspaceFactory<TSys> {
           WorkspaceDirectory::empty(resolve_empty_options())
         }
       };
+      // (Ende only.) A start path in the current directory, as the user
+      // reached it.
+      if let (
+        Some(logical_cwd),
+        ConfigDiscoveryOption::Discover { start_paths },
+      ) = (&self.options.logical_cwd, &self.options.config_discovery)
+      {
+        for start in start_paths {
+          if let Ok(relative) = start.strip_prefix(&self.initial_cwd) {
+            // `join("")` would add a trailing `/`.
+            let logical_start = match relative.as_os_str().is_empty() {
+              true => logical_cwd.clone(),
+              false => logical_cwd.join(relative),
+            };
+            check_linked_start(
+              &self.sys,
+              &dir.workspace,
+              &logical_start,
+              start,
+              &resolve_workspace_discover_options(),
+            )?;
+          }
+        }
+      }
       Ok(dir)
     })
   }

@@ -15,6 +15,7 @@ use deno_path_util::url_parent;
 use deno_path_util::url_to_file_path;
 use ende_maybe_sync::new_rc;
 use indexmap::IndexSet;
+use sys_traits::FsCanonicalize;
 use sys_traits::FsMetadata;
 use sys_traits::FsRead;
 use sys_traits::FsReadDir;
@@ -268,30 +269,16 @@ fn find_skipped_rules<TSys: FsRead + FsMetadata + FsReadDir>(
     ) else {
       continue;
     };
-    let json = &config.json;
-    let has_workspace = json.workspace.is_some();
-    let keys = match (json.isolate.is_some(), json.extensions.is_some()) {
-      (true, true) => "\"isolate\" and \"extensions\"",
-      (true, false) => "\"isolate\"",
-      (false, true) => "\"extensions\"",
-      (false, false) => {
-        if has_workspace {
-          stops.push(config.specifier.clone());
-        }
-        continue;
+    let has_workspace = config.json.workspace.is_some();
+    let Some(keys) = rules_keys(&config) else {
+      if has_workspace {
+        stops.push(config.specifier.clone());
       }
+      continue;
     };
-    let folder = ConfigFolder(config.clone());
-    let folder_url = folder.folder_url();
-    let rule_reason =
-      rule_inside(json.isolate.as_ref(), &folder_url, workspace_dir);
-    let from_rule = rule_reason.is_some();
-    let reason = rule_reason.or_else(|| {
-      has_workspace
-        .then(|| member_overlapping(sys, &folder, workspace_dir, opts))
-        .flatten()
-    });
-    if let Some(reason) = reason {
+    if let Some((reason, from_rule)) =
+      skip_reason(sys, &config, workspace_dir, opts)
+    {
       let root_path = url_to_file_path(&config.specifier)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| config.specifier.to_string());
@@ -313,16 +300,8 @@ fn find_skipped_rules<TSys: FsRead + FsMetadata + FsReadDir>(
       } else {
         format!("Pass --config {root_path}.")
       };
-      // A folder a rule reaches into may be a project of its own: naming
-      // its own config is the explicit way to run it without the rules.
-      if from_rule
-        && let Some(own) = workspace_config
-          .and_then(|config| url_to_file_path(&config.specifier).ok())
-      {
-        fix.push_str(&format!(
-          " To run it on its own, without those rules, pass --config {}.",
-          own.display()
-        ));
+      if from_rule {
+        fix.push_str(&run_on_its_own(workspace_config));
       }
       return Some(SkippedRules {
         ancestor_config: config.specifier.clone(),
@@ -340,6 +319,160 @@ fn find_skipped_rules<TSys: FsRead + FsMetadata + FsReadDir>(
     }
   }
   None
+}
+
+/// (Ende only.) Which of `isolate` and `extensions` `config` declares, as
+/// the error names them.
+fn rules_keys(config: &ConfigFileRc) -> Option<&'static str> {
+  match (
+    config.json.isolate.is_some(),
+    config.json.extensions.is_some(),
+  ) {
+    (true, true) => Some("\"isolate\" and \"extensions\""),
+    (true, false) => Some("\"isolate\""),
+    (false, true) => Some("\"extensions\""),
+    (false, false) => None,
+  }
+}
+
+/// (Ende only.) Why the rules of `config`, a config above `dir`, cover code
+/// in `dir` (see [`check_ancestor_rules`]), and whether the reason is one of
+/// its folder rules.
+fn skip_reason<TSys: FsRead + FsMetadata + FsReadDir>(
+  sys: &TSys,
+  config: &ConfigFileRc,
+  dir: &Url,
+  opts: &WorkspaceDiscoverOptions,
+) -> Option<(String, bool)> {
+  let folder = ConfigFolder(config.clone());
+  if let Some(reason) =
+    rule_inside(config.json.isolate.as_ref(), &folder.folder_url(), dir)
+  {
+    return Some((reason, true));
+  }
+  if !folder.has_workspace_members() {
+    return None;
+  }
+  member_overlapping(sys, &folder, dir, opts).map(|reason| (reason, false))
+}
+
+/// (Ende only.) A folder a rule reaches into may be a project of its own:
+/// naming its own config is the explicit way to run it without the rules.
+fn run_on_its_own(workspace_config: Option<&ConfigFileRc>) -> String {
+  workspace_config
+    .and_then(|config| url_to_file_path(&config.specifier).ok())
+    .map(|own| {
+      format!(
+        " To run it on its own, without those rules, pass --config {}.",
+        own.display()
+      )
+    })
+    .unwrap_or_default()
+}
+
+/// (Ende only.) Errors when the folder the user is in was entered through a
+/// link, and the config of a folder only that path passes through declares
+/// `isolate` rules or `extensions` for code in it (see
+/// [`check_ancestor_rules`] for when they do). Discovery starts from the
+/// real path (`start`), so it never sees those configs.
+///
+/// `logical_start` is `start` as the user reached it (from the shell's
+/// `$PWD`). Its ancestors that resolve to a folder discovery looked in (an
+/// ancestor of `start`) were already looked at, by discovery and
+/// [`check_ancestor_rules`]; only the others are. Nothing is discovered
+/// again. Windows has no `$PWD` convention (and junctions stay as written
+/// in the current directory), and the LSP has no shell, so neither passes a
+/// logical start.
+pub fn check_linked_start<
+  TSys: FsRead + FsMetadata + FsReadDir + FsCanonicalize,
+>(
+  sys: &TSys,
+  workspace: &Workspace,
+  logical_start: &Path,
+  start: &Path,
+  opts: &WorkspaceDiscoverOptions,
+) -> Result<(), WorkspaceDiscoverError> {
+  // A file named on the command line (`ende fmt a.ts`): its folder.
+  let (logical_start, start) = match sys.fs_is_dir_no_err(start) {
+    true => (logical_start, start),
+    false => match (logical_start.parent(), start.parent()) {
+      (Some(logical), Some(real)) => (logical, real),
+      _ => return Ok(()),
+    },
+  };
+  // The folders discovery looked in, as they resolve: `start` may itself
+  // pass through a link (`ende run link/main.ts`).
+  let seen = start
+    .ancestors()
+    .filter_map(|ancestor| sys.fs_canonicalize(ancestor).ok())
+    .collect::<Vec<_>>();
+  let workspace_config = workspace.root_ende_json();
+  let root = workspace_config.map(|_| {
+    let root = workspace.root_dir_path();
+    sys.fs_canonicalize(&root).unwrap_or(root)
+  });
+  let config_file_names =
+    ConfigFile::resolve_config_file_names(opts.additional_config_file_names);
+  // The highest folder of `logical_start` up to which the path is the real
+  // one, as written and as it resolves: the link (or the folder in it).
+  let mut link: Option<(&Path, PathBuf)> = None;
+  // The folder the code is in: the workspace root, as reached.
+  let mut dir = logical_start;
+  let mut linked = false;
+  for ancestor in logical_start.ancestors() {
+    let real = sys.fs_canonicalize(ancestor).ok();
+    if let Some(real) = real.filter(|real| seen.contains(real)) {
+      if !linked {
+        if root.as_ref().is_none_or(|root| real.starts_with(root)) {
+          dir = ancestor;
+        }
+        link = Some((ancestor, real));
+      }
+      continue;
+    }
+    linked = true;
+    let Some((link, target)) = &link else {
+      return Ok(());
+    };
+    let Ok(Some(config)) = ConfigFile::maybe_find_in_folder(
+      sys,
+      opts.ende_json_cache,
+      ancestor,
+      &config_file_names,
+    ) else {
+      continue;
+    };
+    let Some(keys) = rules_keys(&config) else {
+      continue;
+    };
+    let Ok(dir_url) = url_from_directory_path(dir) else {
+      return Ok(());
+    };
+    if let Some((reason, from_rule)) = skip_reason(sys, &config, &dir_url, opts)
+    {
+      let mut fix = format!(
+        "Put the folder itself at {} instead of a link to it (a link from {} to it keeps that path working).",
+        link.display(),
+        target.display(),
+      );
+      if from_rule {
+        fix.push_str(&run_on_its_own(workspace_config));
+      }
+      return Err(
+        WorkspaceDiscoverErrorKind::LinkedRulesSkipped {
+          ancestor_config: config.specifier.clone(),
+          keys,
+          dir: dir_url,
+          link: link.to_path_buf(),
+          target: target.clone(),
+          reason,
+          fix,
+        }
+        .into(),
+      );
+    }
+  }
+  Ok(())
 }
 
 /// (Ende only.) The first `isolate` folder rule of the config in

@@ -1,0 +1,106 @@
+{
+  // (Ende only.) A member folder that is a link to a folder outside the
+  // workspace: entered with `cd`, Ende finds config files from the real
+  // folder, so the root's "isolate" rules would silently not apply. The
+  // shell's $PWD tells Ende the path it was entered by.
+  "tempDir": true,
+  "if": "unix",
+  "tests": {
+    "entered_through_the_link_is_refused": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "root/link",
+          "envs": { "PWD": "$PWD" },
+          "args": "run --quiet -A main.ts",
+          "output": "linked.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // Without $PWD, Ende can't tell the folder was entered through the
+    // link, and runs it on its own: a gap this documents.
+    "without_pwd_it_runs_on_its_own": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "root/link",
+          "envs": { "PWD": "/" },
+          "args": "run --quiet -A main.ts",
+          "output": "home: string\n"
+        }
+      ]
+    },
+    // From the root, a path through the link finds the root's config, and
+    // its rules apply...
+    "from_the_root_the_rules_apply": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "root",
+          "envs": { "PWD": "$PWD" },
+          "args": "run --quiet -A link/main.ts",
+          "output": "[WILDCARD]sandboxed: NotCapable\n"
+        }
+      ]
+    },
+    // ...but the entrypoint resolves to its real path, outside the member,
+    // so the member's own config doesn't: the error doesn't suggest it.
+    "from_the_root_the_members_imports_dont_apply": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "root",
+          "envs": { "PWD": "$PWD" },
+          "args": "run --quiet -A link/mapped.ts",
+          "output": "error: Import \"z\" not a dependency[WILDCARD]",
+          "exitCode": 1
+        }
+      ]
+    },
+    // A workspace entered through a link to it is no linked member: no
+    // refusal (as on macOS, where /tmp is a link to /private/tmp).
+    "a_linked_workspace_runs": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "alias/m",
+          "envs": { "PWD": "$PWD" },
+          "args": "run --quiet -A mapped.ts",
+          "output": "[WILDCARD]sandboxed: NotCapable\n"
+        }
+      ]
+    },
+    // The fix the error suggests: the folder in the workspace, and a link
+    // to it from outside. The root's rules and the member's config apply.
+    "a_link_into_the_workspace_runs": {
+      "steps": [
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write link.ts",
+          "output": ""
+        },
+        {
+          "cwd": "m_link",
+          "envs": { "PWD": "$PWD" },
+          "args": "run --quiet -A mapped.ts",
+          "output": "[WILDCARD]sandboxed: NotCapable\n"
+        }
+      ]
+    }
+  }
+}

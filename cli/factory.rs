@@ -612,7 +612,8 @@ impl CliFactory {
             .into_owned()
         }
       };
-      let options = new_workspace_factory_options(&initial_cwd, &self.flags);
+      let options =
+        new_workspace_factory_options(&self.sys(), &initial_cwd, &self.flags);
       let mut factory =
         CliWorkspaceFactory::new(self.sys(), initial_cwd, options);
       if let Some(workspace_dir) = &self.overrides.workspace_directory {
@@ -1399,10 +1400,24 @@ impl CliFactory {
 }
 
 fn new_workspace_factory_options(
+  sys: &CliSys,
   initial_cwd: &Path,
   flags: &Flags,
 ) -> ende_resolver::factory::WorkspaceFactoryOptions {
+  // (Ende only.) For discovery from the current directory only: a config
+  // named with --config is the user's choice of root.
+  #[cfg(unix)]
+  let logical_cwd = match flags.config_flag {
+    ConfigFlag::Discover => crate::util::env::logical_cwd(sys, initial_cwd),
+    ConfigFlag::Path(_) | ConfigFlag::Disabled => None,
+  };
+  #[cfg(not(unix))]
+  let logical_cwd = {
+    let _ = sys;
+    None
+  };
   ende_resolver::factory::WorkspaceFactoryOptions {
+    logical_cwd,
     additional_config_file_names: if matches!(
       flags.subcommand,
       EndeSubcommand::Publish(..)
