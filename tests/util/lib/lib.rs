@@ -234,29 +234,6 @@ pub fn endert_exe_path() -> PathRef {
   PathRef::new(p)
 }
 
-/// (Ende only.) The `endert` at `endert_path` zipped as a runtime archive
-/// (`endert-<target>.zip`) holds it. The same `endert` always gives the same
-/// bytes, so the test server's copy and a test's copy have the same SHA-256.
-pub fn endert_runtime_archive(endert_path: &std::path::Path) -> Vec<u8> {
-  let endert = std::fs::read(endert_path).unwrap();
-  let mut zip_bytes = Vec::new();
-  let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
-  let options = zip::write::SimpleFileOptions::default()
-    .compression_method(zip::CompressionMethod::Stored)
-    .last_modified_time(zip::DateTime::default())
-    .unix_permissions(0o755)
-    .large_file(endert.len() > u32::MAX as usize);
-  let name = if cfg!(windows) {
-    "endert.exe"
-  } else {
-    "endert"
-  };
-  writer.start_file(name, options).unwrap();
-  writer.write_all(&endert).unwrap();
-  writer.finish().unwrap();
-  zip_bytes
-}
-
 pub fn prebuilt_tool_path(tool: &str) -> PathRef {
   let mut exe = tool.to_string();
   exe.push_str(if cfg!(windows) { ".exe" } else { "" });

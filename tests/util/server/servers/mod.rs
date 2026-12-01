@@ -1069,7 +1069,7 @@ console.log("imported", import.meta.url);
           } else {
             "endert"
           });
-      let zip_bytes = crate::endert_runtime_archive(&endert);
+      let zip_bytes = endert_runtime_archive(&endert);
       Ok(
         Response::builder()
           .status(StatusCode::OK)
@@ -1403,6 +1403,30 @@ pub fn custom_headers(
   }
 
   response
+}
+
+/// (Ende only.) The `endert` at `endert_path` zipped as a runtime archive
+/// (`endert-<target>.zip`) holds it. The same `endert` always gives the same
+/// bytes, so tests can fetch it once to learn its SHA-256.
+fn endert_runtime_archive(endert_path: &std::path::Path) -> Vec<u8> {
+  use std::io::Write;
+  let endert = std::fs::read(endert_path).unwrap();
+  let mut zip_bytes = Vec::new();
+  let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+  let options = zip::write::SimpleFileOptions::default()
+    .compression_method(zip::CompressionMethod::Stored)
+    .last_modified_time(zip::DateTime::default())
+    .unix_permissions(0o755)
+    .large_file(endert.len() > u32::MAX as usize);
+  let name = if cfg!(windows) {
+    "endert.exe"
+  } else {
+    "endert"
+  };
+  writer.start_file(name, options).unwrap();
+  writer.write_all(&endert).unwrap();
+  writer.finish().unwrap();
+  zip_bytes
 }
 
 fn sha2_digest(data: &[u8]) -> String {

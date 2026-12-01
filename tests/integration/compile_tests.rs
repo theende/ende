@@ -92,10 +92,11 @@ fn compile_reports_ende_version() {
 /// (Ende only.) Checks `ende compile`'s runtime archive check in a build
 /// without embedded sums: `ENDE_TESTING_RUNTIME_SUMS` supplies them and turns
 /// off the `target/` lookup, so `ende compile` reads the cache or downloads
-/// from the test server (`/ende-runtime`, which serves the local `endert`).
+/// from the test server (`/ende-runtime`, which serves the local `endert`,
+/// zipped the same way every time).
 struct RuntimeArchiveTest {
   context: TestContext,
-  /// The local `endert`, zipped as the test server serves it.
+  /// The local `endert`, zipped, as the test server serves it.
   archive: Vec<u8>,
   /// Where `ende compile` caches this host's `endert` archive.
   cache_path: util::PathRef,
@@ -128,8 +129,10 @@ impl RuntimeArchiveTest {
       .ende_dir()
       .path()
       .join(format!("dl/release/v{version}/endert-{target}.zip"));
+    let archive_url =
+      format!("{RUNTIME_SERVER}/release/v{version}/endert-{target}.zip");
     let test = Self {
-      archive: util::endert_runtime_archive(util::endert_exe_path().as_path()),
+      archive: fetch(&archive_url),
       cache_path,
       sums_path: dir.path().join("runtime_sums.txt"),
       context,
@@ -212,6 +215,17 @@ impl RuntimeArchiveTest {
       .run()
       .assert_matches_text("hello\n");
   }
+}
+
+fn fetch(url: &str) -> Vec<u8> {
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+  runtime.block_on(async {
+    let response = reqwest::get(url).await.unwrap().error_for_status().unwrap();
+    response.bytes().await.unwrap().to_vec()
+  })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
