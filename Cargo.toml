@@ -217,7 +217,7 @@ jsonc-parser = { version = "0.32.1", features = ["serde"] }
 lazy-regex = "3"
 libc = "0.2.168"
 liblzma = { version = "0.4.6", features = ["static"] }
-libz-sys = { version = "1.1.20", default-features = false }
+libz-sys = { version = "=1.1.20", default-features = false } # held: 1.1.33's zlib-ng 2.3.3 makes CMake pick the DLL C runtime, which breaks Windows +crt-static links
 log = { version = "0.4.28", features = ["kv"] }
 lsp-types = { package = "ls-types", version = "=0.0.3" }
 memchr = "2.7.4"
