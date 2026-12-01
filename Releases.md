@@ -5,6 +5,65 @@ https://github.com/theende/ende/releases
 
 We also have one-line install commands at: https://ende.sh
 
+### 2026.12.01 / 2026.12.01
+
+- feat(auth): send auth tokens only to the host they name
+- feat(cli): JSON and plain output, a tokens file, safer env files, and
+  localStorage out of the cache
+- feat(cli): exit 2 for usage errors, no colour in pipes, and no bare-word
+  scripts
+- feat(cli): help with examples and docs links, and one meaning per short flag
+- feat(cli): rename audit to grants, fix the approval prompt, and stop reading
+  Deno's folders
+- feat(compile): verify runtime archives against hashes embedded at release
+- feat(extensions): pin extensions in the lockfile and re-confirm changes
+- feat(extensions): type extension imports for ende check and the editor
+- feat(fs): add Ende.openRoot for traversal-resistant file access
+- feat(isolate): opt-in lazy start for sandboxes, and faster large values
+- feat(isolate): opt-in sync calls, most-specific rules, and no shared memory
+  across sandboxes
+- feat(isolate): parse per-package permission rules and report them with ende
+  audit
+- feat(isolate): pass classes, objects and callbacks across the sandbox boundary
+- feat(isolate): pass roots into sandboxes, nest rules, and keep sandboxes from
+  writing code
+- feat(isolate): pin sandbox grants in ende.lock, apply package manifests, and
+  type sandboxed imports
+- feat(isolate): run sandboxed packages in their own worker with narrowed
+  permissions
+- feat(permissions): stop allowing imports from deno.land by default
+- feat(pm): safe concurrent add/remove, merged lockfile writes, and network
+  timeouts
+- feat: add sandboxed extensions (extension: imports)
+- feat: upgrade to Unicode 17
+- fix(cache): refuse redirects from remote modules to other schemes
+- fix(check): match the type checker's Unicode data to the engine
+- fix(cli): don't declare the private-folder builder mutable on Windows
+- fix(cli): say which DENO_* names are ignored, and link grants to its docs
+- fix(core): keep the event loop alive while refed immediates are queued
+- fix(deps): hold libz-sys at 1.1.20 for Windows static-CRT builds
+- fix(desktop): extract zip archives through a root
+- fix(env): keep a project's env file from outranking the user's settings
+- fix(eval): accept allow flags again alongside the forced allow-all
+- fix(extensions): type remote and jsr extensions in check and the editor
+- fix(fetch): don't send this machine's traffic through an environment proxy
+- fix(fs): deny renaming a directory that holds a denied path
+- fix(isolate): name the same entry in a refusal on every file system
+- fix(isolate): refuse sandbox rules Ende would otherwise skip
+- fix(lockfile): name --frozen=false when lock.frozen freezes ende install
+- fix(lsp): send plain text for test failures, and update tests for Stage 3
+  colour and exit codes
+- fix(permissions): make deny rules hold through symlinks, and in eval
+- fix(tests): keep zip and zlib out of the shared test library
+- fix(windows): keep the tokens file and localStorage out of the roaming profile
+- fix(workspace): refuse to drop an outer workspace's sandbox rules
+- fix(workspace): refuse to skip sandbox rules for a member entered through a
+  link
+- fix: clearer errors and small fixes for extensions, sandboxes and lockfiles
+- fix: don't abort when stderr closes, and stop a task's whole tree on a second
+  Ctrl-C
+- fix: resolve gpu-allocator to the windows crate wgpu-hal uses
+
 ### 2026.11.09 / 2026.11.09
 
 - feat(check): cache passing TypeScript 7 checks

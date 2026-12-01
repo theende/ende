@@ -107,5 +107,53 @@
     "@std/yaml@1.3.0": {
       "integrity": "b250103854378b8b36cbff0fe95aec017d3d9ce86b489c67605180c602fb4922"
     }
+  },
+  "workspace": {
+    "links": {
+      "jsr:@ende/assert@2026.10.15": {},
+      "jsr:@ende/async@2026.10.15": {},
+      "jsr:@ende/bytes@2026.10.15": {},
+      "jsr:@ende/cache@2026.10.15": {},
+      "jsr:@ende/cbor@2026.10.15": {},
+      "jsr:@ende/chronver@2026.10.17": {},
+      "jsr:@ende/cli@2026.10.15": {},
+      "jsr:@ende/collections@2026.10.15": {},
+      "jsr:@ende/crypto@2026.10.15": {},
+      "jsr:@ende/csv@2026.10.15": {},
+      "jsr:@ende/data-structures@2026.10.15": {},
+      "jsr:@ende/datetime@2026.10.15": {},
+      "jsr:@ende/dotenv@2026.10.15": {},
+      "jsr:@ende/encoding@2026.10.15": {},
+      "jsr:@ende/expect@2026.10.15": {},
+      "jsr:@ende/fmt@2026.10.15": {},
+      "jsr:@ende/front-matter@2026.10.15": {},
+      "jsr:@ende/fs@2026.10.15": {},
+      "jsr:@ende/html@2026.10.15": {},
+      "jsr:@ende/http@2026.10.15": {},
+      "jsr:@ende/ini@2026.10.15": {},
+      "jsr:@ende/internal@2026.10.15": {},
+      "jsr:@ende/io@2026.10.15": {},
+      "jsr:@ende/json@2026.10.15": {},
+      "jsr:@ende/jsonc@2026.10.15": {},
+      "jsr:@ende/markdown@2026.10.17": {},
+      "jsr:@ende/math@2026.10.15": {},
+      "jsr:@ende/media-types@2026.10.15": {},
+      "jsr:@ende/msgpack@2026.10.15": {},
+      "jsr:@ende/net@2026.10.15": {},
+      "jsr:@ende/path@2026.10.15": {},
+      "jsr:@ende/random@2026.10.15": {},
+      "jsr:@ende/regexp@2026.10.15": {},
+      "jsr:@ende/semver@2026.10.15": {},
+      "jsr:@ende/streams@2026.10.15": {},
+      "jsr:@ende/tar@2026.10.15": {},
+      "jsr:@ende/testing@2026.10.15": {},
+      "jsr:@ende/text@2026.10.15": {},
+      "jsr:@ende/toml@2026.10.15": {},
+      "jsr:@ende/ulid@2026.10.15": {},
+      "jsr:@ende/uuid@2026.10.15": {},
+      "jsr:@ende/webgpu@2026.10.15": {},
+      "jsr:@ende/xml@2026.10.15": {},
+      "jsr:@ende/yaml@2026.10.15": {}
+    }
   }
 }
