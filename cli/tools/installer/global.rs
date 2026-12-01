@@ -1129,9 +1129,15 @@ mod tests {
     let installation_dir =
       super::get_installer_bin_dir(&cwd, install_flags_global.root.as_deref())
         .unwrap();
+    // Cache into a temp folder, not the real cache. The installer doesn't
+    // read `cache_path`, so it stays out of the shim. (Ende only.)
+    let cache_dir = TempDir::new();
+    let mut flags = flags.clone();
+    flags.internal.cache_path =
+      Some(cache_dir.path().join("cache").to_path_buf());
     super::setup_config_dir(
       &binary_name_and_url,
-      flags,
+      &flags,
       &cwd,
       &installation_dir,
       None,
@@ -1143,7 +1149,7 @@ mod tests {
     super::create_install_shim(
       &binary_name_and_url,
       &cwd,
-      flags,
+      &flags,
       &install_flags_global,
     )
   }

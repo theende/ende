@@ -4814,6 +4814,18 @@ declare namespace Ende {
 
     /** Revokes a permission, and resolves to the state of the permission.
      *
+     * Revoking a scoped descriptor, such as `{ name: "read", path }`, only
+     * removes granted entries that cover that path. Under a blanket grant
+     * (`--allow-read` with no list) there is no such entry, so nothing changes
+     * and the state stays `"granted"`. Under a list grant (`--allow-read=a,b`)
+     * the whole entry that covers the path is removed, which can be wider than
+     * the path itself. Check the returned state. To give up a path for good,
+     * run with `--deny-read=<path>`, or revoke the whole permission
+     * (`{ name: "read" }`) and request again only what you still need.
+     *
+     * Sandboxed packages follow the app's live permissions, so a revoke
+     * reaches them exactly as it reaches the app. (Ende only.)
+     *
      * ```ts
      * import { assert } from "jsr:@ende/assert";
      *
@@ -4824,6 +4836,18 @@ declare namespace Ende {
     revoke(desc: PermissionDescriptor): Promise<PermissionStatus>;
 
     /** Revokes a permission, and returns the state of the permission.
+     *
+     * Revoking a scoped descriptor, such as `{ name: "read", path }`, only
+     * removes granted entries that cover that path. Under a blanket grant
+     * (`--allow-read` with no list) there is no such entry, so nothing changes
+     * and the state stays `"granted"`. Under a list grant (`--allow-read=a,b`)
+     * the whole entry that covers the path is removed, which can be wider than
+     * the path itself. Check the returned state. To give up a path for good,
+     * run with `--deny-read=<path>`, or revoke the whole permission
+     * (`{ name: "read" }`) and request again only what you still need.
+     *
+     * Sandboxed packages follow the app's live permissions, so a revoke
+     * reaches them exactly as it reaches the app. (Ende only.)
      *
      * ```ts
      * import { assert } from "jsr:@ende/assert";

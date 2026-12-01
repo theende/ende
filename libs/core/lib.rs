@@ -314,12 +314,24 @@ mod tests {
 
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
       .join("rebuild_async_stubs.js");
+    // Keep the spawned ende out of the user's cache, config and data
+    // folders. (Ende only.)
+    #[allow(clippy::disallowed_methods, reason = "test code")]
+    let scratch = std::env::temp_dir().join(format!(
+      "ende_core_rebuild_async_stubs_{}",
+      std::process::id()
+    ));
     let status = Command::new(&ende)
       .args(["run", "-A", path.as_os_str().to_str().unwrap(), "--check"])
+      .env("ENDE_DIR", scratch.join("cache"))
+      .env("XDG_CONFIG_HOME", scratch.join("config"))
+      .env("XDG_DATA_HOME", scratch.join("data"))
       .stderr(Stdio::null())
       .stdout(Stdio::null())
       .status()
       .unwrap();
+    #[allow(clippy::disallowed_methods, reason = "test code")]
+    let _ = std::fs::remove_dir_all(&scratch);
     assert!(
       status.success(),
       "Async stubs were not updated, or 'rebuild_async_stubs.js' failed for some other reason"

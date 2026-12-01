@@ -368,6 +368,20 @@ impl CliFactory {
     )
   }
 
+  /// In-process tests must not write to the real cache folder, so fail
+  /// loudly when a test reaches it without a scratch one. (Ende only.)
+  #[cfg(test)]
+  fn assert_scratch_cache_dir(&self) {
+    let has_ende_dir =
+      ende_env::var_os("ENDE_DIR").is_some_and(|dir| !dir.is_empty());
+    assert!(
+      self.flags.internal.cache_path.is_some() || has_ende_dir,
+      "an in-process test reached Ende's cache folder without a scratch one; \
+       set `flags.internal.cache_path` to a temp folder (or set ENDE_DIR) so \
+       it doesn't write to the real cache"
+    );
+  }
+
   pub fn caches(&self) -> Result<&Arc<Caches>, AnyError> {
     self.services.caches.get_or_try_init(|| {
       let cli_options = self.cli_options()?;
@@ -574,6 +588,9 @@ impl CliFactory {
 
   fn workspace_factory(&self) -> Result<&Arc<CliWorkspaceFactory>, AnyError> {
     self.services.workspace_factory.get_or_try_init(|| {
+      // Every cache folder the factory hands out comes from here.
+      #[cfg(test)]
+      self.assert_scratch_cache_dir();
       let initial_cwd = match self.overrides.initial_cwd.clone() {
         Some(v) => v,
         // For modes that don't depend on a real cwd (REPL, eval), fall back
