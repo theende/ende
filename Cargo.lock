@@ -2980,6 +2980,7 @@ dependencies = [
  "deno_error",
  "deno_media_type",
  "deno_path_util",
+ "deno_terminal",
  "ende_env",
  "ende_maybe_sync",
  "http",

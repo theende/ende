@@ -14,7 +14,7 @@ path = "./lib.rs"
 
 [features]
 default = ["file_fetcher"]
-file_fetcher = ["async-trait", "base64", "chrono", "data-url", "http"]
+file_fetcher = ["async-trait", "base64", "chrono", "data-url", "deno_terminal", "http"]
 sync = []
 
 [dependencies]
@@ -27,6 +27,8 @@ data-url = { workspace = true, optional = true }
 deno_error = { workspace = true, features = ["url"] }
 deno_media_type = { workspace = true, features = ["decoding"] }
 deno_path_util.workspace = true
+# (Ende only.) The colour of "Warning".
+deno_terminal = { workspace = true, optional = true }
 ende_env.workspace = true
 ende_maybe_sync.workspace = true
 http = { workspace = true, optional = true }

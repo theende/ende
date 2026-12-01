@@ -121,7 +121,9 @@ DENO_AUDIT_PERMISSIONS, which are ignored.
                                     %APPDATA%\ende on Windows (a roaming profile
                                     folder) or ~/.config/ende. Tokens aren't
                                     sent over plain http, except to this
-                                    machine.
+                                    machine. A token goes only to the host it
+                                    names; *.example.com covers its subdomains,
+                                    but not example.com.
                                      (e.g. "abcde12345@deno.land;54321edcba@github.com")
   ENDE_CACHE_DB_MODE                Controls whether Web cache should use disk
                                     based or in-memory database.

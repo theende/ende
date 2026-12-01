@@ -16,8 +16,8 @@ pub static ENV_VARS: &[EnvVar] = &[
   },
   EnvVar {
     name: "ENDE_AUTH_TOKENS",
-    // (Ende only.) The tokens file.
-    description: "A semi-colon separated list of bearer tokens and hostnames\nto use when fetching remote modules from private repositories.\nChild processes inherit it. Tokens can also go in the auth_tokens\nfile of Ende's config folder, one per line (mode 600), which stays\nout of the environment (an ende you start still reads it, and so can\nany program with read access to that folder); this variable wins for\na host both name. Tokens from an env file (--env-file) rank after this\nvariable's and the auth_tokens file's, and aren't visible under this\nname. The config folder is $XDG_CONFIG_HOME/ende, else ~/Library/Application\nSupport/ende on macOS, %APPDATA%\\ende on Windows (a roaming profile\nfolder) or ~/.config/ende. Tokens aren't sent over plain http, except\nto this machine.",
+    // (Ende only.) The tokens file; exact host matching and `*.`.
+    description: "A semi-colon separated list of bearer tokens and hostnames\nto use when fetching remote modules from private repositories.\nChild processes inherit it. Tokens can also go in the auth_tokens\nfile of Ende's config folder, one per line (mode 600), which stays\nout of the environment (an ende you start still reads it, and so can\nany program with read access to that folder); this variable wins for\na host both name. Tokens from an env file (--env-file) rank after this\nvariable's and the auth_tokens file's, and aren't visible under this\nname. The config folder is $XDG_CONFIG_HOME/ende, else ~/Library/Application\nSupport/ende on macOS, %APPDATA%\\ende on Windows (a roaming profile\nfolder) or ~/.config/ende. Tokens aren't sent over plain http, except\nto this machine. A token goes only to the host it names; *.example.com\ncovers its subdomains, but not example.com.",
     example: Some(r#"(e.g. "abcde12345@deno.land;54321edcba@github.com")"#),
   },
   EnvVar {
