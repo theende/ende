@@ -370,8 +370,18 @@ pub fn extension_loader_permissions(
   desc_parser: Arc<RuntimePermissionDescriptorParser<CliSys>>,
   source: &ModuleSpecifier,
 ) -> Result<PermissionsContainer, JsErrorBox> {
-  let allow_read = extension_directory(source)
-    .map(|dir| vec![dir.to_string_lossy().into_owned()]);
+  let directory = extension_directory(source);
+  // (Ende only.) No grant or flag widens this, so the denial says why
+  // instead of naming --allow-read.
+  let scope = match &directory {
+    Some(dir) => format!(
+      "its imports may only load files in its own folder ({})",
+      dir.display()
+    ),
+    None => "a remote extension's imports can't load local files".to_string(),
+  };
+  let allow_read =
+    directory.map(|dir| vec![dir.to_string_lossy().into_owned()]);
   let permissions = Permissions::from_options(
     desc_parser.as_ref(),
     &PermissionsOptions {
@@ -384,7 +394,8 @@ pub fn extension_loader_permissions(
   .map_err(to_js_error)?;
   Ok(
     PermissionsContainer::new(desc_parser, permissions)
-      .with_import_symlinks_resolved(),
+      .with_import_symlinks_resolved()
+      .with_import_scope(scope),
   )
 }
 
@@ -406,6 +417,11 @@ impl ExtensionWorkerProvider for CliExtensionWorkerProvider {
       &prepared.options,
     )
     .map_err(to_js_error)?;
+    // (Ende only.) So a denial can say what in the grant denied it.
+    ende_runtime::ende_permissions::set_extension_grant(
+      name,
+      &prepared.options,
+    );
     Ok(ExtensionWorkerSpec {
       main_module: harness_module_url(&prepared.source, &prepared.exports)?,
       permissions: PermissionsContainer::new(

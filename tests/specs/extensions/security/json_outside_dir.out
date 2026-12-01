@@ -1,0 +1,2 @@
+error: Extension "@sec/json": its imports may only load files in its own folder ([WILDCARD]ext_json), so it can't import "[WILDCARD]secret.json"
+    at [WILDCARD]

@@ -1583,6 +1583,7 @@ fn tmp_name(
 }
 
 #[op2(stack_trace)]
+#[allow(clippy::too_many_arguments, reason = "op")]
 pub fn op_fs_write_file_sync(
   state: &mut OpState,
   #[string] path: &str,
@@ -1591,6 +1592,8 @@ pub fn op_fs_write_file_sync(
   create: bool,
   create_new: bool,
   data: Uint8Array,
+  // (Ende only.) Called by `Ende.writeTextFileSync()`, for the prompt.
+  text: bool,
 ) -> Result<(), FsOpsError> {
   let path = Path::new(path);
 
@@ -1601,7 +1604,11 @@ pub fn op_fs_write_file_sync(
     .check_open(
       Cow::Borrowed(path),
       OpenAccessKind::Write,
-      Some("Ende.writeFileSync()"),
+      Some(if text {
+        "Ende.writeTextFileSync()"
+      } else {
+        "Ende.writeFileSync()"
+      }),
     )?;
   check_labelled_mode(&path, &options)?;
 
@@ -1622,6 +1629,8 @@ pub async fn op_fs_write_file_async(
   create_new: bool,
   data: Uint8Array,
   #[smi] cancel_rid: Option<ResourceId>,
+  // (Ende only.) Called by `Ende.writeTextFile()`, for the prompt.
+  text: bool,
 ) -> Result<(), FsOpsError> {
   let path = PathBuf::from(path);
 
@@ -1636,7 +1645,11 @@ pub async fn op_fs_write_file_async(
       .check_open(
         Cow::Owned(path),
         OpenAccessKind::Write,
-        Some("Ende.writeFile()"),
+        Some(if text {
+          "Ende.writeTextFile()"
+        } else {
+          "Ende.writeFile()"
+        }),
       )?;
     check_labelled_mode(&path, &options)?;
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
@@ -1752,7 +1765,7 @@ pub fn op_fs_read_file_text_sync(
     .check_open(
       Cow::Borrowed(path),
       OpenAccessKind::Read,
-      Some("Ende.readFileSync()"),
+      Some("Ende.readTextFileSync()"),
     )?;
   let str = fs
     .read_text_file_lossy_sync(&path)
@@ -1780,7 +1793,7 @@ pub async fn op_fs_read_file_text_async(
       .check_open(
         Cow::Owned(path),
         OpenAccessKind::Read,
-        Some("Ende.readFile()"),
+        Some("Ende.readTextFile()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
   };

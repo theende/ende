@@ -263,59 +263,87 @@ fn create_package_temp_dir(
   Ok(XTempDir::New(temp_dir))
 }
 
+/// The script an alias that isn't a built-in name runs.
+#[cfg(unix)]
+const SHIM_SCRIPT: &str = r##"#!/bin/sh
+SCRIPT_DIR="$(dirname -- "$(readlink -f -- "$0")")"
+exec "$SCRIPT_DIR/ende" x "$@"
+"##;
+
+#[cfg(windows)]
+const SHIM_SCRIPT: &str = r##"@echo off
+"%~dp0ende.exe" x %*
+exit /b %ERRORLEVEL%
+"##;
+
+/// (Ende only.) Whether `path` holds nothing, or an alias of the `ende` in
+/// `out_dir`: a link to it, or the shim script. Only those are replaced.
+fn is_free_or_own_alias(path: &Path, out_dir: &Path) -> std::io::Result<bool> {
+  let metadata = match std::fs::symlink_metadata(path) {
+    Ok(metadata) => metadata,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+    Err(e) => return Err(e),
+  };
+  if metadata.is_symlink() {
+    if std::fs::read_link(path)? == Path::new("./ende") {
+      return Ok(true);
+    }
+    #[allow(clippy::disallowed_methods, reason = "compares two real paths")]
+    let same = match (
+      std::fs::canonicalize(path),
+      std::fs::canonicalize(out_dir.join("ende")),
+    ) {
+      (Ok(link), Ok(ende)) => link == ende,
+      _ => false,
+    };
+    return Ok(same);
+  }
+  Ok(
+    metadata.is_file()
+      && std::fs::read_to_string(path).is_ok_and(|text| text == SHIM_SCRIPT),
+  )
+}
+
 fn write_shim(
   out_dir: &Path,
   shim_name: EndeXShimName,
 ) -> Result<(), AnyError> {
   #[cfg(unix)]
+  let out_path = out_dir.join(shim_name.name());
+  #[cfg(windows)]
+  let out_path = out_dir.join(format!("{}.cmd", shim_name.name()));
+  // (Ende only.) Installing again replaces the alias; anything else there
+  // is left alone.
+  if !is_free_or_own_alias(&out_path, out_dir)? {
+    anyhow::bail!(
+      "{} exists and isn't an `ende x` alias, so it was left as it is. Remove it, or pick another name with `ende x --install-alias <name>`.",
+      out_path.display()
+    );
+  }
+  // Written beside it and renamed over it, which replaces it in one step
+  // (two installs at once both succeed), and never writes through an old
+  // link to the `ende` binary itself.
+  let temp_path =
+    out_dir.join(format!(".{}.{}.tmp", shim_name.name(), std::process::id()));
+  let _ = std::fs::remove_file(&temp_path);
+  #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
-    let out_path = out_dir.join(shim_name.name());
     if let EndeXShimName::Other(_) = shim_name {
-      // Remove any existing entry first: writing through a symlink left by
-      // an earlier built-in alias would overwrite the `ende` binary itself.
-      match std::fs::remove_file(&out_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-      }
-      std::fs::write(
-        &out_path,
-        r##"#!/bin/sh
-SCRIPT_DIR="$(dirname -- "$(readlink -f -- "$0")")"
-exec "$SCRIPT_DIR/ende" x "$@"
-"##
-          .as_bytes(),
-      )?;
-      let mut permissions = std::fs::metadata(&out_path)?.permissions();
+      std::fs::write(&temp_path, SHIM_SCRIPT.as_bytes())?;
+      let mut permissions = std::fs::metadata(&temp_path)?.permissions();
       permissions.set_mode(0o755);
-      std::fs::set_permissions(&out_path, permissions)?;
+      std::fs::set_permissions(&temp_path, permissions)?;
     } else {
-      match std::os::unix::fs::symlink("./ende", &out_path) {
-        Ok(_) => {}
-        Err(e) => match e.kind() {
-          std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(&out_path)?;
-            std::os::unix::fs::symlink("./ende", &out_path)?;
-          }
-          _ => return Err(e.into()),
-        },
-      }
+      std::os::unix::fs::symlink("./ende", &temp_path)?;
     }
   }
-
   #[cfg(windows)]
-  {
-    let out_path = out_dir.join(format!("{}.cmd", shim_name.name()));
-    std::fs::write(
-      out_path,
-      r##"@echo off
-"%~dp0ende.exe" x %*
-exit /b %ERRORLEVEL%
-"##,
-    )?;
+  std::fs::write(&temp_path, SHIM_SCRIPT)?;
+  if let Err(err) = std::fs::rename(&temp_path, &out_path) {
+    let _ = std::fs::remove_file(&temp_path);
+    return Err(err.into());
   }
-
   Ok(())
 }
 
@@ -601,6 +629,44 @@ mod tests {
         .unwrap()
         .contains("exec \"$SCRIPT_DIR/ende\" x \"$@\"")
     );
+  }
+
+  // (Ende only.) Installing an alias again replaces it.
+  #[test]
+  fn write_shim_twice_replaces_the_alias() {
+    let temp_dir = TempDir::new();
+    temp_dir.write("ende", "binary");
+    let dir = temp_dir.path().as_path();
+    for _ in 0..2 {
+      write_shim(dir, EndeXShimName::Endex).unwrap();
+      write_shim(dir, EndeXShimName::Other("denox".to_string())).unwrap();
+    }
+    assert_eq!(
+      std::fs::read_link(dir.join("endex")).unwrap(),
+      Path::new("./ende")
+    );
+    assert!(dir.join("denox").symlink_metadata().unwrap().is_file());
+    assert_eq!(temp_dir.read_to_string("ende"), "binary");
+  }
+
+  // (Ende only.) A file that isn't an alias of this ende is left alone.
+  #[test]
+  fn write_shim_refuses_to_replace_another_file() {
+    let temp_dir = TempDir::new();
+    temp_dir.write("ende", "binary");
+    temp_dir.write("endex", "mine");
+    temp_dir.write("denox", "mine too");
+    let dir = temp_dir.path().as_path();
+    let err = write_shim(dir, EndeXShimName::Endex)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("isn't an `ende x` alias"), "{err}");
+    let err = write_shim(dir, EndeXShimName::Other("denox".to_string()))
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("isn't an `ende x` alias"), "{err}");
+    assert_eq!(temp_dir.read_to_string("endex"), "mine");
+    assert_eq!(temp_dir.read_to_string("denox"), "mine too");
   }
 
   /// A `denox` symlink installed when `denox` was a built-in name must be

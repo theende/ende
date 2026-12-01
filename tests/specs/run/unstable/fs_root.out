@@ -3,5 +3,5 @@ Deno.openRootSync(".");
      ^
     at [WILDCARD]fs_root.ts:1:6
 
-    info: Ende.openRoot() is an unstable API.
+    info: Ende.openRootSync() is an unstable API.
     hint: Run again with `--unstable-fs` flag to enable this API.

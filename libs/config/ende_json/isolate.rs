@@ -204,6 +204,12 @@ pub enum IsolateConfigError {
     "isolate[\"{matcher}\"].permissions must be an array of permission names or a permissions object: {message}"
   )]
   InvalidPermissions { matcher: String, message: String },
+  /// (Ende only.) Two keys that name the same modules, in the order
+  /// written.
+  #[error(
+    "isolate[\"{first}\"] and isolate[\"{second}\"] are the same rule, spelled two ways. Keep one of them."
+  )]
+  DuplicateRule { first: String, second: String },
   #[error(
     "isolate[\"{matcher}\"] matches the source of extension \"{extension}\". An extension already runs in a sandbox of its own, with the grant in extensions[\"{extension}\"], so an \"isolate\" rule can't match it too."
   )]
@@ -227,9 +233,21 @@ impl IsolateConfig {
     let Value::Object(entries) = value else {
       return Err(IsolateConfigError::NotAnObject);
     };
-    let mut rules = IndexMap::with_capacity(entries.len());
+    let mut rules: IndexMap<String, IsolateRule> =
+      IndexMap::with_capacity(entries.len());
     for (matcher, entry) in entries {
       let rule = parse_rule(&matcher, entry, base)?;
+      // (Ende only.) Another spelling of a rule already read.
+      if let Some(first) = rules
+        .iter()
+        .find(|(_, other)| same_modules(&other.matcher, &rule.matcher))
+        .map(|(first, _)| first.clone())
+      {
+        return Err(IsolateConfigError::DuplicateRule {
+          first,
+          second: matcher,
+        });
+      }
       rules.insert(matcher, rule);
     }
     Ok(Self { rules })
@@ -252,6 +270,34 @@ impl IsolateConfig {
       }
     }
     Ok(())
+  }
+}
+
+/// (Ende only.) Whether `a` and `b` are spellings of one rule: the same
+/// package, URLs that are the same in the form rules compare (see
+/// [`normalized_for_match`]), or the same folder path once decoded, with
+/// `.`, `..` and `//` resolved. That is at least what makes two rules one
+/// pin in the lockfile (`rule_key` in cli/isolate). Spellings that differ
+/// only on disk (a symlink, or case on a file system that folds it) aren't
+/// caught here, since resolving them would tie the config to this machine:
+/// running fails on the module both rules match, so they can't be recorded.
+fn same_modules(a: &IsolateMatcher, b: &IsolateMatcher) -> bool {
+  match (a, b) {
+    (IsolateMatcher::JsrPackage(a), IsolateMatcher::JsrPackage(b)) => a == b,
+    (IsolateMatcher::UrlPrefix(a), IsolateMatcher::UrlPrefix(b))
+    | (IsolateMatcher::Url(a), IsolateMatcher::Url(b)) => {
+      normalized_for_match(a) == normalized_for_match(b)
+    }
+    (IsolateMatcher::Folder(a), IsolateMatcher::Folder(b)) => {
+      match (
+        deno_path_util::url_to_file_path(a),
+        deno_path_util::url_to_file_path(b),
+      ) {
+        (Ok(a), Ok(b)) => a.components().eq(b.components()),
+        _ => normalized_for_match(a) == normalized_for_match(b),
+      }
+    }
+    _ => false,
   }
 }
 
@@ -499,6 +545,50 @@ mod test {
       matcher_of("file:///opt/lib/").unwrap(),
       IsolateMatcher::Folder(Url::parse("file:///opt/lib/").unwrap())
     );
+  }
+
+  // (Ende only.) Two spellings of one rule would both match its modules,
+  // and neither lies inside the other, so running them fails; the config
+  // is refused instead, naming both.
+  #[test]
+  fn two_spellings_of_one_rule_are_refused() {
+    for (first, second) in [
+      ("./vendor/a/", "./vendor//a/"),
+      ("./vendor/a/", "./vendor/b/../a/"),
+      ("./vendor/a/", "file:///project/vendor/a/"),
+      ("./vendor/a/", "./vendor/%61/"),
+      ("./vendor/a/b/", "./vendor/a%2Fb/"),
+      ("./vendor/a/", "./vendor/./a/"),
+      (
+        "https://cdn.example.com/lib/",
+        "https://CDN.example.com//lib/",
+      ),
+      (
+        "https://cdn.example.com/one.ts",
+        "https://cdn.example.com/one.ts#x",
+      ),
+    ] {
+      assert_eq!(
+        parse(json!({
+          first: { "permissions": [] },
+          second: { "permissions": [] },
+        }))
+        .unwrap_err()
+        .to_string(),
+        format!(
+          "isolate[\"{first}\"] and isolate[\"{second}\"] are the same rule, spelled two ways. Keep one of them."
+        ),
+        "{first} {second}"
+      );
+    }
+    // Different rules are fine, nested or not.
+    parse(json!({
+      "./vendor/a/": { "permissions": [] },
+      "./vendor/a/b/": { "permissions": [] },
+      "https://cdn.example.com/lib/": { "permissions": [] },
+      "https://cdn.example.com/lib/one.ts": { "permissions": [] },
+    }))
+    .unwrap();
   }
 
   #[test]

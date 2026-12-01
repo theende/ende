@@ -418,6 +418,11 @@
           "deprecated": true,
           "markdownDescription": "Enable experimental support for legacy experimental decorators.\n\nSee more: https://www.typescriptlang.org/tsconfig#experimentalDecorators"
         },
+        "ignoreDeprecations": {
+          "description": "Silence the errors for options a TypeScript version deprecates, such as baseUrl in TypeScript 6 (\"6.0\").",
+          "type": "string",
+          "markdownDescription": "Silence the errors for options a TypeScript version deprecates, such as `baseUrl` in TypeScript 6 (`\"6.0\"`).\n\nSee more: https://www.typescriptlang.org/tsconfig#ignoreDeprecations"
+        },
         "isolatedDeclarations": {
           "description": "Require sufficient annotation on exports so other tools can trivially generate declaration files.",
           "type": "boolean",

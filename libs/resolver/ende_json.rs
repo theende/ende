@@ -115,6 +115,9 @@ static ALLOWED_COMPILER_OPTIONS: phf::Set<&'static str> = phf::phf_set! {
   "emitDecoratorMetadata",
   "exactOptionalPropertyTypes",
   "experimentalDecorators",
+  // (Ende only.) TypeScript 6's way to silence a deprecation (TS5101), such
+  // as that of `baseUrl`.
+  "ignoreDeprecations",
   "isolatedDeclarations",
   "jsx",
   "jsxFactory",

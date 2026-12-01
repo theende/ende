@@ -1,3 +1,1 @@
-[WILDCARD]error: The lockfile is out of date.
-changes:
-[WILDCARD]
+[WILDCARD]error: ende.lock doesn't exist, and a frozen lockfile (`ende ci`, --frozen, or lock.frozen in ende.json) requires one. Rerun this command with --frozen=false to create it (for `ende ci`, run `ende install`), then commit it.

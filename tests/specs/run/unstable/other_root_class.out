@@ -1,0 +1,4 @@
+error: Uncaught (in promise) TypeError: lib.Root is not a constructor
+new lib.Root();
+^
+    at [WILDCARD]other_root_class.ts:2:1

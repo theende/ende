@@ -1,0 +1,1 @@
+error: "lock": false in [WILDCARD]ende.json turns the lockfile off, and `ende ci` requires one. Remove it, run `ende install`, and commit what it writes.

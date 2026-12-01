@@ -18,5 +18,5 @@ local modules (the app)
 Approval is judged with the permission flags passed to this command: pass the same ones as `ende run`.
 
 Rules that sandbox nothing:
-  isolate["https://localhost:5545/isolate/"] matches modules in the graph, but a narrower rule takes each of them (https://localhost:5545/isolate/pkg@1.2.3/reads.ts runs under isolate["https://localhost:5545/isolate/pkg"]), so it sandboxes nothing.
-  isolate["https://localhost:5545/isolate/strict/"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map.
+  isolate["https://localhost:5545/isolate/"] matches modules in the graph, but a narrower rule takes each of them (https://localhost:5545/isolate/pkg@1.2.3/reads.ts runs under isolate["https://localhost:5545/isolate/pkg"]), so it sandboxes nothing unless a computed import() loads a module only it matches.
+  isolate["https://localhost:5545/isolate/strict/"] matches no module in the graph, so it sandboxes nothing unless a computed import() loads one. Rules match resolved specifiers, after the import map.

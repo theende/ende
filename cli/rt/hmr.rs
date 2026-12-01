@@ -297,7 +297,8 @@ enum ChangeOutcome {
 enum FileChange {
   /// File was modified or newly created — try a hot-replace.
   Updated,
-  /// File was deleted or renamed — fall back to a page reload.
+  /// File was deleted — fall back to a page reload. (A rename is a
+  /// modification, of a path that no longer exists, so it's skipped.)
   Removed,
 }
 
@@ -515,7 +516,7 @@ impl DesktopHmrRunner {
     };
 
     if change == FileChange::Removed {
-      // Either the file was deleted/renamed or this was a tracked module
+      // Either the file was deleted or this was a tracked module
       // that V8 had loaded. Either way, setScriptSource isn't applicable —
       // ask the host to reload so it picks up the new state.
       return if script_id.is_some() {

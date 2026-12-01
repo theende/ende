@@ -1,0 +1,2 @@
+[WILDCARD]Warning isolate["./vendor/pkg/"] matches no module in the graph, so it sandboxes nothing unless a computed import() loads one. Rules match resolved specifiers, after the import map.
+[WILDCARD]sandboxed: true 1

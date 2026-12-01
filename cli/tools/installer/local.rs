@@ -93,8 +93,20 @@ pub async fn ci_command(
 ) -> Result<(), AnyError> {
   let factory = CliFactory::from_flags(flags.clone());
   if factory.maybe_lockfile().await?.is_none() {
+    // (Ende only.) Worded as for a config without one (see
+    // `LockfileLock::error_if_changed`). There is none here because the
+    // config turns it off (`ende ci` takes no --no-lock), or because there
+    // is no config, without which `ende install` writes none either.
+    if let Some(config) = factory.cli_options()?.workspace().root_ende_json() {
+      let path = deno_path_util::url_to_file_path(&config.specifier)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| config.specifier.to_string());
+      bail!(
+        "\"lock\": false in {path} turns the lockfile off, and `ende ci` requires one. Remove it, run `ende install`, and commit what it writes."
+      );
+    }
     bail!(
-      "ende ci requires a lockfile, but none was found.\n  hint: run `ende install` to create one."
+      "ende.lock doesn't exist, and `ende ci` requires one, which Ende keeps only beside an ende.json. Add an ende.json, run `ende install`, and commit what it writes."
     );
   }
   drop(factory);

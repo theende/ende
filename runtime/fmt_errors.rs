@@ -605,9 +605,19 @@ fn get_message_suggestions_inner(
       ];
     } else if msg.contains("openRoot is not a function")
       || msg.contains("openRootSync is not a function")
+      || msg.contains("Ende.Root is not a constructor")
+      || msg.contains("Deno.Root is not a constructor")
     {
+      // (Ende only.) Named as called.
+      let info = if msg.contains("openRootSync") {
+        "Ende.openRootSync() is an unstable API."
+      } else if msg.contains("openRoot") {
+        "Ende.openRoot() is an unstable API."
+      } else {
+        "Ende.Root is an unstable API."
+      };
       return vec![
-        FixSuggestion::info("Ende.openRoot() is an unstable API."),
+        FixSuggestion::info(info),
         FixSuggestion::hint(
           "Run again with `--unstable-fs` flag to enable this API.",
         ),

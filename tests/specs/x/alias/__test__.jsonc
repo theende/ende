@@ -1,6 +1,9 @@
 {
   "tempDir": true,
   "tests": {
+    // (Ende only.) With no name, the alias is `dx`, as the help says.
+    // Installing it again replaces it. (One case, so the two installs of
+    // the same `dx` link next to the binary don't race.)
     "dx": {
       "if": "${IF}",
       "steps": [
@@ -13,14 +16,11 @@
           "args": "",
           "output": "alias.out",
           "exitCode": 2
-        }
-      ]
-    },
-    // (Ende only.) With no name, the alias is `dx`, as the help says. It
-    // writes the same `dx` link next to the binary as the case above.
-    "bare_is_dx": {
-      "if": "${IF}",
-      "steps": [
+        },
+        {
+          "args": "x --install-alias",
+          "output": ""
+        },
         {
           "args": "x --install-alias",
           "output": ""

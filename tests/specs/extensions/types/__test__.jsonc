@@ -46,6 +46,21 @@
       "output": "TS2322 [ERROR]: Type 'Promise<string>' is not assignable to type 'string'.[WILDCARD]no_await.ts:3:7[WILDCARD]",
       "exitCode": 1
     },
+    // (Ende only.) The stub an extension's types come from isn't a module
+    // that runs, so ende.lock doesn't record the redirect to it.
+    "check_keeps_stubs_out_of_lockfile": {
+      "steps": [{
+        "args": "check --quiet ok.ts",
+        "output": ""
+      }, {
+        "args": [
+          "eval",
+          "--no-config",
+          "const lock = JSON.parse(Deno.readTextFileSync('ende.lock')); console.log(JSON.stringify(lock.redirects ?? {}))"
+        ],
+        "output": "{}\n"
+      }]
+    },
     // Running still works and checks the same way with --check.
     "run_check": {
       "args": "run --quiet --check ok.ts",

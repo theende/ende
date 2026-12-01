@@ -2,21 +2,27 @@
   "tempDir": true,
   "tests": {
     // An extension's static imports stay inside its own directory: a JSON,
-    // text or bytes import of a file outside it needs read access the
-    // extension doesn't have.
+    // text or bytes import of a file outside it fails, whatever the app or
+    // the extension may read, and the error says so (no flag can help, so
+    // it names none).
     "static_json_outside_dir": {
       "args": "run --quiet json.ts",
-      "output": "[WILDCARD]Requires read access to [WILDCARD]secret.json[WILDCARD]",
+      "output": "json_outside_dir.out",
+      "exitCode": 1
+    },
+    "static_json_outside_dir_allow_all": {
+      "args": "run --quiet -A json.ts",
+      "output": "json_outside_dir.out",
       "exitCode": 1
     },
     "static_text_outside_dir": {
       "args": "run --quiet --unstable-raw-imports text.ts",
-      "output": "[WILDCARD]Requires read access to [WILDCARD]secret.txt[WILDCARD]",
+      "output": "[WILDCARD]its imports may only load files in its own folder ([WILDCARD]), so it can't import \"[WILDCARD]secret.txt\"\n[WILDCARD]",
       "exitCode": 1
     },
     "static_bytes_outside_dir": {
       "args": "run --quiet --unstable-raw-imports bytes.ts",
-      "output": "[WILDCARD]Requires read access to [WILDCARD]secret.txt[WILDCARD]",
+      "output": "[WILDCARD]its imports may only load files in its own folder ([WILDCARD]), so it can't import \"[WILDCARD]secret.txt\"\n[WILDCARD]",
       "exitCode": 1
     },
     "static_import_inside_dir": {
@@ -38,7 +44,7 @@
         },
         {
           "args": "run --quiet sym.ts",
-          "output": "[WILDCARD]Requires read access to [WILDCARD]",
+          "output": "[WILDCARD]its imports may only load files in its own folder ([WILDCARD]), so it can't import [WILDCARD]",
           "exitCode": 1
         }
       ]

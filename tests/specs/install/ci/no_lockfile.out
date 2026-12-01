@@ -1,2 +1,1 @@
-error: ende ci requires a lockfile, but none was found.
-  hint: run `ende install` to create one.
+error: ende.lock doesn't exist, and `ende ci` requires one, which Ende keeps only beside an ende.json. Add an ende.json, run `ende install`, and commit what it writes.

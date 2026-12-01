@@ -263,29 +263,32 @@ What the app sees on `app://`:
   without it), the initial window shows an error page instead of staying blank
   (`LostSchemeGuard`).
 
-## HMR: three outcomes, decided by V8
+## HMR: what V8 accepts, and a reload of every window
 
-`cli/rt/hmr.rs` watches the source dir (`notify`, debounced) and classifies each
-change into `ChangeOutcome` (`hmr.rs:331`), which the desktop side maps to a
-`ReloadKind` callback (`lib.rs:1642`):
+`ende desktop --hmr` launches the app with `ENDE_DESKTOP_HMR` set to the source
+dir. `cli/rt/hmr.rs` (`DesktopHmrRunner`) watches it (`notify`, debounced 50 ms)
+for `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs` and `.cjs` files only, and handles each
+changed file that V8 has loaded (one it has no script ID for is skipped):
 
-- **Replaced** — a script edit that V8 accepts via `Debugger.setScriptSource`
-  after `deno_ast` transpile. Hot-patched in place, no reload.
-- **SoftReload → ReloadKind::Soft** — a static asset changed, or a module was
-  removed. Runs `location.reload()` on **every** window in `open_windows`
-  (`lib.rs:1648`), which re-fetches from the still-running server.
-- **Restart → ReloadKind::Restart** — V8 rejected the edit as a top-level
-  ES-module change (imports / exported bindings / top-level `let` changed). The
-  module graph can't be patched and a reload wouldn't help (the stale runtime
-  keeps serving), so `restart_desktop_app()` calls `exit(75)` (`lib.rs:1537`).
-  The `ende desktop --hmr` supervisor owns the child, catches code 75, and
-  relaunches — exiting via sentinel rather than re-exec keeps the process group,
-  Ctrl-C handling, and temp-entrypoint cleanup with the supervisor
-  (`HMR_RESTART_EXIT_CODE`, `lib.rs:1529`).
+- **Applied.** The edit is transpiled with `deno_ast` and V8 accepts it through
+  `Debugger.setScriptSource`: the backend's module is patched in place, an `hmr`
+  event (`detail.path`) is dispatched on the backend's `globalThis`, and every
+  window reloads.
+- **Rejected as a top-level change.** V8 refuses edits to a module's top level
+  (imports, exported bindings, top-level `let`/`const`) with
+  `BlockedByTopLevelEsModuleChange`. The backend keeps running the old code, the
+  rejection is logged, and every window reloads anyway, so the page side of the
+  edit isn't dropped. Restart the app to run the new backend code.
+- **Removed.** A loaded module that is deleted reloads every window.
+- **Anything else is logged, and nothing reloads:** a transpile error, a V8
+  compile error, a file that can't be read, or an edit blocked by an active
+  function or generator (retried twice, 100 ms apart, first).
 
-For framework dev servers (`is_framework_dev`), Ende-level HMR is disabled
-entirely — the framework's own websocket HMR runs and cwd is left at the source
-dir so its watcher sees real files.
+"Every window" is `open_windows` in `cli/rt_desktop/lib.rs`: the reload callback
+it hands the runner runs `location.reload()` in each, so pages re-fetch from the
+server, which keeps running. Edits are coalesced per burst, so one burst reloads
+once. Uncaught errors the inspector reports while HMR is on are logged and sent
+to the error reporter (`DesktopEvent::RuntimeError`).
 
 ## Lifecycle edges worth knowing
 

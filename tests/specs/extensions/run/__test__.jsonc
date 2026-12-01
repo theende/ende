@@ -18,6 +18,18 @@
       "args": "run --quiet --allow-read denied.ts",
       "output": "denied.out"
     },
+    // (Ende only.) A "deny" entry in the extension's own grant denies it:
+    // the message says so instead of asking to grant it.
+    "denied_by_its_grant": {
+      "args": "run --quiet guarded.ts",
+      "output": "guarded.out"
+    },
+    // (Ende only.) A file the grant lets it run can't be written, and the
+    // message says that's why (the grant has no "deny" entry).
+    "denied_as_a_run_path": {
+      "args": "run --quiet runner.ts",
+      "output": "runner.out"
+    },
     // The extension has net while the host runs without --allow-net.
     "net_without_host_net": {
       "args": "run --quiet net.ts",

@@ -6,6 +6,42 @@
       "output": "no_lockfile.out",
       "exitCode": 1
     },
+    // (Ende only.) `"lock": false` turns the lockfile off, which `ende ci`
+    // needs on.
+    "lock_false": {
+      "steps": [{
+        "args": [
+          "eval",
+          "Deno.writeTextFileSync('ende.json', JSON.stringify({ lock: false }))"
+        ],
+        "output": ""
+      }, {
+        "args": "ci",
+        "output": "lock_false.out",
+        "exitCode": 1
+      }]
+    },
+    // (Ende only.) With a config whose dependencies need recording, the
+    // missing lockfile is named as missing, not as out of date.
+    "no_lockfile_with_config": {
+      "steps": [{
+        "args": [
+          "eval",
+          "Deno.writeTextFileSync('ende.json', JSON.stringify({ imports: { 'add': 'jsr:@endetest/add@1' } }))"
+        ],
+        "output": ""
+      }, {
+        "args": "ci",
+        "output": "no_lockfile_with_config.out",
+        "exitCode": 1
+      }, {
+        "args": "install",
+        "output": "[WILDCARD]"
+      }, {
+        "args": "ci",
+        "output": "[WILDCARD]"
+      }]
+    },
     "stale_lockfile_errors": {
       "steps": [{
         "args": [

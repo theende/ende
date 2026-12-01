@@ -1,0 +1,15 @@
+{
+  // (Ende only.) TypeScript 6 deprecates `baseUrl` (TS5101) and lets
+  // `"ignoreDeprecations": "6.0"` silence that, so Ende passes the option on.
+  "tests": {
+    "silenced": {
+      "args": "check main.ts",
+      "output": "Check main.ts\n"
+    },
+    "not_silenced": {
+      "args": "check --config deprecated.json main.ts",
+      "output": "Check main.ts\nTS5101 [ERROR]: Option 'baseUrl' is deprecated[WILDCARD]",
+      "exitCode": 1
+    }
+  }
+}

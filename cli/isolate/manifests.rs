@@ -333,6 +333,17 @@ impl crate::pins::Pinned for RulePin {
     self.approve_command.clone()
   }
 
+  /// (Ende only.) A declared rule's runs are approved by the entry points
+  /// that import it, which `ende ci` doesn't know; a removal by plain
+  /// `ende install`.
+  fn ci_approve_command(&self) -> String {
+    if self.keep {
+      "ende install --entrypoint <entry>".to_string()
+    } else {
+      self.approve_command.clone()
+    }
+  }
+
   fn notice(&self) -> bool {
     self.notice
   }

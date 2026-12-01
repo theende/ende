@@ -89,23 +89,23 @@ pub fn rule_key(
   }
 }
 
-/// (Ende only.) Each rule of `config` that `pinned` has no pin of, as
-/// `isolate["…"]`, once per pin key (see [`rule_key`]): the first run that
-/// imports one records it.
+/// (Ende only.) Each rule of `config` that `pinned` has no pin of (see
+/// [`rule_key`]), as `isolate["…"]`: the first run that imports one records
+/// it. (No two rules share a pin key: the config refuses two spellings of
+/// one rule.)
 pub fn unrecorded_rules(
   config: &IsolateConfig,
   root_dir: &Url,
   pinned: &BTreeMap<String, ende_lockfile::IsolateLockEntry>,
 ) -> Vec<String> {
-  let mut seen = std::collections::HashSet::new();
-  let mut unrecorded = Vec::new();
-  for (written, rule) in &config.rules {
-    let key = rule_key(written, &rule.matcher, root_dir);
-    if !pinned.contains_key(&key) && seen.insert(key) {
-      unrecorded.push(format!("isolate[\"{written}\"]"));
-    }
-  }
-  unrecorded
+  config
+    .rules
+    .iter()
+    .filter(|(written, rule)| {
+      !pinned.contains_key(&rule_key(written, &rule.matcher, root_dir))
+    })
+    .map(|(written, _)| format!("isolate[\"{written}\"]"))
+    .collect()
 }
 
 /// How `module`, an entry point or entry, is shown in a command to type:
@@ -365,8 +365,10 @@ impl Classification {
     ))
   }
 
-  /// A warning for each rule that sandboxes nothing: it matches no
-  /// module, or narrower rules take every module it matches.
+  /// A warning for each rule that sandboxes nothing in the graph: it
+  /// matches no module, or narrower rules take every module it matches.
+  /// (Ende only.) A computed `import()` isn't in the graph, so the warning
+  /// says it may still reach the rule.
   pub fn warnings(&self, config: &IsolateConfig) -> Vec<String> {
     let matcher = |id: &SandboxId| {
       config
@@ -398,13 +400,13 @@ pub fn taken_rule_warning(
   winner: &str,
 ) -> String {
   format!(
-    "isolate[\"{matcher}\"] matches modules in the graph, but a narrower rule takes each of them ({module} runs under isolate[\"{winner}\"]), so it sandboxes nothing."
+    "isolate[\"{matcher}\"] matches modules in the graph, but a narrower rule takes each of them ({module} runs under isolate[\"{winner}\"]), so it sandboxes nothing unless a computed import() loads a module only it matches."
   )
 }
 
 pub fn unmatched_rule_warning(matcher: &str) -> String {
   format!(
-    "isolate[\"{matcher}\"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map."
+    "isolate[\"{matcher}\"] matches no module in the graph, so it sandboxes nothing unless a computed import() loads one. Rules match resolved specifiers, after the import map."
   )
 }
 
@@ -984,15 +986,15 @@ mod test {
     IsolateConfig::parse(json, base).unwrap()
   }
 
-  // (Ende only.) Two spellings of one rule share a pin, so an unrecorded
-  // rule is named once; a pinned one isn't named.
+  // (Ende only.) An unrecorded rule is named; a pinned one isn't. (Two
+  // spellings of one rule, which would share a pin, are refused when the
+  // config is read.)
   #[test]
-  fn unrecorded_rules_are_named_once_per_pin_key() {
+  fn unrecorded_rules_leave_out_pinned_ones() {
     let root = Url::parse("file:///app/").unwrap();
     let config = config(
       json!({
         "./vendor/a/": { "permissions": [] },
-        "./vendor//a/": { "permissions": [] },
         "./vendor/b/": { "permissions": [] },
         "jsr:@std/csv": { "permissions": [] },
       }),
@@ -1755,7 +1757,7 @@ mod test {
     assert_eq!(
       classification.warnings(&config),
       vec![
-        "isolate[\"https://cdn.example.com/lib/\"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map.".to_string()
+        "isolate[\"https://cdn.example.com/lib/\"] matches no module in the graph, so it sandboxes nothing unless a computed import() loads one. Rules match resolved specifiers, after the import map.".to_string()
       ]
     );
   }

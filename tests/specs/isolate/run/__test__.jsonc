@@ -199,6 +199,12 @@
     "unmatched_rule": {
       "args": "run defaults.ts",
       "output": "unmatched_rule.out"
+    },
+    // (Ende only.) A computed import() can still reach a rule the graph
+    // doesn't, and runs sandboxed; the warning doesn't claim otherwise.
+    "rule_reached_by_a_computed_import": {
+      "args": "run --allow-read computed.ts",
+      "output": "computed_import.out"
     }
   }
 }

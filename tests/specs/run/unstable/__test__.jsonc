@@ -10,6 +10,23 @@
       "exitCode": 1,
       "output": "fs_root.out"
     },
+    // (Ende only.) The hint names the API that was called.
+    "fs_root_async": {
+      "args": "run fs_root_async.ts",
+      "exitCode": 1,
+      "output": "fs_root_async.out"
+    },
+    "fs_root_class": {
+      "args": "run fs_root_class.ts",
+      "exitCode": 1,
+      "output": "fs_root_class.out"
+    },
+    // Another `Root` gets no hint.
+    "other_root_class": {
+      "args": "run other_root_class.ts",
+      "exitCode": 1,
+      "output": "other_root_class.out"
+    },
     "http_wss": {
       "args": "run http_wss.ts",
       "exitCode": 1,

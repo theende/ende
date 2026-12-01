@@ -1025,6 +1025,25 @@ where
     .map_err(|err| D::Error::custom(format!("invalid \"{key}\": {err}")))
 }
 
+/// (Ende only.) `desktop.backend`, checked when the config is read.
+fn deserialize_desktop_backend<'de, D: Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<String>, D::Error> {
+  use serde::de::Error;
+
+  match Option::<serde_json::Value>::deserialize(deserializer)? {
+    None => Ok(None),
+    Some(serde_json::Value::String(backend))
+      if matches!(backend.as_str(), "cef" | "webview" | "raw") =>
+    {
+      Ok(Some(backend))
+    }
+    Some(value) => Err(D::Error::custom(format!(
+      "invalid \"backend\": expected \"cef\", \"webview\" or \"raw\", got {value}"
+    ))),
+  }
+}
+
 fn deserialize_desktop_app<'de, D: Deserializer<'de>>(
   deserializer: D,
 ) -> Result<Option<SerializedDesktopAppConfig>, D::Error> {
@@ -1066,6 +1085,7 @@ fn deserialize_desktop_macos<'de, D: Deserializer<'de>>(
 struct SerializedDesktopConfig {
   #[serde(deserialize_with = "deserialize_desktop_app")]
   pub app: Option<SerializedDesktopAppConfig>,
+  #[serde(deserialize_with = "deserialize_desktop_backend")]
   pub backend: Option<String>,
   #[serde(deserialize_with = "deserialize_desktop_output")]
   pub output: Option<SerializedDesktopOutputConfig>,
@@ -3848,6 +3868,38 @@ mod tests {
     assert!(message.contains(r#"invalid "macos""#), "{message}");
     let message = error(r#"{ "release": { "baseUrl": false } }"#);
     assert!(message.contains(r#"invalid "release""#), "{message}");
+  }
+
+  // (Ende only.) An unknown backend fails when the config is read, naming
+  // the key and the backends there are.
+  #[test]
+  fn desktop_backend_is_validated() {
+    fn read(backend: &str) -> Result<DesktopConfig, String> {
+      let config = ConfigFile::new(
+        &format!(r#"{{ "desktop": {{ "backend": {backend} }} }}"#),
+        root_url().join("ende.json").unwrap(),
+      )
+      .unwrap();
+      config
+        .to_desktop_config()
+        .map_err(|err| std::error::Error::source(&err).unwrap().to_string())
+    }
+
+    for backend in ["cef", "webview", "raw"] {
+      assert_eq!(
+        read(&format!("\"{backend}\"")).unwrap().backend.as_deref(),
+        Some(backend)
+      );
+    }
+    assert_eq!(read("null").unwrap().backend, None);
+    assert_eq!(
+      read(r#""electron""#).unwrap_err(),
+      r#"invalid "backend": expected "cef", "webview" or "raw", got "electron""#
+    );
+    assert_eq!(
+      read("1").unwrap_err(),
+      r#"invalid "backend": expected "cef", "webview" or "raw", got 1"#
+    );
   }
 
   #[test]

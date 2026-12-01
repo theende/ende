@@ -1,0 +1,1 @@
+await Ende.openRoot(".");

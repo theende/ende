@@ -61,6 +61,11 @@ pub trait Pinned {
   fn approve_command(&self) -> String {
     "ende install".to_string()
   }
+  /// (Ende only.) The command that approves the change locally when `ende
+  /// ci` refuses it, which knows no entry points.
+  fn ci_approve_command(&self) -> String {
+    self.approve_command()
+  }
   /// Whether recording it prints the notice.
   fn notice(&self) -> bool {
     true
@@ -147,6 +152,9 @@ pub struct Approval {
   pub yes: bool,
   /// `--no-prompt` or `ENDE_NO_PROMPT`: never ask.
   pub no_prompt: bool,
+  /// `ende ci`, which never writes the lockfile: approvals are made
+  /// locally and committed.
+  pub ci: bool,
 }
 
 impl Approval {
@@ -154,6 +162,7 @@ impl Approval {
     Self {
       yes,
       no_prompt: crate::args::resolve_no_prompt(&flags.permissions),
+      ci: matches!(flags.subcommand, crate::args::EndeSubcommand::Ci(_)),
     }
   }
 }
@@ -171,6 +180,8 @@ enum Asking {
 /// Why `ende install` can't ask. (Ende only.)
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
+  /// `ende ci`: the approval is made with a local `ende install`.
+  Ci,
   /// The lockfile is frozen, so an approval can't be written.
   Frozen,
   /// `--no-prompt` or `ENDE_NO_PROMPT`.
@@ -191,6 +202,8 @@ fn how_to_ask(
 ) -> Asking {
   if approval.yes {
     Asking::Approved
+  } else if approval.ci {
+    Asking::Refuse(Refusal::Ci)
   } else if frozen {
     Asking::Refuse(Refusal::Frozen)
   } else if approval.no_prompt {
@@ -223,6 +236,10 @@ fn refusal_message(
   };
   let kind = capitalized(kind);
   match refusal {
+    Refusal::Ci => format!(
+      "{kind} changes need approval, which writes {lockfile}, and `ende ci` never writes it. Run {} locally to review and approve them, then commit {lockfile}. No changes were approved.",
+      quoted(unfrozen),
+    ),
     Refusal::Frozen => format!(
       "{kind} changes need approval, which writes {lockfile}, but the lockfile is frozen (--frozen, or lock.frozen in ende.json). Run {} where Ende can ask (stdin and stderr on a terminal), or {} to approve them. No changes were approved.",
       quoted(" --frozen=false"),
@@ -343,7 +360,11 @@ fn refused<P: Pinned>(
 ) -> JsErrorBox {
   let mut commands = Vec::new();
   for (item, _) in changed {
-    let command = item.approve_command();
+    let command = if matches!(refusal, Refusal::Ci) {
+      item.ci_approve_command()
+    } else {
+      item.approve_command()
+    };
     if !commands.contains(&command) {
       commands.push(command);
     }
@@ -455,6 +476,7 @@ mod tests {
   const ASK: Approval = Approval {
     yes: false,
     no_prompt: false,
+    ci: false,
   };
 
   #[test]
@@ -573,6 +595,46 @@ mod tests {
         true
       ),
       "Extension changes need approval, and --no-prompt (or ENDE_NO_PROMPT) turns the question off: run `ende install --frozen=false --yes` to approve them. No changes were approved."
+    );
+  }
+
+  // `ende ci` never writes the lockfile, so it can't take `--frozen=false`
+  // or `--yes`: the approval is made locally and committed.
+  #[test]
+  fn ci_refuses_before_anything_else() {
+    let ci = Approval { ci: true, ..ASK };
+    assert_eq!(
+      how_to_ask(ci, true, true, true),
+      Asking::Refuse(Refusal::Ci)
+    );
+    assert_eq!(
+      how_to_ask(ci, true, false, false),
+      Asking::Refuse(Refusal::Ci)
+    );
+  }
+
+  #[test]
+  fn the_ci_refusal_points_to_a_local_install() {
+    assert_eq!(
+      refusal_message(
+        &Refusal::Ci,
+        "isolate rule",
+        &["ende install --entrypoint <entry>".to_string()],
+        "ende.lock",
+        false
+      ),
+      "Isolate rule changes need approval, which writes ende.lock, and `ende ci` never writes it. Run `ende install --entrypoint <entry>` locally to review and approve them, then commit ende.lock. No changes were approved."
+    );
+    // The config freezes the lockfile for the local run too.
+    assert_eq!(
+      refusal_message(
+        &Refusal::Ci,
+        "extension",
+        &["ende install".to_string()],
+        "ende.lock",
+        true
+      ),
+      "Extension changes need approval, which writes ende.lock, and `ende ci` never writes it. Run `ende install --frozen=false` locally to review and approve them, then commit ende.lock. No changes were approved."
     );
   }
 

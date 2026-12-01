@@ -3095,6 +3095,50 @@ fn term_dumb_permission_prompt_is_plain_lines() {
     });
 }
 
+// (Ende only.) The file prompts name the API that asked, not the one it
+// is built on: `Ende.readTextFileSync()`, not `Ende.readFileSync()`.
+#[test]
+fn text_file_prompts_name_their_own_api() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  context.temp_dir().write("a.txt", "a");
+  context.temp_dir().write("b.txt", "b");
+  // A file each, since a denial is remembered for the file.
+  context.temp_dir().write(
+    "main.ts",
+    concat!(
+      "const calls: [string, () => unknown][] = [\n",
+      "  ['readTextFileSync', () => Ende.readTextFileSync('a.txt')],\n",
+      "  ['readTextFile', () => Ende.readTextFile('b.txt')],\n",
+      "  ['writeTextFileSync', () => Ende.writeTextFileSync('c.txt', 'c')],\n",
+      "  ['writeTextFile', () => Ende.writeTextFile('d.txt', 'd')],\n",
+      "];\n",
+      "for (const [name, call] of calls) {\n",
+      "  try { await call(); } catch (e) { console.log(name, (e as Error).name); }\n",
+      "}\n",
+    ),
+  );
+  context
+    .new_command()
+    .env("NO_COLOR", "1")
+    .args_vec(["run", "main.ts"])
+    .with_pty(|mut console| {
+      for (api, kind) in [
+        ("readTextFileSync", "read"),
+        ("readTextFile", "read"),
+        ("writeTextFileSync", "write"),
+        ("writeTextFile", "write"),
+      ] {
+        console.expect(format!("Requested by `Ende.{api}()` API."));
+        console.expect(format!(
+          "Allow? [y/n/A] (y = yes, allow; n = no, deny; A = allow all {kind} permissions)"
+        ));
+        console.human_delay();
+        console.write_line_raw("n");
+        console.expect(format!("{api} NotCapable"));
+      }
+    });
+}
+
 // (Ende only.) On a dumb terminal `ende x` still asks before installing,
 // as a plain y/N line.
 #[test]

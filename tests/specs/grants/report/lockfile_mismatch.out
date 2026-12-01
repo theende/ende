@@ -55,4 +55,4 @@ local modules (the app)
 Approval is judged with the permission flags passed to this command: pass the same ones as `ende run`.
 
 Rules that sandbox nothing:
-  isolate["jsr:@endetest/subtract"] matches no module in the graph, so it sandboxes nothing. Rules match resolved specifiers, after the import map.
+  isolate["jsr:@endetest/subtract"] matches no module in the graph, so it sandboxes nothing unless a computed import() loads one. Rules match resolved specifiers, after the import map.

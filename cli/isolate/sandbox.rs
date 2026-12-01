@@ -895,14 +895,9 @@ impl SandboxRegistry {
     };
     let mut reached = HashSet::new();
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
     for (index, (matcher, config)) in self.config.rules.iter().enumerate() {
       let id = SandboxId(index);
       let key = self.rule_key(id);
-      if !seen.insert(key.clone()) {
-        // another spelling of a rule declared earlier: one pin
-        continue;
-      }
       let approved = pinned.get(&key);
       let moves = moves.remove(&key).unwrap_or_default();
       let grant = extension_grant_permissions_options(&config.permissions)?;

@@ -115,6 +115,25 @@ fn denied_message(
     return sandbox_denied_message(&rule, access, name, state);
   }
   match current_extension_label() {
+    // (Ende only.) Denied outright: say why when the grant shows it.
+    Some(label)
+      if matches!(
+        state,
+        PermissionState::Denied | PermissionState::DeniedPartial
+      ) =>
+    {
+      match extension_denial(&label, access, name) {
+        Some(ExtensionDenial::DenyEntry) => format!(
+          "{label}: Requires {access}, which ende.json denies to this extension (a \"deny\" entry in extensions[\"{label}\"].permissions.{name})"
+        ),
+        Some(ExtensionDenial::RunPath) => format!(
+          "{label}: Requires {access}, which ende.json lets this extension run (extensions[\"{label}\"].permissions.run), so it can't write it"
+        ),
+        None => format!(
+          "{label}: Requires {access}, which is denied to this extension"
+        ),
+      }
+    }
     Some(label) => format!(
       "{label}: Requires {access}. Grant it in ende.json under extensions[\"{label}\"].permissions.{name} (the extension's manifest must ask for it too)"
     ),
@@ -167,32 +186,106 @@ pub fn set_extension_pinned_paths(paths: Vec<(PathBuf, String)>) {
   }
 }
 
+/// (Ende only.) Each extension's grant, by extension name, so a denial on
+/// its thread can say what denied it. Only used to word the message.
+static EXTENSION_GRANTS: std::sync::RwLock<Vec<(String, PermissionsOptions)>> =
+  std::sync::RwLock::new(Vec::new());
+
+/// (Ende only.) Records the grant extension `label` runs with (see
+/// [`EXTENSION_GRANTS`]).
+pub fn set_extension_grant(label: &str, options: &PermissionsOptions) {
+  if let Ok(mut grants) = EXTENSION_GRANTS.write() {
+    grants.retain(|(other, _)| other != label);
+    grants.push((label.to_string(), options.clone()));
+  }
+}
+
+/// (Ende only.) What in an extension's grant denies an access.
+enum ExtensionDenial {
+  /// A `deny` entry covers it.
+  DenyEntry,
+  /// A write to a file the grant lets it run (allowed `run` paths are
+  /// write-denied).
+  RunPath,
+}
+
+/// (Ende only.) What in the grant of extension `label` denies the `name`
+/// access quoted in `access`, if the grant shows it. A broker's denial, say,
+/// shows in no grant.
+fn extension_denial(
+  label: &str,
+  access: &str,
+  name: &str,
+) -> Option<ExtensionDenial> {
+  let grants = EXTENSION_GRANTS.read().ok()?;
+  let options = &grants.iter().find(|(other, _)| other == label)?.1;
+  let value = quoted(access)?;
+  let is_path = matches!(name, "read" | "write" | "ffi");
+  let covers = |entry: &str| {
+    if is_path {
+      match (real_path(value), real_path(entry)) {
+        (Some(path), Some(entry)) => path.starts_with(entry),
+        _ => false,
+      }
+    } else {
+      // A host entry covers each of its ports.
+      value == entry || value.starts_with(&format!("{entry}:"))
+    }
+  };
+  let deny = match name {
+    "read" => &options.deny_read,
+    "write" => &options.deny_write,
+    "ffi" => &options.deny_ffi,
+    "net" => &options.deny_net,
+    "env" => &options.deny_env,
+    "run" => &options.deny_run,
+    "sys" => &options.deny_sys,
+    "import" => &options.deny_import,
+    _ => &None,
+  };
+  // An empty list denies it all.
+  if let Some(deny) = deny
+    && (deny.is_empty() || deny.iter().any(|entry| covers(entry)))
+  {
+    return Some(ExtensionDenial::DenyEntry);
+  }
+  // A command name is found on the PATH; only paths are compared.
+  let path = real_path(value)?;
+  if name == "write"
+    && options.allow_run.iter().flatten().any(|entry| {
+      entry.contains(['/', std::path::MAIN_SEPARATOR])
+        && real_path(entry).is_some_and(|run| run == path)
+    })
+  {
+    return Some(ExtensionDenial::RunPath);
+  }
+  None
+}
+
 /// The extension whose directory holds the path quoted in `access`
 /// (`write access to "<path>"`), if any. Only used to word the message.
 fn extension_owning_path(access: &str) -> Option<String> {
   path_owner(access, &EXTENSION_DIRECTORIES)
 }
 
-/// The label of the first entry in `owners` whose path holds the path quoted
-/// in `access` (`write access to "<path>"`), with symlinks resolved.
-fn path_owner(
-  access: &str,
-  owners: &std::sync::RwLock<Vec<(PathBuf, String)>>,
-) -> Option<String> {
-  let directories = owners.read().ok()?;
-  if directories.is_empty() {
-    return None;
-  }
+/// The text quoted in `access` (`write access to "<path>"`).
+fn quoted(access: &str) -> Option<&str> {
   let start = access.find('"')?;
   let end = access.rfind('"')?;
-  let path = PathBuf::from(access.get(start + 1..end)?);
+  access.get(start + 1..end)
+}
+
+/// `path` made absolute against the current directory, with symlinks
+/// resolved in its nearest existing ancestor (it may not exist yet). Only
+/// used to word messages.
+fn real_path(path: &str) -> Option<PathBuf> {
+  let path = PathBuf::from(path);
   #[allow(clippy::disallowed_methods, reason = "only words an error message")]
   let path = if path.is_absolute() {
     path
   } else {
     std::env::current_dir().ok()?.join(path)
   };
-  // The path may not exist yet; resolve symlinks in its nearest ancestor.
   let mut existing = path.as_path();
   let mut rest = Vec::new();
   #[allow(clippy::disallowed_methods, reason = "only words an error message")]
@@ -206,6 +299,20 @@ fn path_owner(
     rest.push(existing.file_name()?.to_os_string());
     existing = existing.parent()?;
   };
+  Some(real)
+}
+
+/// The label of the first entry in `owners` whose path holds the path quoted
+/// in `access` (`write access to "<path>"`), with symlinks resolved.
+fn path_owner(
+  access: &str,
+  owners: &std::sync::RwLock<Vec<(PathBuf, String)>>,
+) -> Option<String> {
+  let directories = owners.read().ok()?;
+  if directories.is_empty() {
+    return None;
+  }
+  let real = real_path(quoted(access)?)?;
   directories
     .iter()
     .find(|(dir, _)| real.starts_with(dir))
@@ -5768,6 +5875,17 @@ impl PermissionCheckError {
 /// Addresses a host resolved to, keyed by the host and port asked about.
 type ResolvedHostsCache = Arc<Mutex<HashMap<(String, u16), Vec<IpAddr>>>>;
 
+/// (Ende only.) How a [`PermissionsContainer`] checks `file:` imports.
+#[derive(Clone, Debug, Default)]
+struct FileImports {
+  /// Against the file they resolve to through symlinks (see
+  /// [`PermissionsContainer::with_import_symlinks_resolved`]).
+  resolve_symlinks: bool,
+  /// Why one it denies can't be allowed, for the loader of an extension's
+  /// graph (see [`PermissionsContainer::with_import_scope`]).
+  scope: Option<String>,
+}
+
 /// Wrapper struct for `Permissions` that can be shared across threads.
 ///
 /// We need a way to have internal mutability for permissions as they might get
@@ -5781,10 +5899,10 @@ pub struct PermissionsContainer {
   /// Hosts already resolved for the import deny check. See
   /// [`PermissionsContainer::resolve_host`].
   resolved_import_hosts: ResolvedHostsCache,
-  /// Whether `check_specifier` checks a `file:` import against the file it
-  /// resolves to through symlinks (see
-  /// [`PermissionsContainer::with_import_symlinks_resolved`]).
-  resolve_import_symlinks: bool,
+  /// How `check_specifier` checks `file:` imports, when not as upstream
+  /// does. Behind one pointer, `None` for most containers, so the
+  /// container, held in many futures, stays small.
+  file_imports: Option<Arc<FileImports>>,
   /// For a sandbox's container, the app's live permissions, which every
   /// check must pass too (see [`PermissionsContainer::chained_to`]).
   app: Option<AppPermissions>,
@@ -6044,7 +6162,7 @@ impl PermissionsContainer {
       descriptor_parser,
       inner: Arc::new(Mutex::new(perms)),
       resolved_import_hosts: Default::default(),
-      resolve_import_symlinks: false,
+      file_imports: None,
       app: None,
       manifests: None,
     }
@@ -6244,7 +6362,17 @@ impl PermissionsContainer {
   /// own directory: a link inside that directory must not reach outside it.
   /// (Ordinary permission checks keep upstream's as-written semantics.)
   pub fn with_import_symlinks_resolved(mut self) -> Self {
-    self.resolve_import_symlinks = true;
+    Arc::make_mut(self.file_imports.get_or_insert_with(Default::default))
+      .resolve_symlinks = true;
+    self
+  }
+
+  /// (Ende only.) Words a denied `file:` import as `{why}, so it can't
+  /// import "<path>"` instead of naming a flag: for the loader of an
+  /// extension's graph, whose imports no grant or flag can widen.
+  pub fn with_import_scope(mut self, why: String) -> Self {
+    Arc::make_mut(self.file_imports.get_or_insert_with(Default::default))
+      .scope = Some(why);
     self
   }
 
@@ -6253,7 +6381,7 @@ impl PermissionsContainer {
       descriptor_parser: self.descriptor_parser.clone(),
       inner: Arc::new(Mutex::new(self.inner.lock().clone())),
       resolved_import_hosts: Default::default(),
-      resolve_import_symlinks: self.resolve_import_symlinks,
+      file_imports: self.file_imports.clone(),
       app: self.app.clone(),
       manifests: self.manifests.clone(),
     }
@@ -6271,7 +6399,7 @@ impl PermissionsContainer {
       descriptor_parser: self.descriptor_parser.clone(),
       inner: Arc::new(Mutex::new(permissions)),
       resolved_import_hosts: Default::default(),
-      resolve_import_symlinks: self.resolve_import_symlinks,
+      file_imports: self.file_imports.clone(),
       app: self.app.clone(),
       manifests: self.manifests.clone(),
     }
@@ -6363,7 +6491,7 @@ impl PermissionsContainer {
     let mut child =
       PermissionsContainer::new(self.descriptor_parser.clone(), worker_perms);
     child.app = self.app.clone();
-    child.resolve_import_symlinks = self.resolve_import_symlinks;
+    child.file_imports = self.file_imports.clone();
     Ok(child)
   }
 
@@ -6389,28 +6517,46 @@ impl PermissionsContainer {
 
         match url_to_file_path(specifier) {
           Ok(path) => {
-            let path = if self.resolve_import_symlinks {
-              // The file the import will actually read, not the link.
-              Cow::Owned(
-                self
-                  .descriptor_parser
-                  .parse_special_file_descriptor(
-                    PathQueryDescriptor::new_known_absolute(Cow::Owned(path)),
-                  )?
-                  .path
-                  .into_owned(),
-              )
-            } else {
-              Cow::Owned(path)
-            };
+            let file_imports = self.file_imports.as_deref();
+            let path: Cow<'_, Path> =
+              if file_imports.is_some_and(|imports| imports.resolve_symlinks) {
+                // The file the import will actually read, not the link.
+                Cow::Owned(
+                  self
+                    .descriptor_parser
+                    .parse_special_file_descriptor(
+                      PathQueryDescriptor::new_known_absolute(Cow::Owned(path)),
+                    )?
+                    .path
+                    .into_owned(),
+                )
+              } else {
+                Cow::Owned(path)
+              };
             inner
               .read
               .check(
                 // a file: specifier will always go to absolute
-                &PathQueryDescriptor::new_known_absolute(path).into_read(),
+                &PathQueryDescriptor::new_known_absolute(path.clone())
+                  .into_read(),
                 Some("import()"),
               )
               .map_err(ignored_to_not_found)
+              .map_err(|err| {
+                match (file_imports.and_then(|i| i.scope.as_ref()), err) {
+                  (
+                    Some(why),
+                    PermissionCheckError::PermissionDenied(mut denied),
+                  ) => {
+                    denied.custom_message = Some(format!(
+                      "{why}, so it can't import \"{}\"",
+                      path.display()
+                    ));
+                    PermissionCheckError::PermissionDenied(denied)
+                  }
+                  (_, err) => err,
+                }
+              })
           }
           Err(_) => {
             Err(PermissionCheckError::InvalidFilePath(specifier.clone()))

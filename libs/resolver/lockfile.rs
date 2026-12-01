@@ -508,10 +508,24 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
     }
     let lockfile = self.lockfile.lock();
     if lockfile.has_content_changed {
-      let contents = self
-        .sys
-        .fs_read_to_string(&lockfile.filename)
-        .unwrap_or_default();
+      let contents = match self.sys.fs_read_to_string(&lockfile.filename) {
+        Ok(contents) => contents,
+        // (Ende only.) Not out of date: missing, and required. The same
+        // command unfrozen records all it imports, with all its flags
+        // (`--frozen=false` overrides lock.frozen too); `ende ci` can't
+        // run unfrozen, and plain `ende install` records what it does.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+          let name = lockfile
+            .filename
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| lockfile.filename.display().to_string());
+          return Err(JsErrorBox::generic(format!(
+            "{name} doesn't exist, and a frozen lockfile (`ende ci`, --frozen, or lock.frozen in ende.json) requires one. Rerun this command with --frozen=false to create it (for `ende ci`, run `ende install`), then commit it."
+          )));
+        }
+        Err(_) => Default::default(),
+      };
       let new_contents = lockfile.as_json_string();
       let diff = crate::display::diff(&contents, &new_contents);
       // has an extra newline at the end

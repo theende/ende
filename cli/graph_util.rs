@@ -1105,10 +1105,12 @@ impl ModuleGraphBuilder {
       let mut lockfile = lockfile.lock();
       // https redirects
       if has_redirects_changed {
-        let graph_redirects = graph
-          .redirects
-          .iter()
-          .filter(|(from, _)| !matches!(from.scheme(), "file" | "deno"));
+        // (Ende only.) Nor `extension:`: that redirect is to an extension's
+        // type stub, which only the type checker's graph holds.
+        let graph_redirects = graph.redirects.iter().filter(|(from, _)| {
+          !matches!(from.scheme(), "file" | "deno")
+            && from.scheme() != crate::extensions::EXTENSION_SCHEME
+        });
         for (from, to) in graph_redirects {
           lockfile.insert_redirect(from.to_string(), to.to_string());
         }

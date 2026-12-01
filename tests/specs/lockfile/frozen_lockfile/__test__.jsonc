@@ -54,6 +54,86 @@
           "args": "run --frozen add.ts",
           "output": "no_lockfile_run.out",
           "exitCode": 1
+        },
+        // (Ende only.) The advice works: the same command, unfrozen, records
+        // everything it imports, with all its flags.
+        {
+          "args": "run --frozen=false add.ts",
+          "output": "[WILDCARD]1 + 2 = 3\n"
+        },
+        {
+          "args": "run --frozen add.ts",
+          "output": "1 + 2 = 3\n"
+        }
+      ]
+    },
+    // (Ende only.) With --lock, the message names that lockfile, and the
+    // advice writes it.
+    "errors_if_creates_lockfile_lock_flag": {
+      "steps": [
+        {
+          "args": "run --frozen --lock=foo.lock add.ts",
+          "output": "no_lockfile_run_lock_flag.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --frozen=false --lock=foo.lock add.ts",
+          "output": "[WILDCARD]1 + 2 = 3\n"
+        },
+        {
+          "args": "run --frozen --lock=foo.lock add.ts",
+          "output": "1 + 2 = 3\n"
+        }
+      ]
+    },
+    // (Ende only.) With --config in a subfolder, the lockfile beside it.
+    "errors_if_creates_lockfile_config_flag": {
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "Deno.mkdirSync('sub'); Deno.writeTextFileSync('sub/ende.json', '{}')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --frozen --config sub/ende.json add.ts",
+          "output": "no_lockfile_run.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --frozen=false --config sub/ende.json add.ts",
+          "output": "[WILDCARD]1 + 2 = 3\n"
+        },
+        {
+          "args": "run --frozen --config sub/ende.json add.ts",
+          "output": "1 + 2 = 3\n"
+        }
+      ]
+    },
+    // (Ende only.) With lock.frozen in the config, --frozen=false overrides
+    // it for the run that creates the lockfile.
+    "errors_if_creates_lockfile_frozen_config": {
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "Deno.writeTextFileSync('ende.json', JSON.stringify({ lock: { frozen: true } }))"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run add.ts",
+          "output": "no_lockfile_run.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --frozen=false add.ts",
+          "output": "[WILDCARD]1 + 2 = 3\n"
+        },
+        {
+          "args": "run add.ts",
+          "output": "1 + 2 = 3\n"
         }
       ]
     },
@@ -113,13 +193,17 @@
       "steps": [
         {
           "args": "check --frozen=true add.ts",
-          "output": "[WILDCARD]The lockfile is out of date[WILDCARD]",
+          "output": "[WILDCARD]ende.lock doesn't exist, and a frozen lockfile[WILDCARD]Rerun this command with --frozen=false to create it[WILDCARD]",
           "exitCode": 1
         },
         {
           // the previous step already type checked add.ts before failing on
           // the lockfile, so this run may be a type check cache hit
           "args": "check --frozen=false add.ts",
+          "output": "[WILDCARD]"
+        },
+        {
+          "args": "check --frozen=true add.ts",
           "output": "[WILDCARD]"
         }
       ]

@@ -1,0 +1,2 @@
+Recorded extension "@acme/runner" in ende.lock; it will run with: [WILDCARD]
+NotCapable: @acme/runner: Requires write access to "tool.sh", which ende.json lets this extension run (extensions["@acme/runner"].permissions.run), so it can't write it

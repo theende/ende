@@ -39,6 +39,22 @@
     "@acme/probe": {
       "source": "./ext/probe.ts",
       "permissions": []
+    },
+    "@acme/guarded": {
+      "source": "./ext/guarded.ts",
+      "permissions": {
+        "read": {
+          "allow": ["./data"],
+          "deny": ["./data/b.txt"]
+        }
+      }
+    },
+    "@acme/runner": {
+      "source": "./ext/runner.ts",
+      "permissions": {
+        "run": ["./tool.sh"],
+        "write": true
+      }
     }
   },
   "imports": {

@@ -1,0 +1,7 @@
+error: Uncaught (in promise) TypeError: Ende.Root is not a constructor
+new Ende.Root();
+^
+    at [WILDCARD]fs_root_class.ts:1:1
+
+    info: Ende.Root is an unstable API.
+    hint: Run again with `--unstable-fs` flag to enable this API.

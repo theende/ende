@@ -1,0 +1,7 @@
+error: Uncaught (in promise) TypeError: Ende.openRoot is not a function
+await Ende.openRoot(".");
+           ^
+    at [WILDCARD]fs_root_async.ts:1:12
+
+    info: Ende.openRoot() is an unstable API.
+    hint: Run again with `--unstable-fs` flag to enable this API.

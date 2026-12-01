@@ -1,0 +1,1 @@
+new Ende.Root();

@@ -1217,6 +1217,17 @@ function writeFileSync(
   data,
   options = EMPTY_OPTIONS,
 ) {
+  writeFileSyncAs(false, path, data, options);
+}
+
+// (Ende only.) `text`: called by `Ende.writeTextFileSync()`, which the
+// permission prompt names.
+function writeFileSyncAs(
+  text,
+  path,
+  data,
+  options = EMPTY_OPTIONS,
+) {
   options.signal?.throwIfAborted();
   op_fs_write_file_sync(
     pathFromURL(path),
@@ -1225,10 +1236,22 @@ function writeFileSync(
     options.create ?? true,
     options.createNew ?? false,
     data,
+    text,
   );
 }
 
 async function writeFile(
+  path,
+  data,
+  options = EMPTY_OPTIONS,
+) {
+  return await writeFileAs(false, path, data, options);
+}
+
+// (Ende only.) `text`: called by `Ende.writeTextFile()`, which the
+// permission prompt names.
+async function writeFileAs(
+  text,
   path,
   data,
   options = EMPTY_OPTIONS,
@@ -1265,6 +1288,7 @@ async function writeFile(
         options.createNew ?? false,
         data,
         cancelRid,
+        text,
       );
     }
   } finally {
@@ -1283,7 +1307,7 @@ function writeTextFileSync(
   options = undefined,
 ) {
   const encoder = new TextEncoder();
-  return writeFileSync(path, encoder.encode(data), options);
+  return writeFileSyncAs(true, path, encoder.encode(data), options);
 }
 
 function writeTextFile(
@@ -1301,7 +1325,7 @@ function writeTextFile(
     );
   } else {
     const encoder = new TextEncoder();
-    return writeFile(path, encoder.encode(data), options);
+    return writeFileAs(true, path, encoder.encode(data), options);
   }
 }
 

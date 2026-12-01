@@ -1,0 +1,3 @@
+Recorded extension "@acme/guarded" in ende.lock; it will run with: read [WILDCARD]data
+a
+NotCapable: @acme/guarded: Requires read access to "data/b.txt", which ende.json denies to this extension (a "deny" entry in extensions["@acme/guarded"].permissions.read)
