@@ -124,7 +124,7 @@
         },
         {
           "args": "run add.ts",
-          "output": "no_lockfile_run.out",
+          "output": "no_lockfile_run_frozen_config.out",
           "exitCode": 1
         },
         {

@@ -513,15 +513,21 @@ impl<TSys: LockfileSys> LockfileLock<TSys> {
         // (Ende only.) Not out of date: missing, and required. The same
         // command unfrozen records all it imports, with all its flags
         // (`--frozen=false` overrides lock.frozen too); `ende ci` can't
-        // run unfrozen, and plain `ende install` records what it does.
+        // run unfrozen, and plain `ende install` records what it does, unless
+        // lock.frozen freezes it too.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
           let name = lockfile
             .filename
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| lockfile.filename.display().to_string());
+          let unfrozen = if self.config_frozen {
+            " --frozen=false"
+          } else {
+            ""
+          };
           return Err(JsErrorBox::generic(format!(
-            "{name} doesn't exist, and a frozen lockfile (`ende ci`, --frozen, or lock.frozen in ende.json) requires one. Rerun this command with --frozen=false to create it (for `ende ci`, run `ende install`), then commit it."
+            "{name} doesn't exist, and a frozen lockfile (`ende ci`, --frozen, or lock.frozen in ende.json) requires one. Rerun this command with --frozen=false to create it (for `ende ci`, run `ende install{unfrozen}`), then commit it."
           )));
         }
         Err(_) => Default::default(),

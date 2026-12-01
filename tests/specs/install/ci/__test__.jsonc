@@ -42,6 +42,31 @@
         "output": "[WILDCARD]"
       }]
     },
+    // (Ende only.) lock.frozen in ende.json freezes plain `ende install`
+    // too, so the advice for `ende ci` adds --frozen=false.
+    "no_lockfile_frozen_by_config": {
+      "steps": [{
+        "args": [
+          "eval",
+          "Deno.writeTextFileSync('ende.json', JSON.stringify({ imports: { 'add': 'jsr:@endetest/add@1' }, lock: { frozen: true } }))"
+        ],
+        "output": ""
+      }, {
+        "args": "ci",
+        "output": "no_lockfile_frozen_by_config.out",
+        "exitCode": 1
+      }, {
+        "args": "install",
+        "output": "no_lockfile_frozen_by_config.out",
+        "exitCode": 1
+      }, {
+        "args": "install --frozen=false",
+        "output": "[WILDCARD]"
+      }, {
+        "args": "ci",
+        "output": "[WILDCARD]"
+      }]
+    },
     "stale_lockfile_errors": {
       "steps": [{
         "args": [
