@@ -451,23 +451,25 @@ function setupReadCheckGranularWorkerTest() {
   const envSep = Deno.build.os === "windows" ? ";" : ":";
   Deno.env.set("PATH", initialPath + envSep + tempDir);
 
-  // create executables that will be resolved when doing `which`
+  // create executables that will be resolved when doing `which`; an empty
+  // executable file is enough, so don't copy the whole binary
   const ext = Deno.build.os === "windows" ? ".exe" : "";
-  Deno.copyFileSync(Deno.execPath(), tempDir + "/bar" + ext);
+  Deno.writeFileSync(tempDir + "/bar" + ext, new Uint8Array(), { mode: 0o755 });
 
   return {
     tempDir,
     runFooFilePath: tempDir + "/foo" + ext,
     [Symbol.dispose]() {
-      Deno.removeSync(tempDir, { recursive: true });
-      Deno.env.set("PATH", initialPath);
+      // leave the dir before removing it
       Deno.chdir(initialCwd);
+      Deno.env.set("PATH", initialPath);
+      Deno.removeSync(tempDir, { recursive: true });
     },
   };
 }
 
 Deno.test("Worker limit children permissions granularly", async function () {
-  const ctx = setupReadCheckGranularWorkerTest();
+  using ctx = setupReadCheckGranularWorkerTest();
   const workerUrl = resolveWorker("read_check_granular_worker.js");
   const worker = new Worker(
     workerUrl,
@@ -533,7 +535,7 @@ Deno.test("Worker limit children permissions granularly", async function () {
 });
 
 Deno.test("Nested worker limit children permissions", async function () {
-  const _cleanup = setupReadCheckGranularWorkerTest();
+  using _cleanup = setupReadCheckGranularWorkerTest();
   /** This worker has permissions but doesn't grant them to its children */
   const worker = new Worker(
     resolveWorker("parent_read_check_worker.js"),
