@@ -3947,6 +3947,7 @@ dependencies = [
  "deno_terminal",
  "ende_core",
  "ende_lib",
+ "ende_print",
  "ende_runtime",
  "ende_signals",
  "ende_snapshots",

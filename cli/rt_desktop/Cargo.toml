@@ -30,6 +30,7 @@ deno_error.workspace = true
 deno_terminal.workspace = true
 ende_core.workspace = true
 ende_lib.workspace = true
+ende_print.workspace = true
 ende_runtime.workspace = true
 ende_signals.workspace = true
 ende_snapshots.workspace = true

@@ -23,6 +23,7 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::util::fs::canonicalize_path;
+use crate::util::process_tree;
 
 pub fn get_script_with_args(script: &str, argv: &[String]) -> String {
   let additional_args = argv
@@ -632,6 +633,10 @@ async fn listen_ctrl_c(
     }
     eprintln!("Killing the task.");
   }
+  // (Ende only.) Also what the task's processes started (a shell's
+  // children, a pipeline), which killing the task's own processes leaves
+  // running. First, while they are still the children of those.
+  process_tree::kill_descendants();
   kill_signal.send(deno_task_shell::SignalKind::SIGKILL);
   while let Ok(()) = ende_signals::ctrl_c().await {
     interrupt();

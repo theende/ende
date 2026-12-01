@@ -20,6 +20,7 @@ use ende_core::error::AnyError;
 use ende_core::futures::FutureExt;
 use ende_core::futures::StreamExt;
 use ende_core::serde_json;
+use ende_print::drop_eprintln;
 use jsonc_parser::cst::CstObject;
 use jsonc_parser::cst::CstObjectProp;
 use jsonc_parser::cst::CstRootNode;
@@ -341,13 +342,13 @@ async fn restore_config_on_failure<T>(
         .iter()
         .map(|backup| backup.file_name())
         .collect::<Vec<_>>();
-      #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
+      // Shown even with --quiet. Stderr may be gone (a closed terminal).
       if !all_restored {
-        eprintln!("Cancelled.");
+        drop_eprintln!("Cancelled.");
       } else if let [name] = names.as_slice() {
-        eprintln!("Cancelled. {name} was not changed.");
+        drop_eprintln!("Cancelled. {name} was not changed.");
       } else {
-        eprintln!("Cancelled. {} were not changed.", names.join(", "));
+        drop_eprintln!("Cancelled. {} were not changed.", names.join(", "));
       }
       // 128 + the signal, as if it had not been caught.
       ende_runtime::exit(128 + signal);

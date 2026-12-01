@@ -670,6 +670,89 @@ fn add_shows_progress_while_resolving() {
     });
 }
 
+// (Ende only.) When the terminal closes while `ende add` shows progress, and a
+// signal then stops it, it exits as stopped by that signal. Clearing the
+// progress bar and printing "Cancelled." fail, as stderr is gone; that used
+// to panic, and the panic hook's own printing then aborted (SIGABRT).
+#[cfg(unix)]
+#[test]
+fn add_stopped_after_its_terminal_closed_does_not_abort() {
+  use std::io::Read;
+  use std::os::unix::process::ExitStatusExt;
+  use std::time::Duration;
+  use std::time::Instant;
+
+  let (registry_url, _hung) = registry_that_hangs_on("/meta.json");
+  let context = pm_context_builder().env("JSR_URL", &registry_url).build();
+  let winsize = nix::pty::Winsize {
+    ws_row: 50,
+    ws_col: 120,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+  };
+  let pty = nix::pty::openpty(Some(&winsize), None).unwrap();
+  // No child may inherit these (the stderr of ende is a copy), or closing
+  // the main side here wouldn't close the terminal.
+  for fd in [&pty.master, &pty.slave] {
+    nix::fcntl::fcntl(
+      fd,
+      nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+    )
+    .unwrap();
+  }
+  // Only stderr is the terminal, so it isn't the child's controlling
+  // terminal: closing it sends no SIGHUP.
+  let mut child = context
+    .new_command()
+    .args("add --http-timeout=30 jsr:@endetest/add")
+    .env("TERM", "xterm")
+    .stderr(std::fs::File::from(pty.slave))
+    .spawn()
+    .unwrap();
+  let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+  // Ends the read below if the progress never shows.
+  let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+  std::thread::spawn(move || {
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+      done_rx.recv_timeout(Duration::from_secs(30))
+    {
+      let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+    }
+  });
+
+  // The progress bar shows the request that never gets an answer.
+  let mut terminal = std::fs::File::from(pty.master);
+  let mut seen = Vec::new();
+  let mut buf = [0u8; 1024];
+  while !String::from_utf8_lossy(&seen).contains("@endetest/add/meta.json") {
+    match terminal.read(&mut buf) {
+      Ok(0) | Err(_) => break,
+      Ok(n) => seen.extend_from_slice(&buf[..n]),
+    }
+  }
+  drop(done_tx);
+  let seen = String::from_utf8_lossy(&seen).to_string();
+  assert_contains!(seen, "@endetest/add/meta.json");
+
+  drop(terminal);
+  // Long enough for the progress bar to try to redraw (every 120ms).
+  std::thread::sleep(Duration::from_millis(300));
+  nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+  let deadline = Instant::now() + Duration::from_secs(30);
+  let status = loop {
+    if let Some(status) = child.try_wait().unwrap() {
+      break status;
+    }
+    if Instant::now() > deadline {
+      let _ = child.kill();
+      panic!("ende add didn't exit after SIGTERM");
+    }
+    std::thread::sleep(Duration::from_millis(20));
+  };
+  assert_eq!(status.signal(), None, "{status:?}");
+  assert_eq!(status.code(), Some(128 + 15), "{status:?}");
+}
+
 /// (Ende only.) A JSR registry that forwards to the local test registry,
 /// except that it never answers a request whose path ends with
 /// `hang_suffix`. The receiver gets a message for each such request.

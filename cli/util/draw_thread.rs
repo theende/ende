@@ -1,6 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use std::io::IsTerminal;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -55,6 +56,41 @@ impl InternalState {
   pub fn should_exit_draw_thread(&self, drawer_id: usize) -> bool {
     self.drawer_id != drawer_id || self.entries.is_empty()
   }
+
+  /// (Ende only.) Clears what was drawn. Unlike `eprint_clear`, it doesn't
+  /// panic when stderr is gone.
+  fn clear_static_text(&mut self) {
+    let _ = write_stderr(self.static_text.render_clear());
+  }
+}
+
+/// (Ende only.) Writes to stderr. Writing fails when stderr is gone (a
+/// closed terminal); `ConsoleStaticText`'s `eprint*` methods would panic
+/// then. A non-blocking stderr that is full gets the rest of the text after
+/// short waits, as `ConsoleStaticText` already counts it as drawn; it
+/// fails only if that takes too long.
+fn write_stderr(text: Option<String>) -> std::io::Result<()> {
+  let Some(text) = text else {
+    return Ok(());
+  };
+  let mut stderr = std::io::stderr();
+  let mut rest = text.as_bytes();
+  let mut waits = 0;
+  while !rest.is_empty() {
+    match stderr.write(rest) {
+      Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+      Ok(written) => rest = &rest[written..],
+      Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+      Err(err)
+        if err.kind() == std::io::ErrorKind::WouldBlock && waits < 50 =>
+      {
+        waits += 1;
+        std::thread::sleep(Duration::from_millis(2));
+      }
+      Err(err) => return Err(err),
+    }
+  }
+  Ok(())
 }
 
 static INTERNAL_STATE: Lazy<Arc<Mutex<InternalState>>> = Lazy::new(|| {
@@ -146,7 +182,7 @@ impl DrawThread {
       // because the calling code might be called from outside a
       // tokio runtime and when it goes to start the thread on the
       // thread pool it might panic.
-      internal_state.static_text.eprint_clear();
+      internal_state.clear_static_text();
     }
   }
 
@@ -176,7 +212,7 @@ impl DrawThread {
 
   fn clear_and_stop_draw_thread(internal_state: &mut InternalState) {
     if internal_state.has_draw_thread {
-      internal_state.static_text.eprint_clear();
+      internal_state.clear_static_text();
       // bump the drawer id to exit the draw thread
       internal_state.drawer_id += 1;
       internal_state.has_draw_thread = false;
@@ -252,13 +288,20 @@ impl DrawThread {
                 if internal_state.should_exit_draw_thread(drawer_id) {
                   break;
                 }
-                internal_state.static_text.eprint_with_size(
+                let text = internal_state.static_text.render_with_size(
                   &text,
                   console_static_text::ConsoleSize {
                     cols: Some(size.cols as u16),
                     rows: Some(size.rows as u16),
                   },
                 );
+                // (Ende only.) Stop drawing when stderr is gone, or stays
+                // full. What was drawn is unknown then, maybe part of a
+                // frame, so the final clear mustn't move the cursor by it.
+                if write_stderr(text).is_err() {
+                  internal_state.static_text = new_console_static_text();
+                  break;
+                }
               }
             }
           }

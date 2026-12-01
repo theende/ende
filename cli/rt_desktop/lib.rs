@@ -2492,7 +2492,8 @@ fn runtime_main() {
   // so the hook reads from a global that gets set later.
   {
     let orig_hook = std::panic::take_hook();
-    #[allow(clippy::print_stderr, reason = "panic hook")]
+    // (Ende only.) A failed write is dropped: a panic in the panic hook
+    // aborts the process.
     std::panic::set_hook(Box::new(move |panic_info| {
       use ende_runtime::ops::desktop::error_report_config;
       use ende_runtime::ops::desktop::send_error_report;
@@ -2523,14 +2524,22 @@ fn runtime_main() {
         send_error_report(url, &body.to_string());
       }
 
-      eprintln!(
+      ende_print::drop_eprintln!(
         "\n============================================================"
       );
-      eprintln!("Ende has panicked. This is a bug in Ende. Please report this");
-      eprintln!("at https://github.com/theende/ende/issues/new.");
-      eprintln!();
-      eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
-      eprintln!();
+      ende_print::drop_eprintln!(
+        "Ende has panicked. This is a bug in Ende. Please report this"
+      );
+      ende_print::drop_eprintln!(
+        "at https://github.com/theende/ende/issues/new."
+      );
+      ende_print::drop_eprintln!();
+      ende_print::drop_eprintln!(
+        "Platform: {} {}",
+        env::consts::OS,
+        env::consts::ARCH
+      );
+      ende_print::drop_eprintln!();
 
       orig_hook(panic_info);
       ende_runtime::exit(1);

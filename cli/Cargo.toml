@@ -213,7 +213,7 @@ yaml_parser = { version = "=0.2.1", default-features = false } # 0.2.3 moves to 
 zune-jpeg = { version = "=0.4.13", default-features = false } # with image: the newer decoder shifts pixel values by one
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_RestartManager", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_RestartManager", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 ende_subprocess_windows.workspace = true
 
 [target.'cfg(unix)'.dependencies]

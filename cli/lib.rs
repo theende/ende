@@ -50,6 +50,7 @@ use ende_core::futures::FutureExt;
 use ende_core::unsync::JoinHandle;
 use ende_lib::util::result::js_error_downcast_ref;
 use ende_lib::worker::LibWorkerFactoryRoots;
+use ende_print::drop_eprintln;
 use ende_runtime::UnconfiguredRuntime;
 use ende_runtime::WorkerExecutionMode;
 use ende_runtime::fmt_errors::format_js_error;
@@ -130,10 +131,8 @@ async fn cancel_on_ctrl_c<T>(
     result = work => result,
     _ = sigint.recv() => {
       DrawThread::hide();
-      #[allow(clippy::print_stderr, reason = "must show even with --quiet")]
-      {
-        eprintln!("Cancelled.");
-      }
+      // Shown even with --quiet. Stderr may be gone (a closed terminal).
+      drop_eprintln!("Cancelled.");
       // 128 + SIGINT, as if the interrupt had not been caught.
       ende_runtime::exit(130)
     }
@@ -559,13 +558,15 @@ fn should_fallback_on_run_error(script_err: &str) -> bool {
   re.is_match(script_err)
 }
 
-#[allow(clippy::print_stderr, reason = "panic hook")]
 fn setup_panic_hook() {
   // This function does two things inside of the panic hook:
   // - Tokio does not exit the process when a task panics, so we define a custom
   //   panic hook to implement this behaviour.
   // - We print a message to stderr to indicate that this is a bug in Ende, and
   //   should be reported to us.
+  // (Ende only.) Printing here drops write errors (`drop_eprintln!`): a
+  // panic inside the panic hook aborts the process (SIGABRT), so a closed
+  // stderr would turn any panic into a crash.
   let orig_hook = std::panic::take_hook();
   std::panic::set_hook(Box::new(move |panic_info| {
     // Broken-pipe panics from `println!`/`eprintln!` (e.g. `ende | cls` on
@@ -593,47 +594,57 @@ fn setup_panic_hook() {
       || panic_str.contains("Resource temporarily unavailable")
       || panic_str.contains("could not start worker threads");
     if is_resource_limit {
-      eprintln!(
+      drop_eprintln!(
         "\n============================================================"
       );
-      eprintln!("Ende could not start: unable to create worker threads.");
-      eprintln!();
-      eprintln!("This usually happens when running in a container with a low");
-      eprintln!("PID limit. Try increasing the limit (e.g. --pids-limit=40).");
-      eprintln!();
-      eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
-      eprintln!("Version: {}", ende_lib::version::ENDE_VERSION_INFO.ende);
-      eprintln!("Args: {:?}", env::args().collect::<Vec<_>>());
-      eprintln!();
+      drop_eprintln!("Ende could not start: unable to create worker threads.");
+      drop_eprintln!();
+      drop_eprintln!(
+        "This usually happens when running in a container with a low"
+      );
+      drop_eprintln!(
+        "PID limit. Try increasing the limit (e.g. --pids-limit=40)."
+      );
+      drop_eprintln!();
+      drop_eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
+      drop_eprintln!("Version: {}", ende_lib::version::ENDE_VERSION_INFO.ende);
+      drop_eprintln!("Args: {:?}", env::args().collect::<Vec<_>>());
+      drop_eprintln!();
       ende_runtime::exit(1);
     }
 
-    eprintln!("\n============================================================");
-    eprintln!("Ende has panicked. This is a bug in Ende. Please report this");
-    eprintln!("at https://github.com/theende/ende/issues/new.");
-    eprintln!("If you can reliably reproduce this panic, include the");
+    drop_eprintln!(
+      "\n============================================================"
+    );
+    drop_eprintln!(
+      "Ende has panicked. This is a bug in Ende. Please report this"
+    );
+    drop_eprintln!("at https://github.com/theende/ende/issues/new.");
+    drop_eprintln!("If you can reliably reproduce this panic, include the");
     #[cfg(not(all(
       feature = "panic-trace-frame-pointer",
       target_os = "linux",
       any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
-      eprintln!("reproduction steps and re-run with the RUST_BACKTRACE=1 env");
-      eprintln!("var set and include the backtrace in your report.");
+      drop_eprintln!(
+        "reproduction steps and re-run with the RUST_BACKTRACE=1 env"
+      );
+      drop_eprintln!("var set and include the backtrace in your report.");
     }
     #[cfg(all(
       feature = "panic-trace-frame-pointer",
       target_os = "linux",
       any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    eprintln!(
+    drop_eprintln!(
       "reproduction steps; the report link below includes the stack trace."
     );
-    eprintln!();
-    eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
-    eprintln!("Version: {}", ende_lib::version::ENDE_VERSION_INFO.ende);
-    eprintln!("Args: {:?}", env::args().collect::<Vec<_>>());
-    eprintln!();
+    drop_eprintln!();
+    drop_eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
+    drop_eprintln!("Version: {}", ende_lib::version::ENDE_VERSION_INFO.ende);
+    drop_eprintln!("Args: {:?}", env::args().collect::<Vec<_>>());
+    drop_eprintln!();
 
     // Panic traces are not supported for custom/development builds.
     #[cfg(feature = "panic-trace")]
@@ -656,8 +667,8 @@ fn setup_panic_hook() {
     let trace = None;
 
     let platform = format!("{} {}", env::consts::OS, env::consts::ARCH);
-    eprintln!("Report this panic with a prefilled issue:");
-    eprintln!(
+    drop_eprintln!("Report this panic with a prefilled issue:");
+    drop_eprintln!(
       "{}",
       util::panic_report::panic_issue_url(&util::panic_report::PanicReport {
         message: panic_str,

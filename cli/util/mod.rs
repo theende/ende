@@ -14,6 +14,7 @@ pub mod git;
 pub mod job_object;
 pub mod panic_report;
 pub mod path;
+pub mod process_tree;
 pub mod progress_bar;
 pub mod retry;
 pub mod sync;

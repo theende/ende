@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::io::Write;
 
 use console_static_text::TextItem;
 use crossterm::ExecutableCommand;
@@ -110,7 +111,11 @@ where
       );
       rendered_items = new_items;
     }
-    static_text.eprint_items(rendered_items.iter());
+    // (Ende only.) A failed write (the terminal is gone) is an error, not a
+    // panic like `eprint_items`.
+    if let Some(text) = static_text.render_items(rendered_items.iter()) {
+      io::stderr().write_all(text.as_bytes())?;
+    }
 
     let event = crossterm::event::read()?;
     #[allow(clippy::single_match, reason = "more clear")]
@@ -161,7 +166,10 @@ where
     }
   }
 
-  static_text.eprint_clear();
+  // (Ende only.) As above.
+  if let Some(text) = static_text.render_clear() {
+    io::stderr().write_all(text.as_bytes())?;
+  }
 
   hide_cursor_guard.show()?;
   raw_mode.disable()?;
