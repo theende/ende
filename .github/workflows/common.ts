@@ -128,6 +128,17 @@ export const installDenoStep = step({
   uses: "denoland/setup-deno@v2",
   with: { "deno-version": "v2.x" },
 });
+// Upstream Deno for the snapshot source minifier: with
+// ENDE_SNAPSHOT_MINIFY_SOURCES set, the snapshot build scripts run
+// `deno run -A` on a script that imports npm:rolldown (runtime/transpile.rs),
+// which Ende can't run. Every build that sets it needs this step. (Ende only.)
+// Pinned, so the minified snapshot only changes when this does: 2.9.8 is what
+// `v2.x` resolved to for v2026.11.10.
+export const installMinifierDenoStep = step({
+  name: "Install Deno (snapshot minifier)",
+  uses: "denoland/setup-deno@v2",
+  with: { "deno-version": "v2.9.8" },
+});
 // The Ende release pinned in tools/ende_version.lock, from dl.ende.sh, for
 // the jobs that run repo tooling. Needs the repo checked out. A failed
 // download or check fails the job.

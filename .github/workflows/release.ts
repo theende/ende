@@ -20,6 +20,7 @@ import {
   dlS3Env,
   getOsSpecificSteps,
   installEndeStep,
+  installMinifierDenoStep,
   installRustStep,
   sysRootConfig,
 } from "./common.ts";
@@ -169,6 +170,7 @@ const cargoBuildEnv = { ENDE_SNAPSHOT_MINIFY_SOURCES: "1" };
 
 const runtimeBuildSteps = step.dependsOn(
   installLldStep,
+  installMinifierDenoStep,
   installPythonStep,
   installRustStep,
 )(
@@ -209,6 +211,7 @@ const runtimeBuildSteps = step.dependsOn(
 
 const buildSteps = step.dependsOn(
   installLldStep,
+  installMinifierDenoStep,
   installPythonStep,
   installRustStep,
 )(

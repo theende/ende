@@ -20,6 +20,7 @@ import {
   getOsSpecificSteps,
   installDenoStep,
   installEndeStep,
+  installMinifierDenoStep,
   installRustStep,
   sysRootConfig,
 } from "./common.ts";
@@ -643,6 +644,7 @@ const buildJobs = buildItems.map((rawBuildItem) => {
           )
           .dependsOn(
             installLldStep,
+            installMinifierDenoStep,
             restoreCacheStep,
             installRustStep,
             sysRootStep,
@@ -1218,6 +1220,7 @@ const benchJob = job(
         cloneStdSubmoduleStep,
         step(sysRootConfig),
         installEndeStep,
+        installMinifierDenoStep,
         {
           name: "Install benchmark tools",
           env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" },

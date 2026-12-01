@@ -124,6 +124,10 @@ jobs:
         env:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: ende run --allow-write --allow-read --allow-net --allow-env --config=tests/config/ende.json tools/install_prebuilt.js ld64.lld
+      - name: Install Deno (snapshot minifier)
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+        with:
+          deno-version: v2.9.8
       - name: Install Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -409,6 +413,10 @@ jobs:
         env:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: ende run --allow-write --allow-read --allow-net --allow-env --config=tests/config/ende.json tools/install_prebuilt.js ld64.lld
+      - name: Install Deno (snapshot minifier)
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+        with:
+          deno-version: v2.9.8
       - name: Install Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -861,4 +869,5 @@ jobs:
 # gagen:pin actions/download-artifact@v7 = 37930b1c2abaa49bbe596cd826c3c89aef350131
 # gagen:pin actions/setup-python@v6 = ece7cb06caefa5fff74198d8649806c4678c61a1
 # gagen:pin actions/upload-artifact@v6 = b7c566a772e6b6bfb58ed0dc250532a479d7789f
+# gagen:pin denoland/setup-deno@v2 = 22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
 # gagen:pin dsherret/rust-toolchain-file@v1 = 3551321aa44dd44a0393eb3b6bdfbc5d25ecf621

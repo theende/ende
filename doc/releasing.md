@@ -102,6 +102,13 @@ differ only in `--bin`, so Cargo resolves the same features for the crates the
 two binaries share as when one command built both. Building `endert` with
 `-p endert` alone would change them.
 
+Both build phases also install upstream Deno, pinned in
+`installMinifierDenoStep` (`.github/workflows/common.ts`). The builds set
+`ENDE_SNAPSHOT_MINIFY_SOURCES`, and the snapshot build scripts then minify the
+runtime's JavaScript with rolldown under `deno run`, which `ende` can't do since
+it has no npm support. Changing the pinned version can change the shipped
+snapshot.
+
 To rebuild an existing tag (for example after a flaky job), re-run the failed
 jobs, or run the workflow by hand with the `tag` input. Re-running only failed
 `build` jobs reuses the runtime zips and `runtime_sums.txt` of the first run.
