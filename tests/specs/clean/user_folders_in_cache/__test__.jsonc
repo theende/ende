@@ -1,0 +1,89 @@
+// (Ende only.) A cache folder that holds the data folder, or the config
+// folder with the auth_tokens file: `ende clean` would remove them too, so it
+// refuses, on a dry run as well, and removes nothing.
+{
+  "tempDir": true,
+  "tests": {
+    "data_folder": {
+      "envs": {
+        "ENDE_DIR": "$PWD/cache",
+        "XDG_DATA_HOME": "$PWD/cache/data"
+      },
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          "args": "clean --dry-run",
+          "output": "data_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": "clean",
+          "output": "data_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "greeting: hello\n"
+        }
+      ]
+    },
+    // The data folder and the cache folder are the same folder.
+    "same_folder": {
+      "envs": {
+        "ENDE_DIR": "$PWD/same/ende",
+        "XDG_DATA_HOME": "$PWD/same"
+      },
+      "steps": [
+        {
+          "args": "run --location https://example.com set.ts",
+          "output": "set\n"
+        },
+        {
+          "args": "clean",
+          "output": "data_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --location https://example.com get.ts",
+          "output": "greeting: hello\n"
+        }
+      ]
+    },
+    "auth_tokens_file": {
+      "envs": {
+        "ENDE_DIR": "$PWD/cache",
+        "XDG_CONFIG_HOME": "$PWD/cache/config",
+        "XDG_DATA_HOME": "$PWD/data"
+      },
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "Ende.mkdirSync('cache/config/ende', { recursive: true }); Ende.writeTextFileSync('cache/config/ende/auth_tokens', '', { mode: 0o600 })"
+          ],
+          "output": ""
+        },
+        {
+          "args": "clean --dry-run",
+          "output": "tokens_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": "clean",
+          "output": "tokens_refused.out",
+          "exitCode": 1
+        },
+        {
+          "args": [
+            "eval",
+            "console.log(Ende.statSync('cache/config/ende/auth_tokens').isFile)"
+          ],
+          "output": "true\n"
+        }
+      ]
+    }
+  }
+}

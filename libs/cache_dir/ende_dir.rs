@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::path::PathBuf;
 
 use sys_traits::EnvCacheDir;
 use sys_traits::EnvCurrentDir;
@@ -93,18 +94,49 @@ pub enum EndeUserDirKind {
   Data,
 }
 
+/// (Ende only.) Whose folders [`resolve_ende_user_dir`] picks: a parameter so
+/// tests can check every platform's on any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserDirPlatform {
+  Windows,
+  MacOs,
+  Other,
+}
+
+impl UserDirPlatform {
+  fn current() -> Self {
+    if cfg!(windows) {
+      Self::Windows
+    } else if cfg!(target_os = "macos") {
+      Self::MacOs
+    } else {
+      Self::Other
+    }
+  }
+}
+
 /// (Ende only.) Ende's per-user config or data folder. `ENDE_DIR` names the
 /// cache folder only, so it doesn't move these; clearing the cache leaves
 /// them alone. An absolute `XDG_CONFIG_HOME` or `XDG_DATA_HOME` wins on every
 /// platform, as `XDG_CACHE_HOME` does for the cache. Otherwise, under the
-/// platform's folder: `%APPDATA%\ende` on Windows (both kinds; the cache is
-/// in `%LOCALAPPDATA%`), `~/Library/Application Support/ende` on macOS (both
+/// platform's folder: `%LOCALAPPDATA%\ende-config` and
+/// `%LOCALAPPDATA%\ende-data` on Windows (out of the roaming profile, and
+/// beside the cache folder, `%LOCALAPPDATA%\ende`, not in it, so `ende clean`
+/// leaves them alone), `~/Library/Application Support/ende` on macOS (both
 /// kinds), and `~/.config/ende` or `~/.local/share/ende` elsewhere. `None`
 /// when there's no home folder to put it in.
 pub fn resolve_ende_user_dir(
   sys: &(impl EnvHomeDir + EnvVar),
   kind: EndeUserDirKind,
-) -> Option<std::path::PathBuf> {
+) -> Option<PathBuf> {
+  resolve_ende_user_dir_for(sys, kind, UserDirPlatform::current())
+}
+
+fn resolve_ende_user_dir_for(
+  sys: &(impl EnvHomeDir + EnvVar),
+  kind: EndeUserDirKind,
+  platform: UserDirPlatform,
+) -> Option<PathBuf> {
   let xdg = match kind {
     EndeUserDirKind::Config => "XDG_CONFIG_HOME",
     EndeUserDirKind::Data => "XDG_DATA_HOME",
@@ -112,28 +144,37 @@ pub fn resolve_ende_user_dir(
   if let Some(dir) = sys.env_var_path(xdg).filter(|dir| dir.is_absolute()) {
     return Some(dir.join("ende"));
   }
-  let base = if cfg!(windows) {
-    sys
-      .env_var_path("APPDATA")
-      .filter(|dir| dir.is_absolute())
-      .or_else(|| {
-        sys
-          .env_home_dir()
-          .map(|home| home.join("AppData").join("Roaming"))
-      })?
-  } else if cfg!(target_os = "macos") {
-    sys
-      .env_home_dir()?
-      .join("Library")
-      .join("Application Support")
-  } else {
-    let home = sys.env_home_dir()?;
-    match kind {
-      EndeUserDirKind::Config => home.join(".config"),
-      EndeUserDirKind::Data => home.join(".local").join("share"),
+  match platform {
+    UserDirPlatform::Windows => {
+      let local = sys
+        .env_var_path("LOCALAPPDATA")
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+          sys
+            .env_home_dir()
+            .map(|home| home.join("AppData").join("Local"))
+        })?;
+      Some(local.join(match kind {
+        EndeUserDirKind::Config => "ende-config",
+        EndeUserDirKind::Data => "ende-data",
+      }))
     }
-  };
-  Some(base.join("ende"))
+    UserDirPlatform::MacOs => Some(
+      sys
+        .env_home_dir()?
+        .join("Library")
+        .join("Application Support")
+        .join("ende"),
+    ),
+    UserDirPlatform::Other => {
+      let home = sys.env_home_dir()?;
+      let base = match kind {
+        EndeUserDirKind::Config => home.join(".config"),
+        EndeUserDirKind::Data => home.join(".local").join("share"),
+      };
+      Some(base.join("ende"))
+    }
+  }
 }
 
 #[cfg(test)]
@@ -212,10 +253,11 @@ mod test {
     assert_eq!(resolve(&sys), PathBuf::from("/custom"));
   }
 
-  // (Ende only.)
+  // (Ende only.) Every platform's folders, checked on whichever this is.
   #[test]
   fn user_dir_names() {
     use EndeUserDirKind::*;
+    use UserDirPlatform::*;
     // Absolute on every platform.
     let root = PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" });
     let home = root.join("home");
@@ -225,35 +267,92 @@ mod test {
     };
     // ENDE_DIR moves only the cache
     sys.envs.insert("ENDE_DIR".into(), "/custom".into());
-    let (config, data) = if cfg!(windows) {
-      let roaming = home.join("AppData").join("Roaming").join("ende");
-      (roaming.clone(), roaming)
-    } else if cfg!(target_os = "macos") {
-      let support = home.join("Library").join("Application Support");
-      (support.join("ende"), support.join("ende"))
-    } else {
-      (
-        home.join(".config").join("ende"),
-        home.join(".local").join("share").join("ende"),
-      )
-    };
-    assert_eq!(resolve_ende_user_dir(&sys, Config), Some(config));
-    assert_eq!(resolve_ende_user_dir(&sys, Data), Some(data));
+    // Windows: beside the cache folder (`%LOCALAPPDATA%\ende`), not in it,
+    // and not in the roaming profile (`%APPDATA%`)
+    sys
+      .envs
+      .insert("APPDATA".into(), root.join("roaming").into());
+    let local = home.join("AppData").join("Local");
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Config, Windows),
+      Some(local.join("ende-config"))
+    );
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, Windows),
+      Some(local.join("ende-data"))
+    );
+    // a relative LOCALAPPDATA isn't used; an absolute one is
+    sys.envs.insert("LOCALAPPDATA".into(), "relative".into());
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Config, Windows),
+      Some(local.join("ende-config"))
+    );
+    let local = root.join("local");
+    sys.envs.insert("LOCALAPPDATA".into(), local.clone().into());
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Config, Windows),
+      Some(local.join("ende-config"))
+    );
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, Windows),
+      Some(local.join("ende-data"))
+    );
+    // macOS
+    let support = home.join("Library").join("Application Support");
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Config, MacOs),
+      Some(support.join("ende"))
+    );
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, MacOs),
+      Some(support.join("ende"))
+    );
+    // elsewhere
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Config, Other),
+      Some(home.join(".config").join("ende"))
+    );
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, Other),
+      Some(home.join(".local").join("share").join("ende"))
+    );
+    // this platform's
+    for kind in [Config, Data] {
+      assert_eq!(
+        resolve_ende_user_dir(&sys, kind),
+        resolve_ende_user_dir_for(&sys, kind, UserDirPlatform::current())
+      );
+    }
     // an absolute XDG folder wins on every platform; a relative one doesn't
     let xdg = root.join("xdg");
     sys
       .envs
       .insert("XDG_CONFIG_HOME".into(), xdg.join("config").into());
     sys.envs.insert("XDG_DATA_HOME".into(), "relative".into());
+    for platform in [Windows, MacOs, Other] {
+      assert_eq!(
+        resolve_ende_user_dir_for(&sys, Config, platform),
+        Some(xdg.join("config").join("ende"))
+      );
+    }
     assert_eq!(
-      resolve_ende_user_dir(&sys, Config),
-      Some(xdg.join("config").join("ende"))
+      resolve_ende_user_dir_for(&sys, Data, Windows),
+      Some(local.join("ende-data"))
     );
-    assert_ne!(
-      resolve_ende_user_dir(&sys, Data),
-      Some(PathBuf::from("relative").join("ende"))
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, MacOs),
+      Some(support.join("ende"))
+    );
+    assert_eq!(
+      resolve_ende_user_dir_for(&sys, Data, Other),
+      Some(home.join(".local").join("share").join("ende"))
     );
     // no home folder, no XDG folder
-    assert_eq!(resolve_ende_user_dir(&FakeSys::default(), Data), None);
+    for platform in [Windows, MacOs, Other] {
+      assert_eq!(
+        resolve_ende_user_dir_for(&FakeSys::default(), Data, platform),
+        None
+      );
+    }
   }
 }

@@ -44,7 +44,7 @@ profile (for example `~/.zshrc` or `~/.bashrc`), if you added them.
 PowerShell (Windows):
 
 ```powershell
-Remove-Item -Recurse -Force "$HOME\.ende", "$env:LOCALAPPDATA\ende", "$env:APPDATA\ende"
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$HOME\.ende", "$env:LOCALAPPDATA\ende", "$env:LOCALAPPDATA\ende-config", "$env:LOCALAPPDATA\ende-data"
 ```
 
 Then remove `%USERPROFILE%\.ende\bin` from your user PATH (Settings, System,

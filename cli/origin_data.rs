@@ -23,15 +23,16 @@ use crate::colors;
 use crate::sys::CliSys;
 
 /// The old folder, in the cache folder, and the new one (`None` without a
-/// home folder: then the old place is the only one).
+/// home folder: then the old place is the only one). They're the same when
+/// the data folder is the cache folder; then nothing moves, and `ende clean`
+/// refuses (see [`check_before_clean`]).
 fn folders(ende_dir: &EndeDir) -> (PathBuf, Option<PathBuf>) {
   let old = ende_dir.origin_data_folder_path();
   let new = ende_cache_dir::resolve_ende_user_dir(
     &CliSys::default(),
     ende_cache_dir::EndeUserDirKind::Data,
   )
-  .map(|dir| dir.join("location_data"))
-  .filter(|new| *new != old);
+  .map(|dir| dir.join("location_data"));
   (old, new)
 }
 
@@ -73,10 +74,58 @@ pub fn origin_data_folder(ende_dir: &EndeDir) -> PathBuf {
     .clone()
 }
 
-/// For `ende clean`, before it removes the cache folder: moves the data out
-/// of it, and refuses if any stays there (an older Ende may have written it
-/// again after the move, or the move failed). Returns where the data is
-/// kept, if anywhere.
+/// For `ende clean`, real or dry run, before anything else: refuses when
+/// the cache folder holds the data folder (with data in it, or to be moved
+/// there) or the config folder's auth_tokens file, since removing the cache
+/// folder would remove them too. That happens when `ENDE_DIR` or
+/// `XDG_CACHE_HOME` names a folder that holds them, or `XDG_DATA_HOME` or
+/// `XDG_CONFIG_HOME` one inside the cache folder.
+pub fn check_before_clean(ende_dir: &EndeDir) -> Result<(), AnyError> {
+  let (old, new) = folders(ende_dir);
+  let tokens_file =
+    crate::file_fetcher::auth_tokens_file_path(&CliSys::default());
+  check_layout(&ende_dir.root, &old, new.as_deref(), tokens_file.as_deref())
+}
+
+fn check_layout(
+  cache_root: &Path,
+  old: &Path,
+  new: Option<&Path>,
+  tokens_file: Option<&Path>,
+) -> Result<(), AnyError> {
+  // (`LOCALAPPDATA` moves both folders on Windows, but not the cache.)
+  let or_local = if cfg!(windows) {
+    " (or LOCALAPPDATA)"
+  } else {
+    ""
+  };
+  if let Some(new) = new
+    && (new.exists() || old.exists())
+    && is_inside_on_disk(new, cache_root)
+  {
+    bail!(
+      "The localStorage data folder {} is inside the cache folder {}, so nothing was removed: `ende clean` would remove the data too. Set ENDE_DIR or XDG_CACHE_HOME to a folder that doesn't hold it, or XDG_DATA_HOME{or_local} to one outside the cache folder, then run `ende clean` again.",
+      new.display(),
+      cache_root.display()
+    );
+  }
+  if let Some(tokens_file) = tokens_file
+    && tokens_file.exists()
+    && is_inside_on_disk(tokens_file, cache_root)
+  {
+    bail!(
+      "The auth tokens file {} is inside the cache folder {}, so nothing was removed: `ende clean` would remove it too. Set ENDE_DIR or XDG_CACHE_HOME to a folder that doesn't hold it, or XDG_CONFIG_HOME{or_local} to one outside the cache folder, then run `ende clean` again.",
+      tokens_file.display(),
+      cache_root.display()
+    );
+  }
+  Ok(())
+}
+
+/// For `ende clean`, after [`check_before_clean`] and before it removes the
+/// cache folder: moves the data out of it, and refuses if any stays there
+/// (an older Ende may have written it again after the move, or the move
+/// failed). Returns where the data is kept, if anywhere.
 pub fn origin_data_folder_before_clean(
   ende_dir: &EndeDir,
 ) -> Result<Option<PathBuf>, AnyError> {
@@ -109,6 +158,39 @@ pub fn origin_data_folder_before_clean(
     );
   }
   Ok(new.exists().then_some(new))
+}
+
+/// Whether `path` is `root` or in it, as the file system resolves them
+/// (`..`, links and junctions, short names, `\\?\` prefixes), with case
+/// ignored on Windows. For a link, both the link (removed as a link) and
+/// what it leads to count.
+fn is_inside_on_disk(path: &Path, root: &Path) -> bool {
+  let root = resolve(root);
+  let entry = match (path.parent(), path.file_name()) {
+    (Some(parent), Some(name)) => resolve(parent).join(name),
+    _ => resolve(path),
+  };
+  [entry, resolve(path)]
+    .iter()
+    .any(|path| is_inside(path, &root, cfg!(windows)))
+}
+
+/// `path` with its nearest existing folder resolved, and the rest, which
+/// doesn't exist yet, joined on.
+fn resolve(path: &Path) -> PathBuf {
+  crate::util::fs::canonicalize_path_maybe_not_exists(path)
+    .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path` is `root` or in it, ignoring case if asked (on Windows,
+/// where paths that differ only in case name the same folder).
+fn is_inside(path: &Path, root: &Path, ignore_case: bool) -> bool {
+  if !ignore_case {
+    return path.starts_with(root);
+  }
+  let lower =
+    |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+  lower(path).starts_with(lower(root))
 }
 
 /// True at most once a day per cache folder, so a move that keeps failing
@@ -252,7 +334,12 @@ fn remove_stale_copies(parent: &Path, max_age: Duration) {
 
 #[cfg(test)]
 mod tests {
+  use std::path::Path;
+
+  use super::check_layout;
   use super::copy_into_place;
+  use super::is_inside;
+  use super::is_inside_on_disk;
   use super::move_once;
   use super::remove_stale_copies;
 
@@ -375,6 +462,101 @@ mod tests {
     // Old enough, it's a crashed process's copy, and goes.
     remove_stale_copies(new.parent().unwrap(), std::time::Duration::ZERO);
     assert!(!theirs.exists());
+  }
+
+  // A cache folder (ENDE_DIR, XDG_CACHE_HOME) that holds the data folder:
+  // `ende clean` would remove the data with it.
+  #[test]
+  fn clean_refuses_when_the_data_is_inside_the_cache_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let old = root.join("location_data");
+    let new = root.join("data").join("ende").join("location_data");
+    // No data yet: nothing to lose.
+    check_layout(&root, &old, Some(&new), None).unwrap();
+    write(&new.join("abc").join("local_storage"), "new");
+    let err = check_layout(&root, &old, Some(&new), None)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("is inside the cache folder"), "{err}");
+    assert!(err.contains("XDG_DATA_HOME"), "{err}");
+    // Data still to be moved there.
+    std::fs::remove_dir_all(&new).unwrap();
+    write(&old.join("abc").join("local_storage"), "old");
+    assert!(check_layout(&root, &old, Some(&new), None).is_err());
+    // The same folder as the old one (the data folder is the cache folder).
+    let err = check_layout(&root, &old, Some(&old), None)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("is inside the cache folder"), "{err}");
+    // A data folder outside it.
+    let outside = dir.path().join("data").join("location_data");
+    check_layout(&root, &old, Some(&outside), None).unwrap();
+  }
+
+  // The same for the config folder, when it holds the tokens file.
+  #[test]
+  fn clean_refuses_when_the_tokens_file_is_inside_the_cache_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let old = root.join("location_data");
+    let tokens = root.join("config").join("ende").join("auth_tokens");
+    // No tokens file: nothing to lose.
+    check_layout(&root, &old, None, Some(&tokens)).unwrap();
+    write(&tokens, "");
+    let err = check_layout(&root, &old, None, Some(&tokens))
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("auth tokens file"), "{err}");
+    assert!(err.contains("XDG_CONFIG_HOME"), "{err}");
+    let outside = dir.path().join("config").join("auth_tokens");
+    write(&outside, "");
+    check_layout(&root, &old, None, Some(&outside)).unwrap();
+  }
+
+  // Paths are compared as the file system resolves them: `..`, links, and
+  // a tail that doesn't exist yet.
+  #[test]
+  fn inside_resolves_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(dir.path().join("other")).unwrap();
+    let dotdot = dir.path().join("other").join("..").join("cache");
+    assert!(is_inside_on_disk(&dotdot.join("data"), &root));
+    assert!(is_inside_on_disk(&root.join("not").join("yet"), &dotdot));
+    assert!(!is_inside_on_disk(&dir.path().join("data"), &root));
+    #[cfg(unix)]
+    {
+      let link = dir.path().join("link");
+      std::os::unix::fs::symlink(&root, &link).unwrap();
+      assert!(is_inside_on_disk(&link.join("data"), &root));
+      assert!(is_inside_on_disk(&root.join("data"), &link));
+      // A link in the cache folder to a file outside it is removed with it,
+      // and so is what a link outside it leads to inside it.
+      let outside = dir.path().join("auth_tokens");
+      write(&outside, "");
+      let in_cache = root.join("auth_tokens");
+      std::os::unix::fs::symlink(&outside, &in_cache).unwrap();
+      assert!(is_inside_on_disk(&in_cache, &root));
+      let real = root.join("real");
+      write(&real, "");
+      let to_cache = dir.path().join("to_cache");
+      std::os::unix::fs::symlink(&real, &to_cache).unwrap();
+      assert!(is_inside_on_disk(&to_cache, &root));
+      assert!(!is_inside_on_disk(&outside, &root));
+    }
+  }
+
+  // Windows paths differ only in case for the same folder.
+  #[test]
+  fn inside_ignores_case_when_asked() {
+    let root = Path::new("/Users/Me/Cache");
+    let data = Path::new("/users/me/cache/ende-data");
+    assert!(is_inside(data, root, true));
+    assert!(!is_inside(data, root, false));
+    assert!(is_inside(&root.join("ende-data"), root, false));
+    assert!(!is_inside(Path::new("/Users/Me/Cached/data"), root, true));
   }
 
   #[cfg(unix)]

@@ -1,0 +1,1 @@
+error: The localStorage data folder [WILDCARD] is inside the cache folder [WILDCARD], so nothing was removed: `ende clean` would remove the data too. Set ENDE_DIR or XDG_CACHE_HOME to a folder that doesn't hold it, or XDG_DATA_HOME[WILDCARD] to one outside the cache folder, then run `ende clean` again.

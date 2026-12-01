@@ -1,0 +1,1 @@
+error: The auth tokens file [WILDCARD]auth_tokens is inside the cache folder [WILDCARD], so nothing was removed: `ende clean` would remove it too. Set ENDE_DIR or XDG_CACHE_HOME to a folder that doesn't hold it, or XDG_CONFIG_HOME[WILDCARD] to one outside the cache folder, then run `ende clean` again.

@@ -127,10 +127,10 @@ pub fn create_cli_file_fetcher(
 /// current user, that its group and others can't read or write; then only
 /// `ENDE_AUTH_TOKENS` is used. On Windows there are no mode bits to check:
 /// the file is protected by the permissions of the user's profile, which
-/// `%APPDATA%` is part of (by default only the user, administrators and
-/// SYSTEM can open it). `%APPDATA%` is the roaming profile, so on a domain
-/// with roaming profiles the file is copied to the profile server too.
-fn auth_tokens_file_path(sys: &CliSys) -> Option<PathBuf> {
+/// `%LOCALAPPDATA%` is part of (by default only the user, administrators and
+/// SYSTEM can open it). It's not in the roaming profile (`%APPDATA%`), so on
+/// a domain with roaming profiles it isn't copied to the profile server.
+pub fn auth_tokens_file_path(sys: &CliSys) -> Option<PathBuf> {
   ende_cache_dir::resolve_ende_user_dir(
     sys,
     ende_cache_dir::EndeUserDirKind::Config,
