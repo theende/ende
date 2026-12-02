@@ -150,9 +150,20 @@ struct LoadingInternalModulesGuard<'a> {
 
 impl<'a> LoadingInternalModulesGuard<'a> {
   fn new(module_map: &'a ModuleMap) -> Self {
+    Self::set(module_map, true)
+  }
+
+  /// Stop trusting internal referrers until dropped. For running JS that may
+  /// reach user code (module evaluation, microtask checkpoints) in the middle
+  /// of an internal load. (Ende only.)
+  fn cleared(module_map: &'a ModuleMap) -> Self {
+    Self::set(module_map, false)
+  }
+
+  fn set(module_map: &'a ModuleMap, value: bool) -> Self {
     Self {
       module_map,
-      previous: module_map.loading_internal_modules.replace(true),
+      previous: module_map.loading_internal_modules.replace(value),
     }
   }
 }

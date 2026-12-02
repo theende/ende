@@ -1,0 +1,3 @@
+reaction, lazy load returned
+direct: refused: TypeError: Importing ext: modules is only allowed from ext: and node: modules. Tried to import ext:core/ops from [WILDCARD]main.js
+evalContext: refused: TypeError: Cannot compile a script with an internal specifier: ext:internal_import_window.js

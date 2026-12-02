@@ -602,6 +602,61 @@ fn test_lazy_loaded_esm_rejects_non_lazy_cached_module() {
     .unwrap();
 }
 
+// A lazy load drains pending microtasks after evaluating the module. User
+// reactions run in that drain, so it must not happen while internal referrers
+// are trusted, or a function from an internal-named script (made earlier, or
+// reached through user code) could import `ext:` modules on the user's behalf.
+#[test]
+fn test_lazy_loaded_esm_drains_microtasks_without_trusting_internal_referrers()
+{
+  ende_core::extension!(test_ext, lazy_loaded_esm = [dir "modules/testdata", "lazy_loaded.js"]);
+
+  let mut runtime = JsRuntime::new(RuntimeOptions {
+    extensions: vec![test_ext::init()],
+    ..Default::default()
+  });
+
+  runtime
+    .execute_script(
+      "ext:test_ext/importer.js",
+      "globalThis.importOps = () => import('ext:core/ops');",
+    )
+    .unwrap();
+  runtime
+    .execute_script(
+      "user.js",
+      r#"
+      let reactionRan = false;
+      globalThis.outcome = "pending";
+      Promise.resolve().then(() => {
+        reactionRan = true;
+        importOps().then(
+          () => { outcome = "imported"; },
+          (e) => { outcome = String(e); },
+        );
+      });
+      Ende.core.createLazyLoader("ext:test_ext/lazy_loaded.js")();
+      if (!reactionRan) {
+        throw new Error("reaction did not run during the lazy load");
+      }
+      "#,
+    )
+    .unwrap();
+  futures::executor::block_on(runtime.run_event_loop(Default::default()))
+    .unwrap();
+
+  let outcome = runtime.execute_script("outcome.js", "outcome").unwrap();
+  let outcome = {
+    ende_core::scope!(scope, runtime);
+    let outcome = v8::Local::new(scope, outcome);
+    outcome.to_rust_string_lossy(scope)
+  };
+  assert!(
+    outcome.contains("Importing ext: modules is only allowed"),
+    "{outcome}"
+  );
+}
+
 #[test]
 fn test_lazy_loaded_esm_aliased_specifier() {
   ende_core::extension!(

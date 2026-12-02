@@ -62,11 +62,18 @@ Deno.test(function updateOpsAreNotExposed() {
     throw new Error(`Update ops should not be exposed: ${exposed.join(", ")}`);
   }
 });
-Deno.test(function internalCoreOnlyHidesExtensionLoaders() {
+Deno.test(function internalCoreHidesInternalOnlyHelpers() {
   // @ts-ignore TS doesn't allow to index with symbol
   const core = Deno[Deno.internal].core;
 
-  for (const name of ["createLazyLoader", "loadExtScript"]) {
+  for (
+    const name of [
+      "createLazyLoader",
+      "loadExtScript",
+      "setPromiseHooks",
+      "compileFunction",
+    ]
+  ) {
     if (name in core) {
       throw new Error(`${name} should not be exposed`);
     }

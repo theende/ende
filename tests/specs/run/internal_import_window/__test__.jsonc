@@ -1,0 +1,8 @@
+{
+  // The first touch of a lazy global (here `WebSocket`) loads an internal
+  // module, and the loader drains pending microtasks right after. A promise
+  // reaction queued before that touch therefore runs inside the load. It must
+  // still not be able to import `ext:` modules.
+  "args": "run --quiet main.js",
+  "output": "main.out"
+}

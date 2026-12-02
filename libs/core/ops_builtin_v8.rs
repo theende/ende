@@ -10,6 +10,7 @@ use v8::ValueSerializerHelper;
 
 use crate::JsBuffer;
 use crate::JsRuntime;
+use crate::ModuleSpecifier;
 use crate::OpState;
 use crate::convert::Uint8Array;
 use crate::error;
@@ -17,6 +18,7 @@ use crate::error::CoreError;
 use crate::error::JsError;
 use crate::error::is_instance_of_error;
 use crate::io::ResourceError;
+use crate::modules::is_internal_module_specifier;
 use crate::modules::script_origin;
 use crate::op2;
 use crate::ops_builtin::WasmStreamingResource;
@@ -300,12 +302,28 @@ fn code_cache_source_units<'s, 'i>(
   units
 }
 
+/// Parse the name of a script compiled for `evalContext`/`compileFunction`.
+///
+/// The name becomes the referrer of the script's `import()` calls, and an
+/// internal name (`ext:`, `node:`, `checkin:`) is trusted while internal
+/// modules load. These ops are reachable from user code, so they refuse one.
+fn resolve_script_specifier(
+  specifier: &str,
+) -> Result<ModuleSpecifier, JsErrorBox> {
+  let specifier = resolve_url(specifier).map_err(JsErrorBox::from_err)?;
+  if is_internal_module_specifier(specifier.as_str()) {
+    return Err(JsErrorBox::type_error(format!(
+      "Cannot compile a script with an internal specifier: {specifier}"
+    )));
+  }
+  Ok(specifier)
+}
+
 #[op2(reentrant)]
 pub fn op_eval_context<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   source: v8::Local<'s, v8::Value>,
   #[string] specifier: String,
-  host_defined_options: Option<v8::Local<'s, v8::Array>>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
   let out = v8::Array::new(scope, 2);
   let state = JsRuntime::state_from(scope);
@@ -313,24 +331,9 @@ pub fn op_eval_context<'s, 'i>(
 
   let source = v8::Local::<v8::String>::try_from(source)
     .map_err(|_| JsErrorBox::type_error("Invalid source"))?;
-  let specifier = resolve_url(&specifier).map_err(JsErrorBox::from_err)?;
+  let specifier = resolve_script_specifier(&specifier)?;
   let specifier_v8 = v8::String::new(tc_scope, specifier.as_str()).unwrap();
-  let host_defined_options = match host_defined_options {
-    Some(array) => {
-      let output = v8::PrimitiveArray::new(tc_scope, array.length() as _);
-      for i in 0..array.length() {
-        let value = array.get_index(tc_scope, i).unwrap();
-        let value = value
-          .try_cast::<v8::Primitive>()
-          .map_err(|e| JsErrorBox::from_err(crate::error::DataError(e)))?;
-        output.set(tc_scope, i as _, value);
-      }
-      Some(output.into())
-    }
-    None => None,
-  };
-  let origin =
-    script_origin(tc_scope, specifier_v8, false, host_defined_options);
+  let origin = script_origin(tc_scope, specifier_v8, false, None);
 
   let (maybe_script, maybe_code_cache_hash) = state
     .eval_context_get_code_cache_cb
@@ -431,7 +434,6 @@ pub fn op_compile_function<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   source: v8::Local<'s, v8::Value>,
   #[string] specifier: String,
-  host_defined_options: Option<v8::Local<'s, v8::Array>>,
   params_buf: v8::Local<'s, v8::Array>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
   let out = v8::Array::new(scope, 2);
@@ -440,24 +442,9 @@ pub fn op_compile_function<'s, 'i>(
 
   let source = v8::Local::<v8::String>::try_from(source)
     .map_err(|_| JsErrorBox::type_error("Invalid source"))?;
-  let specifier = resolve_url(&specifier).map_err(JsErrorBox::from_err)?;
+  let specifier = resolve_script_specifier(&specifier)?;
   let specifier_v8 = v8::String::new(tc_scope, specifier.as_str()).unwrap();
-  let host_defined_options = match host_defined_options {
-    Some(array) => {
-      let output = v8::PrimitiveArray::new(tc_scope, array.length() as _);
-      for i in 0..array.length() {
-        let value = array.get_index(tc_scope, i).unwrap();
-        let value = value
-          .try_cast::<v8::Primitive>()
-          .map_err(|e| JsErrorBox::from_err(crate::error::DataError(e)))?;
-        output.set(tc_scope, i as _, value);
-      }
-      Some(output.into())
-    }
-    None => None,
-  };
-  let origin =
-    script_origin(tc_scope, specifier_v8, false, host_defined_options);
+  let origin = script_origin(tc_scope, specifier_v8, false, None);
 
   let mut params = Vec::with_capacity(params_buf.length() as _);
   for i in 0..params_buf.length() {

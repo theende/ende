@@ -1123,13 +1123,11 @@
     compileFunction: (
       source,
       specifier,
-      hostDefinedOptions,
       params,
     ) => {
       const [result, error] = op_compile_function(
         source,
         specifier,
-        hostDefinedOptions,
         params,
       );
       if (error) {
@@ -1148,12 +1146,10 @@
     evalContext: (
       source,
       specifier,
-      hostDefinedOptions,
     ) => {
       const [result, error] = op_eval_context(
         source,
         specifier,
-        hostDefinedOptions,
       );
       if (error) {
         const { 0: thrown, 1: isNativeError, 2: isCompileError } = error;

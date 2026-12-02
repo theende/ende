@@ -41,6 +41,7 @@ pub use loaders::ModuleResolveResponse;
 pub use loaders::NoopModuleLoader;
 pub use loaders::StaticModuleLoader;
 pub(crate) use map::ModuleMap;
+pub(crate) use map::is_internal_module_specifier;
 pub use map::loaded_module_name_of_script;
 pub(crate) use map::script_origin;
 pub(crate) use map::synthetic_module_evaluation_steps;

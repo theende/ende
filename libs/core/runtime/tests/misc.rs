@@ -1773,6 +1773,140 @@ fn eval_context_code_cache_key_sees_full_source() {
   assert_ne!(hash_source(&seen[0]), hash_source(&seen[1]));
 }
 
+// A script's name is the referrer of its `import()` calls, and an internal
+// name (`ext:`, `node:`, `checkin:`) is trusted while internal modules load.
+// So user-reachable script compilers must not take one.
+#[test]
+fn eval_context_and_compile_function_refuse_internal_specifiers() {
+  let mut runtime = JsRuntime::new(Default::default());
+  runtime
+    .execute_script(
+      "refuse_internal_specifiers.js",
+      r#"
+      const { core } = Ende;
+      for (const specifier of ["ext:x.js", "EXT:x.js", "node:x", "checkin:x"]) {
+        for (const [name, compile] of [
+          ["evalContext", () => core.evalContext("1", specifier)],
+          ["compileFunction", () => core.compileFunction("1", specifier, [])],
+        ]) {
+          let error;
+          try {
+            compile();
+          } catch (e) {
+            error = e;
+          }
+          if (
+            !(error instanceof TypeError) ||
+            !error.message.includes("internal specifier")
+          ) {
+            throw new Error(`${name} accepted ${specifier}: ${error}`);
+          }
+        }
+      }
+      const [result, error] = core.evalContext("1 + 1", "file:///ok.js");
+      if (error !== null || result !== 2) throw new Error("evalContext failed");
+      const [fn, fnError] = core.compileFunction("return a + 1", "file:///ok.js", ["a"]);
+      if (fnError !== null || fn(1) !== 2) throw new Error("compileFunction failed");
+      "#,
+    )
+    .unwrap();
+}
+
+// Moved from tests/unit/promise_hooks_test.ts once `setPromiseHooks` left the
+// user-visible `Ende[Ende.internal].core`.
+#[test]
+fn promise_hooks_report_in_order() {
+  let mut runtime = JsRuntime::new(Default::default());
+  runtime
+    .execute_script(
+      "promise_hooks.js",
+      r#"
+      function monitorPromises(outputArray) {
+        const promiseIds = new Map();
+        function identify(promise) {
+          if (!promiseIds.has(promise)) {
+            promiseIds.set(promise, "p" + (promiseIds.size + 1));
+          }
+          return promiseIds.get(promise);
+        }
+        Ende.core.setPromiseHooks(
+          (promise, parentPromise) => {
+            outputArray.push(
+              `init ${identify(promise)}` +
+                (parentPromise ? ` from ${identify(parentPromise)}` : ``),
+            );
+          },
+          (promise) => outputArray.push(`before ${identify(promise)}`),
+          (promise) => outputArray.push(`after ${identify(promise)}`),
+          (promise) => outputArray.push(`resolve ${identify(promise)}`),
+        );
+      }
+
+      function assertSame(actual, expected) {
+        const a = JSON.stringify(actual);
+        const e = JSON.stringify(expected);
+        if (a !== e) throw new Error(`expected ${e}, got ${a}`);
+      }
+
+      async function asyncFn() {
+        await Promise.resolve(15);
+        await Promise.resolve(20);
+        Promise.reject(new Error()).catch(() => {});
+      }
+
+      (async function basic() {
+        // Let pending resolutions settle so they don't show up below.
+        await Promise.resolve(null);
+        const hookResults = [];
+        monitorPromises(hookResults);
+        await asyncFn();
+        assertSame(hookResults, [
+          "init p1",
+          "init p2",
+          "resolve p2",
+          "init p3 from p2",
+          "init p4 from p1",
+          "before p3",
+          "init p5",
+          "resolve p5",
+          "init p6 from p5",
+          "resolve p3",
+          "after p3",
+          "before p6",
+          "init p7",
+          "resolve p7",
+          "init p8 from p7",
+          "resolve p1",
+          "resolve p6",
+          "after p6",
+          "before p8",
+          "resolve p8",
+          "after p8",
+          "before p4",
+        ]);
+
+        // Two consumers see the exact same results, in the same order.
+        const first = [];
+        const second = [];
+        monitorPromises(first);
+        monitorPromises(second);
+        await asyncFn();
+        assertSame(first, second);
+        globalThis.promiseHooksDone = true;
+      })();
+      "#,
+    )
+    .unwrap();
+  futures::executor::block_on(runtime.run_event_loop(Default::default()))
+    .unwrap();
+  runtime
+    .execute_script(
+      "promise_hooks_done.js",
+      "if (!promiseHooksDone) throw new Error('promise hooks test did not finish');",
+    )
+    .unwrap();
+}
+
 fn hash_source(source: &[u16]) -> u64 {
   use std::hash::Hash;
   use std::hash::Hasher;

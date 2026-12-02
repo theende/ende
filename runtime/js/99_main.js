@@ -734,10 +734,14 @@ function removeImportedOps(isWorker = false) {
 
 // `Ende[Ende.internal]` is reachable from user code. Preserve its existing
 // internal compatibility surface, but keep extension-loading capabilities on
-// the core object imported through `ext:core/mod.js`.
+// the core object imported through `ext:core/mod.js`. Promise hooks also
+// fire inside internal module loads, and `compileFunction` has no user-side
+// callers, so neither is handed out either.
 const userVisibleCoreDescriptors = getSafeOwnPropertyDescriptors(core);
 delete userVisibleCoreDescriptors.createLazyLoader;
 delete userVisibleCoreDescriptors.loadExtScript;
+delete userVisibleCoreDescriptors.setPromiseHooks;
+delete userVisibleCoreDescriptors.compileFunction;
 const userVisibleCore = ObjectFreeze(ObjectDefineProperties(
   { __proto__: null },
   userVisibleCoreDescriptors,

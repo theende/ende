@@ -4,6 +4,7 @@ use deno_error::JsErrorBox;
 use ende_core::error::CoreError;
 
 use super::CodeCacheInfo;
+use super::LoadingInternalModulesGuard;
 use super::ModuleMap;
 use super::is_internal_scheme;
 use crate::ModuleLoadResponse;
@@ -84,6 +85,44 @@ impl ModuleMap {
     result
   }
 
+  /// Evaluate an instantiated lazily loaded module, draining microtasks
+  /// unless a top-level evaluation is in progress.
+  ///
+  /// The module's static imports are already resolved, while evaluation and
+  /// the microtask checkpoint can run user code (pending promise reactions,
+  /// promise hooks). So internal referrers aren't trusted meanwhile, even
+  /// inside an internal load. (Ende only.)
+  fn evaluate_lazy_module(
+    &self,
+    scope: &mut v8::PinScope,
+    module: v8::Local<v8::Module>,
+  ) -> Result<(), CoreError> {
+    let _not_trusting_internal_referrers =
+      LoadingInternalModulesGuard::cleared(self);
+    let value = module.evaluate(scope).unwrap();
+    // Under Explicit microtask policy, drain microtasks so the module
+    // evaluation promise resolves for synchronous modules.
+    //
+    // However, skip the checkpoint when we are inside a top-level
+    // `module.evaluate()` call (i.e. `evaluating_top_level` is set).
+    // Draining microtasks at this point can prematurely resolve
+    // TLA-related microtasks (e.g. `await` resume jobs from eagerly-
+    // resolved async ops), which prevents the module evaluation promise
+    // from settling correctly later.
+    if !self.evaluating_top_level.get() {
+      scope.perform_microtask_checkpoint();
+    }
+    let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
+    let result = promise.result(scope);
+    if !result.is_undefined() {
+      return Err(
+        CoreErrorKind::Js(exception_to_err(scope, result, false, true))
+          .into_box(),
+      );
+    }
+    Ok(())
+  }
+
   fn lazy_load_es_module_with_code_inner(
     &self,
     scope: &mut v8::PinScope,
@@ -113,27 +152,7 @@ impl ModuleMap {
     let status = module_local.get_status();
     assert_eq!(status, v8::ModuleStatus::Instantiated);
 
-    let value = module_local.evaluate(scope).unwrap();
-    // Under Explicit microtask policy, drain microtasks so the module
-    // evaluation promise resolves for synchronous modules.
-    //
-    // However, skip the checkpoint when we are inside a top-level
-    // `module.evaluate()` call (i.e. `evaluating_top_level` is set).
-    // Draining microtasks at this point can prematurely resolve
-    // TLA-related microtasks (e.g. `await` resume jobs from eagerly-
-    // resolved async ops), which prevents the module evaluation promise
-    // from settling correctly later.
-    if !self.evaluating_top_level.get() {
-      scope.perform_microtask_checkpoint();
-    }
-    let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
-    let result = promise.result(scope);
-    if !result.is_undefined() {
-      return Err(
-        CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-          .into_box(),
-      );
-    }
+    self.evaluate_lazy_module(scope, module_local)?;
 
     let status = module_local.get_status();
     assert_eq!(status, v8::ModuleStatus::Evaluated);
@@ -250,18 +269,7 @@ impl ModuleMap {
     if let Some(handle) = cached_handle {
       let handle_local = v8::Local::new(scope, handle);
       if handle_local.get_status() == v8::ModuleStatus::Instantiated {
-        let value = handle_local.evaluate(scope).unwrap();
-        if !self.evaluating_top_level.get() {
-          scope.perform_microtask_checkpoint();
-        }
-        let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
-        let result = promise.result(scope);
-        if !result.is_undefined() {
-          return Err(
-            CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-              .into_box(),
-          );
-        }
+        self.evaluate_lazy_module(scope, handle_local)?;
       }
       return Ok(v8::Global::new(scope, handle_local.get_module_namespace()));
     }
@@ -269,18 +277,7 @@ impl ModuleMap {
     let module_id = self.build_synthetic_esm_module(scope, module_specifier)?;
     let handle = self.get_handle(module_id).unwrap();
     let handle_local = v8::Local::new(scope, handle);
-    let value = handle_local.evaluate(scope).unwrap();
-    if !self.evaluating_top_level.get() {
-      scope.perform_microtask_checkpoint();
-    }
-    let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
-    let result = promise.result(scope);
-    if !result.is_undefined() {
-      return Err(
-        CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-          .into_box(),
-      );
-    }
+    self.evaluate_lazy_module(scope, handle_local)?;
     Ok(v8::Global::new(scope, handle_local.get_module_namespace()))
   }
 
@@ -341,18 +338,7 @@ impl ModuleMap {
       // Returning the namespace before evaluation leaves `export const`
       // bindings in the temporal dead zone, so trigger evaluation here.
       if handle_local.get_status() == v8::ModuleStatus::Instantiated {
-        let value = handle_local.evaluate(scope).unwrap();
-        if !self.evaluating_top_level.get() {
-          scope.perform_microtask_checkpoint();
-        }
-        let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
-        let result = promise.result(scope);
-        if !result.is_undefined() {
-          return Err(
-            CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-              .into_box(),
-          );
-        }
+        self.evaluate_lazy_module(scope, handle_local)?;
       }
       let module = v8::Global::new(scope, handle_local.get_module_namespace());
       return Ok(module);
