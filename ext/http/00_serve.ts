@@ -39,7 +39,6 @@ const {
   op_http_set_response_body_text_with_headers,
   op_http_set_response_header,
   op_http_set_response_headers,
-  op_http_set_response_trailers,
   op_http_try_take_full_request_body,
   op_http_try_take_full_request_body_text,
   op_http_upgrade_websocket_next,
@@ -160,11 +159,6 @@ function internalServerError() {
     ]),
     { status: 500 },
   );
-}
-
-function addTrailers(resp, headerList) {
-  const inner = toInnerResponse(resp);
-  op_http_set_response_trailers(inner.external, headerList);
 }
 
 class InnerRequest {
@@ -1681,7 +1675,6 @@ function serveHttpOn(context, addr) {
   };
 }
 
-internals.addTrailers = addTrailers;
 internals.serveHttpOnListener = serveHttpOnListener;
 internals.serveHttpOnConnection = serveHttpOnConnection;
 internals.resetLegacyAbortWarning = () => {
@@ -1778,7 +1771,6 @@ function registerDeclarativeServer(exports) {
 }
 
 return {
-  addTrailers,
   registerDeclarativeServer,
   serve,
   serveHttpOnConnection,

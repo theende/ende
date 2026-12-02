@@ -43,4 +43,7 @@ responseCopiedSlotsDoNotDoubleRelease();
 await collectGarbage();
 responseProxyHeadersRepeatIsSafe();
 await collectGarbage();
+// The trailers helper took a raw request pointer; it no longer exists.
+// deno-lint-ignore no-explicit-any
+console.log(typeof (Ende as any)[Ende.internal].addTrailers);
 console.log("ok");

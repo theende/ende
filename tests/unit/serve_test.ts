@@ -14,7 +14,6 @@ import {
   BufReader,
   BufWriter,
   curlRequest,
-  curlRequestWithStdErr,
   execCode,
   execCode3,
   fail,
@@ -25,7 +24,6 @@ import {
 const servePort = 4511;
 
 const {
-  addTrailers,
   serveHttpOnListener,
   serveHttpOnConnection,
   getCachedAbortSignal,
@@ -6159,45 +6157,6 @@ Deno.test(
     assertEquals(frameHeader[8], 0);
 
     conn.close();
-    ac.abort();
-    await server.finished;
-  },
-);
-
-// TODO(mmastrac): This test should eventually use fetch, when we support trailers there.
-// This test is ignored because it's flaky and relies on cURL's verbose output.
-Deno.test(
-  { permissions: { net: true, run: true, read: true }, ignore: true },
-  async function httpServerTrailers() {
-    const ac = new AbortController();
-    const { resolve } = Promise.withResolvers<void>();
-
-    await using server = Deno.serve({
-      handler: () => {
-        const response = new Response("Hello World", {
-          headers: {
-            "trailer": "baz",
-            "transfer-encoding": "chunked",
-            "foo": "bar",
-          },
-        });
-        addTrailers(response, [["baz", "why"]]);
-        return response;
-      },
-      port: servePort,
-      signal: ac.signal,
-      onListen: onListen(resolve),
-      onError: createOnErrorCb(ac),
-    });
-
-    // We don't have a great way to access this right now, so just fetch the trailers with cURL
-    const [_, stderr] = await curlRequestWithStdErr([
-      `http://localhost:${servePort}/path`,
-      "-v",
-      "--http2",
-      "--http2-prior-knowledge",
-    ]);
-    assertMatch(stderr, /baz: why/);
     ac.abort();
     await server.finished;
   },

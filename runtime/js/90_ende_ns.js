@@ -117,7 +117,6 @@ function defineLazyInternal(name, specifier) {
 }
 
 // `ext:ende_http/00_serve.ts` (registers serve internals at module body).
-defineLazyInternal("addTrailers", "ext:ende_http/00_serve.ts");
 defineLazyInternal("serveHttpOnListener", "ext:ende_http/00_serve.ts");
 defineLazyInternal("serveHttpOnConnection", "ext:ende_http/00_serve.ts");
 // `ext:ende_cron/01_cron.ts` registers `internals.formatToCronSchedule` /
