@@ -6,7 +6,6 @@ use std::cell::Ref;
 use std::cell::RefCell;
 use std::cell::RefMut;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
@@ -20,6 +19,7 @@ use std::task::ready;
 
 use deno_error::JsErrorBox;
 use ende_core::BufView;
+use ende_core::GarbageCollected;
 use ende_core::JsBuffer;
 use ende_core::OpState;
 use ende_core::ResourceId;
@@ -338,42 +338,29 @@ pub struct DirectResponse {
   pub body: DirectResponseBody,
 }
 
-pub struct NativeResponseCell(RefCell<Option<DirectResponse>>);
+/// A response built ahead of time for serve to send without going through
+/// the generic JS response path. The JS `Response` holds it as a cppgc
+/// object, so V8 owns its lifetime and taking it twice is harmless.
+pub struct NativeResponse(RefCell<Option<DirectResponse>>);
 
-impl NativeResponseCell {
-  #[allow(
-    clippy::new_ret_no_self,
-    reason = "returns an opaque pointer consumed by JS finalizers"
-  )]
-  pub fn new(response: DirectResponse) -> *const c_void {
-    Rc::into_raw(Rc::new(Self(RefCell::new(Some(response))))) as *const c_void
+// SAFETY: NativeResponse holds no GC references: DirectResponse owns bytes or
+// a backing-store reference, never a v8 handle, so there is nothing to trace.
+unsafe impl GarbageCollected for NativeResponse {
+  fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+  fn get_name(&self) -> &'static std::ffi::CStr {
+    c"NativeResponse"
+  }
+}
+
+impl NativeResponse {
+  pub fn new(response: DirectResponse) -> Self {
+    Self(RefCell::new(Some(response)))
   }
 
-  /// # Safety
-  ///
-  /// `ptr` must have been returned by [`NativeResponseCell::new`], and the
-  /// associated JS finalizer must still own one `Rc` strong reference.
-  pub unsafe fn take(ptr: *const c_void) -> Option<DirectResponse> {
-    if ptr.is_null() {
-      return None;
-    }
-    // SAFETY: caller guarantees this is a valid NativeResponseCell pointer.
-    let rc = unsafe { Rc::from_raw(ptr as *const Self) };
-    let response = rc.0.borrow_mut().take();
-    let _ = Rc::into_raw(rc);
-    response
-  }
-
-  /// # Safety
-  ///
-  /// `ptr` must have been returned by [`NativeResponseCell::new`] and must be
-  /// dropped exactly once for the JS-owned strong reference.
-  pub unsafe fn drop(ptr: *const c_void) {
-    if ptr.is_null() {
-      return;
-    }
-    // SAFETY: caller guarantees this is the JS-owned strong reference.
-    drop(unsafe { Rc::from_raw(ptr as *const Self) });
+  /// Empties the cell. A second call returns `None`.
+  pub fn take(&self) -> Option<DirectResponse> {
+    self.0.try_borrow_mut().ok()?.take()
   }
 }
 
@@ -445,9 +432,10 @@ impl ServerCallback {
 
     let native_key = v8::Local::new(scope, &self.serve_native_response_key);
     let native = response.get(scope, native_key)?;
-    if let Ok(native) = v8::Local::<v8::External>::try_from(native) {
-      // SAFETY: this external is created by op_http_new_response_native_*.
-      let response_value = unsafe { NativeResponseCell::take(native.value()) };
+    if let Some(native) =
+      ende_core::cppgc::try_unwrap_cppgc_object::<NativeResponse>(scope, native)
+    {
+      let response_value = native.take();
       let null = v8::null(scope);
       let _ = response.set(scope, native_key, null.into());
       if response_value.is_some() {
@@ -513,6 +501,9 @@ impl ServerCallback {
   /// Invoke the JavaScript native-response callback. The callback either
   /// returns a Response object that can be extracted natively, or completes the
   /// record through the regular JS response ops and returns undefined.
+  ///
+  /// The JS callback must return undefined after it commits through an op;
+  /// returning an object means Rust also takes the record.
   pub unsafe fn dispatch_native_response(
     &self,
     record_ptr: *mut std::ffi::c_void,

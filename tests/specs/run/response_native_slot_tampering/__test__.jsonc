@@ -1,0 +1,5 @@
+{
+  "args": "run --v8-flags=--expose-gc main.ts",
+  "output": "main.out",
+  "exitCode": 0
+}

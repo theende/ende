@@ -478,24 +478,16 @@ Deno.test(function webgpuWindowSurfaceNoWidthHeight() {
 Deno.test(
   { permissions: { ffi: false } },
   function webgpuWindowSurfaceFfiPermission() {
-    const response = new Response("ok", { status: 201 });
-    const nativeResponseSymbol = Object.getOwnPropertySymbols(response).find(
-      (symbol) => symbol.description === "serve native response",
-    );
-    assert(nativeResponseSymbol !== undefined);
-    const nativeResponse =
-      (response as unknown as Record<symbol, Deno.PointerValue>)[
-        nativeResponseSymbol
-      ];
-    assert(nativeResponse);
+    // The FFI permission check runs before the handles are looked at, so
+    // null handles are enough to show it.
     const system = Deno.build.os === "darwin" ? "x11" : "cocoa";
 
     assertThrows(
       () => {
         new Deno.UnsafeWindowSurface({
           system,
-          windowHandle: nativeResponse,
-          displayHandle: nativeResponse,
+          windowHandle: null,
+          displayHandle: null,
           width: 1,
           height: 1,
         });

@@ -89,7 +89,7 @@ use crate::service::HttpRecord;
 use crate::service::HttpRecordResponse;
 use crate::service::HttpRequestBodyAutocloser;
 use crate::service::HttpServerState;
-use crate::service::NativeResponseCell;
+use crate::service::NativeResponse;
 use crate::service::ServerCallback;
 use crate::service::SignallingRc;
 use crate::service::handle_request;
@@ -3030,64 +3030,34 @@ fn direct_response_headers_from_v8<'s>(
   Some(DirectResponseHeaders::List(out))
 }
 
-#[op2(fast)]
-pub fn op_http_new_response_native_static<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  body: v8::Local<'s, v8::Value>,
-  status: u16,
-  #[smi] header_kind: u32,
-  #[string(onebyte)] content_type: Cow<'_, [u8]>,
-) -> *const c_void {
-  let Some(body) = direct_response_body_from_v8(scope, body) else {
-    return std::ptr::null();
-  };
-  let headers = match header_kind {
-    0 => DirectResponseHeaders::None,
-    1 => DirectResponseHeaders::DefaultText,
-    2 => DirectResponseHeaders::ContentType(content_type.into_owned()),
-    _ => return std::ptr::null(),
-  };
-  NativeResponseCell::new(DirectResponse {
-    status,
-    headers,
-    body,
-  })
-}
-
-#[op2(fast)]
+#[op2]
+#[cppgc]
 pub fn op_http_new_response_native_headers<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   body: v8::Local<'s, v8::Value>,
   status: u16,
   headers: v8::Local<'s, v8::Array>,
-) -> *const c_void {
-  let Some(body) = direct_response_body_from_v8(scope, body) else {
-    return std::ptr::null();
-  };
-  let Some(headers) = direct_response_headers_from_v8(scope, headers) else {
-    return std::ptr::null();
-  };
-  NativeResponseCell::new(DirectResponse {
+) -> Option<NativeResponse> {
+  let body = direct_response_body_from_v8(scope, body)?;
+  let headers = direct_response_headers_from_v8(scope, headers)?;
+  Some(NativeResponse::new(DirectResponse {
     status,
     headers,
     body,
-  })
+  }))
 }
 
 #[op2(fast)]
-pub fn op_http_drop_response_native(response: *const c_void) {
-  // SAFETY: this drops the JS-owned NativeResponseCell strong reference.
-  unsafe { NativeResponseCell::drop(response) };
+pub fn op_http_drop_response_native(#[cppgc] response: &NativeResponse) {
+  drop(response.take());
 }
 
 #[op2(fast)]
 pub fn op_http_set_response_native(
   external: *const c_void,
-  response: *const c_void,
+  #[cppgc] response: &NativeResponse,
 ) -> bool {
-  // SAFETY: response is a NativeResponseCell pointer created by
-  // op_http_new_response_native_*.
-  let Some(response) = (unsafe { NativeResponseCell::take(response) }) else {
+  let Some(response) = response.take() else {
     return false;
   };
   let http =
