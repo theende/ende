@@ -1047,16 +1047,36 @@ pub const DESKTOP_JS: &str = r#"
 "#;
 
 /// Confirms a just-applied update in its trial launch. The standalone runtime
-/// runs it once the main module has evaluated and the event loop has turned
-/// once more, unless an uncaught error has already started the error exit
-/// (`desktop_error_reporting_js`). Outside a trial launch the op does nothing.
-pub const DESKTOP_CONFIRM_UPDATE_JS: &str = r#"if (!Ende[Ende.internal].desktopExitingOnError) {
-  Ende[Ende.internal].core.ops.op_desktop_confirm_update();
-}"#;
+/// calls it once the main module has evaluated and the event loop has turned
+/// once more. It doesn't confirm if an uncaught error has already started the
+/// error exit (`op_desktop_exiting_on_error` in
+/// `desktop_error_reporting_js`). Outside a trial launch it does nothing.
+///
+/// It runs no JS: user code has run by then and may have planted getters on
+/// anything JS would read.
+pub fn confirm_update_after_startup(state: &OpState) {
+  if let Some(trial) = state
+    .try_borrow::<AutoUpdateState>()
+    .and_then(|s| s.update_trial.as_ref())
+  {
+    trial.confirm_after_startup();
+  }
+}
 
-/// JS code that initializes auto-update APIs. Executed separately so
-/// version and rollback state can be baked in as literals. `supported` is
-/// false where the runtime can't apply updates (Windows).
+/// JS module that initializes auto-update APIs, with version and rollback
+/// state baked in as literals. `supported` is false where the runtime can't
+/// apply updates (Windows).
+///
+/// Load it as an internal module (`lazy_load_es_module_with_code` with an
+/// `ext:` specifier), not as a script: it imports `op_desktop_apply_patch`
+/// from `ext:core/ops`. That op stages native code for the next launch, so
+/// bootstrap keeps it off the ops user code can reach, and only this module
+/// gets it.
+///
+/// An internal module may import internals until its load returns, so the
+/// load must run no code user code could have replaced. It loads before the
+/// main module, and its top level uses only primordials; everything else runs
+/// later, inside `Ende.autoUpdate`.
 pub fn desktop_auto_update_js(
   version: Option<&str>,
   rolled_back: bool,
@@ -1064,12 +1084,15 @@ pub fn desktop_auto_update_js(
   supported: bool,
 ) -> String {
   format!(
-    r#"(() => {{
-  const {{
-    op_desktop_apply_patch,
-    op_desktop_verify_ed25519,
-  }} = Ende[Ende.internal].core.ops;
-  const {{ propReadOnly, propWritable }} = Ende[Ende.internal].core;
+    r#"import {{ core, primordials }} from "ext:core/mod.js";
+import {{
+  op_desktop_apply_patch,
+  op_desktop_verify_ed25519,
+}} from "ext:core/ops";
+
+(() => {{
+  const {{ propReadOnly, propWritable }} = core;
+  const {{ ObjectDefineProperties }} = primordials;
 
   const _version = {version};
   const _rolledBack = {rolled_back};
@@ -1247,7 +1270,7 @@ pub fn desktop_auto_update_js(
     }}
   }}
 
-  Object.defineProperties(Ende, {{
+  ObjectDefineProperties(Ende, {{
     desktopVersion: propReadOnly(_version),
     autoUpdate: propWritable(autoUpdate),
   }});
@@ -1269,7 +1292,11 @@ pub fn desktop_error_reporting_js(
 ) -> String {
   format!(
     r#"(() => {{
-  const {{ op_desktop_alert_async, op_desktop_send_error_report }} = Ende[Ende.internal].core.ops;
+  const {{
+    op_desktop_alert_async,
+    op_desktop_exiting_on_error,
+    op_desktop_send_error_report,
+  }} = Ende[Ende.internal].core.ops;
   const _errorReportingUrl = {url};
   const _appVersion = {version};
   // Set once the first error has taken over the exit. The dialog it shows
@@ -1322,8 +1349,9 @@ pub fn desktop_error_reporting_js(
     ev.preventDefault();
     if (_exiting) return;
     _exiting = true;
-    // An update on trial must not be confirmed now (DESKTOP_CONFIRM_UPDATE_JS).
-    Ende[Ende.internal].desktopExitingOnError = true;
+    // An update on trial must not be confirmed now
+    // (`confirm_update_after_startup`).
+    op_desktop_exiting_on_error();
 
     let shown;
     try {{
@@ -1604,11 +1632,10 @@ mod tests {
   #[test]
   fn uncaught_error_exit_blocks_the_update_confirmation() {
     let js = desktop_error_reporting_js(None, None);
-    assert!(js.contains("Ende[Ende.internal].desktopExitingOnError = true;"));
-    assert!(
-      super::DESKTOP_CONFIRM_UPDATE_JS
-        .contains("if (!Ende[Ende.internal].desktopExitingOnError)")
-    );
+    let exiting = js.find("_exiting = true;").unwrap();
+    let blocked = js.find("op_desktop_exiting_on_error();").unwrap();
+    assert!(exiting < blocked);
+    assert!(!js.contains("desktopExitingOnError"));
   }
 
   #[test]
@@ -1661,6 +1688,154 @@ mod tests {
     assert!(js.contains("const _supported = true"));
   }
 
+  #[tokio::test(flavor = "current_thread")]
+  async fn auto_update_reaches_the_patch_op_that_user_code_cannot() {
+    // `op_desktop_apply_patch` stages native code for the next launch, so
+    // user code must not reach it through `Ende[Ende.internal].core.ops`
+    // (bootstrap strips it from there). The updater module imports it from
+    // `ext:core/ops` instead. This runtime's user-visible ops are empty, and
+    // the stubbed `fetch` serves a manifest and a few dummy patch bytes. With
+    // no `AutoUpdateState` the op refuses, which shows it was reached.
+    use ende_core::JsRuntime;
+    use ende_core::PollEventLoopOptions;
+    use ende_core::RuntimeOptions;
+
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+      extensions: vec![ende_runtime::ops::desktop::ende_desktop::init()],
+      ..Default::default()
+    });
+    runtime
+      .execute_script(
+        "setup.js",
+        r#"
+        Ende.internal = Symbol("Deno.internal");
+        Ende[Ende.internal] = {
+          core: {
+            propReadOnly: Ende.core.propReadOnly,
+            propWritable: Ende.core.propWritable,
+            ops: {},
+          },
+        };
+        globalThis.warnings = [];
+        globalThis.console = {
+          warn: (...args) => warnings.push(args.join(" ")),
+          error: (...args) => warnings.push(args.join(" ")),
+        };
+        globalThis.URL = class {
+          constructor(url) {
+            this.protocol = url.slice(0, url.indexOf(":") + 1);
+          }
+        };
+        globalThis.TextEncoder = class {};
+        globalThis.setTimeout = (fn) => { globalThis.check = fn; };
+        const sha = "0".repeat(64);
+        const manifest = {
+          version: "2.0.0",
+          patches: {
+            "1.0.0": { name: "p.bin", sha256: sha, targetSha256: sha },
+          },
+        };
+        globalThis.fetch = async () => ({
+          ok: true,
+          text: async () => JSON.stringify(manifest),
+          arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+        });
+        "#,
+      )
+      .unwrap();
+    runtime
+      .lazy_load_es_module_with_code(
+        "ext:ende_desktop/auto_update.js",
+        desktop_auto_update_js(Some("1.0.0"), false, None, true),
+      )
+      .unwrap();
+    runtime
+      .execute_script(
+        "check.js",
+        r#"Ende.autoUpdate("https://releases.example"); check();"#,
+      )
+      .unwrap();
+    runtime
+      .run_event_loop(PollEventLoopOptions::default())
+      .await
+      .unwrap();
+    let warnings = runtime
+      .execute_script("warnings.js", "warnings.join('\\n')")
+      .unwrap();
+    ende_core::scope!(scope, runtime);
+    let warnings =
+      ende_core::v8::Local::new(scope, warnings).to_rust_string_lossy(scope);
+    assert_eq!(
+      warnings,
+      "Ende.autoUpdate: check failed: Auto-update state not initialized"
+    );
+  }
+
+  /// A runtime with the desktop ops and `AutoUpdateState` for a trial
+  /// launch of `dylib`, and user-writable internals like the real runtime.
+  fn trial_runtime(dylib: &std::path::Path) -> ende_core::JsRuntime {
+    let mut runtime = ende_core::JsRuntime::new(ende_core::RuntimeOptions {
+      extensions: vec![ende_runtime::ops::desktop::ende_desktop::init()],
+      ..Default::default()
+    });
+    runtime.op_state().borrow_mut().put(super::AutoUpdateState {
+      dylib_path: dylib.to_path_buf(),
+      app_version: Some("1.0.0".to_string()),
+      rolled_back: false,
+      update_trial: Some(super::UpdateTrial::new(dylib)),
+    });
+    runtime
+      .execute_script(
+        "setup.js",
+        r#"
+        Ende.internal = Symbol("Deno.internal");
+        Ende[Ende.internal] = { core: { ops: Ende.core.ops } };
+        "#,
+      )
+      .unwrap();
+    runtime
+  }
+
+  #[test]
+  fn update_is_confirmed_without_running_js() {
+    // The confirmation runs after the main module, when user code has had
+    // its chance to plant getters on internals. It must not read any.
+    let dir = test_util::TempDir::new();
+    let dylib = dir.path().join("libapp.dylib").to_path_buf();
+    let mut runtime = trial_runtime(&dylib);
+    runtime
+      .execute_script(
+        "user.js",
+        r#"
+        globalThis.touched = false;
+        Object.defineProperty(Ende[Ende.internal], "desktopExitingOnError", {
+          get() { touched = true; return false; },
+        });
+        "#,
+      )
+      .unwrap();
+    super::confirm_update_after_startup(&runtime.op_state().borrow());
+    assert!(dylib.with_extension("dylib.update-ok").exists());
+    let touched = runtime.execute_script("touched.js", "touched").unwrap();
+    ende_core::scope!(scope, runtime);
+    assert!(!ende_core::v8::Local::new(scope, touched).is_true());
+  }
+
+  #[test]
+  fn uncaught_error_exit_keeps_the_update_unconfirmed() {
+    let dir = test_util::TempDir::new();
+    let dylib = dir.path().join("libapp.dylib").to_path_buf();
+    let mut runtime = trial_runtime(&dylib);
+    runtime
+      .execute_script(
+        "error.js",
+        "Ende[Ende.internal].core.ops.op_desktop_exiting_on_error();",
+      )
+      .unwrap();
+    super::confirm_update_after_startup(&runtime.op_state().borrow());
+    assert!(!dylib.with_extension("dylib.update-ok").exists());
+  }
+
   #[test]
   fn auto_update_js_blocks_non_https_manifest_url() {
     // Anti-downgrade defence: the auto-update path must refuse to
@@ -1700,16 +1875,11 @@ mod tests {
     // deletes every op not in NOT_IMPORTED_OPS. A missing entry makes the op
     // `undefined`: `op_desktop_alert_async` was, so an uncaught error exited
     // the app at once instead of showing the error dialog (#36950).
+    // The auto-update module imports its ops from `ext:core/ops` instead.
     let kept = not_imported_ops();
     let scripts = [
       DESKTOP_JS.to_string(),
       desktop_error_reporting_js(Some("https://err.example/r"), Some("1.0.0")),
-      desktop_auto_update_js(
-        Some("1.0.0"),
-        false,
-        Some("https://e.example"),
-        true,
-      ),
     ];
     let mut used = std::collections::BTreeSet::new();
     for script in &scripts {
@@ -1729,6 +1899,31 @@ mod tests {
       missing.is_empty(),
       "desktop ops missing from NOT_IMPORTED_OPS in runtime/js/99_main.js: {missing:?}"
     );
+  }
+
+  #[test]
+  fn update_ops_stay_off_the_user_visible_ops() {
+    // With the patch op user code could stage a patch of its own choosing,
+    // skipping the checks in the auto-update module, which imports its ops
+    // from `ext:core/ops` instead. The update is confirmed from Rust.
+    let kept = not_imported_ops();
+    for op in ["op_desktop_apply_patch", "op_desktop_verify_ed25519"] {
+      assert!(!kept.contains(&op.to_string()), "{op} is user-visible");
+    }
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    assert!(js.contains(r#"} from "ext:core/ops";"#));
+    assert!(!js.contains("Ende.internal"));
+  }
+
+  #[test]
+  fn auto_update_module_runs_no_user_overridable_code_while_loading() {
+    // It loads as an internal module, which may import internals until the
+    // load returns. Only primordials run before then: no globals and no
+    // internals that user code could have replaced.
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    assert!(js.contains("ObjectDefineProperties(Ende, {"));
+    assert!(!js.contains("Object.defineProperties"));
+    assert!(!js.contains("Ende.internal"));
   }
 
   // --- desktop_error_reporting_js ---

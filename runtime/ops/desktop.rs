@@ -1490,6 +1490,8 @@ pub struct AutoUpdateState {
 pub struct UpdateTrial {
   sentinel: PathBuf,
   confirmed: AtomicBool,
+  /// An uncaught error has started the desktop error exit.
+  exiting_on_error: AtomicBool,
 }
 
 impl UpdateTrial {
@@ -1498,7 +1500,22 @@ impl UpdateTrial {
     Arc::new(Self {
       sentinel: dylib_path.with_extension(format!("{ext}.update-ok")),
       confirmed: AtomicBool::new(false),
+      exiting_on_error: AtomicBool::new(false),
     })
+  }
+
+  /// Records that an uncaught error has started the desktop error exit, so
+  /// [`Self::confirm_after_startup`] doesn't confirm.
+  pub fn exiting_on_error(&self) {
+    self.exiting_on_error.store(true, Ordering::SeqCst);
+  }
+
+  /// The confirmation once the main module has evaluated: [`Self::confirm`],
+  /// unless an uncaught error has started the desktop error exit.
+  pub fn confirm_after_startup(&self) {
+    if !self.exiting_on_error.load(Ordering::SeqCst) {
+      self.confirm();
+    }
   }
 
   /// Writes `.update-ok`, the first time only.
@@ -1764,13 +1781,16 @@ async fn op_desktop_recv_event(
   }
 }
 
+/// Called by the desktop error handler when an uncaught error starts the
+/// error exit: an update on trial must not be confirmed after that. User code
+/// can call it too, which only does what an uncaught error at startup does.
 #[op2(fast)]
-pub fn op_desktop_confirm_update(state: &mut OpState) {
+pub fn op_desktop_exiting_on_error(state: &mut OpState) {
   if let Some(trial) = state
     .try_borrow::<AutoUpdateState>()
     .and_then(|s| s.update_trial.as_ref())
   {
-    trial.confirm();
+    trial.exiting_on_error();
   }
 }
 
@@ -2654,7 +2674,7 @@ ende_core::extension!(
   ops = [
     op_desktop_apply_patch,
     op_desktop_verify_ed25519,
-    op_desktop_confirm_update,
+    op_desktop_exiting_on_error,
     op_desktop_init,
     op_desktop_recv_event,
     op_desktop_resolve_bind_call,
@@ -2714,6 +2734,24 @@ mod tests {
     // no-op.
     sentinel.remove_file();
     trial.confirm();
+    assert!(!sentinel.exists());
+  }
+
+  #[test]
+  fn update_trial_is_confirmed_after_startup_unless_exiting_on_error() {
+    let dir = test_util::TempDir::new();
+    let dylib = dir.path().join("app.dylib");
+    let sentinel = dir.path().join("app.dylib.update-ok");
+
+    let trial = super::UpdateTrial::new(dylib.as_path());
+    trial.confirm_after_startup();
+    assert!(sentinel.exists());
+    sentinel.remove_file();
+
+    // An uncaught error at startup: the error exit follows, with code 1.
+    let trial = super::UpdateTrial::new(dylib.as_path());
+    trial.exiting_on_error();
+    trial.confirm_after_startup();
     assert!(!sentinel.exists());
   }
 

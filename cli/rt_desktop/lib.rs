@@ -3774,7 +3774,7 @@ mod tests {
       apply_pending_update(&p.dylib, true).0
     }
 
-    /// What `op_desktop_confirm_update` does in a trial launch.
+    /// What `UpdateTrial::confirm` does in a trial launch.
     fn confirm(p: &Paths) {
       touch(&p.sentinel, "ok");
     }

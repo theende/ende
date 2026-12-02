@@ -996,7 +996,8 @@ pub async fn run_with_options(
       .execute_script("ext:ende_desktop/init", crate::desktop::DESKTOP_JS)?;
 
     // Initialize auto-update JS (DesktopUpdater cppgc object is already
-    // registered via the desktop extension's objects).
+    // registered via the desktop extension's objects). It's an internal
+    // module, so it can import the patch op that user code can't reach.
     let js = crate::desktop::desktop_auto_update_js(
       options.auto_update_version.as_deref(),
       options.auto_update_rolled_back,
@@ -1005,7 +1006,7 @@ pub async fn run_with_options(
     );
     worker
       .js_runtime()
-      .execute_script("ext:ende_desktop/auto_update", js)?;
+      .lazy_load_es_module_with_code("ext:ende_desktop/auto_update.js", js)?;
 
     // Make the operator-configured reporting URL available to the native
     // op (and the panic hook) via `ERROR_REPORT_CONFIG`. The op reads the
@@ -1111,8 +1112,9 @@ pub async fn run_with_options(
 /// evaluated, top-level await included. It first lets the event loop run one
 /// more turn, which is where the rejections startup code left unhandled are
 /// dispatched (after the turn's timers). Then it confirms, unless an uncaught
-/// error has started the desktop error exit (`DESKTOP_CONFIRM_UPDATE_JS`).
-/// Does nothing outside a trial launch.
+/// error has started the desktop error exit
+/// (`crate::desktop::confirm_update_after_startup`). Does nothing outside a
+/// trial launch.
 async fn confirm_update_trial(
   worker: &mut ende_lib::worker::LibMainWorker,
 ) -> Result<(), ende_core::error::CoreError> {
@@ -1131,10 +1133,9 @@ async fn confirm_update_trial(
     result = worker.run_event_loop(false) => result?,
     () = std::future::ready(()) => {}
   }
-  worker.js_runtime().execute_script(
-    "ext:ende_desktop/confirm_update",
-    crate::desktop::DESKTOP_CONFIRM_UPDATE_JS,
-  )?;
+  crate::desktop::confirm_update_after_startup(
+    &worker.js_runtime().op_state().borrow(),
+  );
   Ok(())
 }
 

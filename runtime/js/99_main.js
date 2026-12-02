@@ -681,9 +681,10 @@ const NOT_IMPORTED_OPS = [
   "Dock",
   "Tray",
   "Notification",
-  "op_desktop_apply_patch",
-  "op_desktop_confirm_update",
-  "op_desktop_verify_ed25519",
+  // Not `op_desktop_apply_patch` or `op_desktop_verify_ed25519`: staging a
+  // patch writes native code for the next launch. Only the desktop
+  // auto-update module imports them.
+  "op_desktop_exiting_on_error",
   "op_desktop_init",
   "op_desktop_recv_event",
   "op_desktop_resolve_bind_call",
@@ -709,10 +710,12 @@ const NOT_IMPORTED_OPS = [
 // for the same reason, so leaving the raw ops reachable in workers would give
 // a plain `new Worker(...)` the ability to read whatever the user last copied
 // with no matching API and no way to ask for it. The other desktop ops are
-// dialogs, notifications and update plumbing: either user-visible or inert.
+// dialogs and notifications: either user-visible or inert.
 const WORKER_EXCLUDED_OPS = [
   "op_desktop_read_clipboard_text",
   "op_desktop_write_clipboard_text",
+  // Only the main scope's desktop error handler calls it.
+  "op_desktop_exiting_on_error",
 ];
 
 function removeImportedOps(isWorker = false) {
