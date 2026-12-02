@@ -4633,6 +4633,121 @@ Deno.test(
   },
 );
 
+// A request.signal "abort" listener (legacy abort fires it when the response
+// is sent) must still be able to read the request after a non-200 response.
+// Uses the hyper HTTP/2 path (TLS with ALPN h2).
+Deno.test(
+  { permissions: { net: true, read: true } },
+  async function httpServerHttp2AbortListenerReadsRequestAfterNativeResponse() {
+    const listeningDeferred = Promise.withResolvers<void>();
+    const seen = Promise.withResolvers<string[]>();
+    const ac = new AbortController();
+    const cert = Deno.readTextFileSync("tests/testdata/tls/localhost.crt");
+    const key = Deno.readTextFileSync("tests/testdata/tls/localhost.key");
+
+    await using server = Deno.serve({
+      handler: (req, info) => {
+        req.signal.addEventListener("abort", () => {
+          try {
+            seen.resolve([
+              new URL(req.url).pathname,
+              String(req.headers.get("x-test")),
+              info.remoteAddr.hostname,
+            ]);
+          } catch (err) {
+            seen.resolve([(err as Error).name]);
+          }
+        });
+        return new Response("created", { status: 201 });
+      },
+      port: servePort,
+      cert,
+      key,
+      signal: ac.signal,
+      onListen: onListen(listeningDeferred.resolve),
+      onError: createOnErrorCb(ac),
+    });
+
+    await listeningDeferred.promise;
+
+    const client = Deno.createHttpClient({
+      caCerts: [Deno.readTextFileSync("tests/testdata/tls/RootCA.pem")],
+      http1: false,
+      http2: true,
+    });
+    try {
+      const resp = await fetch(`https://localhost:${servePort}/path`, {
+        client,
+        headers: { "x-test": "1" },
+      });
+      assertEquals(resp.status, 201);
+      assertEquals(await resp.text(), "created");
+      assertEquals(await seen.promise, ["/path", "1", "127.0.0.1"]);
+    } finally {
+      client.close();
+      ac.abort();
+      await server.finished;
+    }
+  },
+);
+
+// A frozen Response can't be sent; over HTTP/2 it must go to onError like
+// over HTTP/1.1, and the server must keep serving.
+Deno.test(
+  { permissions: { net: true, read: true } },
+  async function httpServerHttp2FrozenResponseGoesToOnError() {
+    const listeningDeferred = Promise.withResolvers<void>();
+    const ac = new AbortController();
+    const cert = Deno.readTextFileSync("tests/testdata/tls/localhost.crt");
+    const key = Deno.readTextFileSync("tests/testdata/tls/localhost.key");
+    const errors: string[] = [];
+
+    await using server = Deno.serve({
+      handler: (req) => {
+        const path = new URL(req.url).pathname;
+        if (path === "/frozen-201") {
+          return Object.freeze(new Response("x", { status: 201 }));
+        }
+        if (path === "/frozen-200") {
+          return Object.freeze(new Response("x"));
+        }
+        return new Response("ok");
+      },
+      port: servePort,
+      cert,
+      key,
+      signal: ac.signal,
+      onListen: onListen(listeningDeferred.resolve),
+      onError: (err) => {
+        errors.push((err as Error).name);
+        return new Response("fallback", { status: 500 });
+      },
+    });
+
+    await listeningDeferred.promise;
+
+    const client = Deno.createHttpClient({
+      caCerts: [Deno.readTextFileSync("tests/testdata/tls/RootCA.pem")],
+      http1: false,
+      http2: true,
+    });
+    try {
+      for (const path of ["/frozen-201", "/frozen-200", "/"]) {
+        const resp = await fetch(`https://localhost:${servePort}${path}`, {
+          client,
+        });
+        const expected = path === "/" ? [200, "ok"] : [500, "fallback"];
+        assertEquals([resp.status, await resp.text()], expected);
+      }
+      assertEquals(errors, ["TypeError", "TypeError"]);
+    } finally {
+      client.close();
+      ac.abort();
+      await server.finished;
+    }
+  },
+);
+
 Deno.test(
   { permissions: { net: true, write: true, read: true } },
   async function httpServerPostFile() {

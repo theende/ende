@@ -75,7 +75,6 @@ const {
 
 const { InnerBody } = core.loadExtScript("ext:ende_fetch/22_body.js");
 const {
-  dropServeNativeResponse,
   getInnerResponse,
   responseBodyUsed,
   ResponsePrototype,
@@ -88,6 +87,7 @@ const {
   SERVE_FAST_HEADER_CONTENT_TYPE,
   SERVE_FAST_HEADER_DEFAULT_TEXT,
   SERVE_FAST_HEADER_NONE,
+  takeServeNativeResponse,
   toInnerResponse,
   wireHeaderList,
 } = core.loadExtScript("ext:ende_fetch/23_response.js");
@@ -535,8 +535,9 @@ function trySetServeFastStaticResponse(
     return false;
   }
 
-  closeInnerRequest(innerRequest);
+  // Throws on a frozen Response, so it comes before the request is closed.
   response[serveFastConsumedKey] = true;
+  closeInnerRequest(innerRequest);
   switch (response[serveFastHeaderKindKey]) {
     case SERVE_FAST_HEADER_DEFAULT_TEXT:
       op_http_set_response_body_static_with_default_header(req, body, status);
@@ -714,6 +715,37 @@ function fastSyncResponseOrStream(
 }
 
 /**
+ * Calls onError and checks its result. Falls back to a 500 if onError throws
+ * or doesn't return a usable Response.
+ */
+async function responseFromOnError(req, onError, error) {
+  try {
+    const response = await onError(error);
+    if (!ObjectPrototypeIsPrototypeOf(ResponsePrototype, response)) {
+      throw new TypeError(
+        "Return value from onError handler must be a response or a promise resolving to a response",
+      );
+    }
+    if (toInnerResponse(response) === undefined) {
+      throw new TypeError(
+        "Return value from onError handler must be a Response constructed via the Response constructor in this realm",
+      );
+    }
+    return response;
+  } catch (error) {
+    if (otelState.METRICS_ENABLED) {
+      op_http_metric_handle_otel_error(req);
+    }
+    internals.log(
+      "error",
+      "Exception in onError while handling exception",
+      error,
+    );
+    return internalServerError();
+  }
+}
+
+/**
  * Maps the incoming request slab ID to a fully-fledged Request object, passes it to the user-provided
  * callback, then extracts the response that was returned from that callback. The response is then pulled
  * apart and handled on the Rust side.
@@ -777,31 +809,7 @@ function mapToCallback(context, callback, onError) {
         );
       }
     } catch (error) {
-      try {
-        response = await onError(error);
-        if (!ObjectPrototypeIsPrototypeOf(ResponsePrototype, response)) {
-          throw new TypeError(
-            "Return value from onError handler must be a response or a promise resolving to a response",
-          );
-        }
-        inner = toInnerResponse(response);
-        if (inner === undefined) {
-          throw new TypeError(
-            "Return value from onError handler must be a Response constructed via the Response constructor in this realm",
-          );
-        }
-      } catch (error) {
-        if (otelState.METRICS_ENABLED) {
-          op_http_metric_handle_otel_error(req);
-        }
-        internals.log(
-          "error",
-          "Exception in onError while handling exception",
-          error,
-        );
-        response = internalServerError();
-        inner = toInnerResponse(response);
-      }
+      response = await responseFromOnError(req, onError, error);
     }
 
     if (span) {
@@ -833,18 +841,32 @@ function mapToCallback(context, callback, onError) {
       return;
     }
 
-    const nativeResponse = response[serveNativeResponseKey];
-    if (trySetServeFastStaticResponse(req, response, innerRequest)) {
-      return;
+    // A frozen Response throws here, before anything is taken (the static
+    // ops only throw while converting their arguments, before the take).
+    // Send it to onError like the HTTP/1.1 path does, and send the result
+    // through the generic path below.
+    let nativeResponse = null;
+    try {
+      if (trySetServeFastStaticResponse(req, response, innerRequest)) {
+        return;
+      }
+      nativeResponse = takeServeNativeResponse(response);
+      if (nativeResponse !== null) {
+        response[serveFastConsumedKey] = true;
+      }
+    } catch (error) {
+      nativeResponse = null;
+      response = await responseFromOnError(req, onError, error);
+      if (span) {
+        updateSpanFromServerResponse(span, response);
+      }
     }
-    if (
-      nativeResponse !== null && nativeResponse !== undefined &&
-      op_http_set_response_native(req, nativeResponse)
-    ) {
-      dropServeNativeResponse(response);
-      response[serveFastConsumedKey] = true;
+    if (nativeResponse !== null) {
+      // See finishOrReturnNative: the take op comes last.
       innerRequest?.close();
-      return;
+      if (op_http_set_response_native(req, nativeResponse)) {
+        return;
+      }
     }
 
     inner = toInnerResponse(response);
@@ -930,6 +952,9 @@ function mapToNativeResponseCallback(context, callback, onError) {
     !otelState.TRACING_ENABLED &&
     !otelState.METRICS_ENABLED;
 
+  // A take op (op_http_set_response_*, op_http_set_promise_complete,
+  // op_http_close_after_finish) must be the last statement of its branch.
+  // A throw after it reaches handleError, which takes `req` again.
   function finishOrReturnNative(
     req,
     span,
@@ -1002,19 +1027,20 @@ function mapToNativeResponseCallback(context, callback, onError) {
       return undefined;
     }
 
-    const nativeResponse = response[serveNativeResponseKey];
-    if (
-      nativeResponse !== null && nativeResponse !== undefined &&
-      op_http_set_response_native(req, nativeResponse)
-    ) {
-      dropServeNativeResponse(response);
+    const nativeResponse = takeServeNativeResponse(response);
+    if (nativeResponse !== null) {
+      // Marking the response consumed throws on a frozen Response, so it
+      // happens before anything is freed. close() runs abort listeners, which
+      // may still read the request, so it runs before the take op.
       response[serveFastConsumedKey] = true;
       if (fromPromise) {
         closeInnerRequestImmediately(innerRequest);
       } else {
         closeInnerRequestForNative(innerRequest);
       }
-      return undefined;
+      if (op_http_set_response_native(req, nativeResponse)) {
+        return undefined;
+      }
     }
 
     inner = toInnerResponse(response);

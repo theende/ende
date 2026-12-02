@@ -1,0 +1,4 @@
+Ende.serve: request.signal aborts on successful responses (legacy behavior). To detect when a request has been fully delivered use the `completed` promise on the handler's info argument. Move cleanup to the handler's return path, or opt in to the new behavior with --unstable-no-legacy-abort. See https://docs.ende.sh/go/unstable-no-legacy-abort
+status: 201
+body: created
+listener saw: /path 1 127.0.0.1
