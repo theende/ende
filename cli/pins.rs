@@ -334,7 +334,7 @@ pub fn approve_changes<P: Pinned>(
         // 128 + SIGINT, as if the interrupt had not been caught.
         ende_runtime::exit(130);
       }
-      // Couldn't ask after all (no console size, say).
+      // Couldn't ask after all (an I/O error, say).
       None => {
         return Err(
           refused::<P>(&Refusal::NoTerminal, &changed, lockfile).into(),

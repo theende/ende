@@ -514,14 +514,31 @@ pub enum Confirmation {
 /// hides logs, not questions), and tells a cancel (Ctrl-C or `q`) apart
 /// from not being able to ask (`None`).
 pub fn confirm_or_cancel(options: ConfirmOptions) -> Option<Confirmation> {
-  if term_is_dumb() {
-    return plain_line_confirmation(options);
-  }
   let _force = DrawThread::force_supported();
-  if !DrawThread::is_supported() {
-    return None;
+  match confirm_style(term_is_dumb(), DrawThread::is_supported()) {
+    ConfirmStyle::PlainLines => plain_line_confirmation(options),
+    ConfirmStyle::Redraw => prompt_confirmation(options),
   }
-  prompt_confirmation(options)
+}
+
+/// (Ende only.) How [`confirm_or_cancel`] asks.
+#[derive(Debug, PartialEq, Eq)]
+enum ConfirmStyle {
+  /// The redrawn selector.
+  Redraw,
+  /// See [`plain_line_confirmation`].
+  PlainLines,
+}
+
+/// (Ende only.) A dumb terminal can't redraw, and neither can one that
+/// reports no size (some pseudo-terminals start at 0x0): both are asked in
+/// plain lines, which need only stdin and stderr on a terminal.
+fn confirm_style(term_is_dumb: bool, can_redraw: bool) -> ConfirmStyle {
+  if term_is_dumb || !can_redraw {
+    ConfirmStyle::PlainLines
+  } else {
+    ConfirmStyle::Redraw
+  }
 }
 
 /// (Ende only.) The question as plain lines, for a dumb terminal (Emacs
@@ -652,6 +669,15 @@ fn prompt_confirmation(options: ConfirmOptions) -> Option<Confirmation> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn asks_in_plain_lines_when_it_cant_redraw() {
+    assert_eq!(confirm_style(false, true), ConfirmStyle::Redraw);
+    // A terminal that reports no size (a 0x0 pseudo-terminal, say).
+    assert_eq!(confirm_style(false, false), ConfirmStyle::PlainLines);
+    assert_eq!(confirm_style(true, true), ConfirmStyle::PlainLines);
+    assert_eq!(confirm_style(true, false), ConfirmStyle::PlainLines);
+  }
 
   #[test]
   fn terminal_mode_guard_acquire_and_drop() {
