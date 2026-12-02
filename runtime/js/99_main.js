@@ -45,6 +45,7 @@ const {
   ObjectHasOwn,
   ObjectIsExtensible,
   ObjectKeys,
+  ObjectPreventExtensions,
   ObjectPrototype,
   ObjectPrototypeIsPrototypeOf,
   ObjectSetPrototypeOf,
@@ -1005,6 +1006,11 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
     }
 
     removeImportedOps();
+    // User code reaches `ops` through `Ende[Ende.internal]`. The first lazy
+    // load runs the fast-call upgrade (`ensure_fast_ops_upgraded`), which sets
+    // every fast op on it; this keeps stripped ops from coming back. Not done
+    // at snapshot time: runtimes made from the snapshot add their own ops.
+    ObjectPreventExtensions(ops);
 
     performance.setTimeOrigin();
     globalThis_ = globalThis;
@@ -1125,6 +1131,8 @@ function bootstrapWorkerRuntime(
     closeOnIdle = runtimeOptions[11];
 
     removeImportedOps(true);
+    // See bootstrapMainRuntime.
+    ObjectPreventExtensions(ops);
 
     performance.setTimeOrigin();
     globalThis_ = globalThis;

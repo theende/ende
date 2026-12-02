@@ -1,0 +1,18 @@
+{
+  // The first lazy load of runtime code (here: `new Response`) attaches the
+  // fast-call op overloads. That must not bring back the ops stripped from
+  // the user-visible `Ende[Ende.internal].core.ops`.
+  "tempDir": true,
+  "tests": {
+    "main_and_worker": {
+      "args": "run --quiet -A main.ts",
+      "output": "main.out"
+    },
+    // Separate run: importing a sandboxed module does a lazy load of its own
+    // before any user code, which would hide a main-thread regression.
+    "sandbox": {
+      "args": "run --quiet -A sandbox.ts",
+      "output": "sandbox.out"
+    }
+  }
+}
