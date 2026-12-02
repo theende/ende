@@ -15,9 +15,9 @@
 # Format: one `<target>  <zip sha256>` per line. The
 # `# version: YYYY.MM.DD[.N]` directive is the Ende version, without the `v`.
 #
-# version: 2026.11.10
+# version: 2026.12.01
 
-aarch64-apple-darwin  fec79975a1813fde9aad3682b8927060c45624abe3a39ddcba16d27096658eed
-aarch64-unknown-linux-gnu  3aab8f01fc81bb2d8d421fceac288922b24afd581d5d51187eb5d514a7b5d8e3
-x86_64-pc-windows-msvc  10e393d8732791e13e1b574752b361e7ce18e203d1c7459de53c143068535b27
-x86_64-unknown-linux-gnu  53c567ad313c3a35d7efef43b84689be9207a66e6162dc639320c563739ec6b4
+aarch64-apple-darwin  d92caf4cb9841b76df65d0603d515c5874e7e05654f9273f3eb60b61708390cd
+aarch64-unknown-linux-gnu  1484b593294e74ce5c8cb4425651bc36f9e6fd16cd6d80547d75addc393a0e3e
+x86_64-pc-windows-msvc  25c4f1d88d595005ee90f0a3763bc5c06333a9a64790a6cd6bb5ce6ac98266d7
+x86_64-unknown-linux-gnu  789caef460fe3553c8c0874cce9eaa56bc3753bc057d083cd36b6ae868d1a7ce
