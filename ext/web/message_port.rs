@@ -48,7 +48,9 @@ pub enum MessagePortError {
 pub enum Transferable {
   Resource(String, Box<dyn TransferredResource>),
   MultiResource(String, Vec<Box<dyn TransferredResource>>),
-  ArrayBuffer(u32),
+  /// The token `core.serialize` put in place of the buffer (see
+  /// `op_serialize`). (Ende only: upstream carries a sequential id.)
+  ArrayBuffer(String),
 }
 
 type MessagePortMessage = (DetachedBuffer, Vec<Transferable>);
@@ -214,7 +216,7 @@ pub fn op_message_port_create_entangled(
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum JsTransferable {
-  ArrayBuffer(u32),
+  ArrayBuffer(String),
   Resource(String, ResourceId),
   MultiResource(String, Vec<ResourceId>),
 }

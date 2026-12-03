@@ -1,7 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 // NOTE: these are just sometests to test the TypeScript types. Real coverage is
 // provided by WPT.
-import { assert, assertEquals } from "@ende/assert";
+import { assert, assertEquals, assertThrows } from "@ende/assert";
 
 Deno.test("messagechannel", async () => {
   const mc = new MessageChannel();
@@ -240,4 +240,26 @@ Deno.test("messagechannel clone port", async () => {
 
   mc.port2.close();
   mc2.port2.close();
+});
+
+// A getter that posts the buffer being transferred while the message is
+// serialized: only one of the two messages can have it. (Ende only.)
+Deno.test(function messagePortRefusesBufferTransferredWhileSerializing() {
+  const { port1, port2 } = new MessageChannel();
+  const buffer = new ArrayBuffer(8);
+  const value = {
+    get a() {
+      port1.postMessage(buffer, [buffer]);
+      return 0;
+    },
+    b: buffer,
+  };
+  const error = assertThrows(
+    () => port1.postMessage(value, [buffer]),
+    DOMException,
+  );
+  assertEquals(error.name, "DataCloneError");
+  assertEquals(buffer.byteLength, 0);
+  port1.close();
+  port2.close();
 });

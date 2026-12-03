@@ -26,6 +26,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::task::AtomicWaker;
 use smallvec::SmallVec;
+use uuid::Uuid;
 
 fn startup_phases_enabled() -> bool {
   static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -479,6 +480,9 @@ pub struct CrossIsolateStore<T>(Arc<Mutex<CrossIsolateStoreInner<T>>>);
 struct CrossIsolateStoreInner<T> {
   map: HashMap<u32, T>,
   last_id: u32,
+  /// Transferred ArrayBuffers on their way to another isolate, by a random
+  /// token (see `insert_transfer`). (Ende only.)
+  transfers: HashMap<Uuid, T>,
 }
 
 impl<T> CrossIsolateStore<T> {
@@ -494,6 +498,34 @@ impl<T> CrossIsolateStore<T> {
     let mut store = self.0.lock().unwrap();
     store.map.remove(&id)
   }
+
+  /// Puts `value` in the store under a random token instead of the next id.
+  /// Every isolate shares the store, and ids are counted up from 0, so any
+  /// isolate could take a value by id; a token is only known to the code it
+  /// was handed to (the message carrying the transfer). (Ende only.)
+  pub(crate) fn insert_transfer(&self, value: T) -> Uuid {
+    let token = Uuid::new_v4();
+    let mut store = self.0.lock().unwrap();
+    store.transfers.insert(token, value);
+    token
+  }
+
+  /// Takes the values of all `tokens`, or none if one is unknown (or listed
+  /// twice), so a failed take leaves the others where they were.
+  pub(crate) fn take_transfers(&self, tokens: &[Uuid]) -> Option<Vec<T>> {
+    let mut store = self.0.lock().unwrap();
+    let mut taken = Vec::with_capacity(tokens.len());
+    for token in tokens {
+      match store.transfers.remove(token) {
+        Some(value) => taken.push((*token, value)),
+        None => {
+          store.transfers.extend(taken);
+          return None;
+        }
+      }
+    }
+    Some(taken.into_iter().map(|(_, value)| value).collect())
+  }
 }
 
 impl<T> Default for CrossIsolateStore<T> {
@@ -501,6 +533,7 @@ impl<T> Default for CrossIsolateStore<T> {
     CrossIsolateStore(Arc::new(Mutex::new(CrossIsolateStoreInner {
       map: Default::default(),
       last_id: 0,
+      transfers: Default::default(),
     })))
   }
 }

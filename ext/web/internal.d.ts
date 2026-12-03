@@ -108,7 +108,7 @@ declare module "ext:ende_web/13_message_port.js" {
     data: number;
   } | {
     kind: "arrayBuffer";
-    data: number;
+    data: string;
   };
   interface MessageData {
     data: Uint8Array;

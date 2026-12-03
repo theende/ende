@@ -742,6 +742,36 @@ delete userVisibleCoreDescriptors.createLazyLoader;
 delete userVisibleCoreDescriptors.loadExtScript;
 delete userVisibleCoreDescriptors.setPromiseHooks;
 delete userVisibleCoreDescriptors.compileFunction;
+// What `core.serialize` and `core.deserialize` move between isolates (a
+// transferred ArrayBuffer, a SharedArrayBuffer, a wasm module) waits in a
+// store every isolate shares, sandboxes and extensions too. User code gets
+// neither the transfer list nor that store (`forStorage`): only the message
+// ports carry things between isolates. (Ende only.)
+const { serialize, deserialize } = core;
+userVisibleCoreDescriptors.serialize.value = (
+  value,
+  options,
+  errorCallback,
+) => {
+  if (options?.transferredArrayBuffers !== undefined) {
+    throw new TypeError("transferredArrayBuffers is internal");
+  }
+  return serialize(
+    value,
+    { hostObjects: options?.hostObjects, forStorage: true },
+    errorCallback,
+  );
+};
+userVisibleCoreDescriptors.deserialize.value = (buffer, options) => {
+  if (options?.transferredArrayBuffers !== undefined) {
+    throw new TypeError("transferredArrayBuffers is internal");
+  }
+  return deserialize(buffer, {
+    hostObjects: options?.hostObjects,
+    deserializers: options?.deserializers,
+    forStorage: true,
+  });
+};
 const userVisibleCore = ObjectFreeze(ObjectDefineProperties(
   { __proto__: null },
   userVisibleCoreDescriptors,

@@ -16,8 +16,8 @@ test(function testIssue20727() {
     { transferredArrayBuffers: transferList },
   );
 
-  // The shared_array_buffer_store replaces this with a number
-  assertEquals(typeof transferList[0], "number");
+  // The shared_array_buffer_store replaces this with a transfer token
+  assertEquals(typeof transferList[0], "string");
 });
 
 test(function testIssue20727b() {
@@ -34,14 +34,26 @@ test(function testIssue20727b() {
     { transferredArrayBuffers: transferList },
   );
 
-  // The shared_array_buffer_store replaces these with a number
-  assertEquals(typeof transferList[0], "number");
-  assertEquals(typeof transferList[1], "number");
+  // The shared_array_buffer_store replaces these with transfer tokens
+  assertEquals(typeof transferList[0], "string");
+  assertEquals(typeof transferList[1], "string");
 
   // should not throw
   Ende.core.deserialize(
     serializedMultipleTransferredBuffers,
     { transferredArrayBuffers: transferList },
+  );
+});
+
+// A transferred buffer is taken by the random token serialize handed out,
+// not by a sequential id that could name another isolate's buffer.
+// (Ende only.)
+test(function testTransferredArrayBufferNeedsItsToken() {
+  const bytes = Ende.core.serialize(1);
+  assertThrows(
+    () => Ende.core.deserialize(bytes, { transferredArrayBuffers: [0] }),
+    TypeError,
+    "transfer token",
   );
 });
 

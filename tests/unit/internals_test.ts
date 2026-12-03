@@ -40,3 +40,36 @@ Deno.test(function evalContextAcceptsOrdinarySpecifiers() {
   assertEquals(error, null);
   assertEquals(result, 2);
 });
+
+// `transferredArrayBuffers` moves buffers through a store every isolate
+// shares, so user code can't name entries there. (Ende only.)
+Deno.test(function userVisibleCoreRefusesTransferredArrayBuffers() {
+  // @ts-expect-error TypeScript does not support indexing namespaces by symbol
+  const { core } = Deno[Deno.internal];
+  const buffer = new ArrayBuffer(8);
+  assertThrows(
+    () => core.serialize(buffer, { transferredArrayBuffers: [buffer] }),
+    TypeError,
+    "transferredArrayBuffers",
+  );
+  assertEquals(buffer.byteLength, 8);
+  const bytes = core.serialize(1);
+  assertThrows(
+    () => core.deserialize(bytes, { transferredArrayBuffers: [] }),
+    TypeError,
+    "transferredArrayBuffers",
+  );
+  assertEquals(core.deserialize(bytes), 1);
+});
+
+// A SharedArrayBuffer is serialized as an entry in that store too.
+// (Ende only.)
+Deno.test(function userVisibleCoreKeepsSharedArrayBuffersOutOfTheStore() {
+  // @ts-expect-error TypeScript does not support indexing namespaces by symbol
+  const { core } = Deno[Deno.internal];
+  assertThrows(
+    () => core.serialize(new SharedArrayBuffer(8)),
+    Error,
+    "could not be cloned",
+  );
+});

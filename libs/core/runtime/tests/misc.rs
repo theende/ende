@@ -2422,3 +2422,35 @@ fn structured_clone_without_a_deserializer() {
     format!("{error}\n{error}")
   );
 }
+
+// A transferred ArrayBuffer waits in the store every isolate shares under a
+// random token, so the sequential ids other entries use (which any isolate
+// can count) don't reach it, and only the token's holder can take it.
+// (Ende only.)
+#[test]
+fn transfer_store_hands_a_buffer_only_to_its_token() {
+  let store = CrossIsolateStore::<u32>::default();
+  let first = store.insert_transfer(1);
+  let second = store.insert_transfer(2);
+  assert_ne!(first, second);
+  for id in 0..4 {
+    assert_eq!(store.take(id), None);
+  }
+  assert_eq!(store.take_transfers(&[uuid::Uuid::nil()]), None);
+  assert_eq!(store.take_transfers(&[second]), Some(vec![2]));
+  assert_eq!(store.take_transfers(&[second]), None);
+  assert_eq!(store.take_transfers(&[first]), Some(vec![1]));
+}
+
+// Taking a message's transfers takes all of them or, when a token is
+// unknown, none, so the others aren't left in the store. (Ende only.)
+#[test]
+fn transfer_store_takes_all_tokens_or_none() {
+  let store = CrossIsolateStore::<u32>::default();
+  let first = store.insert_transfer(1);
+  let second = store.insert_transfer(2);
+  assert_eq!(store.take_transfers(&[first, uuid::Uuid::nil()]), None);
+  assert_eq!(store.take_transfers(&[first, first]), None);
+  assert_eq!(store.take_transfers(&[second, first]), Some(vec![2, 1]));
+  assert_eq!(store.take_transfers(&[first]), None);
+}

@@ -1039,3 +1039,44 @@ Deno.test("structuredClone throws a DataCloneError for a type it can't deseriali
     assertEquals((error as DOMException).name, "DataCloneError");
   }
 });
+
+// A getter that runs while the value is serialized can move a buffer in the
+// transfer list elsewhere. The transfer is refused then, so the clone never
+// shares memory with where the buffer went. (Ende only.)
+Deno.test(function structuredCloneRefusesBufferMovedWhileSerializing() {
+  const buffer = new ArrayBuffer(8);
+  let moved: ArrayBuffer | undefined;
+  const value = {
+    get a() {
+      moved = buffer.transfer();
+      return 0;
+    },
+    b: buffer,
+  };
+  const error = assertThrows(
+    () => structuredClone(value, { transfer: [buffer] }),
+    DOMException,
+  );
+  assertEquals(error.name, "DataCloneError");
+  assertEquals(moved?.byteLength, 8);
+});
+
+// Likewise for a getter that transfers the same buffer itself: only one of
+// the two transfers can have it. (Ende only.)
+Deno.test(function structuredCloneRefusesBufferTransferredWhileSerializing() {
+  const buffer = new ArrayBuffer(8);
+  let inner: ArrayBuffer | undefined;
+  const value = {
+    get a() {
+      inner = structuredClone(buffer, { transfer: [buffer] });
+      return 0;
+    },
+    b: buffer,
+  };
+  const error = assertThrows(
+    () => structuredClone(value, { transfer: [buffer] }),
+    DOMException,
+  );
+  assertEquals(error.name, "DataCloneError");
+  assertEquals(inner?.byteLength, 8);
+});

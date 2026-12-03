@@ -946,3 +946,59 @@ Deno.test({
     w.terminate();
   },
 });
+
+// A worker's user code can't name entries in the transfer store all isolates
+// share either. (Ende only.)
+Deno.test({
+  name: "worker user-visible core.deserialize refuses transferredArrayBuffers",
+  fn: async function () {
+    const source = `
+      const { core } = Deno[Deno.internal];
+      let refused = false;
+      try {
+        core.deserialize(core.serialize(1), { transferredArrayBuffers: [] });
+      } catch (error) {
+        refused = error instanceof TypeError &&
+          error.message.includes("transferredArrayBuffers");
+      }
+      self.postMessage(refused);
+    `;
+    const worker = new Worker(
+      `data:application/javascript,${encodeURIComponent(source)}`,
+      { type: "module" },
+    );
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    worker.onmessage = (event) => resolve(event.data);
+    assertEquals(await promise, true);
+    worker.terminate();
+  },
+});
+
+// A getter that moves the buffer being transferred while the message is
+// serialized: the post is refused, so the worker never shares its memory.
+// (Ende only.)
+Deno.test({
+  name: "worker postMessage refuses a buffer moved while serializing",
+  fn: function () {
+    const worker = new Worker(
+      resolveWorker("test_worker.js"),
+      { type: "module" },
+    );
+    const buffer = new ArrayBuffer(8);
+    let moved: ArrayBuffer | undefined;
+    const value = {
+      get a() {
+        moved = buffer.transfer();
+        return 0;
+      },
+      b: buffer,
+    };
+    const error = assertThrows(
+      () => worker.postMessage(value, [buffer]),
+      DOMException,
+    );
+    assertEquals(error.name, "DataCloneError");
+    assertEquals(moved?.byteLength, 8);
+    worker.terminate();
+  },
+});
