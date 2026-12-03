@@ -1,0 +1,3 @@
+{
+  "test": { "include": ["../outside/rt_test.js"] }
+}

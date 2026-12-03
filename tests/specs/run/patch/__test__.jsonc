@@ -4,7 +4,7 @@
     "matching_version": {
       "cwd": "./my-pkg",
       "steps": [{
-        "args": "test",
+        "args": "test --allow-read=../add",
         "output": "test.out"
       }, {
         "args": "lint",

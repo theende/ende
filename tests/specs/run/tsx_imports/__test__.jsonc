@@ -1,4 +1,4 @@
 {
-  "args": "run --reload --check tsx_imports/tsx_imports.ts",
+  "args": "run --allow-read=. --reload --check tsx_imports/tsx_imports.ts",
   "output": "tsx_imports/tsx_imports.ts.out"
 }

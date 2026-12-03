@@ -1,0 +1,2 @@
+error: Requires read access to "[WILDCARD]data.txt", which is imported while there is no project folder (the root and home folders don't count). Run again with --allow-read=[WILDCARD]data.txt
+    at file:///[WILDCARD]app/inside.ts:2:[WILDCARD]

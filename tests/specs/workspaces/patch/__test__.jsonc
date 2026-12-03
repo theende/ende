@@ -6,7 +6,7 @@
       "output": "Checked 2 files\n"
     },
     "test": {
-      "args": "test",
+      "args": "test --allow-read=../add",
       "output": "test.out"
     }
   }

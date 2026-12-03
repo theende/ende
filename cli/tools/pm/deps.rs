@@ -497,6 +497,8 @@ impl DepManager {
           skip_graph_roots_validation: false,
           file_content_overrides: Default::default(),
           file_header_overrides: Default::default(),
+          project_folder: None,
+          roots_are_entry_points: false,
         },
       )
       .await?;

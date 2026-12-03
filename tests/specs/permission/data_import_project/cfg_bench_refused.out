@@ -1,0 +1,1 @@
+error: Requires read access to "[WILDCARD]rt_bench.js", which is a bench file the config names from outside the project folder "[WILDCARD]cfgbench". Run again with --allow-read=[WILDCARD]rt_bench.js, or put an ende.json in a folder that holds both

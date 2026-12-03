@@ -1,0 +1,2 @@
+entry ran
+error: Uncaught (in promise) TypeError: Requires read access to "[WILDCARD]config.ts", which is imported from outside the project folder "[WILDCARD]app".[WILDCARD]

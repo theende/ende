@@ -1,0 +1,4 @@
+{
+  "name": "@test/linked-inside",
+  "exports": "./mod.ts"
+}

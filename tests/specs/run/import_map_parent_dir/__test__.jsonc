@@ -3,7 +3,7 @@
     "args": "info --config=sub/ende.json sub/main.ts",
     "output": "info.out"
   }, {
-    "args": "run --check sub/main.ts",
+    "args": "run --allow-read=shared --check sub/main.ts",
     "output": "run.out"
   }]
 }

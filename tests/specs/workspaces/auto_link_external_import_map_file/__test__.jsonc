@@ -8,7 +8,7 @@
   "cwd": "./repo2",
   "tests": {
     "run": {
-      "args": "run main.ts",
+      "args": "run --allow-read=../repo1 main.ts",
       "output": "42\n"
     },
     "check": {

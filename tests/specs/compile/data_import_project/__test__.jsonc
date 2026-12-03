@@ -1,0 +1,41 @@
+{
+  "tempDir": true,
+  // A local import from outside the project folder, code or data, is embedded
+  // only when the binary may read the file (the --allow-read it is compiled
+  // with), as `ende run` would need. From inside it, and from the embedded
+  // copy, no flags.
+  "steps": [
+    {
+      "args": "compile --no-prompt --output refused app/main.ts",
+      "output": "compile_refused.out",
+      "exitCode": 1
+    },
+    {
+      "args": "compile --no-prompt --allow-read=outside/secret.txt --output refused app/main.ts",
+      "output": "compile_refused_code.out",
+      "exitCode": 1
+    },
+    {
+      "if": "unix",
+      "args": "compile --no-prompt --allow-read=outside --output allowed app/main.ts",
+      "output": "[WILDCARD]"
+    },
+    {
+      "if": "unix",
+      "commandName": "./allowed",
+      "args": [],
+      "output": "inside text / outside secret / outside code\n"
+    },
+    {
+      "if": "windows",
+      "args": "compile --no-prompt --allow-read=outside --output allowed.exe app/main.ts",
+      "output": "[WILDCARD]"
+    },
+    {
+      "if": "windows",
+      "commandName": "./allowed.exe",
+      "args": [],
+      "output": "inside text / outside secret / outside code\n"
+    }
+  ]
+}

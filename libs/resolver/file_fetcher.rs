@@ -30,6 +30,7 @@ use ende_cache_dir::file_fetcher::UnsupportedSchemeError;
 use ende_permissions::CheckSpecifierKind;
 use ende_permissions::PermissionCheckError;
 use ende_permissions::PermissionsContainer;
+use ende_permissions::ProjectFolder;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use http::header;
@@ -479,6 +480,7 @@ pub struct DenoGraphLoader<
   global_http_cache: GlobalHttpCacheRc<TSys>,
   permissions: Option<PermissionsContainer>,
   file_permission_api_name: Option<&'static str>,
+  project_folder: Option<(ProjectFolder, Vec<Url>)>,
   sys: TSys,
   cache_info_enabled: bool,
   reporter: Option<GraphLoaderReporterRc>,
@@ -503,6 +505,7 @@ impl<
       file_header_overrides: options.file_header_overrides,
       permissions: options.permissions,
       file_permission_api_name: options.file_permission_api_name,
+      project_folder: None,
       cache_info_enabled: false,
       reporter: options.reporter,
       file_content_overrides: Default::default(),
@@ -518,6 +521,18 @@ impl<
     overrides: HashMap<Url, std::sync::Arc<[u8]>>,
   ) {
     self.file_content_overrides = Some(overrides);
+  }
+
+  /// (Ende only.) For a graph of code about to run: a static import of a
+  /// local file outside `folder`, code or data, needs read access, as a
+  /// dynamic one does, unless the file is one of `entry_points` (named on
+  /// the command line).
+  pub fn set_project_folder(
+    &mut self,
+    folder: ProjectFolder,
+    entry_points: Vec<Url>,
+  ) {
+    self.project_folder = Some((folder, entry_points));
   }
 
   pub fn insert_file_header_override(
@@ -560,8 +575,19 @@ impl<
     let permissions = self.permissions.clone();
     let file_permission_api_name = self.file_permission_api_name;
     let is_statically_analyzable = !options.was_dynamic_root;
+    let project_folder = self.project_folder.clone();
+    let sys = self.sys.clone();
 
     async move {
+      if is_statically_analyzable
+        && let (Some(permissions), Some((project_folder, entry_points))) =
+          (&permissions, &project_folder)
+        && !entry_points.contains(&specifier)
+        && let Err(err) =
+          check_outside_project(&sys, permissions, project_folder, &specifier)
+      {
+        return Err(load_error(JsErrorBox::from_err(err)));
+      }
       let maybe_cache_setting = match options.cache_setting {
         LoaderCacheSetting::Use => None,
         LoaderCacheSetting::Reload => {
@@ -852,6 +878,28 @@ impl<TBlobStore: BlobStore, TSys: DenoGraphLoaderSys, THttpClient: HttpClient>
         }
       })
   }
+}
+
+/// (Ende only.) See `DenoGraphLoader::set_project_folder`.
+fn check_outside_project(
+  sys: &impl sys_traits::FsMetadata,
+  permissions: &PermissionsContainer,
+  project_folder: &ProjectFolder,
+  specifier: &Url,
+) -> Result<(), PermissionCheckError> {
+  if specifier.scheme() != "file" {
+    return Ok(());
+  }
+  let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+    return Ok(());
+  };
+  // A missing file reveals nothing, and is reported as missing.
+  if !sys.fs_is_file_no_err(&path) || project_folder.contains(&path) {
+    return Ok(());
+  }
+  permissions.check_import_outside_project(specifier, || {
+    project_folder.outside_message(&path, "is imported")
+  })
 }
 
 fn load_error(err: JsErrorBox) -> deno_graph::source::LoadError {

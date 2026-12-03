@@ -1,0 +1,5 @@
+error: SyntaxError: Expected ';', '}' or <eof>
+  |
+1 | line one of broken secret
+  |      ~~~
+    at file:///[WILDCARD]outside/broken.ts:1:6

@@ -11,7 +11,7 @@
     },
     {
       "cwd": "./workspace",
-      "args": "test",
+      "args": "test --allow-read=../add",
       "output": "test.out"
     }
   ]

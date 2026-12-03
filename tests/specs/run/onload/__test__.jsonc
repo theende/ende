@@ -1,4 +1,4 @@
 {
-  "args": "run --quiet --reload --config ende.json onload/main.ts",
+  "args": "run --allow-read=../../../util/std --quiet --reload --config ende.json onload/main.ts",
   "output": "onload/main.out"
 }

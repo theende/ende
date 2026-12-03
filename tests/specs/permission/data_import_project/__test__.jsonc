@@ -1,0 +1,257 @@
+{
+  "tempDir": true,
+  // Local imports, code or data, from inside the project folder (the folder of
+  // the workspace's ende.json, else the main module's folder) need no flags;
+  // from outside it they need read access, except for the entry points named
+  // on the command line. A --deny-read rule refuses every local import it
+  // covers, static or dynamic.
+  "tests": {
+    "inside_needs_no_flags": {
+      "args": "run --unstable-raw-imports app/inside.ts",
+      "output": "inside text true 12 inside text\n"
+    },
+    "text_outside_refused": {
+      "args": "run --no-prompt app/text_outside.ts",
+      "output": "refused_secret_txt.out",
+      "exitCode": 1
+    },
+    "text_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.txt app/text_outside.ts",
+      "output": "outside secret\n"
+    },
+    "json_outside_refused": {
+      "args": "run --no-prompt app/json_outside.ts",
+      "output": "refused_secret_json.out",
+      "exitCode": 1
+    },
+    "json_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.json app/json_outside.ts",
+      "output": "outside\n"
+    },
+    "bytes_outside_refused": {
+      "args": "run --no-prompt --unstable-raw-imports app/bytes_outside.ts",
+      "output": "refused_secret_txt.out",
+      "exitCode": 1
+    },
+    "bytes_outside_allowed": {
+      "args": "run --no-prompt --unstable-raw-imports --allow-read=outside app/bytes_outside.ts",
+      "output": "outside secret\n"
+    },
+    "css_outside_refused": {
+      "args": "run --no-prompt --unstable-raw-imports app/css_outside.ts",
+      "output": "refused_style_css.out",
+      "exitCode": 1
+    },
+    "css_outside_allowed": {
+      "args": "run --no-prompt --unstable-raw-imports --allow-read=outside app/css_outside.ts",
+      "output": "1\n"
+    },
+    "literal_import_outside_refused": {
+      "args": "run --no-prompt app/literal_outside.ts",
+      "output": "literal_outside.out"
+    },
+    "literal_import_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.txt app/literal_outside.ts",
+      "output": "outside secret\n"
+    },
+    "computed_import_inside_needs_read": {
+      "args": "run --no-prompt app/computed.ts",
+      "output": "Requires read access to \"[WILDCARD]data.txt\", run again with the --allow-read flag\n"
+    },
+    "computed_import_inside_allowed": {
+      "args": "run --no-prompt --allow-read=app app/computed.ts",
+      "output": "inside text\n"
+    },
+    "link_to_outside_refused": {
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.symlinkSync('../outside/secret.txt', 'app/link.txt')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --no-prompt app/link_text.ts",
+          "output": "refused_link_txt.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    "deny_text_inside": {
+      "args": "run --no-prompt --deny-read=app/private app/deny_text.ts",
+      "output": "refused_key_txt.out",
+      "exitCode": 1
+    },
+    "deny_json_inside": {
+      "args": "run --no-prompt --deny-read=app/private app/deny_json.ts",
+      "output": "refused_key_json.out",
+      "exitCode": 1
+    },
+    "deny_code_inside": {
+      "args": "run --no-prompt --deny-read=app/private app/deny_code.ts",
+      "output": "refused_mod_ts.out",
+      "exitCode": 1
+    },
+    "deny_literal_code_import_inside": {
+      "args": "run --no-prompt --deny-read=app/private app/deny_literal_code.ts",
+      "output": "Requires read access to \"[WILDCARD]mod.ts\", run again with the --allow-read flag\n"
+    },
+    "deny_wins_over_allow": {
+      "args": "run --no-prompt --allow-read=outside --deny-read=outside/secret.txt app/text_outside.ts",
+      "output": "denied_secret_txt.out",
+      "exitCode": 1
+    },
+    "linked_outside_refused": {
+      "args": "run --no-prompt linked/app/main.ts",
+      "output": "linked_outside.out",
+      "exitCode": 1
+    },
+    "linked_outside_allowed": {
+      "args": "run --no-prompt --allow-read=linked/pkg linked/app/main.ts",
+      "output": "data\n"
+    },
+    "linked_inside_needs_no_flags": {
+      "args": "run --no-prompt linked_inside/main.ts",
+      "output": "inside data\n"
+    },
+    "code_outside_refused": {
+      "args": "run --no-prompt app/code_outside.ts",
+      "output": "refused_config_ts.out",
+      "exitCode": 1
+    },
+    "code_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/config.ts app/code_outside.ts",
+      "output": "outside config\n"
+    },
+    "code_literal_import_outside_refused": {
+      "args": "run --no-prompt app/code_literal_outside.ts",
+      "output": "code_literal_outside.out"
+    },
+    "preload_outside_runs": {
+      "args": "run --no-prompt --preload outside/entry.ts app/hello.ts",
+      "output": "entry_outside.out",
+      "exitCode": 1
+    },
+    "preload_outside_imports_with_read": {
+      "args": "run --no-prompt --allow-read=outside --preload outside/entry.ts app/hello.ts",
+      "output": "entry ran\noutside config\nmain ran\n"
+    },
+    "config_elsewhere_keeps_main_module_folder": {
+      "args": "run --no-prompt --config proj/ende.json outside/entry.ts",
+      "output": "entry ran\noutside config\n"
+    },
+    "test_file_outside_runs": {
+      "cwd": "proj",
+      "args": "test --no-prompt ../outside/entry_test.ts",
+      "output": "[WILDCARD]entry test ran\n[WILDCARD]ok | 1 passed | 0 failed[WILDCARD]"
+    },
+    "test_file_outside_imports_refused": {
+      "cwd": "proj",
+      "args": "test --no-prompt ../outside/entry_import_test.ts",
+      "output": "entry_import_test.out",
+      "exitCode": 1
+    },
+    "config_test_include_outside_refused": {
+      "cwd": "cfgtest",
+      "args": "test --no-prompt",
+      "output": "cfg_test_refused.out",
+      "exitCode": 1
+    },
+    "config_test_include_extensionless_refused": {
+      "cwd": "cfgtest_netrc",
+      "args": "test --no-prompt --doc",
+      "output": "cfg_test_netrc_refused.out",
+      "exitCode": 1
+    },
+    "config_test_include_outside_with_read": {
+      "cwd": "cfgtest",
+      "args": "test --no-prompt --allow-read=../outside",
+      "output": "[WILDCARD]rt test ran\n[WILDCARD]ok | 1 passed | 0 failed[WILDCARD]"
+    },
+    "cli_test_file_outside_runs": {
+      "cwd": "cfgtest",
+      "args": "test --no-prompt ../outside/rt_test.js",
+      "output": "[WILDCARD]rt test ran\n[WILDCARD]ok | 1 passed | 0 failed[WILDCARD]"
+    },
+    "config_bench_include_outside_refused": {
+      "cwd": "cfgbench",
+      "args": "bench --no-prompt",
+      "output": "cfg_bench_refused.out",
+      "exitCode": 1
+    },
+    "cli_bench_file_outside_runs": {
+      "cwd": "cfgbench",
+      "args": "bench --no-prompt ../outside/rt_bench.js",
+      "output": "[WILDCARD]rt bench ran[WILDCARD]"
+    },
+    "monorepo_without_config_refused": {
+      "args": "run --no-prompt mono_noconfig/app/main.ts",
+      "output": "mono_refused.out",
+      "exitCode": 1
+    },
+    "monorepo_with_root_config": {
+      "args": "run --no-prompt mono_config/app/main.ts",
+      "output": "shared code\n"
+    },
+    "extensionless_outside_refused": {
+      "args": "run --no-prompt app/extless_outside.ts",
+      "output": "refused_netrc_dynamic.out"
+    },
+    "extensionless_outside_static_refused": {
+      "args": "run --no-prompt app/extless_static.ts",
+      "output": "refused_netrc.out",
+      "exitCode": 1
+    },
+    "syntax_error_outside_refused": {
+      "args": "run --no-prompt app/broken_outside.ts",
+      "output": "broken_outside.out"
+    },
+    "syntax_error_outside_static_refused": {
+      "args": "run --no-prompt app/broken_static.ts",
+      "output": "broken_static.out",
+      "exitCode": 1
+    },
+    "syntax_error_outside_readable_shown": {
+      "args": "run --no-prompt --allow-read=outside app/broken_static.ts",
+      "output": "broken_static_readable.out",
+      "exitCode": 1
+    },
+    "syntax_error_inside_shown": {
+      "args": "run --no-prompt app/broken_inside.ts",
+      "output": "broken_inside.out"
+    },
+    "workspace_sibling_member": {
+      "args": "run --no-prompt ws/a/main.ts",
+      "output": "b\n"
+    },
+    "workspace_outside_root_refused": {
+      "args": "run --no-prompt ws/a/outside.ts",
+      "output": "refused_secret_json.out",
+      "exitCode": 1
+    },
+    "test_inside_cwd_needs_no_flags": {
+      "cwd": "app",
+      "args": "test --no-prompt inside_test.ts",
+      "output": "[WILDCARD]inside text\n[WILDCARD]ok | 1 passed | 0 failed[WILDCARD]"
+    },
+    "test_outside_cwd_refused": {
+      "cwd": "app",
+      "args": "test --no-prompt outside_test.ts",
+      "output": "test_outside.out",
+      "exitCode": 1
+    },
+    "home_is_no_project_folder": {
+      "envs": { "HOME": "app", "USERPROFILE": "app" },
+      "args": "run --no-prompt --unstable-raw-imports app/inside.ts",
+      "output": "refused_data_txt.out",
+      "exitCode": 1
+    },
+    "home_project_folder_with_read": {
+      "envs": { "HOME": "app", "USERPROFILE": "app" },
+      "args": "run --no-prompt --unstable-raw-imports --allow-read=app app/inside.ts",
+      "output": "inside text true 12 inside text\n"
+    }
+  }
+}

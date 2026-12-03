@@ -1,5 +1,5 @@
 {
-  "args": "test --config ende.json main.ts",
+  "args": "test --config ende.json --allow-read=../../../util/std main.ts",
   "exitCode": 1,
   "output": "main.out"
 }

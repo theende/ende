@@ -322,6 +322,8 @@ fn no_transpiled_lines() {
     .args_vec(vec![
       "test".to_string(),
       "--quiet".to_string(),
+      // (Ende only.) The import map's `@ende/assert` is outside the project.
+      "--allow-read=../util/std".to_string(),
       format!("--coverage={}", tempdir),
       "--config".to_string(),
       "../config/ende.json".to_string(),

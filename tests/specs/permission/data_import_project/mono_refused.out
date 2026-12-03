@@ -1,0 +1,2 @@
+error: Requires read access to "[WILDCARD]util.ts", which is imported from outside the project folder "[WILDCARD]app". Run again with --allow-read=[WILDCARD]util.ts, or put an ende.json in a folder that holds both
+    at file:///[WILDCARD]app/main.ts:1:24

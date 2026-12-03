@@ -1,0 +1,1 @@
+error: Requires read access to "[WILDCARD]rt_test.js", which is a test file the config names from outside the project folder "[WILDCARD]cfgtest". Run again with --allow-read=[WILDCARD]rt_test.js, or put an ende.json in a folder that holds both

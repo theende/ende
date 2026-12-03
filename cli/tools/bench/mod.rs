@@ -469,6 +469,13 @@ pub async fn run_benchmarks(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
+  // (Ende only.) Before anything reads them.
+  cli_options.check_config_named_files(
+    &specifiers,
+    &bench_flags.files.include,
+    factory.root_permissions_container()?,
+    "bench",
+  )?;
 
   if !workspace_bench_options.permit_no_files && specifiers.is_empty() {
     return Err(anyhow!("No bench modules found"));
@@ -566,6 +573,13 @@ pub async fn run_benchmarks_with_watch(
           .into_iter()
           .flatten()
           .collect::<Vec<_>>();
+        // (Ende only.) Before anything reads them.
+        cli_options.check_config_named_files(
+          &collected_bench_modules,
+          &bench_flags.files.include,
+          factory.root_permissions_container()?,
+          "bench",
+        )?;
 
         let graph = module_graph_creator
           .create_graph(graph_kind, collected_bench_modules.clone())

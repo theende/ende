@@ -22,6 +22,9 @@ use ende_core::anyhow::anyhow;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 use ende_core::futures::FutureExt;
+use ende_resolver::graph::format_range_with_colors;
+use ende_runtime::ende_permissions::PermissionsContainer;
+use ende_runtime::ende_permissions::ProjectFolder;
 use rand::Rng;
 
 use super::installer::BinNameResolver;
@@ -176,6 +179,12 @@ pub async fn compile_binary(
   let graph =
     build_compile_graph(module_graph_creator, cli_options, &roots).await?;
   ensure_compilable_graph(&graph)?;
+  ensure_outside_imports_readable(
+    &graph,
+    &roots,
+    &cli_options.project_folder(),
+    factory.root_permissions_container()?,
+  )?;
 
   let initial_cwd =
     deno_path_util::url_from_directory_path(cli_options.initial_cwd())?;
@@ -447,6 +456,12 @@ async fn compile_eszip(
   let graph =
     build_compile_graph(module_graph_creator, cli_options, &roots).await?;
   ensure_compilable_graph(&graph)?;
+  ensure_outside_imports_readable(
+    &graph,
+    &roots,
+    &cli_options.project_folder(),
+    factory.root_permissions_container()?,
+  )?;
 
   let transpile_and_emit_options = compiler_options_resolver
     .for_specifier(cli_options.workspace().root_dir_url())
@@ -603,6 +618,61 @@ fn ensure_compilable_graph(graph: &ModuleGraph) -> Result<(), AnyError> {
         "CommonJS modules are not supported in `ende compile` (found '{}').",
         module.specifier()
       );
+    }
+  }
+  Ok(())
+}
+
+/// (Ende only.) A local import from outside the project folder, code or
+/// data, is embedded only when the binary may read the file (the
+/// `--allow-read` it is compiled with), as `ende run` would need: otherwise
+/// compiling would copy into the binary a file the program couldn't read.
+/// The roots (the entry point, `--preload`, `--include`) were named on the
+/// command line.
+fn ensure_outside_imports_readable(
+  graph: &ModuleGraph,
+  roots: &CompileModuleRoots,
+  project_folder: &ProjectFolder,
+  permissions: &PermissionsContainer,
+) -> Result<(), AnyError> {
+  let permissions = permissions.deep_clone_without_prompt();
+  for module in graph.modules() {
+    let Some(js) = module.js() else {
+      continue;
+    };
+    for dependency in js.dependencies.values() {
+      let Some(specifier) = dependency.get_code() else {
+        continue;
+      };
+      let specifier = graph.resolve(specifier);
+      if specifier.scheme() != "file"
+        || roots.strict.contains(specifier)
+        || roots.include.contains(specifier)
+      {
+        continue;
+      }
+      let path = url_to_file_path(specifier)?;
+      if project_folder.contains(&path) {
+        continue;
+      }
+      let Some(import) = dependency.imports.first() else {
+        continue;
+      };
+      let how = match import.attributes.get("type") {
+        Some("json") => "is imported as JSON".to_string(),
+        Some(kind) => format!("is imported as {kind}"),
+        None => "is imported".to_string(),
+      };
+      if let Err(err) = permissions
+        .check_import_outside_project(specifier, || {
+          project_folder.outside_message(&path, &how)
+        })
+      {
+        bail!(
+          "{err}\n    at {}",
+          format_range_with_colors(&import.specifier_range)
+        );
+      }
     }
   }
   Ok(())

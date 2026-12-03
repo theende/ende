@@ -2090,6 +2090,8 @@ async fn fetch_specifiers_with_test_mode(
   file_fetcher: &CliFileFetcher,
   member_patterns: impl Iterator<Item = FilePatterns>,
   doc: &bool,
+  named: &[String],
+  permissions: &PermissionsContainer,
 ) -> Result<Vec<(ModuleSpecifier, TestMode)>, AnyError> {
   let mut deduped_specifiers_with_mode: IndexMap<ModuleSpecifier, TestMode> =
     IndexMap::new();
@@ -2114,6 +2116,13 @@ async fn fetch_specifiers_with_test_mode(
 
   let mut specifiers_with_mode =
     deduped_specifiers_with_mode.into_iter().collect::<Vec<_>>();
+  // (Ende only.) Before anything reads them.
+  cli_options.check_config_named_files(
+    specifiers_with_mode.iter().map(|(specifier, _)| specifier),
+    named,
+    permissions,
+    "test",
+  )?;
 
   for (specifier, mode) in &mut specifiers_with_mode {
     let file = file_fetcher.fetch_bypass_permissions(specifier).await?;
@@ -2331,6 +2340,8 @@ pub async fn run_tests(
     file_fetcher,
     members_with_test_options.into_iter().map(|(_, v)| v.files),
     &workspace_test_options.doc,
+    &test_flags.files.include,
+    factory.root_permissions_container()?,
   )
   .await?;
 
@@ -2553,6 +2564,13 @@ pub async fn run_tests_with_watch(
           .into_iter()
           .flatten()
           .collect::<Vec<_>>();
+        // (Ende only.) Before anything reads them.
+        cli_options.check_config_named_files(
+          &test_modules,
+          &test_flags.files.include,
+          factory.root_permissions_container()?,
+          "test",
+        )?;
 
         // Markdown (and other non-script) doc-test files cannot be parsed
         // by the module graph, so split them out and track reloads for
@@ -2620,6 +2638,8 @@ pub async fn run_tests_with_watch(
           file_fetcher,
           members_with_test_options.into_iter().map(|(_, v)| v.files),
           &workspace_test_options.doc,
+          &test_flags.files.include,
+          factory.root_permissions_container()?,
         )
         .await?
         .into_iter()

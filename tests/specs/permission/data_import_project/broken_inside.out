@@ -1,0 +1,5 @@
+SyntaxError: Expected ';', '}' or <eof>
+  |
+1 | line one of broken inside
+  |      ~~~
+    at file:///[WILDCARD]app/broken.ts:1:6

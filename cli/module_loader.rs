@@ -61,7 +61,9 @@ use ende_resolver::loader::LoadedModule;
 use ende_resolver::loader::LoadedModuleOrAsset;
 use ende_runtime::code_cache;
 use ende_runtime::ende_permissions::CheckSpecifierKind;
+use ende_runtime::ende_permissions::PermissionCheckError;
 use ende_runtime::ende_permissions::PermissionsContainer;
+use ende_runtime::ende_permissions::ProjectFolder;
 use ende_runtime::ende_web::Blob;
 use ende_runtime::tokio_util::create_basic_runtime;
 use eszip::EszipV2;
@@ -145,6 +147,12 @@ pub struct PrepareModuleLoadOptions<'a> {
   /// the graph loader. Used to preserve a blob's media type when its content
   /// is supplied out-of-band via `file_content_overrides`.
   pub file_header_overrides: HashMap<ModuleSpecifier, HashMap<String, String>>,
+  /// (Ende only.) For a graph of code about to run: imports from outside
+  /// this folder need read access (see `DenoGraphLoader::set_project_folder`),
+  /// except for the roots when `roots_are_entry_points`.
+  pub project_folder: Option<ProjectFolder>,
+  /// (Ende only.) Whether the roots were named on the command line.
+  pub roots_are_entry_points: bool,
 }
 
 impl ModuleLoadPreparer {
@@ -187,6 +195,8 @@ impl ModuleLoadPreparer {
       skip_graph_roots_validation,
       file_content_overrides,
       file_header_overrides,
+      project_folder,
+      roots_are_entry_points,
     } = options;
     let _pb_clear_guard = self.progress_bar.deferred_keep_initialize_alive();
 
@@ -201,6 +211,16 @@ impl ModuleLoadPreparer {
     }
     for (specifier, headers) in file_header_overrides {
       loader.insert_file_header_override(specifier, headers);
+    }
+    if let Some(project_folder) = project_folder {
+      loader.set_project_folder(
+        project_folder,
+        if roots_are_entry_points {
+          roots.to_vec()
+        } else {
+          Vec::new()
+        },
+      );
     }
     if let Some(ext) = ext_overwrite {
       let maybe_content_type = match ext.as_str() {
@@ -407,6 +427,9 @@ struct SharedCliModuleLoaderState {
   sandboxes: Option<Arc<SandboxRegistry>>,
   /// What the lockfile's `isolate` pins hold the app to.
   pin_checks: Option<Arc<crate::isolate::PinChecks>>,
+  /// Where the app's imports need no read access (see
+  /// `CliOptions::project_folder`).
+  project_folder: ProjectFolder,
 }
 
 struct InFlightModuleLoadsTracker {
@@ -474,6 +497,7 @@ impl CliModuleLoaderFactory {
         initial_cwd: options.initial_cwd().to_path_buf(),
         is_inspecting: options.is_inspecting(),
         is_repl: matches!(options.sub_command(), EndeSubcommand::Repl(_)),
+        project_folder: options.project_folder(),
         code_cache,
         file_fetcher,
         main_module_graph_container,
@@ -522,6 +546,7 @@ impl CliModuleLoaderFactory {
         graph_container,
         shared: self.shared.clone(),
         loaded_files: Default::default(),
+        entry_points: Default::default(),
         jsr_derived_inline_modules: Default::default(),
         maybe_main_module_blob,
       })));
@@ -673,6 +698,10 @@ struct CliModuleLoaderInner<TGraphContainer: ModuleGraphContainer> {
   shared: Arc<SharedCliModuleLoaderState>,
   graph_container: TGraphContainer,
   loaded_files: RefCell<FxHashSet<ModuleSpecifier>>,
+  /// (Ende only.) The main thread's modules named on the command line (the
+  /// main module, preloads, a test's file), which may be outside the project
+  /// folder. Their imports may not.
+  entry_points: RefCell<FxHashSet<ModuleSpecifier>>,
   jsr_derived_inline_modules: RefCell<FxHashSet<ModuleSpecifier>>,
   /// For blob/object-URL module workers, the captured root blob and its
   /// specifier. Captured synchronously at worker construction so that a
@@ -1003,7 +1032,8 @@ impl<TGraphContainer: ModuleGraphContainer>
         // it through `parent_permissions` would let a worker created with
         // restricted permissions read files its parent can but it cannot.
         // For statically analyzable imports `check_specifier` skips the read
-        // check entirely, so the chosen container does not matter there.
+        // grant (only rules naming the path apply), and `check_data_import`
+        // has already checked one from outside the project folder.
         FetchPermissionsOptionRef::Restricted(
           permissions,
           check_specifier_kind,
@@ -1509,6 +1539,50 @@ impl<TGraphContainer: ModuleGraphContainer>
     }
   }
 
+  /// (Ende only.) A local import from outside the project folder (by where
+  /// the file really is), code or data, static or dynamic, needs read
+  /// access: data hands the program the file's contents, and code its
+  /// exports. Entry points named on the command line don't. The graph
+  /// loader checks the same as it fetches code (`set_project_folder`); this
+  /// covers what it doesn't fetch (text and bytes) or fetched earlier (a
+  /// graph `ende test` built to type-check). Extensions and sandboxes keep
+  /// their own rules (`load_asset`, `check_sandboxed_load`).
+  fn check_outside_import(
+    &self,
+    specifier: &ModuleSpecifier,
+    requested_module_type: &RequestedModuleType,
+  ) -> Result<(), PermissionCheckError> {
+    if specifier.scheme() != "file"
+      || self.extension_name.is_some()
+      || self.sandbox.is_some()
+      || self.entry_points.borrow().contains(specifier)
+    {
+      return Ok(());
+    }
+    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+      return Ok(());
+    };
+    let project_folder = &self.shared.project_folder;
+    // A missing file (or one only in memory) reveals nothing.
+    if !self.shared.sys.fs_is_file_no_err(&path)
+      || project_folder.contains(&path)
+    {
+      return Ok(());
+    }
+    let how = match requested_module_type {
+      RequestedModuleType::None => "is imported".to_string(),
+      RequestedModuleType::Json => "is imported as JSON".to_string(),
+      RequestedModuleType::Text => "is imported as text".to_string(),
+      RequestedModuleType::Bytes => "is imported as bytes".to_string(),
+      RequestedModuleType::Other(kind) => format!("is imported as {kind}"),
+    };
+    self
+      .permissions
+      .check_import_outside_project(specifier, || {
+        project_folder.outside_message(&path, &how)
+      })
+  }
+
   /// For a sandbox's worker, whether `specifier` is one of its sandbox's
   /// modules, as the app's graph holds them.
   fn in_own_sandbox(&self, specifier: &ModuleSpecifier) -> bool {
@@ -1647,6 +1721,21 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
       inner.check_sandboxed_load(specifier, &options.requested_module_type)
     {
       return ende_core::ModuleLoadResponse::Sync(Err(err));
+    }
+    if let Err(err) =
+      inner.check_outside_import(specifier, &options.requested_module_type)
+    {
+      let err = JsErrorBox::from_err(err);
+      return ende_core::ModuleLoadResponse::Sync(Err(match maybe_referrer {
+        Some(referrer) => JsErrorBox::new(
+          err.get_class(),
+          format!(
+            "{err}\n    at {}:{}:{}",
+            referrer.specifier, referrer.line_number, referrer.column_number
+          ),
+        ),
+        None => err,
+      }));
     }
     // Code never loads from where a sandbox or extension may write, by its
     // real path, whatever the file is called (see
@@ -1968,6 +2057,14 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
             .unwrap_or_default();
           (file_overrides, HashMap::new())
         };
+      // (Ende only.) The main thread's non-dynamic roots come from the
+      // command line, not from the program (see `check_outside_import`).
+      let is_entry_point = !is_dynamic
+        && inner.extension_name.is_none()
+        && inner.sandbox.is_none();
+      if is_entry_point {
+        inner.entry_points.borrow_mut().insert(specifier.clone());
+      }
       let specifiers = &[specifier];
       {
         let graph = update_permit.graph_mut();
@@ -1986,6 +2083,10 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
               skip_graph_roots_validation: is_dynamic,
               file_content_overrides: file_overrides,
               file_header_overrides: header_overrides,
+              project_folder: (inner.extension_name.is_none()
+                && inner.sandbox.is_none())
+              .then(|| inner.shared.project_folder.clone()),
+              roots_are_entry_points: is_entry_point,
             },
           )
           .await

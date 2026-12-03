@@ -410,6 +410,8 @@ fn standalone_follow_redirects() {
       &exe.to_string_lossy(),
       "--config",
       "../config/ende.json",
+      // (Ende only.) The import map's `@ende/assert` is outside the project.
+      "--allow-read=../util/std",
       "./compile/standalone_follow_redirects.ts",
     ])
     .run()

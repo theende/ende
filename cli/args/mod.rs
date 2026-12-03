@@ -46,7 +46,9 @@ use ende_lib::worker::StorageKeyResolver;
 use ende_resolver::factory::resolve_jsr_url;
 use ende_runtime::ende_permissions::AllowRunDescriptor;
 use ende_runtime::ende_permissions::PathDescriptor;
+use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_permissions::PermissionsOptions;
+use ende_runtime::ende_permissions::ProjectFolder;
 use ende_telemetry::OtelConfig;
 pub use flags::*;
 use once_cell::sync::Lazy;
@@ -735,6 +737,95 @@ impl CliOptions {
 
   pub fn resolve_main_module(&self) -> Result<&ModuleSpecifier, AnyError> {
     self.resolve_main_module_with_resolver(None)
+  }
+
+  /// (Ende only.) Where the program may import code or data without read
+  /// access: the folder of the workspace's `ende.json` (members are inside
+  /// it; `links` elsewhere don't widen it) when it holds the entry point,
+  /// else the entry point's folder. The entry point is the main module, or
+  /// the current folder for subcommands without one (`test`, `bench`). A
+  /// config given elsewhere with `--config` (as `ende install` does) doesn't
+  /// move it. Empty for a remote main module without a config, or when that
+  /// folder is `/`, the home folder or holds it.
+  pub fn project_folder(&self) -> ProjectFolder {
+    let home =
+      sys_traits::EnvHomeDir::env_home_dir(&sys_traits::impls::RealSys);
+    // Not `resolve_main_module()`: that would fix the main module before
+    // the subcommand resolves it with its import map.
+    let entry_dir = match self.main_module_cell.get() {
+      Some(Ok(main)) => deno_path_util::url_to_file_path(main)
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf)),
+      Some(Err(_)) | None => Some(self.initial_cwd().to_path_buf()),
+    };
+    let config_dir = self
+      .workspace()
+      .root_ende_json()
+      .and_then(|config| {
+        deno_path_util::url_to_file_path(&config.specifier).ok()
+      })
+      .and_then(|path| path.parent().map(Path::to_path_buf));
+    let dir = match (config_dir, entry_dir) {
+      (Some(config_dir), Some(entry_dir)) => {
+        if ProjectFolder::new(&config_dir, home.as_deref()).contains(&entry_dir)
+        {
+          config_dir
+        } else {
+          entry_dir
+        }
+      }
+      (Some(dir), None) | (None, Some(dir)) => dir,
+      (None, None) => return ProjectFolder::default(),
+    };
+    ProjectFolder::new(&dir, home.as_deref())
+  }
+
+  /// (Ende only.) Refuses, before anything reads them, the `what` (test or
+  /// bench) files `specifiers` holds that come from the config
+  /// (`test.include`, `bench.include`) and are outside the project folder,
+  /// unless the program may read them: only files named on the command
+  /// line (`named`) are entry points that may be outside it.
+  pub fn check_config_named_files<'a>(
+    &self,
+    specifiers: impl IntoIterator<Item = &'a ModuleSpecifier>,
+    named: &[String],
+    permissions: &PermissionsContainer,
+    what: &str,
+  ) -> Result<(), AnyError> {
+    let named = ende_config::glob::PathOrPatternSet::from_include_relative_path_or_patterns(
+      self.initial_cwd(),
+      named,
+    )?;
+    let project_folder = self.project_folder();
+    for specifier in specifiers {
+      let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+        continue;
+      };
+      if named.matches_path(&path) || project_folder.contains(&path) {
+        continue;
+      }
+      permissions.check_import_outside_project(specifier, || {
+        project_folder
+          .outside_message(&path, &format!("is a {what} file the config names"))
+      })?;
+    }
+    Ok(())
+  }
+
+  /// (Ende only.) Whether this subcommand runs the code its module graphs
+  /// hold, so their imports from outside the project folder need read
+  /// access (see `project_folder`). Tools that only read the code (`check`,
+  /// `info`, `doc`, …) don't gate them.
+  pub fn runs_code(&self) -> bool {
+    matches!(
+      self.sub_command(),
+      EndeSubcommand::Run(_)
+        | EndeSubcommand::Serve(_)
+        | EndeSubcommand::Test(_)
+        | EndeSubcommand::Bench(_)
+        | EndeSubcommand::Eval(_)
+        | EndeSubcommand::Repl(_)
+    )
   }
 
   pub fn resolve_file_header_overrides(

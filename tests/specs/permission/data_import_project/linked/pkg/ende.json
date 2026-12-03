@@ -1,0 +1,4 @@
+{
+  "name": "@test/linked",
+  "exports": "./mod.ts"
+}

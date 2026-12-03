@@ -185,7 +185,7 @@
           "output": "3\n42\n"
         },
         {
-          "args": "run rewrite/check_reexport.js",
+          "args": "run --allow-read=dist rewrite/check_reexport.js",
           "output": "3\n42\n{ x: 0, y: 0 }\n"
         }
       ]

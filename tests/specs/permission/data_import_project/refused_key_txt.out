@@ -1,0 +1,2 @@
+error: Requires read access to "[WILDCARD]key.txt", run again with the --allow-read flag
+[WILDCARD]

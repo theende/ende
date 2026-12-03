@@ -1,0 +1,1 @@
+error: Requires read access to "[WILDCARD]mod.ts", which is imported from outside the project folder "[WILDCARD]app".[WILDCARD]

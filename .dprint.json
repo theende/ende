@@ -78,7 +78,9 @@
     "tests/specs/run/shebang_with_json_imports_tsc",
     "tests/specs/run/shebang_with_json_imports_swc",
     "tests/specs/run/ext_flag_takes_precedence_over_extension",
-    "tests/specs/run/error_syntax_empty_trailing_line/error_syntax_empty_trailing_line.mjs"
+    "tests/specs/run/error_syntax_empty_trailing_line/error_syntax_empty_trailing_line.mjs",
+    "tests/specs/permission/data_import_project/app/broken.ts",
+    "tests/specs/permission/data_import_project/outside/broken.ts"
   ],
   "plugins": [
     "https://dl.ende.sh/dprint/plugins/typescript-0.96.0.wasm@63597891088df5d29674de4c6a8180f8b6a4c09667f651861e4212fb9190e47a",

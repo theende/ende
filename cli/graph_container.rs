@@ -99,6 +99,11 @@ impl MainModuleGraphContainer {
           skip_graph_roots_validation: false,
           file_content_overrides: Default::default(),
           file_header_overrides: Default::default(),
+          project_folder: self
+            .cli_options
+            .runs_code()
+            .then(|| self.cli_options.project_folder()),
+          roots_are_entry_points: true,
         },
       )
       .await?;

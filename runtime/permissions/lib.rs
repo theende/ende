@@ -2577,6 +2577,94 @@ fn real_comparison_path(
   }
 }
 
+/// (Ende only.) The folder whose files a program may import, as code or
+/// data, without read access: the folder of the workspace's `ende.json`,
+/// else the main module's. Held with symlinks resolved, in comparison form,
+/// so `..`, links and letter case (macOS, Windows) don't get around it. It
+/// may be empty: then every local import needs read access.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectFolder {
+  /// The folder as given, for messages, and as compared.
+  folder: Option<(PathBuf, PathBuf)>,
+  /// The home folder, as compared: no project folder can hold it.
+  home: Option<PathBuf>,
+}
+
+impl ProjectFolder {
+  /// Empty when `dir` is the file system root, `home` or a folder holding
+  /// `home`.
+  pub fn new(dir: &Path, home: Option<&Path>) -> Self {
+    let home = home.and_then(|home| real_comparison_path(home, false));
+    let folder = real_comparison_path(dir, false).filter(|real| {
+      real.parent().is_some()
+        && !home.as_ref().is_some_and(|home| home.starts_with(real))
+    });
+    Self {
+      folder: folder.map(|real| (dir.to_path_buf(), real)),
+      home,
+    }
+  }
+
+  /// The folder, as given; `None` when there is none.
+  pub fn path(&self) -> Option<&Path> {
+    self.folder.as_ref().map(|(shown, _)| shown.as_path())
+  }
+
+  /// Why importing `path` needs read access: it is outside the project.
+  /// `how` says how it is imported (`is imported as text`). For a permission
+  /// error's message.
+  pub fn outside_message(&self, path: &Path, how: &str) -> String {
+    let hint = if self.could_hold(path) {
+      ", or put an ende.json in a folder that holds both"
+    } else {
+      ""
+    };
+    let path = path.display();
+    match self.path() {
+      Some(dir) => format!(
+        "Requires read access to \"{path}\", which {how} from outside the \
+         project folder \"{}\". Run again with --allow-read={path}{hint}",
+        dir.display()
+      ),
+      None => format!(
+        "Requires read access to \"{path}\", which {how} while there is no \
+         project folder (the root and home folders don't count). Run again \
+         with --allow-read={path}"
+      ),
+    }
+  }
+
+  /// Whether a project folder could hold both this one and `path`: their
+  /// common ancestor isn't the root, the home folder or a folder holding it.
+  fn could_hold(&self, path: &Path) -> bool {
+    let (Some((_, folder)), Some(path)) =
+      (&self.folder, real_comparison_path(path, false))
+    else {
+      return false;
+    };
+    let common = folder
+      .components()
+      .zip(path.components())
+      .take_while(|(a, b)| a == b)
+      .map(|(a, _)| a)
+      .collect::<PathBuf>();
+    common.parent().is_some()
+      && !self
+        .home
+        .as_ref()
+        .is_some_and(|home| home.starts_with(&common))
+  }
+
+  /// Whether the file at `path`, symlinks resolved, is in this folder.
+  pub fn contains(&self, path: &Path) -> bool {
+    let Some((_, folder)) = &self.folder else {
+      return false;
+    };
+    real_comparison_path(path, false)
+      .is_some_and(|path| path.starts_with(folder))
+  }
+}
+
 /// On Windows, strips a `\\?\` verbatim (extended-length) prefix from a path
 /// when it can be losslessly represented without it, so that the permission
 /// system treats `\\?\C:\foo` and `C:\foo` as the same path. The two forms
@@ -6512,7 +6600,31 @@ impl PermissionsContainer {
           return Ok(());
         }
         if kind == CheckSpecifierKind::Static {
-          return Ok(());
+          // (Ende only.) A static import needs no grant, but it still reads
+          // the file, so a rule naming the path (`--deny-read=<path>`,
+          // `--ignore-read=<path>`, a denied prompt) refuses it, code or
+          // data. A bare `--deny-read` keeps upstream's behaviour: without
+          // it no local program could load its own code.
+          let path = url_to_file_path(specifier).map_err(|_| {
+            PermissionCheckError::InvalidFilePath(specifier.clone())
+          })?;
+          let desc = PathQueryDescriptor::new_known_absolute(Cow::Owned(path))
+            .into_read();
+          return match inner.read.query_allowed_desc_for_exact_match(
+            Some(&desc),
+            AllowPartial::TreatAsGranted,
+          ) {
+            Some(
+              state @ (PermissionState::Denied | PermissionState::Ignored),
+            ) => Err(ignored_to_not_found(
+              PermissionState::permission_denied_error(
+                ReadQueryDescriptor::flag_name(),
+                Some(&format_display_name(desc.display_name())),
+                state,
+              ),
+            )),
+            _ => Ok(()),
+          };
         }
 
         match url_to_file_path(specifier) {
@@ -7730,6 +7842,30 @@ impl PermissionsContainer {
     let own = self.own_check_specifier(specifier, kind);
     self.explained(own, |c| c.own_check_specifier(specifier, kind).is_ok())?;
     self.check_app(|app| app.check_specifier(specifier, kind))
+  }
+
+  /// (Ende only.) Checks an import of a local file from outside the project
+  /// folder: as a dynamic import, needing read access. A rule naming the
+  /// path refuses it in its own words; a missing grant (or a refused
+  /// prompt) in `message`'s, unless the denial is already worded (an
+  /// extension's scope).
+  pub fn check_import_outside_project(
+    &self,
+    specifier: &Url,
+    message: impl FnOnce() -> String,
+  ) -> Result<(), PermissionCheckError> {
+    self.check_specifier(specifier, CheckSpecifierKind::Static)?;
+    self
+      .check_specifier(specifier, CheckSpecifierKind::Dynamic)
+      .map_err(|err| match err {
+        PermissionCheckError::PermissionDenied(mut denied)
+          if denied.custom_message.is_none() =>
+        {
+          denied.custom_message = Some(message());
+          PermissionCheckError::PermissionDenied(denied)
+        }
+        err => err,
+      })
   }
 
   #[inline(always)]
@@ -10513,6 +10649,143 @@ mod tests {
         specifier,
       );
     }
+  }
+
+  // A static import needs no grant, but a rule naming its path refuses it.
+  #[test]
+  fn check_specifier_static_honours_path_rules() {
+    set_prompter(Box::new(TestPrompter));
+    let (denied, ignored, other) = if cfg!(windows) {
+      (
+        "file:///C:/b/mod.ts",
+        "file:///C:/i/mod.ts",
+        "file:///C:/c/mod.ts",
+      )
+    } else {
+      ("file:///b/mod.ts", "file:///i/mod.ts", "file:///c/mod.ts")
+    };
+    let container = |options: PermissionsOptions| {
+      let parser = TestPermissionDescriptorParser;
+      let perms = Permissions::from_options(&parser, &options).unwrap();
+      PermissionsContainer::new(Arc::new(parser), perms)
+    };
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let perms = container(PermissionsOptions {
+      deny_read: Some(svec![format!("{root}b")]),
+      ignore_read: Some(svec![format!("{root}i")]),
+      ..Default::default()
+    });
+    let check = |perms: &PermissionsContainer, url: &str| {
+      perms
+        .check_specifier(&Url::parse(url).unwrap(), CheckSpecifierKind::Static)
+    };
+    assert!(matches!(
+      check(&perms, denied),
+      Err(PermissionCheckError::PermissionDenied(_))
+    ));
+    assert_eq!(
+      check(&perms, ignored).unwrap_err().kind(),
+      std::io::ErrorKind::NotFound
+    );
+    assert!(check(&perms, other).is_ok());
+    // An allow rule doesn't widen a deny rule inside it.
+    let perms = container(PermissionsOptions {
+      allow_read: Some(svec![root]),
+      deny_read: Some(svec![format!("{root}b")]),
+      ..Default::default()
+    });
+    assert!(check(&perms, denied).is_err());
+    // An import from outside the project: a deny rule's denial keeps its
+    // own wording; a missing grant's is replaced.
+    let outside = |perms: &PermissionsContainer, url: &str| {
+      perms
+        .check_import_outside_project(&Url::parse(url).unwrap(), || {
+          "why".to_string()
+        })
+        .unwrap_err()
+        .to_string()
+    };
+    assert_ne!(outside(&perms, denied), "why");
+    assert_eq!(outside(&container(Default::default()), other), "why");
+    // A bare `--deny-read` names no path: code still loads.
+    let perms = container(PermissionsOptions {
+      deny_read: Some(vec![]),
+      ..Default::default()
+    });
+    assert!(check(&perms, other).is_ok());
+    assert!(
+      perms
+        .check_specifier(
+          &Url::parse(other).unwrap(),
+          CheckSpecifierKind::Dynamic
+        )
+        .is_err()
+    );
+  }
+
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn project_folder() {
+    let dir = std::env::temp_dir()
+      .join(format!("ende-project-folder-{}", std::process::id()));
+    let home = dir.join("home");
+    let project = home.join("app");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join("data.txt"), "data").unwrap();
+    std::fs::write(dir.join("secret.txt"), "secret").unwrap();
+
+    let none = ProjectFolder::new(Path::new("/"), None);
+    assert!(none.path().is_none());
+    assert!(!none.contains(&project.join("data.txt")));
+    assert!(ProjectFolder::new(&home, Some(&home)).path().is_none());
+    assert!(ProjectFolder::new(&dir, Some(&home)).path().is_none());
+    let folder = ProjectFolder::new(&project, Some(&home));
+    assert_eq!(folder.path(), Some(project.as_path()));
+    assert!(folder.contains(&project.join("data.txt")));
+    assert!(folder.contains(&project.join("sub").join("missing.txt")));
+    assert!(!folder.contains(&dir.join("secret.txt")));
+    assert!(
+      !folder.contains(&project.join("..").join("..").join("secret.txt"))
+    );
+    // A sibling whose name starts with the folder's isn't in it.
+    assert!(!folder.contains(&home.join("app2").join("x.txt")));
+    let message =
+      folder.outside_message(&dir.join("secret.txt"), "is imported");
+    assert!(
+      message.contains(&format!(
+        "which is imported from outside the project folder \"{}\"",
+        project.display()
+      )),
+      "{message}"
+    );
+    assert!(
+      none
+        .outside_message(&dir.join("secret.txt"), "is imported")
+        .contains("while there is no project folder"),
+    );
+    // No hint to put an ende.json where it can't count: the folders' only
+    // common ancestor holds the home folder.
+    assert!(!message.contains("put an ende.json"), "{message}");
+    let nested = ProjectFolder::new(&project.join("sub"), Some(&home));
+    assert!(
+      nested
+        .outside_message(&project.join("data.txt"), "is imported")
+        .contains("or put an ende.json in a folder that holds both")
+    );
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(
+        dir.join("secret.txt"),
+        project.join("link.txt"),
+      )
+      .unwrap();
+      assert!(!folder.contains(&project.join("link.txt")));
+    }
+    #[cfg(target_os = "macos")]
+    assert!(folder.contains(
+      &PathBuf::from(project.to_string_lossy().to_uppercase()).join("DATA.TXT")
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   // `localhost` matches no deny rule as written, so a specifier check that

@@ -597,12 +597,12 @@ fn type_directives_js_main() {
   let context = TestContext::default();
   let output = context
     .new_command()
-    .args("run --reload -L debug --check run/type_directives_js_main.js")
+    .args("run --reload -L debug --check --allow-read=subdir run/type_directives_js_main.js")
     .run();
   output.assert_matches_text("[WILDCARD] - FileFetcher::fetch_no_follow - specifier: file:///[WILDCARD]/subdir/type_reference.d.ts[WILDCARD]");
   let output = context
     .new_command()
-    .args("run --reload -L debug run/type_directives_js_main.js")
+    .args("run --reload -L debug --allow-read=subdir run/type_directives_js_main.js")
     .run();
   assert_not_contains!(output.combined_output(), "type_reference.d.ts");
 }
@@ -2465,6 +2465,11 @@ async fn websocket_server_idletimeout() {
   let mut child = util::ende_cmd()
     .arg("run")
     .arg("--allow-net")
+    // (Ende only.) The import map's `@ende/assert` is outside the project.
+    .arg(format!(
+      "--allow-read={}",
+      util::tests_path().join("util/std")
+    ))
     .arg("--cert")
     .arg(root_ca)
     .arg("--config")
