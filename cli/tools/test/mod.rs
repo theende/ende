@@ -818,7 +818,7 @@ async fn configure_main_worker(
     worker
       .execute_script_static(
         located_script_name!(),
-        "Ende[Ende.internal].testSanitizeOps = true;",
+        "Ende[Ende.internal].setTestSanitizeDefaults({ ops: true });",
       )
       .map_err(|e| CoreErrorKind::Js(e).into_box())?;
   }
@@ -826,7 +826,7 @@ async fn configure_main_worker(
     worker
       .execute_script_static(
         located_script_name!(),
-        "Ende[Ende.internal].testSanitizeResources = true;",
+        "Ende[Ende.internal].setTestSanitizeDefaults({ resources: true });",
       )
       .map_err(|e| CoreErrorKind::Js(e).into_box())?;
   }

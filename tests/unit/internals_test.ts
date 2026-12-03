@@ -73,3 +73,61 @@ Deno.test(function userVisibleCoreKeepsSharedArrayBuffersOutOfTheStore() {
     "could not be cloned",
   );
 });
+
+// User code can't swap out `Ende[Ende.internal]` or the symbol naming it.
+// (Ende only.)
+Deno.test(function internalPropertiesAreLocked() {
+  // @ts-expect-error `Deno.internal` isn't in the public types
+  for (const key of ["internal", Deno.internal]) {
+    const descriptor = Object.getOwnPropertyDescriptor(Deno, key)!;
+    assertEquals(descriptor.writable, false);
+    assertEquals(descriptor.configurable, false);
+  }
+});
+
+// What user code sees is a frozen view. Hooks internal code calls stay on a
+// private object it can't reach. (Ende only.)
+Deno.test(function userViewOfInternalsIsFrozen() {
+  // @ts-expect-error TypeScript does not support indexing namespaces by symbol
+  const internals = Deno[Deno.internal];
+  assert(Object.isFrozen(internals));
+  for (const name of ["log", "__telemetry", "__telemetryUtil"]) {
+    assert(!(name in internals), name);
+  }
+  assertThrows(() => {
+    internals.log = () => {};
+  }, TypeError);
+  assertThrows(() => {
+    internals.getCachedAbortSignal = () => {};
+  }, TypeError);
+  assertEquals(typeof internals.getCachedAbortSignal, "function");
+});
+
+// Code that reads internals through the `Ende` global (extension and sandbox
+// proxy modules, the test runner) gets the real namespace. `Deno` stays
+// deletable, as upstream. (Ende only.)
+Deno.test(function endeGlobalIsLocked() {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Ende")!;
+  assertEquals(descriptor.writable, false);
+  assertEquals(descriptor.configurable, false);
+  assertThrows(() => {
+    Object.defineProperty(globalThis, "Ende", { value: {} });
+  }, TypeError);
+  assertEquals(
+    Object.getOwnPropertyDescriptor(globalThis, "Deno")!.configurable,
+    true,
+  );
+});
+
+// What the view hands out that other code reads from is frozen too.
+// (Ende only.)
+Deno.test(function userViewObjectsAreFrozen() {
+  // @ts-expect-error TypeScript does not support indexing namespaces by symbol
+  const internals = Deno[Deno.internal];
+  for (const name of ["core", "extensions", "sandboxes", "webidl"]) {
+    assert(Object.isFrozen(internals[name]), name);
+  }
+  for (const name of ["core", "extensions", "sandboxes"]) {
+    assertEquals(Object.getPrototypeOf(internals[name]), null, name);
+  }
+});

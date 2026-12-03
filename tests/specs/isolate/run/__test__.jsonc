@@ -1,6 +1,12 @@
 {
   "tempDir": true,
   "tests": {
+    // (Ende only.) Code that runs before a sandbox's proxy module can't swap
+    // the function it starts the sandbox through.
+    "intercept": {
+      "args": "run --quiet intercept.ts",
+      "output": "intercept.out"
+    },
     // `"permissions": []` gets nothing, even with the app running with -A,
     // and the denial names the rule and where to grant it.
     "empty_grant_under_allow_all": {

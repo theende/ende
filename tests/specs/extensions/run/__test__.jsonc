@@ -1,6 +1,12 @@
 {
   "tempDir": true,
   "tests": {
+    // (Ende only.) Code that runs before an extension's proxy module can't
+    // swap the functions it calls the extension through.
+    "intercept": {
+      "args": "run --quiet intercept.ts",
+      "output": "intercept.out"
+    },
     // A call returns the extension's result; importers share one worker, so
     // state persists across calls; the process exits once main is done even
     // though the extension worker is idle.

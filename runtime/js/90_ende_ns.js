@@ -82,12 +82,13 @@ const loadWebTransport = core.createLazyLoader(
   "ext:ende_web/webtransport.js",
 );
 
-// Each entry here is a property on `internals` (i.e. `Deno[Ende.internal]`)
-// that's defined at module body time by a `lazy_loaded_js` polyfill (e.g.
+// Each entry here is a property on `internals` (user code reads it through
+// the frozen `Ende[Ende.internal]` view built in 99_main.js) that's defined
+// at module body time by a `lazy_loaded_js` polyfill (e.g.
 // `internals.serveHttpOnListener = ...` at the end of `00_serve.ts`). When
 // the lazy script hasn't loaded yet, the property is `undefined` and any
 // caller that captured it (Ende's own unit tests, user code reaching into
-// `Deno[Ende.internal]`) sees `undefined`. Define a configurable accessor
+// `Ende[Ende.internal]`) sees `undefined`. Define a configurable accessor
 // here so the first read triggers the lazy load and the polyfill's own
 // `internals.X = value;` assignment then replaces this accessor with a
 // plain data property via the setter. After the first read it costs the

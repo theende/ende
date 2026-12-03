@@ -1,6 +1,6 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
-import { core, primordials } from "ext:core/mod.js";
+import { core, internals, primordials } from "ext:core/mod.js";
 import { escapeName, withPermissions } from "ext:cli/40_test_common.js";
 import { assertSnapshot, snapshotRunState } from "ext:cli/40_test_snapshot.js";
 
@@ -361,6 +361,24 @@ let cachedOrigin = undefined;
 let moduleSanitizeOps = undefined;
 let moduleSanitizeResources = undefined;
 
+// Defaults from `ende test`'s sanitizer options, set by the test runner
+// through `setTestSanitizeDefaults`.
+let cliSanitizeOps = false;
+let cliSanitizeResources = false;
+
+function setTestSanitizeDefaults({ ops, resources }) {
+  if (ops !== undefined) {
+    if (typeof ops !== "boolean") throw new TypeError("ops must be a boolean");
+    cliSanitizeOps = ops;
+  }
+  if (resources !== undefined) {
+    if (typeof resources !== "boolean") {
+      throw new TypeError("resources must be a boolean");
+    }
+    cliSanitizeResources = resources;
+  }
+}
+
 function testInner(
   nameOrFnOrOptions,
   optionsOrFn,
@@ -376,10 +394,8 @@ function testInner(
   const defaults = {
     ignore: false,
     only: false,
-    sanitizeOps: moduleSanitizeOps ??
-      Ende[Ende.internal].testSanitizeOps ?? false,
-    sanitizeResources: moduleSanitizeResources ??
-      Ende[Ende.internal].testSanitizeResources ?? false,
+    sanitizeOps: moduleSanitizeOps ?? cliSanitizeOps,
+    sanitizeResources: moduleSanitizeResources ?? cliSanitizeResources,
     sanitizeExit: true,
     permissions: null,
     timeout: undefined,
@@ -880,5 +896,6 @@ function wrapTest(desc) {
 }
 
 globalThis.Ende.test = test;
-globalThis.Ende[globalThis.Ende.internal].installTestIsolateExitHandler =
-  installTestIsolateExitHandler;
+// Called by the test runner through the frozen `Ende[Ende.internal]` view.
+internals.installTestIsolateExitHandler = installTestIsolateExitHandler;
+internals.setTestSanitizeDefaults = setTestSanitizeDefaults;

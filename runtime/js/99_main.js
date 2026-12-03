@@ -37,7 +37,6 @@ const {
   Error,
   ErrorPrototype,
   FunctionPrototypeBind,
-  ObjectAssign,
   ObjectDefineProperties,
   ObjectDefineProperty,
   ObjectFreeze,
@@ -776,7 +775,6 @@ const userVisibleCore = ObjectFreeze(ObjectDefineProperties(
   { __proto__: null },
   userVisibleCoreDescriptors,
 ));
-ObjectAssign(internals, { core: userVisibleCore });
 // Used by the generated proxy module of an `extension:@scope/name` import.
 // Starting an extension's worker only works in the main thread, and only for
 // an extension the app declares (op_create_extension_worker).
@@ -787,6 +785,78 @@ internals.extensions = core.loadExtScript("ext:runtime/11_workers.js")
 // (op_create_sandbox_worker).
 internals.sandboxes = core.loadExtScript("ext:runtime/11_workers.js")
   .sandboxes;
+
+// `Ende[Ende.internal]` is user code's view of `internals`. Internal code
+// keeps the object imported from `ext:core/mod.js`, which user code can't
+// reach, so what internal code reads there (`log`, `__telemetry`,
+// `__inspectorNetwork`, ...) can't be planted or replaced. The view is frozen
+// and has only what the tests, the CLI's own scripts (`ende test`, `ende lint`,
+// the REPL) and the desktop runtime read through it: `core` and 35 more
+// entries. Objects among them (`core`, `extensions`, `sandboxes`, `webidl`)
+// are frozen; the rest are functions and symbols. Each entry but `core` is
+// a getter on `internals`, so values set later (lazy loads, `ext:cli/40_*.js`)
+// and the lazy accessors in 90_ende_ns.js resolve to what internal code set.
+// (Ende only.)
+const USER_VISIBLE_INTERNALS = [
+  // Extension and sandbox proxy modules.
+  "extensions",
+  "sandboxes",
+  "isFromUnconfiguredRuntime",
+  // Console, REPL and inspection.
+  "Console",
+  "cssToAnsi",
+  "inspectArgs",
+  "parseCss",
+  "parseCssColor",
+  // Desktop runtime.
+  "defineEventHandler",
+  "setEventTargetData",
+  "webidl",
+  "webidlBrand",
+  // `ende test`, `ende lint`.
+  "flushTestSnapshots",
+  "installPlugins",
+  "installTestIsolateExitHandler",
+  "runPluginsForFile",
+  "setTestSanitizeDefaults",
+  // Used by tests.
+  "buildCaseInsensitiveCommaValueFinder",
+  "formatToCronSchedule",
+  "getBitmapData",
+  "getCachedAbortSignal",
+  "getExtraPipeRids",
+  "getQuicStreamResourceCount",
+  "getTurbocallTarget",
+  "kExtraStdio",
+  "parseScheduleToString",
+  "pathFromURL",
+  "readableStreamForRid",
+  "resetLegacyAbortWarning",
+  "resolverSymbol",
+  "resourceForReadableStream",
+  "serveHttpOnConnection",
+  "serveHttpOnListener",
+  "serverNameSymbol",
+  "writableStreamForRid",
+];
+const userVisibleInternalsDescriptors = {
+  __proto__: null,
+  core: { __proto__: null, value: userVisibleCore, enumerable: true },
+};
+for (let i = 0; i < USER_VISIBLE_INTERNALS.length; i++) {
+  const name = USER_VISIBLE_INTERNALS[i];
+  userVisibleInternalsDescriptors[name] = {
+    __proto__: null,
+    enumerable: true,
+    get() {
+      return internals[name];
+    },
+  };
+}
+const userVisibleInternals = ObjectFreeze(ObjectDefineProperties(
+  { __proto__: null },
+  userVisibleInternalsDescriptors,
+));
 const internalSymbol = Symbol("Deno.internal");
 // `Ende.test` and its sub-methods are no-ops outside of `ende test`, kept for
 // compatibility so they don't error under `ende run`. Mirrors the surface of
@@ -811,7 +881,7 @@ noopTest.ignore.each = noopTestEach;
 const finalEndeNs = ObjectDefineProperties(
   {
     internal: internalSymbol,
-    [internalSymbol]: internals,
+    [internalSymbol]: userVisibleInternals,
     // Ende.test, Ende.bench, Ende.lint are noops here, but kept for
     // compatibility; so that they don't cause errors when used outside of
     // `ende test`/`ende bench`/`ende lint` contexts.
@@ -829,6 +899,9 @@ const finalEndeNs = ObjectDefineProperties(
 );
 
 ObjectDefineProperties(finalEndeNs, {
+  // Neither the symbol nor the view can be swapped out. (Ende only.)
+  internal: { __proto__: null, writable: false, configurable: false },
+  [internalSymbol]: { __proto__: null, writable: false, configurable: false },
   pid: core.propGetterOnly(opPid),
   // `ppid` should not be memoized.
   // https://github.com/denoland/deno/issues/23004
@@ -849,11 +922,18 @@ ObjectDefineProperties(finalEndeNs, {
 
 // Setup the `Ende` global - this overrides the bare core namespace object
 // (`{ core }`) that ende_core installed on `globalThis.Ende` during bootstrap.
-// `Deno` is a permanent alias: the very same object, defined with the same
-// property descriptor, so `Deno === Ende` and anything added to one later
-// (unstable APIs, test harness hooks) is visible on both.
+// `Deno` is a permanent alias: the very same object, so `Deno === Ende` and
+// anything added to one later (unstable APIs, test harness hooks) is visible
+// on both. `Ende` can't be redefined or deleted: extension and sandbox proxy
+// modules and the test runner read `Ende[Ende.internal]` through it after
+// user code has run. `Deno` stays configurable, as upstream, so code can
+// still delete it. (Ende only.)
 function installEndeNamespace(ns) {
-  ObjectDefineProperty(globalThis, "Ende", core.propReadOnly(ns));
+  ObjectDefineProperty(globalThis, "Ende", {
+    __proto__: null,
+    ...core.propReadOnly(ns),
+    configurable: false,
+  });
   ObjectDefineProperty(globalThis, "Deno", core.propReadOnly(ns));
 }
 
@@ -1053,11 +1133,11 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
     globalThis_ = globalThis;
 
     // Remove bootstrapping data from the global scope. Lazy-loaded IIFE
-    // scripts (`ext:.../*.js`) and the synthetic_esm backing-script path
-    // both read `globalThis.__bootstrap.core.ops` at module body; the
-    // Rust `load_ext_script` reinstalls a captured snapshot view of
-    // `__bootstrap` for the duration of each script's evaluation (see
-    // `BootstrapInstallGuard` in `libs/core/modules/map.rs`).
+    // scripts (`ext:.../*.js`) still destructure `__bootstrap` at module
+    // body: the Rust `load_ext_script` compiles each one as a function with
+    // a `__bootstrap` parameter and passes the snapshot-time view to it, so
+    // nothing is put back on `globalThis` (see `libs/core/modules/map/
+    // ext_script.rs`).
     delete globalThis.__bootstrap;
     delete globalThis.bootstrap;
     hasBootstrapped = true;
@@ -1175,11 +1255,11 @@ function bootstrapWorkerRuntime(
     globalThis_ = globalThis;
 
     // Remove bootstrapping data from the global scope. Lazy-loaded IIFE
-    // scripts (`ext:.../*.js`) and the synthetic_esm backing-script path
-    // both read `globalThis.__bootstrap.core.ops` at module body; the
-    // Rust `load_ext_script` reinstalls a captured snapshot view of
-    // `__bootstrap` for the duration of each script's evaluation (see
-    // `BootstrapInstallGuard` in `libs/core/modules/map.rs`).
+    // scripts (`ext:.../*.js`) still destructure `__bootstrap` at module
+    // body: the Rust `load_ext_script` compiles each one as a function with
+    // a `__bootstrap` parameter and passes the snapshot-time view to it, so
+    // nothing is put back on `globalThis` (see `libs/core/modules/map/
+    // ext_script.rs`).
     delete globalThis.__bootstrap;
     delete globalThis.bootstrap;
     hasBootstrapped = true;

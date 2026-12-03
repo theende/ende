@@ -7,7 +7,9 @@ function descriptorsMatch(): string | undefined {
   if (ende === undefined) return "globalThis.Ende is not defined";
   if (deno === undefined) return "globalThis.Deno is not defined";
   if (ende.value !== deno.value) return "Deno and Ende are different objects";
-  for (const key of ["enumerable", "writable", "configurable"] as const) {
+  // `configurable` differs on purpose: `Ende` can't be redefined, `Deno`
+  // can still be deleted. (Ende only.)
+  for (const key of ["enumerable", "writable"] as const) {
     if (ende[key] !== deno[key]) {
       return `descriptor '${key}' differs: Ende=${ende[key]} Deno=${deno[key]}`;
     }
@@ -58,7 +60,16 @@ Deno.test(async function endeGlobalAliasInWorker() {
     const data = await promise;
     assertEquals(data.same, true);
     assert(data.ende !== undefined);
-    assertEquals(data.deno, data.ende);
+    assertEquals(data.ende, {
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    assertEquals(data.deno, {
+      enumerable: true,
+      writable: false,
+      configurable: true,
+    });
     assert(/^\d+\.\d+\.\d+/.test(data.version as string));
     assertEquals(data.hasDenoKey, false);
   } finally {

@@ -1,0 +1,8 @@
+{
+  // `Ende[Ende.internal]` is a frozen view. What user code sets on it (or
+  // fails to set) never reaches internal code: serve still logs through its
+  // own logger, fetch ignores planted telemetry and inspector hooks, and a
+  // lazily loaded internal resolves to the internal value. (Ende only.)
+  "args": "run --allow-net main.js",
+  "output": "main.out"
+}

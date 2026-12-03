@@ -15,6 +15,7 @@
     ObjectFromEntries,
     ObjectKeys,
     ObjectHasOwn,
+    ObjectSetPrototypeOf,
     ReflectOwnKeys,
     setQueueMicrotask,
     SafeMap,
@@ -1280,7 +1281,12 @@
     kNoAsyncContextRestore,
   });
 
+  // No prototype: internal code reads keys here that may not be set yet
+  // (`__telemetry` before telemetry loads), and user code must not be able
+  // to supply them through `Object.prototype`. Set after creation because a
+  // `{ __proto__: null }` literal starts in dictionary mode. (Ende only.)
   const internals = {};
+  ObjectSetPrototypeOf(internals, null);
   ObjectAssign(globalThis.__bootstrap, { core, internals });
   ObjectAssign(globalThis.Ende, { core });
   ObjectFreeze(globalThis.__bootstrap.core);

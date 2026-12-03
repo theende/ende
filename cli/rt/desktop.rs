@@ -1772,7 +1772,8 @@ mod tests {
   }
 
   /// A runtime with the desktop ops and `AutoUpdateState` for a trial
-  /// launch of `dylib`, and user-writable internals like the real runtime.
+  /// launch of `dylib`, and internals user code can write to (the real
+  /// runtime's view is frozen; this is the worse case).
   fn trial_runtime(dylib: &std::path::Path) -> ende_core::JsRuntime {
     let mut runtime = ende_core::JsRuntime::new(ende_core::RuntimeOptions {
       extensions: vec![ende_runtime::ops::desktop::ende_desktop::init()],

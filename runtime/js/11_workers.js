@@ -2373,7 +2373,17 @@ function serveSandbox(rule, load) {
 
 return {
   Worker,
-  extensions: { start: startExtension, call: callExtension },
-  sandboxes: { start: startSandbox, serve: serveSandbox },
+  // Frozen: user code reaches both through `Ende[Ende.internal]`, and the
+  // proxy modules read `start` and `call` from them. (Ende only.)
+  extensions: ObjectFreeze({
+    __proto__: null,
+    start: startExtension,
+    call: callExtension,
+  }),
+  sandboxes: ObjectFreeze({
+    __proto__: null,
+    start: startSandbox,
+    serve: serveSandbox,
+  }),
 };
 })();

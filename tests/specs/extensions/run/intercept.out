@@ -1,0 +1,6 @@
+Recorded extension "@acme/math" in ende.lock; it will run with: no permissions
+replace call: TypeError
+replace start: TypeError
+redefine Ende: TypeError
+3
+intercepted: []

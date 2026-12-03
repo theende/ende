@@ -1,6 +1,6 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
-import { core, primordials } from "ext:core/mod.js";
+import { core, internals, primordials } from "ext:core/mod.js";
 
 // TODO(mmastrac): We cannot import these from "ext:core/ops" yet
 const {
@@ -448,5 +448,5 @@ function flushTestSnapshots(allowStaleRemoval) {
   }
 }
 
-globalThis.Ende[globalThis.Ende.internal].flushTestSnapshots =
-  flushTestSnapshots;
+// Called by the test runner through the frozen `Ende[Ende.internal]` view.
+internals.flushTestSnapshots = flushTestSnapshots;

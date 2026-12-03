@@ -1,0 +1,5 @@
+Recorded isolate["./vendor/none/"] in ende.lock; it will run with: no permissions
+replace start: TypeError
+redefine Ende: TypeError
+hello app
+intercepted: []
