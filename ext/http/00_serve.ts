@@ -76,14 +76,13 @@ const {
 const { InnerBody } = core.loadExtScript("ext:ende_fetch/22_body.js");
 const {
   getInnerResponse,
+  getServeFastBody,
+  getServeFastContentType,
+  getServeFastHeaderKind,
+  getServeFastStatus,
+  markServeFastConsumed,
   responseBodyUsed,
   ResponsePrototype,
-  serveNativeResponseKey,
-  serveFastBodyKey,
-  serveFastConsumedKey,
-  serveFastContentTypeKey,
-  serveFastHeaderKindKey,
-  serveFastStatusKey,
   SERVE_FAST_HEADER_CONTENT_TYPE,
   SERVE_FAST_HEADER_DEFAULT_TEXT,
   SERVE_FAST_HEADER_NONE,
@@ -526,20 +525,19 @@ function trySetServeFastStaticResponse(
   innerRequest,
   closeInnerRequest = closeInnerRequestImmediately,
 ) {
-  const status = response[serveFastStatusKey];
+  const status = getServeFastStatus(response);
   if (status === 0) {
     return false;
   }
 
-  const body = response[serveFastBodyKey];
+  const body = getServeFastBody(response);
   if (body === null) {
     return false;
   }
 
-  // Throws on a frozen Response, so it comes before the request is closed.
-  response[serveFastConsumedKey] = true;
+  markServeFastConsumed(response);
   closeInnerRequest(innerRequest);
-  switch (response[serveFastHeaderKindKey]) {
+  switch (getServeFastHeaderKind(response)) {
     case SERVE_FAST_HEADER_DEFAULT_TEXT:
       op_http_set_response_body_static_with_default_header(req, body, status);
       return true;
@@ -548,7 +546,7 @@ function trySetServeFastStaticResponse(
         req,
         body,
         status,
-        response[serveFastContentTypeKey],
+        getServeFastContentType(response),
       );
       return true;
     case SERVE_FAST_HEADER_NONE:
@@ -842,10 +840,9 @@ function mapToCallback(context, callback, onError) {
       return;
     }
 
-    // A frozen Response throws here, before anything is taken (the static
-    // ops only throw while converting their arguments, before the take).
-    // Send it to onError like the HTTP/1.1 path does, and send the result
-    // through the generic path below.
+    // The static ops throw before they take the record (while converting
+    // or checking their arguments). Send that to onError like the HTTP/1.1
+    // path does, and send the result through the generic path below.
     let nativeResponse = null;
     try {
       if (trySetServeFastStaticResponse(req, response, innerRequest)) {
@@ -853,7 +850,7 @@ function mapToCallback(context, callback, onError) {
       }
       nativeResponse = takeServeNativeResponse(response);
       if (nativeResponse !== null) {
-        response[serveFastConsumedKey] = true;
+        markServeFastConsumed(response);
       }
     } catch (error) {
       nativeResponse = null;
@@ -870,18 +867,39 @@ function mapToCallback(context, callback, onError) {
       }
     }
 
-    inner = toInnerResponse(response);
-    const status = inner.status;
-    const headers = wireHeaderList(inner);
-    const respBody = inner.body;
-    fastSyncResponseOrStream(
-      req,
-      respBody,
-      status,
-      innerRequest,
-      headers,
-      (error) => reportResponseStreamError(onError, error),
-    );
+    const sendResponse = (response) => {
+      const inner = toInnerResponse(response);
+      fastSyncResponseOrStream(
+        req,
+        inner.body,
+        inner.status,
+        innerRequest,
+        wireHeaderList(inner),
+        (error) => reportResponseStreamError(onError, error),
+      );
+    };
+    // The response ops throw before they take the record (a status, header
+    // or body the response writers can't send), so the record can still
+    // carry onError's response, or a 500 if that can't be sent either.
+    // Letting the error escape would stop the server.
+    try {
+      sendResponse(response);
+    } catch (error) {
+      response = await responseFromOnError(req, onError, error);
+      if (span) {
+        updateSpanFromServerResponse(span, response);
+      }
+      try {
+        sendResponse(response);
+      } catch (error) {
+        internals.log(
+          "error",
+          "Exception in onError while handling exception",
+          error,
+        );
+        sendResponse(internalServerError());
+      }
+    }
   };
 
   if (otelState.TRACING_ENABLED) {
@@ -1030,10 +1048,9 @@ function mapToNativeResponseCallback(context, callback, onError) {
 
     const nativeResponse = takeServeNativeResponse(response);
     if (nativeResponse !== null) {
-      // Marking the response consumed throws on a frozen Response, so it
-      // happens before anything is freed. close() runs abort listeners, which
-      // may still read the request, so it runs before the take op.
-      response[serveFastConsumedKey] = true;
+      // close() runs abort listeners, which may still read the request, so it
+      // runs before the take op.
+      markServeFastConsumed(response);
       if (fromPromise) {
         closeInnerRequestImmediately(innerRequest);
       } else {
@@ -1520,12 +1537,6 @@ function serveHttpOnListener(
       dispatch,
       rawNoRequest,
       nativeDispatch,
-      serveNativeResponseKey,
-      serveFastStatusKey,
-      serveFastBodyKey,
-      serveFastHeaderKindKey,
-      serveFastContentTypeKey,
-      serveFastConsumedKey,
     ),
     listener,
   );
@@ -1574,12 +1585,6 @@ function serveHttpOnConnection(connection, signal, handler, onError, onListen) {
       dispatch,
       rawNoRequest,
       nativeDispatch,
-      serveNativeResponseKey,
-      serveFastStatusKey,
-      serveFastBodyKey,
-      serveFastHeaderKindKey,
-      serveFastContentTypeKey,
-      serveFastConsumedKey,
     ),
     null,
   );

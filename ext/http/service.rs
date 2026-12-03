@@ -20,11 +20,9 @@ use std::task::ready;
 use deno_error::JsErrorBox;
 use ende_core::BufView;
 use ende_core::GarbageCollected;
-use ende_core::JsBuffer;
 use ende_core::OpState;
 use ende_core::ResourceId;
 use ende_core::futures::task::AtomicWaker;
-use ende_core::serde_v8;
 use ende_core::v8;
 use http::request::Parts;
 use hyper::body::Body;
@@ -43,7 +41,6 @@ use crate::request_body::BufferedIncoming;
 use crate::request_properties::HttpConnectionProperties;
 use crate::response_body::ResponseBytesInner;
 use crate::response_body::ResponseStreamResult;
-use crate::v8_util::v8_string_to_utf8_bytes;
 
 pub type Request = hyper::Request<Incoming>;
 pub type Response = hyper::Response<HttpRecordResponse>;
@@ -310,12 +307,6 @@ pub struct ServerCallback {
   context: v8::Global<v8::Context>,
   callback: v8::Global<v8::Function>,
   native_callback: v8::Global<v8::Function>,
-  serve_native_response_key: v8::Global<v8::Value>,
-  serve_fast_status_key: v8::Global<v8::Value>,
-  serve_fast_body_key: v8::Global<v8::Value>,
-  serve_fast_header_kind_key: v8::Global<v8::Value>,
-  serve_fast_content_type_key: v8::Global<v8::Value>,
-  serve_fast_consumed_key: v8::Global<v8::Value>,
   raw_no_request: bool,
   runtime_waker: Arc<AtomicWaker>,
 }
@@ -327,8 +318,6 @@ pub enum DirectResponseBody {
 
 pub enum DirectResponseHeaders {
   None,
-  DefaultText,
-  ContentType(Vec<u8>),
   List(Vec<(Vec<u8>, Vec<u8>)>),
 }
 
@@ -365,21 +354,11 @@ impl NativeResponse {
 }
 
 impl ServerCallback {
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "captures JS callback and fast-response symbols in one place"
-  )]
   pub fn new(
     scope: &mut v8::PinScope<'_, '_>,
     isolate: &mut v8::Isolate,
     callback: v8::Global<v8::Function>,
     native_callback: v8::Global<v8::Function>,
-    serve_native_response_key: v8::Global<v8::Value>,
-    serve_fast_status_key: v8::Global<v8::Value>,
-    serve_fast_body_key: v8::Global<v8::Value>,
-    serve_fast_header_kind_key: v8::Global<v8::Value>,
-    serve_fast_content_type_key: v8::Global<v8::Value>,
-    serve_fast_consumed_key: v8::Global<v8::Value>,
     raw_no_request: bool,
     runtime_waker: Arc<AtomicWaker>,
   ) -> Self {
@@ -392,12 +371,6 @@ impl ServerCallback {
       context,
       callback,
       native_callback,
-      serve_native_response_key,
-      serve_fast_status_key,
-      serve_fast_body_key,
-      serve_fast_header_kind_key,
-      serve_fast_content_type_key,
-      serve_fast_consumed_key,
       raw_no_request,
       runtime_waker,
     }
@@ -407,107 +380,16 @@ impl ServerCallback {
     self.raw_no_request
   }
 
-  fn direct_response_body_from_v8<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    body_value: v8::Local<'s, v8::Value>,
-  ) -> Option<DirectResponseBody> {
-    if body_value.is_null_or_undefined() {
-      Some(DirectResponseBody::Empty)
-    } else if let Ok(text) = v8::Local::<v8::String>::try_from(body_value) {
-      Some(DirectResponseBody::Bytes(BufView::from(
-        v8_string_to_utf8_bytes(scope, text),
-      )))
-    } else {
-      let buffer = serde_v8::from_v8::<JsBuffer>(scope, body_value).ok()?;
-      Some(DirectResponseBody::Bytes(BufView::from(buffer)))
-    }
-  }
-
-  fn direct_response_from_response_v8<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-  ) -> Option<DirectResponse> {
-    let response = v8::Local::<v8::Object>::try_from(value).ok()?;
-
-    let native_key = v8::Local::new(scope, &self.serve_native_response_key);
-    let native = response.get(scope, native_key)?;
-    if let Some(native) =
-      ende_core::cppgc::try_unwrap_cppgc_object::<NativeResponse>(scope, native)
-    {
-      let response_value = native.take();
-      let null = v8::null(scope);
-      let _ = response.set(scope, native_key, null.into());
-      if response_value.is_some() {
-        let consumed_key = v8::Local::new(scope, &self.serve_fast_consumed_key);
-        let consumed = v8::Boolean::new(scope, true);
-        let _ = response.set(scope, consumed_key, consumed.into());
-        return response_value;
-      }
-    }
-
-    let consumed_key = v8::Local::new(scope, &self.serve_fast_consumed_key);
-    let consumed = response.get(scope, consumed_key)?;
-    if consumed.boolean_value(scope) {
-      return None;
-    }
-
-    let status_key = v8::Local::new(scope, &self.serve_fast_status_key);
-    let status = response.get(scope, status_key)?.uint32_value(scope)? as u16;
-    if status == 0 {
-      return None;
-    }
-
-    let body_key = v8::Local::new(scope, &self.serve_fast_body_key);
-    let body = Self::direct_response_body_from_v8(
-      scope,
-      response.get(scope, body_key)?,
-    )?;
-
-    let header_kind_key =
-      v8::Local::new(scope, &self.serve_fast_header_kind_key);
-    let header_kind =
-      response.get(scope, header_kind_key)?.uint32_value(scope)?;
-    let headers = match header_kind {
-      0 => DirectResponseHeaders::None,
-      1 => DirectResponseHeaders::DefaultText,
-      2 => {
-        let content_type_key =
-          v8::Local::new(scope, &self.serve_fast_content_type_key);
-        let content_type = response.get(scope, content_type_key)?;
-        let content_type = v8::Local::<v8::String>::try_from(content_type)
-          .ok()
-          .map(|text| v8_string_to_utf8_bytes(scope, text))?;
-        DirectResponseHeaders::ContentType(content_type)
-      }
-      _ => return None,
-    };
-
-    let consumed = v8::Boolean::new(scope, true);
-    if !response
-      .set(scope, consumed_key, consumed.into())
-      .unwrap_or(false)
-    {
-      return None;
-    }
-
-    Some(DirectResponse {
-      status,
-      headers,
-      body,
-    })
-  }
-
-  /// Invoke the JavaScript native-response callback. The callback either
-  /// returns a Response object that can be extracted natively, or completes the
-  /// record through the regular JS response ops and returns undefined.
+  /// Invoke the JavaScript native-response callback. It completes the
+  /// record through the response ops, synchronously or once the handler's
+  /// promise settles, and returns undefined or that promise.
   ///
-  /// The JS callback must return undefined after it commits through an op;
-  /// returning an object means Rust also takes the record.
+  /// # Safety
+  /// As for [`Self::dispatch`].
   pub unsafe fn dispatch_native_response(
     &self,
     record_ptr: *mut std::ffi::c_void,
-  ) -> Option<DirectResponse> {
+  ) {
     // SAFETY: caller upholds isolate validity.
     unsafe {
       let mut isolate = v8::Isolate::from_raw_isolate_ptr(self.isolate_ptr);
@@ -516,37 +398,16 @@ impl ServerCallback {
       let scope = &mut v8::ContextScope::new(handle_scope, context);
       let pin_scope: &mut v8::PinScope = scope;
 
-      let response = {
+      {
         v8::tc_scope!(tc, pin_scope);
         let cb = v8::Local::new(tc, &self.native_callback);
         let arg = v8::External::new(tc, record_ptr);
         let recv = v8::undefined(tc);
-        let value = cb.call(tc, recv.into(), &[arg.into()]);
+        let _ = cb.call(tc, recv.into(), &[arg.into()]);
         if tc.has_caught() {
           tc.reset();
-          None
-        } else if let Some(mut value) = value {
-          let mut pending_or_rejected = false;
-          if let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) {
-            tc.perform_microtask_checkpoint();
-            match promise.state() {
-              v8::PromiseState::Fulfilled => {
-                value = promise.result(tc);
-              }
-              v8::PromiseState::Pending | v8::PromiseState::Rejected => {
-                pending_or_rejected = true;
-              }
-            }
-          }
-          if pending_or_rejected || value.is_undefined() || value.is_null() {
-            None
-          } else {
-            self.direct_response_from_response_v8(tc, value)
-          }
-        } else {
-          None
         }
-      };
+      }
       // The native callback can complete the response synchronously and return
       // undefined. Drain reactions queued by user code in the handler before
       // returning to the raw h1 task; otherwise tests/user code awaiting a
@@ -554,7 +415,6 @@ impl ServerCallback {
       // enters V8.
       pin_scope.perform_microtask_checkpoint();
       self.runtime_waker.wake();
-      response
     }
   }
 

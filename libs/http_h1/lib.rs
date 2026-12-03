@@ -61,6 +61,8 @@ pub use write::append_chunked_end_to;
 pub use write::content_type_response_len;
 pub use write::default_text_response_len;
 pub use write::status_allows_body;
+pub use write::valid_header_name;
+pub use write::valid_header_value;
 pub use write::write_chunked_response_head;
 pub use write::write_chunked_response_head_to;
 pub use write::write_content_type_response;

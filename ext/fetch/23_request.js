@@ -743,7 +743,11 @@ class Request {
 webidl.configureInterface(Request);
 const RequestPrototype = Request.prototype;
 markNotSerializable(RequestPrototype);
-mixinBody(RequestPrototype, _body, _mimeType);
+mixinBody(
+  RequestPrototype,
+  (request) => request[_body],
+  (request) => request[_mimeType],
+);
 const requestJson = RequestPrototype.json;
 ObjectDefineProperty(RequestPrototype, "json", {
   __proto__: null,

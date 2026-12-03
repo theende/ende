@@ -1,0 +1,18 @@
+{
+  "tests": {
+    "plain": {
+      "args": "run -A main.ts",
+      "output": "main.out",
+      "exitCode": 0
+    },
+    "otel": {
+      "envs": {
+        "OTEL_ENDE": "true",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "console"
+      },
+      "args": "run -A main.ts",
+      "output": "main.out",
+      "exitCode": 0
+    }
+  }
+}

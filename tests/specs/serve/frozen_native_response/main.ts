@@ -1,5 +1,5 @@
-// A frozen non-200 Response can't be sent; it must go to onError like any
-// other handler failure, and the server must keep serving.
+// Freezing a Response doesn't touch the state serve keeps for it: a frozen
+// non-200 Response is sent as it is, and the server keeps serving.
 const errors: string[] = [];
 let requests = 0;
 
@@ -23,12 +23,12 @@ const first = await fetch(url);
 console.log("first:", first.status, await first.text());
 const second = await fetch(url);
 console.log("second:", second.status, await second.text());
-console.log("onError saw:", errors.join(","));
+console.log("onError saw:", JSON.stringify(errors));
 
 await server.shutdown();
 
-// A frozen 200 Response must reach onError before the request is closed, so
-// request.signal listeners don't see the request end first.
+// A frozen 200 Response goes out through the fast path, which closes the
+// request (running request.signal listeners) once, before it commits.
 const events: string[] = [];
 const server2 = Deno.serve({
   hostname: "127.0.0.1",

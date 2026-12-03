@@ -195,14 +195,15 @@ impl HttpRecordExternal {
   fn append_response_header(&self, name: Vec<u8>, value: Vec<u8>) {
     match self {
       Self::Hyper(record) => {
-        let mut response_parts = record.response_parts();
-        let name = HeaderName::from_bytes(&name).unwrap();
-        // SAFETY: JS response headers are converted through ByteString, so
-        // they are valid one-byte header values here.
-        let value = unsafe {
-          HeaderValue::from_maybe_shared_unchecked(Bytes::from(value))
+        // The ops check headers before they get here (`check_header`).
+        let (Ok(name), Ok(value)) = (
+          HeaderName::from_bytes(&name),
+          HeaderValue::from_maybe_shared(Bytes::from(value)),
+        ) else {
+          debug_assert!(false, "unchecked response header");
+          return;
         };
-        response_parts.headers.append(name, value);
+        record.response_parts().headers.append(name, value);
       }
       Self::Raw(record) => record.append_response_header(name, value),
     }
@@ -223,10 +224,11 @@ impl HttpRecordExternal {
   fn set_content_type(&self, value: Vec<u8>) {
     match self {
       Self::Hyper(record) => {
-        // SAFETY: JS response headers are converted through ByteString, so
-        // they are valid one-byte header values here.
-        let value = unsafe {
-          HeaderValue::from_maybe_shared_unchecked(Bytes::from(value))
+        // The ops check the value before it gets here (`check_header_value`).
+        let Ok(value) = HeaderValue::from_maybe_shared(Bytes::from(value))
+        else {
+          debug_assert!(false, "unchecked response content-type");
+          return;
         };
         record.response_parts().headers.insert(CONTENT_TYPE, value);
       }
@@ -339,6 +341,9 @@ pub enum HttpNextError {
   #[class("Http")]
   #[error("invalid HTTP status line")]
   InvalidHttpStatusLine,
+  #[class(type)]
+  #[error("{0}")]
+  InvalidResponse(String),
   #[class(inherit)]
   #[error(transparent)]
   TakeNetworkStream(
@@ -1838,11 +1843,16 @@ fn register_server_websocket(
 }
 
 #[op2(fast)]
-pub fn op_http_set_promise_complete(external: *const c_void, status: u16) {
+pub fn op_http_set_promise_complete(
+  external: *const c_void,
+  status: f64,
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe { take_external!(external, "op_http_set_promise_complete") };
   set_promise_complete(http, status);
+  Ok(())
 }
 
 fn set_promise_complete(http: HttpRecordExternal, status: u16) {
@@ -2437,16 +2447,158 @@ pub fn op_http_read_request_body(
   rid
 }
 
+// The response ops get their status, headers and body from JS. Hyper and the
+// HTTP/1 writer put these on the wire as given, and the writer aborts the
+// process on bytes a header can't hold, so the ops check them first, before
+// they take the record: a bad value throws a TypeError and the record stays
+// with JS, which can still answer it.
+
+/// A status code both response paths can send: an integer in 100..=999. The
+/// ops take it as an `f64` so out-of-range numbers can't wrap into range.
+fn checked_status(status: f64) -> Result<u16, HttpNextError> {
+  if status.fract() == 0.0 && (100.0..=999.0).contains(&status) {
+    Ok(status as u16)
+  } else {
+    Err(HttpNextError::InvalidResponse(format!(
+      "Invalid response status: {status}"
+    )))
+  }
+}
+
+/// The longest name `HeaderName::from_bytes` accepts.
+const MAX_HEADER_NAME_LEN: usize = (1 << 16) - 1;
+
+fn check_header_name(name: &[u8]) -> Result<(), HttpNextError> {
+  if name.len() <= MAX_HEADER_NAME_LEN && h1::valid_header_name(name) {
+    Ok(())
+  } else {
+    Err(HttpNextError::InvalidResponse(format!(
+      "Invalid response header name: {:?}",
+      String::from_utf8_lossy(name)
+    )))
+  }
+}
+
+fn check_header_value(value: &[u8]) -> Result<(), HttpNextError> {
+  if h1::valid_header_value(value) {
+    Ok(())
+  } else {
+    Err(HttpNextError::InvalidResponse(format!(
+      "Invalid response header value: {:?}",
+      String::from_utf8_lossy(value)
+    )))
+  }
+}
+
+fn check_header(name: &[u8], value: &[u8]) -> Result<(), HttpNextError> {
+  check_header_name(name)?;
+  check_header_value(value)
+}
+
+/// Reads a `[name, value]` pair from a JS header list and checks it.
+fn header_from_v8<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  item: Option<v8::Local<'s, v8::Value>>,
+) -> Result<(Vec<u8>, Vec<u8>), HttpNextError> {
+  let invalid =
+    || HttpNextError::InvalidResponse("Invalid response header".into());
+  let pair = item
+    .and_then(|item| v8::Local::<v8::Array>::try_from(item).ok())
+    .ok_or_else(invalid)?;
+  let name = pair.get_index(scope, 0).ok_or_else(invalid)?;
+  let value = pair.get_index(scope, 1).ok_or_else(invalid)?;
+  let name: Vec<u8> = ByteString::from_v8(scope, name)
+    .map_err(|_| invalid())?
+    .into();
+  let value: Vec<u8> = ByteString::from_v8(scope, value)
+    .map_err(|_| invalid())?
+    .into();
+  check_header(&name, &value)?;
+  Ok((name, value))
+}
+
+#[cfg(test)]
+mod response_check_tests {
+  use super::*;
+
+  #[test]
+  fn status_must_be_an_integer_from_100_to_999() {
+    for status in [100.0, 101.0, 200.0, 404.0, 599.0, 999.0] {
+      assert_eq!(checked_status(status).unwrap(), status as u16);
+    }
+    for status in [
+      0.0,
+      99.0,
+      1000.0,
+      -1.0,
+      1e10,
+      65736.0,
+      4294967496.0,
+      200.5,
+      f64::NAN,
+      f64::INFINITY,
+    ] {
+      assert!(checked_status(status).is_err(), "{status}");
+    }
+  }
+
+  #[test]
+  fn header_value_must_not_hold_control_bytes() {
+    for value in [
+      &b""[..],
+      b"text/plain;charset=UTF-8",
+      b"a\tb",
+      b"caf\xe9",
+      b"\x80\xff",
+    ] {
+      assert!(check_header_value(value).is_ok(), "{value:?}");
+      assert!(HeaderValue::from_bytes(value).is_ok(), "{value:?}");
+    }
+    for value in [
+      &b"a\r\nb"[..],
+      b"a\r\nx-injected: 1",
+      b"a\nb",
+      b"a\rb",
+      b"a\0b",
+      b"a\x7fb",
+    ] {
+      assert!(check_header_value(value).is_err(), "{value:?}");
+    }
+  }
+
+  #[test]
+  fn header_name_must_be_a_token() {
+    let longest = vec![b'a'; MAX_HEADER_NAME_LEN];
+    for name in [
+      &b"content-type"[..],
+      b"X-Custom",
+      b"a!#$%&'*+-.^_`|~1",
+      &longest,
+    ] {
+      assert!(check_header_name(name).is_ok(), "{name:?}");
+      assert!(HeaderName::from_bytes(name).is_ok(), "{name:?}");
+    }
+    let too_long = vec![b'a'; MAX_HEADER_NAME_LEN + 1];
+    for name in [&b""[..], b"a b", b"a:b", b"a\r\nb", b"a\xe9", &too_long] {
+      assert!(check_header_name(name).is_err());
+    }
+    assert!(check_header(b"content-type", b"a\r\nb").is_err());
+    assert!(check_header(b"a\nb", b"ok").is_err());
+  }
+}
+
 #[op2(fast)]
 pub fn op_http_set_response_header(
   external: *const c_void,
   #[string(onebyte)] name: Cow<'_, [u8]>,
   #[string(onebyte)] value: Cow<'_, [u8]>,
-) {
+) -> Result<(), HttpNextError> {
+  check_header(&name, &value)?;
   let http =
     // SAFETY: op is called with external.
     unsafe { clone_external!(external, "op_http_set_response_header") };
   append_response_header(&http, name, value);
+  Ok(())
 }
 
 fn append_response_header(
@@ -2470,21 +2622,22 @@ pub fn op_http_set_response_headers(
   scope: &mut v8::PinScope<'_, '_>,
   external: *const c_void,
   headers: v8::Local<v8::Array>,
-) {
+) -> Result<(), HttpNextError> {
+  // Check every header before appending any, so a bad one leaves the record
+  // as it was.
+  let len = headers.length();
+  let mut checked = Vec::with_capacity(len as usize);
+  for i in 0..len {
+    let item = headers.get_index(scope, i);
+    checked.push(header_from_v8(scope, item)?);
+  }
   let http =
     // SAFETY: op is called with external.
     unsafe { clone_external!(external, "op_http_set_response_headers") };
-  let len = headers.length();
-  for i in 0..len {
-    let item = headers.get_index(scope, i).unwrap();
-    let pair = v8::Local::<v8::Array>::try_from(item).unwrap();
-    let name = pair.get_index(scope, 0).unwrap();
-    let value = pair.get_index(scope, 1).unwrap();
-
-    let v8_name = ByteString::from_v8(scope, name).unwrap();
-    let v8_value = ByteString::from_v8(scope, value).unwrap();
-    http.append_response_header(v8_name.into(), v8_value.into());
+  for (name, value) in checked {
+    http.append_response_header(name, value);
   }
+  Ok(())
 }
 
 fn is_request_compressible(
@@ -2755,8 +2908,10 @@ pub fn op_http_set_response_body_static_with_default_header<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   external: *const c_void,
   body: v8::Local<'s, v8::Value>,
-  status: u16,
-) {
+  status: f64,
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
+  let body = static_body_from_v8(scope, body)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe {
@@ -2766,33 +2921,53 @@ pub fn op_http_set_response_body_static_with_default_header<'s>(
       )
   };
   http.set_default_text_content_type();
-  set_static_response_body_from_v8(scope, http, body, status);
+  set_static_response_body(http, body, status);
+  Ok(())
 }
 
-fn set_static_response_body_from_v8<'s>(
+enum StaticBody {
+  Empty,
+  Text(Vec<u8>),
+  Bytes(JsBuffer),
+}
+
+/// Reads a static response body, which must be a string or a buffer.
+fn static_body_from_v8<'s>(
   scope: &mut v8::PinScope<'s, '_>,
-  http: HttpRecordExternal,
   body: v8::Local<'s, v8::Value>,
-  status: u16,
-) {
+) -> Result<StaticBody, HttpNextError> {
   if let Ok(text) = v8::Local::<v8::String>::try_from(body) {
     if text.length() != 0 {
-      let text = v8_string_to_utf8_bytes(scope, text);
-      set_static_response_vec(http, text, status);
+      Ok(StaticBody::Text(v8_string_to_utf8_bytes(scope, text)))
     } else {
-      set_static_empty_response(http, status);
+      Ok(StaticBody::Empty)
     }
   } else if let Ok(buffer) =
     ende_core::serde_v8::from_v8::<JsBuffer>(scope, body)
   {
     if !buffer.is_empty() {
-      set_static_response_bufview(http, buffer, status);
+      Ok(StaticBody::Bytes(buffer))
     } else {
-      set_static_empty_response(http, status);
+      Ok(StaticBody::Empty)
     }
   } else {
-    debug_assert!(false, "expected static response body");
-    set_static_empty_response(http, status);
+    Err(HttpNextError::InvalidResponse(
+      "Invalid response body: expected a string or a buffer".into(),
+    ))
+  }
+}
+
+fn set_static_response_body(
+  http: HttpRecordExternal,
+  body: StaticBody,
+  status: u16,
+) {
+  match body {
+    StaticBody::Empty => set_static_empty_response(http, status),
+    StaticBody::Text(text) => set_static_response_vec(http, text, status),
+    StaticBody::Bytes(buffer) => {
+      set_static_response_bufview(http, buffer, status)
+    }
   }
 }
 
@@ -2831,13 +3006,8 @@ fn direct_response_headers_from_v8<'s>(
 
   let mut out = Vec::with_capacity(len as usize);
   for i in 0..len {
-    let item = headers.get_index(scope, i)?;
-    let pair = v8::Local::<v8::Array>::try_from(item).ok()?;
-    let name = pair.get_index(scope, 0)?;
-    let value = pair.get_index(scope, 1)?;
-    let name = ByteString::from_v8(scope, name).ok()?;
-    let value = ByteString::from_v8(scope, value).ok()?;
-    out.push((name.into(), value.into()));
+    let item = headers.get_index(scope, i);
+    out.push(header_from_v8(scope, item).ok()?);
   }
   Some(DirectResponseHeaders::List(out))
 }
@@ -2847,9 +3017,12 @@ fn direct_response_headers_from_v8<'s>(
 pub fn op_http_new_response_native_headers<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   body: v8::Local<'s, v8::Value>,
-  status: u16,
+  status: f64,
   headers: v8::Local<'s, v8::Array>,
 ) -> Option<NativeResponse> {
+  // A response this can't build goes through the generic ops, which report
+  // what is wrong with it.
+  let status = checked_status(status).ok()?;
   let body = direct_response_body_from_v8(scope, body)?;
   let headers = direct_response_headers_from_v8(scope, headers)?;
   Some(NativeResponse::new(DirectResponse {
@@ -2884,17 +3057,21 @@ pub fn op_http_set_response_body_static_with_header<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   external: *const c_void,
   body: v8::Local<'s, v8::Value>,
-  status: u16,
+  status: f64,
   #[string(onebyte)] name: Cow<'_, [u8]>,
   #[string(onebyte)] value: Cow<'_, [u8]>,
-) {
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
+  check_header(&name, &value)?;
+  let body = static_body_from_v8(scope, body)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe {
       take_external!(external, "op_http_set_response_body_static_with_header")
     };
   append_response_header(&http, name, value);
-  set_static_response_body_from_v8(scope, http, body, status);
+  set_static_response_body(http, body, status);
+  Ok(())
 }
 
 #[op2(fast)]
@@ -2902,9 +3079,12 @@ pub fn op_http_set_response_body_static_with_content_type<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   external: *const c_void,
   body: v8::Local<'s, v8::Value>,
-  status: u16,
+  status: f64,
   #[string(onebyte)] value: Cow<'_, [u8]>,
-) {
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
+  check_header_value(&value)?;
+  let body = static_body_from_v8(scope, body)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe {
@@ -2918,7 +3098,8 @@ pub fn op_http_set_response_body_static_with_content_type<'s>(
     Cow::Owned(bytes) => bytes,
   };
   http.set_content_type(value);
-  set_static_response_body_from_v8(scope, http, body, status);
+  set_static_response_body(http, body, status);
+  Ok(())
 }
 
 #[op2(fast)]
@@ -2954,8 +3135,9 @@ pub async fn op_http_set_response_body_resource(
   external: *const c_void,
   #[smi] stream_rid: ResourceId,
   auto_close: bool,
-  status: u16,
+  status: f64,
 ) -> Result<bool, HttpNextError> {
+  let status = checked_status(status)?;
   let http =
     // SAFETY: op is called with external.
     unsafe { clone_external!(external, "op_http_set_response_body_resource") };
@@ -3028,8 +3210,9 @@ pub fn op_http_close_after_finish(external: *const c_void) {
 pub fn op_http_set_response_body_text(
   external: *const c_void,
   #[string] text: String,
-  status: u16,
-) {
+  status: f64,
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe { take_external!(external, "op_http_set_response_body_text") };
@@ -3038,14 +3221,16 @@ pub fn op_http_set_response_body_text(
   } else {
     set_static_empty_response(http, status);
   }
+  Ok(())
 }
 
 #[op2]
 pub fn op_http_set_response_body_bytes(
   external: *const c_void,
   #[buffer] buffer: JsBuffer,
-  status: u16,
-) {
+  status: f64,
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe { take_external!(external, "op_http_set_response_body_bytes") };
@@ -3054,15 +3239,20 @@ pub fn op_http_set_response_body_bytes(
   } else {
     set_static_empty_response(http, status);
   }
+  Ok(())
 }
 
 #[op2]
 pub fn op_http_set_response_body_text_with_headers(
   external: *const c_void,
   #[string] text: String,
-  status: u16,
+  status: f64,
   #[scoped] headers: Vec<(ByteString, ByteString)>,
-) {
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
+  for (name, value) in &headers {
+    check_header(name, value)?;
+  }
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe {
@@ -3076,15 +3266,20 @@ pub fn op_http_set_response_body_text_with_headers(
   } else {
     set_static_empty_response(http, status);
   }
+  Ok(())
 }
 
 #[op2]
 pub fn op_http_set_response_body_bytes_with_headers(
   external: *const c_void,
   #[buffer] buffer: JsBuffer,
-  status: u16,
+  status: f64,
   #[scoped] headers: Vec<(ByteString, ByteString)>,
-) {
+) -> Result<(), HttpNextError> {
+  let status = checked_status(status)?;
+  for (name, value) in &headers {
+    check_header(name, value)?;
+  }
   let http =
     // SAFETY: external is deleted before calling this op.
     unsafe {
@@ -3098,6 +3293,7 @@ pub fn op_http_set_response_body_bytes_with_headers(
   } else {
     set_static_empty_response(http, status);
   }
+  Ok(())
 }
 
 struct RawParsedRequest {
@@ -3221,99 +3417,11 @@ impl fmt::Write for RawH1DateCache {
   }
 }
 
-fn raw_response_from_direct_response(
-  record: &RawHttpRecord,
-  response: DirectResponse,
-) -> (RawResponseParts, RawResponseBody) {
-  let mut parts = RawResponseParts {
-    status: response.status,
-    headers: Vec::new(),
-    trailers: Vec::new(),
-    default_text_content_type: false,
-    content_type: None,
-  };
-  match response.headers {
-    DirectResponseHeaders::None => {}
-    DirectResponseHeaders::DefaultText => {
-      parts.default_text_content_type = true;
-    }
-    DirectResponseHeaders::ContentType(value) => {
-      if value.eq_ignore_ascii_case(b"text/plain;charset=UTF-8") {
-        parts.default_text_content_type = true;
-      } else {
-        parts.content_type = Some(value);
-      }
-    }
-    DirectResponseHeaders::List(headers) => {
-      parts.headers = headers
-        .into_iter()
-        .map(|(name, value)| RawHeader { name, value })
-        .collect();
-    }
-  }
-  let body = match response.body {
-    DirectResponseBody::Empty => FlatResponseBody::Empty,
-    DirectResponseBody::Bytes(body) => FlatResponseBody::Bytes(body),
-  };
-  let compression = match &body {
-    FlatResponseBody::Empty => Compression::None,
-    FlatResponseBody::Bytes(body) => {
-      raw_direct_response_compression(record, Some(body.len()), &mut parts)
-    }
-  };
-  let body = match (compression, body) {
-    (Compression::None, body) => RawResponseBody::Flat(body),
-    (compression, FlatResponseBody::Bytes(body)) => RawResponseBody::Stream(
-      ResponseBytesInner::from_bufview(compression, body),
-    ),
-    (_, FlatResponseBody::Empty) => unreachable!(),
-  };
-  (parts, body)
-}
-
-fn raw_direct_response_compression(
-  record: &RawHttpRecord,
-  length: Option<usize>,
-  parts: &mut RawResponseParts,
-) -> Compression {
-  if let Some(length) = length
-    && length < 64
-  {
-    return Compression::None;
-  }
-
-  let inner = record.0.borrow();
-  if !inner.automatic_compression {
-    return Compression::None;
-  }
-  let compression = raw_request_compression(&inner.headers);
-  drop(inner);
-
-  if compression == Compression::None
-    || !raw_response_metadata_is_compressible(
-      &parts.headers,
-      parts.content_type.as_deref(),
-      parts.default_text_content_type,
-    )
-  {
-    return Compression::None;
-  }
-
-  apply_raw_response_compression_headers(&mut parts.headers, &compression);
-  compression
-}
-
 fn set_direct_response(http: HttpRecordExternal, response: DirectResponse) {
   if !http.cancelled() {
     set_response_status(&http, response.status);
     match response.headers {
       DirectResponseHeaders::None => {}
-      DirectResponseHeaders::DefaultText => {
-        http.set_default_text_content_type();
-      }
-      DirectResponseHeaders::ContentType(value) => {
-        http.set_content_type(value);
-      }
       DirectResponseHeaders::List(headers) => {
         for (name, value) in headers {
           http.append_response_header(name, value);
@@ -3555,66 +3663,6 @@ fn hand_off_connection_to_reader(
     return false;
   }
   true
-}
-
-/// Writes a synchronously produced response for a request whose body is still
-/// owned by a JS reader: the connection cannot be reclaimed, so the response
-/// goes out through the shared connection cell and the connection is then
-/// handed to the reader (see `hand_off_connection_to_reader`).
-#[allow(clippy::too_many_arguments, reason = "response writing plumbing")]
-async fn write_direct_response_for_reader(
-  body_conn: RawNetworkH1ConnectionCell,
-  request_body: Option<Rc<RawH1RequestBody<RawH1Io>>>,
-  record: Rc<RawHttpRecord>,
-  cancel: Rc<CancelHandle>,
-  version: h1::Version,
-  response_context: RawH1ResponseContext,
-  response_parts: RawResponseParts,
-  body: RawResponseBody,
-  head: bool,
-) -> Result<(), HttpNextError> {
-  // The reader owns the request body, so this request never reuses its
-  // connection: the response is always written with `keep_alive: false`.
-  match body {
-    RawResponseBody::Flat(body) => {
-      write_h1_flat_response_shared(
-        body_conn.clone(),
-        version,
-        response_parts,
-        body,
-        false,
-        head,
-      )
-      .await?;
-    }
-    RawResponseBody::Stream(body) => {
-      let response_context = RawH1ResponseContext {
-        version: response_context.version,
-        keep_alive: false,
-        head: response_context.head,
-      };
-      write_h1_stream_response_shared(
-        body_conn.clone(),
-        response_context,
-        response_parts,
-        body,
-        record,
-      )
-      .await?;
-    }
-  }
-  if let Some(request_body) = request_body.as_ref()
-    && hand_off_connection_to_reader(request_body, &cancel)
-  {
-    return Ok(());
-  }
-  let state = { body_conn.borrow_mut().take() };
-  if let Some(state) = state {
-    let mut conn = state.conn;
-    let mut scratch = state.scratch;
-    let _ = conn.discard_body_with_scratch(&mut scratch).await;
-  }
-  Ok(())
 }
 
 /// How long `linger_close_raw_h1` discards client data before closing.
@@ -4421,52 +4469,7 @@ async fn serve_http11_raw(
       );
       let mut record_cancel_guard =
         RawHttpRecordCancelGuard::new(record.clone());
-      let direct_response =
-        dispatch_raw_to_native_response(&callback, record.clone());
-      if let Some(response) = direct_response {
-        let (response_parts, body) =
-          raw_response_from_direct_response(&record, response);
-        keep_alive &= !response_parts.connection_close();
-        response_context.keep_alive = keep_alive;
-        let response_status = response_parts.status;
-        match body {
-          RawResponseBody::Flat(body) => {
-            write_h1_flat_response(
-              &mut conn,
-              &mut scratch,
-              parsed.version,
-              response_parts,
-              body,
-              keep_alive,
-              head,
-            )
-            .await?;
-          }
-          RawResponseBody::Stream(body) => {
-            write_h1_stream_response(
-              &mut conn,
-              &mut scratch,
-              response_context,
-              response_parts,
-              body,
-              record.clone(),
-            )
-            .await?;
-            if parsed.version == h1::Version::Http10 {
-              record_cancel_guard.disarm();
-              return Ok(());
-            }
-          }
-        }
-        record_cancel_guard.disarm();
-        if response_status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
-          || !keep_alive
-          || cancel.is_canceled()
-        {
-          return Ok(());
-        }
-        continue;
-      }
+      dispatch_raw_to_native_response(&callback, record.clone());
       if wait_raw_response_ready_or_closed(&record, &mut conn, &mut scratch)
         .await?
       {
@@ -4556,101 +4559,10 @@ async fn serve_http11_raw(
       );
       let mut record_cancel_guard =
         RawHttpRecordCancelGuard::new(record.clone());
-      let direct_response = if upgrade.is_none() {
-        dispatch_raw_to_native_response(&callback, record.clone())
+      if upgrade.is_none() {
+        dispatch_raw_to_native_response(&callback, record.clone());
       } else {
         dispatch_raw_to_js(&callback, record.clone());
-        None
-      };
-      if let Some(response) = direct_response {
-        let (response_parts, body) =
-          raw_response_from_direct_response(&record, response);
-        keep_alive &= !response_parts.connection_close();
-        response_context.keep_alive = keep_alive;
-        let response_status = response_parts.status;
-        // The handler produced its response synchronously, but a JS reader may
-        // still own the request body -- and with it the shared connection. When
-        // it does, the response has to go out through the shared connection
-        // cell instead of a reclaimed connection, or the in-flight read is
-        // truncated.
-        let reader_owns_conn = request_body_for_cancel
-          .as_ref()
-          .is_some_and(|body| body.reader_owns_connection());
-        let state = if reader_owns_conn {
-          None
-        } else {
-          body_conn.borrow_mut().take()
-        };
-        if let Some(state) = state {
-          let mut local_conn = state.conn;
-          let mut local_scratch = state.scratch;
-          let keep_alive = keep_alive && !parsed.has_body;
-          match body {
-            RawResponseBody::Flat(body) => {
-              write_h1_flat_response(
-                &mut local_conn,
-                &mut local_scratch,
-                parsed.version,
-                response_parts,
-                body,
-                keep_alive,
-                head,
-              )
-              .await?;
-            }
-            RawResponseBody::Stream(body) => {
-              let response_context = RawH1ResponseContext {
-                version: response_context.version,
-                keep_alive,
-                head: response_context.head,
-              };
-              write_h1_stream_response(
-                &mut local_conn,
-                &mut local_scratch,
-                response_context,
-                response_parts,
-                body,
-                record.clone(),
-              )
-              .await?;
-              if parsed.version == h1::Version::Http10 {
-                record_cancel_guard.disarm();
-                return Ok(());
-              }
-            }
-          }
-          conn = local_conn;
-          scratch = local_scratch;
-          record_cancel_guard.disarm();
-          if response_status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
-            || !keep_alive
-            || cancel.is_canceled()
-          {
-            if parsed.has_body {
-              let _ = conn.discard_body_with_scratch(&mut scratch).await;
-            }
-            return Ok(());
-          }
-          continue;
-        }
-        if reader_owns_conn {
-          // Boxed: this is the cold path, and inlining it would grow the
-          // per-connection future.
-          Box::pin(write_direct_response_for_reader(
-            body_conn,
-            request_body_for_cancel,
-            record,
-            cancel,
-            parsed.version,
-            response_context,
-            response_parts,
-            body,
-            head,
-          ))
-          .await?;
-          record_cancel_guard.disarm();
-          return Ok(());
-        }
       }
       wait_raw_response_ready(
         &record,
@@ -4804,48 +4716,7 @@ async fn serve_http11_raw(
       },
     );
     let mut record_cancel_guard = RawHttpRecordCancelGuard::new(record.clone());
-    let direct_response =
-      dispatch_raw_to_native_response(&callback, record.clone());
-    if let Some(response) = direct_response {
-      let (response_parts, body) =
-        raw_response_from_direct_response(&record, response);
-      keep_alive &= !response_parts.connection_close();
-      response_context.keep_alive = keep_alive;
-      match body {
-        RawResponseBody::Flat(body) => {
-          write_h1_flat_response(
-            &mut conn,
-            &mut scratch,
-            parsed.version,
-            response_parts,
-            body,
-            keep_alive,
-            head,
-          )
-          .await?;
-        }
-        RawResponseBody::Stream(body) => {
-          write_h1_stream_response(
-            &mut conn,
-            &mut scratch,
-            response_context,
-            response_parts,
-            body,
-            record.clone(),
-          )
-          .await?;
-          if parsed.version == h1::Version::Http10 {
-            record_cancel_guard.disarm();
-            return Ok(());
-          }
-        }
-      }
-      record_cancel_guard.disarm();
-      if !keep_alive || cancel.is_canceled() {
-        return Ok(());
-      }
-      continue;
-    }
+    dispatch_raw_to_native_response(&callback, record.clone());
     if wait_raw_response_ready_or_closed(&record, &mut conn, &mut scratch)
       .await?
     {
@@ -4991,21 +4862,12 @@ fn dispatch_raw_to_js(callback: &ServerCallback, record: Rc<RawHttpRecord>) {
 fn dispatch_raw_to_native_response(
   callback: &ServerCallback,
   record: Rc<RawHttpRecord>,
-) -> Option<DirectResponse> {
+) {
   let ptr = ExternalPointer::new(RcHttpRecord(HttpRecordExternal::Raw(record)))
     .into_raw();
   // SAFETY: callback's isolate ptr remains valid while the HttpJoinHandle is
   // alive.
-  let response =
-    unsafe { callback.dispatch_native_response(ptr as *mut std::ffi::c_void) };
-  if response.is_some() {
-    // The JS native-response callback closed its InnerRequest before returning
-    // this response, so no JS object should retain this external pointer.
-    // SAFETY: no JS object retains this external pointer when a native response
-    // is returned synchronously, so consume the strong ref created above.
-    let _ = unsafe { take_external!(ptr, "native response") };
-  }
-  response
+  unsafe { callback.dispatch_native_response(ptr as *mut std::ffi::c_void) };
 }
 
 fn serve_https(
@@ -5282,12 +5144,6 @@ pub fn op_http_serve<'scope, HTTP>(
   callback: v8::Local<'scope, v8::Function>,
   raw_no_request: bool,
   native_callback: v8::Local<'scope, v8::Function>,
-  serve_native_response_key: v8::Local<'scope, v8::Value>,
-  serve_fast_status_key: v8::Local<'scope, v8::Value>,
-  serve_fast_body_key: v8::Local<'scope, v8::Value>,
-  serve_fast_header_kind_key: v8::Local<'scope, v8::Value>,
-  serve_fast_content_type_key: v8::Local<'scope, v8::Value>,
-  serve_fast_consumed_key: v8::Local<'scope, v8::Value>,
 ) -> Result<(ResourceId, &'static str, String, bool), HttpNextError>
 where
   HTTP: HttpPropertyExtractor,
@@ -5308,12 +5164,6 @@ where
     isolate,
     callback_global,
     native_callback_global,
-    v8::Global::new(scope, serve_native_response_key),
-    v8::Global::new(scope, serve_fast_status_key),
-    v8::Global::new(scope, serve_fast_body_key),
-    v8::Global::new(scope, serve_fast_header_kind_key),
-    v8::Global::new(scope, serve_fast_content_type_key),
-    v8::Global::new(scope, serve_fast_consumed_key),
     raw_no_request,
     state.borrow().waker.clone(),
   ));
@@ -5367,12 +5217,6 @@ pub fn op_http_serve_on<'scope, HTTP>(
   callback: v8::Local<'scope, v8::Function>,
   raw_no_request: bool,
   native_callback: v8::Local<'scope, v8::Function>,
-  serve_native_response_key: v8::Local<'scope, v8::Value>,
-  serve_fast_status_key: v8::Local<'scope, v8::Value>,
-  serve_fast_body_key: v8::Local<'scope, v8::Value>,
-  serve_fast_header_kind_key: v8::Local<'scope, v8::Value>,
-  serve_fast_content_type_key: v8::Local<'scope, v8::Value>,
-  serve_fast_consumed_key: v8::Local<'scope, v8::Value>,
 ) -> Result<(ResourceId, &'static str, String, bool), HttpNextError>
 where
   HTTP: HttpPropertyExtractor,
@@ -5390,12 +5234,6 @@ where
     isolate,
     callback_global,
     native_callback_global,
-    v8::Global::new(scope, serve_native_response_key),
-    v8::Global::new(scope, serve_fast_status_key),
-    v8::Global::new(scope, serve_fast_body_key),
-    v8::Global::new(scope, serve_fast_header_kind_key),
-    v8::Global::new(scope, serve_fast_content_type_key),
-    v8::Global::new(scope, serve_fast_consumed_key),
     raw_no_request,
     state.borrow().waker.clone(),
   ));

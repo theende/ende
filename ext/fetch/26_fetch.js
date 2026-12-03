@@ -59,6 +59,7 @@ const {
   abortedNetworkError,
   fromInnerResponse,
   networkError,
+  newInnerResponse,
   nullBodyStatus,
   redirectStatus,
   toInnerResponse,
@@ -420,23 +421,17 @@ async function mainFetch(req, recursive, terminator, inspectorCtx = null) {
     terminator[abortSignal.add](() => body.error(terminator.reason));
     processUrlList(req.urlList, req.urlListProcessed);
 
-    return {
-      headerList: [
-        ["content-length", String(req.blobUrlEntry.size)],
-        ["content-type", req.blobUrlEntry.type],
-      ],
-      status: 200,
-      statusMessage: "OK",
-      body,
-      type: "basic",
-      url() {
-        if (this.urlList.length == 0) return null;
-        return this.urlList[this.urlList.length - 1];
-      },
-      urlList: recursive
-        ? []
-        : [...new SafeArrayIterator(req.urlListProcessed)],
-    };
+    const response = newInnerResponse(200, "OK");
+    response.headerList = [
+      ["content-length", String(req.blobUrlEntry.size)],
+      ["content-type", req.blobUrlEntry.type],
+    ];
+    response.body = body;
+    response.type = "basic";
+    response.urlList = recursive
+      ? []
+      : [...new SafeArrayIterator(req.urlListProcessed)];
+    return response;
   }
 
   /** @type {ReadableStream<Uint8Array> | Uint8Array | null} */
@@ -617,19 +612,11 @@ async function mainFetch(req, recursive, terminator, inspectorCtx = null) {
   processUrlList(req.urlList, req.urlListProcessed);
 
   /** @type {InnerResponse} */
-  const response = {
-    headerList: resp.headers,
-    status: resp.status,
-    body: null,
-    bodyDecoded: resp.bodyDecoded,
-    statusMessage: resp.statusText,
-    type: "basic",
-    url() {
-      if (this.urlList.length == 0) return null;
-      return this.urlList[this.urlList.length - 1];
-    },
-    urlList: req.urlListProcessed,
-  };
+  const response = newInnerResponse(resp.status, resp.statusText);
+  response.headerList = resp.headers;
+  response.bodyDecoded = resp.bodyDecoded;
+  response.type = "basic";
+  response.urlList = req.urlListProcessed;
 
   // ---- Inspector: Network.responseReceived -------------------------------
   // Skip when we're about to follow a redirect: the 30x response becomes

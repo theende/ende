@@ -4,6 +4,12 @@ import {
   assertEquals,
   assertStringIncludes,
   assertThrows,
+  exerciseResponse,
+  internalResponseFieldNames,
+  isInnerResponse,
+  reachableThroughSymbols,
+  receiversOfObjectPrototypeAccessors,
+  responseSymbolSlots,
 } from "./test_util.ts";
 
 Deno.test(async function responseText() {
@@ -99,4 +105,98 @@ Deno.test(async function responseBodyUsed() {
   // .body getter is needed so we can test the faulty code path
   response.body;
   assert(response.bodyUsed);
+});
+
+Deno.test(function responseRejectsHeaderValueWithNewline() {
+  assertThrows(
+    () => new Response("x", { headers: { "content-type": "a\r\nb" } }),
+    TypeError,
+  );
+  assertThrows(
+    () => Response.json({}, { headers: { "content-type": "a\r\nb" } }),
+    TypeError,
+  );
+});
+
+Deno.test(function responseDoesNotExposeInternalState() {
+  // The internal response record and the state serve's fast paths read must
+  // stay out of reach of user code, for every way a Response is made.
+  class TaggedResponse extends Response {}
+  const original = new Response("hello", {
+    status: 201,
+    headers: { "x-test": "1" },
+  });
+  const responses = [
+    new Response(),
+    new Response("hello"),
+    new Response(new Uint8Array([1, 2])),
+    new Response("hello", { headers: { "content-type": "text/plain" } }),
+    original,
+    original.clone(),
+    Response.json({ a: 1 }),
+    Response.json({ a: 1 }, { status: 202 }),
+    Response.error(),
+    Response.redirect("http://foo/", 301),
+    new TaggedResponse("hello", { status: 203 }),
+  ];
+  for (const response of responses) {
+    assertEquals(responseSymbolSlots(response), []);
+    assertEquals(reachableThroughSymbols(response).filter(isInnerResponse), []);
+  }
+  assertEquals(original.status, 201);
+  assertEquals(original.headers.get("x-test"), "1");
+  assertEquals(responses[10].status, 203);
+});
+
+Deno.test(function responseBrandDoesNotBypassConstructor() {
+  // The WebIDL brand is an own symbol on every Response. Passing it back to
+  // the constructor must not make a Response that skipped its setup.
+  const brand = Object.getOwnPropertySymbols(new Response())[0];
+  assertThrows(() => new Response(brand as unknown as BodyInit), TypeError);
+});
+
+Deno.test(async function responseSubclassKeepsInternalState() {
+  class TaggedResponse extends Response {
+    tag = "tagged";
+  }
+  const response = new TaggedResponse("hello", { status: 201 });
+  assertEquals(response.tag, "tagged");
+  assertEquals(response.status, 201);
+  const cloned = response.clone();
+  assertEquals(await cloned.text(), "hello");
+  assertEquals(await response.text(), "hello");
+});
+
+Deno.test(async function frozenResponseKeepsWorking() {
+  const response = Object.freeze(Response.json({ a: 1 }));
+  assertEquals(response.headers.get("content-type"), "application/json");
+  assertEquals(await response.json(), { a: 1 });
+});
+
+Deno.test(async function responseInternalsDoNotReachObjectPrototypeAccessors() {
+  // A Response's internal record must not be handed to getters or setters
+  // user code installs on Object.prototype for fields the record lacks.
+  const userObjects = new WeakSet<object>();
+  const init = { status: 201, headers: { "x-test": "1" } };
+  userObjects.add(init);
+  userObjects.add(init.headers);
+  const data = { a: 1 };
+  userObjects.add(data);
+  const seen = await receiversOfObjectPrototypeAccessors(
+    internalResponseFieldNames,
+    async () => {
+      await exerciseResponse(new Response('{"a":1}', init));
+      await exerciseResponse(new Response('{"a":1}'));
+      await exerciseResponse(Response.json(data));
+      await exerciseResponse(Response.json(data, init));
+      void [Response.error().type, Response.redirect("http://foo/").status];
+    },
+  );
+  const leaked = seen.filter(({ receiver }) =>
+    typeof receiver !== "object" || receiver === null ||
+    !userObjects.has(receiver)
+  ).map(({ name, receiver }) =>
+    `${name} on ${(receiver as object)?.constructor?.name ?? "null-proto"}`
+  );
+  assertEquals(leaked, []);
 });

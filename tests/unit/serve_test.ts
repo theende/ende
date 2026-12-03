@@ -19,8 +19,11 @@ import {
   exerciseRequest,
   fail,
   internalRecordFieldNames,
+  internalResponseFieldNames,
+  isInnerResponse,
   reachableThroughSymbols,
   receiversOfObjectPrototypeAccessors,
+  responseSymbolSlots,
   tmpUnixSocketPath,
 } from "./test_util.ts";
 
@@ -189,6 +192,86 @@ Deno.test(
     const leaked = seen.map(({ name, receiver }) =>
       `${name} on ${(receiver as object)?.constructor?.name ?? "null-proto"}`
     );
+    assertEquals(leaked, []);
+    await server.shutdown();
+  },
+);
+
+// Responses a handler returns, one per serve fast path: static text, static
+// with a content type, prebuilt native, and the generic header-list path.
+function responseForPath(path: string): Response {
+  switch (path) {
+    case "/text":
+      return new Response("ok");
+    case "/json":
+      return Response.json({ a: 1 });
+    case "/native":
+      return new Response("ok", { status: 201, headers: { "x-a": "1" } });
+    case "/bytes":
+      return new Response(new Uint8Array([111, 107]), { status: 202 });
+    case "/stream":
+      return new Response(
+        ReadableStream.from([new Uint8Array([111]), new Uint8Array([107])]),
+      );
+    default: {
+      const response = new Response("ok", { headers: { "x-a": "1" } });
+      response.headers.get("x-a");
+      return response;
+    }
+  }
+}
+const responsePaths = ["/text", "/json", "/native", "/bytes", "/stream", "/"];
+
+Deno.test(
+  { permissions: { net: true } },
+  async function httpServerResponsesDoNotExposeInternalState() {
+    // Neither a Response a handler returned (after it was sent) nor a fetched
+    // one may expose the internal response record or serve's state for it.
+    const returned: Response[] = [];
+    await using server = await makeServer((req) => {
+      const response = responseForPath(new URL(req.url).pathname);
+      returned.push(response);
+      return response;
+    });
+    const fetched: Response[] = [];
+    for (const path of responsePaths) {
+      const resp = await fetch(`http://localhost:${servePort}${path}`);
+      fetched.push(resp);
+      assertEquals(await resp.text(), path === "/json" ? '{"a":1}' : "ok");
+    }
+    assertEquals(returned.length, responsePaths.length);
+    for (const response of [...returned, ...fetched]) {
+      assertEquals(responseSymbolSlots(response), []);
+      assertEquals(
+        reachableThroughSymbols(response).filter(isInnerResponse),
+        [],
+      );
+    }
+    await server.shutdown();
+  },
+);
+
+Deno.test(
+  { permissions: { net: true } },
+  async function httpServerResponseInternalsDoNotReachObjectPrototypeAccessors() {
+    // Serving a Response and fetching one must not hand an internal response
+    // record to getters or setters user code installs on Object.prototype.
+    await using server = await makeServer((req) =>
+      responseForPath(new URL(req.url).pathname)
+    );
+    const seen = await receiversOfObjectPrototypeAccessors(
+      [...internalResponseFieldNames, "then"],
+      async () => {
+        for (const path of responsePaths) {
+          const resp = await fetch(`http://localhost:${servePort}${path}`);
+          void [resp.type, resp.url, resp.status, resp.ok, [...resp.headers]];
+          await resp.clone().text();
+          await resp.text();
+        }
+      },
+    );
+    const leaked = seen.filter(({ receiver }) => isInnerResponse(receiver))
+      .map(({ name }) => name);
     assertEquals(leaked, []);
     await server.shutdown();
   },
@@ -4727,11 +4810,116 @@ Deno.test(
   },
 );
 
-// A frozen Response can't be sent; over HTTP/2 it must go to onError like
-// over HTTP/1.1, and the server must keep serving.
+// A header value Headers accepts but the response writers can't send (a
+// control byte) makes the response op throw. That must go to onError like any
+// handler failure, and the server must keep serving.
+function invalidHeaderValueServer(
+  options: { cert?: string; key?: string } = {},
+) {
+  const errors: string[] = [];
+  const listening = Promise.withResolvers<void>();
+  const server = Deno.serve({
+    ...options,
+    hostname: "127.0.0.1",
+    port: 0,
+    onListen: () => listening.resolve(),
+    onError: (err) => {
+      errors.push((err as Error).name);
+      return new Response("fallback", { status: 500 });
+    },
+  }, (req) => {
+    if (new URL(req.url).pathname === "/bad") {
+      return new Response("x", { headers: { "x-a": "a\x01b" } });
+    }
+    return new Response("ok");
+  });
+  return { server, errors, listening: listening.promise };
+}
+
+Deno.test(
+  { permissions: { net: true } },
+  async function httpServerInvalidHeaderValueGoesToOnError() {
+    const { server, errors, listening } = invalidHeaderValueServer();
+    await listening;
+    const url = `http://127.0.0.1:${server.addr.port}`;
+    for (const path of ["/bad", "/"]) {
+      const resp = await fetch(`${url}${path}`);
+      const expected = path === "/bad" ? [500, "fallback"] : [200, "ok"];
+      assertEquals([resp.status, await resp.text()], expected);
+    }
+    assertEquals(errors, ["TypeError"]);
+    await server.shutdown();
+  },
+);
+
+Deno.test(
+  { permissions: { net: true } },
+  async function httpServerInvalidHeaderValueOnUpgradeRequestGoesToOnError() {
+    // A request asking to upgrade takes the HTTP/1.1 path that dispatches to
+    // the generic (non-native) callback.
+    const { server, errors, listening } = invalidHeaderValueServer();
+    await listening;
+    const conn = await Deno.connect({
+      hostname: "127.0.0.1",
+      port: server.addr.port,
+    });
+    await conn.write(
+      new TextEncoder().encode(
+        "GET /bad HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n\r\n",
+      ),
+    );
+    let head = "";
+    const buf = new Uint8Array(1024);
+    while (!head.includes("\r\n\r\n")) {
+      const n = await conn.read(buf);
+      if (n === null) break;
+      head += new TextDecoder().decode(buf.subarray(0, n));
+    }
+    conn.close();
+    assert(head.startsWith("HTTP/1.1 500"), head);
+    const resp = await fetch(`http://127.0.0.1:${server.addr.port}/`);
+    assertEquals([resp.status, await resp.text()], [200, "ok"]);
+    assertEquals(errors, ["TypeError"]);
+    await server.shutdown();
+  },
+);
+
 Deno.test(
   { permissions: { net: true, read: true } },
-  async function httpServerHttp2FrozenResponseGoesToOnError() {
+  async function httpServerHttp2InvalidHeaderValueGoesToOnError() {
+    const { server, errors, listening } = invalidHeaderValueServer({
+      cert: Deno.readTextFileSync("tests/testdata/tls/localhost.crt"),
+      key: Deno.readTextFileSync("tests/testdata/tls/localhost.key"),
+    });
+    await listening;
+    const client = Deno.createHttpClient({
+      caCerts: [Deno.readTextFileSync("tests/testdata/tls/RootCA.pem")],
+      http1: false,
+      http2: true,
+    });
+    try {
+      for (const path of ["/bad", "/"]) {
+        const resp = await fetch(
+          `https://localhost:${server.addr.port}${path}`,
+          { client },
+        );
+        const expected = path === "/bad" ? [500, "fallback"] : [200, "ok"];
+        assertEquals([resp.status, await resp.text()], expected);
+      }
+      assertEquals(errors, ["TypeError"]);
+    } finally {
+      client.close();
+      await server.shutdown();
+    }
+  },
+);
+
+// Freezing a Response doesn't touch the state serve keeps for it, so over
+// HTTP/2 a frozen Response is sent as it is, and the server keeps serving.
+Deno.test(
+  { permissions: { net: true, read: true } },
+  async function httpServerHttp2FrozenResponseIsSent() {
     const listeningDeferred = Promise.withResolvers<void>();
     const ac = new AbortController();
     const cert = Deno.readTextFileSync("tests/testdata/tls/localhost.crt");
@@ -4772,10 +4960,14 @@ Deno.test(
         const resp = await fetch(`https://localhost:${servePort}${path}`, {
           client,
         });
-        const expected = path === "/" ? [200, "ok"] : [500, "fallback"];
+        const expected = path === "/frozen-201"
+          ? [201, "x"]
+          : path === "/frozen-200"
+          ? [200, "x"]
+          : [200, "ok"];
         assertEquals([resp.status, await resp.text()], expected);
       }
-      assertEquals(errors, ["TypeError", "TypeError"]);
+      assertEquals(errors, []);
     } finally {
       client.close();
       ac.abort();

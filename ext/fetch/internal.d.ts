@@ -48,8 +48,8 @@ declare module "ext:ende_fetch/21_formdata.js" {
 declare module "ext:ende_fetch/22_body.js" {
   function mixinBody(
     prototype: any,
-    bodySymbol: symbol,
-    mimeTypeSymbol: symbol,
+    getBody: (object: any) => InnerBody | null,
+    getMimeType: (object: any) => any,
   ): void;
   class InnerBody {
     constructor(stream?: ReadableStream<Uint8Array>);

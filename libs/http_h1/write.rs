@@ -380,7 +380,9 @@ fn response_version_bytes(version: Version) -> &'static [u8] {
   }
 }
 
-fn valid_header_name(name: &[u8]) -> bool {
+/// Whether `name` is a header field name the response writers accept: a
+/// non-empty token.
+pub fn valid_header_name(name: &[u8]) -> bool {
   !name.is_empty()
     && name.iter().all(|byte| {
       matches!(
@@ -406,7 +408,9 @@ fn valid_header_name(name: &[u8]) -> bool {
     })
 }
 
-fn valid_header_value(value: &[u8]) -> bool {
+/// Whether `value` is a header field value the response writers accept: no
+/// control bytes other than tab, so no CR or LF.
+pub fn valid_header_value(value: &[u8]) -> bool {
   value
     .iter()
     .all(|byte| matches!(*byte, b'\t' | b' '..=0x7e | 0x80..=0xff))

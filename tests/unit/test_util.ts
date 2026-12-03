@@ -1635,3 +1635,58 @@ export async function exerciseRequest(request: Request) {
   await request.clone().arrayBuffer();
   await request.json();
 }
+
+/**
+ * Field names the runtime's internal response records use, in addition to
+ * `internalRecordFieldNames`.
+ */
+export const internalResponseFieldNames = [
+  ...internalRecordFieldNames,
+  "aborted",
+  "bodyDecoded",
+  "error",
+  "status",
+  "statusMessage",
+  "type",
+];
+
+/**
+ * Whether `value` looks like the runtime's internal response record or its
+ * internal body.
+ */
+export function isInnerResponse(value: unknown): boolean {
+  return typeof value === "object" && value !== null &&
+    ((Object.hasOwn(value, "urlList") &&
+      Object.hasOwn(value, "statusMessage")) ||
+      Object.hasOwn(value, "streamOrStatic"));
+}
+
+/**
+ * Descriptions of the symbol-keyed own properties of `response` other than
+ * its WebIDL brand. Internal state there is reachable by user code.
+ */
+export function responseSymbolSlots(response: Response): string[] {
+  return Object.getOwnPropertySymbols(response)
+    .map((symbol) => symbol.description ?? "")
+    .filter((name) => name !== "[[webidl.brand]]");
+}
+
+// Exercises every Response getter and body method on `response`, which must
+// have a JSON body.
+export async function exerciseResponse(response: Response) {
+  void [
+    response.type,
+    response.url,
+    response.redirected,
+    response.status,
+    response.ok,
+    response.statusText,
+    response.bodyUsed,
+    [...response.headers],
+    response.headers.get("content-type"),
+  ];
+  const cloned = response.clone();
+  void [cloned.status, cloned.headers.get("x"), cloned.body];
+  await cloned.arrayBuffer();
+  await response.json();
+}
