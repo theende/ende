@@ -67,6 +67,14 @@ struct FsEventsResource {
   /// were dropped; drained by `op_fs_events_poll`, which surfaces the loss as
   /// a `flag: "rescan"` event.
   overflowed: Arc<AtomicBool>,
+  /// The watched paths, for [`drop_refused_paths`].
+  roots: Vec<WatchRoot>,
+}
+
+/// A watched path as the program gave it, and with symlinks resolved.
+struct WatchRoot {
+  path: PathBuf,
+  canonical: Option<PathBuf>,
 }
 
 impl FsEventsResource {
@@ -610,6 +618,13 @@ fn open_fs_events_resource(
     }
   }
 
+  let roots = resolved_paths
+    .iter()
+    .map(|path| WatchRoot {
+      path: path.clone(),
+      canonical: canonicalize_path(path),
+    })
+    .collect();
   let resource = FsEventsResource {
     receiver: AsyncRefCell::new(receiver),
     cancel: Default::default(),
@@ -617,6 +632,7 @@ fn open_fs_events_resource(
     id,
     watched: Mutex::new(watched),
     overflowed,
+    roots,
   };
   let rid = state.resource_table.add(resource);
   Ok(rid)
@@ -689,13 +705,79 @@ async fn op_fs_events_poll(
     }));
   }
 
-  let cancel = RcRef::map(resource, |r| &r.cancel);
-  let maybe_result = receiver.recv().or_cancel(cancel).await?;
-  match maybe_result {
-    Some(Ok(value)) => Ok(Some(value)),
-    Some(Err(err)) => Err(FsEventsError::Notify(JsNotifyError(err))),
-    None => Ok(None),
+  let cancel = RcRef::map(&resource, |r| &r.cancel);
+  loop {
+    let event = match receiver.recv().or_cancel(cancel.clone()).await? {
+      Some(Ok(event)) => event,
+      Some(Err(err)) => return Err(FsEventsError::Notify(JsNotifyError(err))),
+      None => return Ok(None),
+    };
+    let permissions = state.borrow().borrow::<PermissionsContainer>().clone();
+    if let Some(event) =
+      drop_refused_paths(&permissions, &resource.roots, event)
+    {
+      return Ok(Some(event));
+    }
   }
+}
+
+/// (Ende only.) Drops the paths of `event` the program may not read now,
+/// and the event when that leaves none. Otherwise a recursive watch on a
+/// folder reports the names of files in a denied, ignored or revoked folder
+/// inside it, and what happens to them. The watched paths themselves were
+/// checked when the watch opened, so while read access hasn't narrowed since,
+/// nothing is checked.
+///
+/// A path is checked as spelled under the watched path it is in: the OS may
+/// report it with symlinks resolved (macOS does), which the program's grant
+/// may not name.
+///
+/// A rename keeps its readable side: moving a file from a denied folder into
+/// a watched one reports a `rename` naming only where it arrived, which the
+/// program could see with `readDir` anyway, and says nothing of where it came
+/// from. Events that name no path are kept.
+///
+/// This runs here, on the program's thread, rather than in the watcher
+/// callback, so that it uses the permissions as they are now and as the
+/// program's thread (an extension's or a sandbox's) would check them.
+fn drop_refused_paths(
+  permissions: &PermissionsContainer,
+  roots: &[WatchRoot],
+  mut event: FsEvent,
+) -> Option<FsEvent> {
+  if event.paths.is_empty() || !permissions.read_may_be_narrowed() {
+    return Some(event);
+  }
+  event
+    .paths
+    .retain(|path| permissions.may_read(&spelled_under_root(path, roots)));
+  (!event.paths.is_empty()).then_some(event)
+}
+
+/// `path` as spelled under the watched path it is in, or as it is when it is
+/// in none.
+fn spelled_under_root<'a>(
+  path: &'a Path,
+  roots: &[WatchRoot],
+) -> Cow<'a, Path> {
+  for root in roots {
+    if path.starts_with(&root.path) {
+      return Cow::Borrowed(path);
+    }
+    let Some(rest) = root
+      .canonical
+      .as_ref()
+      .and_then(|canonical| path.strip_prefix(canonical).ok())
+    else {
+      continue;
+    };
+    return Cow::Owned(if rest.as_os_str().is_empty() {
+      root.path.clone()
+    } else {
+      root.path.join(rest)
+    });
+  }
+  Cow::Borrowed(path)
 }
 
 #[cfg(test)]
@@ -771,6 +853,127 @@ mod tests {
       err.kind,
     );
     assert_eq!(JsNotifyError(err).get_class(), "NotFound");
+  }
+
+  fn permissions(
+    allow_read: Vec<&Path>,
+    deny_read: Vec<&Path>,
+  ) -> PermissionsContainer {
+    let strings = |paths: Vec<&Path>| {
+      paths
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+    };
+    let parser = ende_permissions::RuntimePermissionDescriptorParser::new(
+      sys_traits::impls::RealSys,
+    );
+    let permissions = ende_permissions::Permissions::from_options(
+      &parser,
+      &ende_permissions::PermissionsOptions {
+        allow_read: Some(strings(allow_read)),
+        deny_read: Some(strings(deny_read)),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    PermissionsContainer::new(Arc::new(parser), permissions)
+  }
+
+  fn watch_root(path: &Path) -> WatchRoot {
+    WatchRoot {
+      path: path.to_path_buf(),
+      canonical: canonicalize_path(path),
+    }
+  }
+
+  fn fs_event(kind: &'static str, paths: Vec<PathBuf>) -> FsEvent {
+    FsEvent {
+      kind,
+      paths,
+      flag: None,
+    }
+  }
+
+  #[test]
+  fn drops_an_event_whose_paths_are_all_refused() {
+    let dir = test_util::TempDir::new();
+    let root = dir.path().to_path_buf();
+    let secret = root.join("secret");
+    let permissions = permissions(vec![&root], vec![&secret]);
+
+    let event = fs_event("create", vec![secret.join("a.txt"), secret.clone()]);
+    assert!(
+      drop_refused_paths(&permissions, &[watch_root(&root)], event).is_none()
+    );
+  }
+
+  #[test]
+  fn keeps_the_readable_side_of_a_rename_out_of_a_refused_folder() {
+    let dir = test_util::TempDir::new();
+    let root = dir.path().to_path_buf();
+    let secret = root.join("secret");
+    let public = root.join("public");
+    let permissions = permissions(vec![&root], vec![&secret]);
+
+    let event =
+      fs_event("rename", vec![secret.join("a.txt"), public.join("a.txt")]);
+    let event =
+      drop_refused_paths(&permissions, &[watch_root(&root)], event).unwrap();
+    assert_eq!(event.kind, "rename");
+    assert_eq!(event.paths, vec![public.join("a.txt")]);
+  }
+
+  #[test]
+  fn drops_a_path_whose_read_access_was_revoked() {
+    let dir = test_util::TempDir::new();
+    let root = dir.path().to_path_buf();
+    let secret = root.join("secret");
+    let public = root.join("public");
+    let permissions = permissions(vec![&root, &public], vec![]);
+    permissions
+      .revoke_read(Some(&secret.to_string_lossy()))
+      .unwrap();
+
+    let event =
+      fs_event("rename", vec![secret.join("a.txt"), public.join("a.txt")]);
+    let event =
+      drop_refused_paths(&permissions, &[watch_root(&root)], event).unwrap();
+    assert_eq!(event.paths, vec![public.join("a.txt")]);
+  }
+
+  // macOS reports event paths with symlinks resolved, so a path under a
+  // watch root given through a symlink is checked as spelled under the root.
+  #[cfg(unix)]
+  #[test]
+  fn checks_a_resolved_path_as_spelled_under_its_watch_root() {
+    let dir = test_util::TempDir::new();
+    dir.create_dir_all("real/secret");
+    dir.symlink_dir("real", "link");
+    let link = dir.path().join("link").to_path_buf();
+    let root = watch_root(&link);
+    let real = root.canonical.clone().unwrap();
+    let permissions = permissions(vec![&link], vec![&link.join("secret")]);
+
+    let event = fs_event(
+      "create",
+      vec![real.join("a.txt"), real.join("secret").join("b.txt")],
+    );
+    let event = drop_refused_paths(&permissions, &[root], event).unwrap();
+    // The event keeps the path as reported.
+    assert_eq!(event.paths, vec![real.join("a.txt")]);
+  }
+
+  #[test]
+  fn keeps_an_event_that_names_no_path() {
+    let dir = test_util::TempDir::new();
+    let root = dir.path().to_path_buf();
+    let permissions = permissions(vec![&root], vec![&root.join("secret")]);
+
+    let event = fs_event("other", vec![]);
+    assert!(
+      drop_refused_paths(&permissions, &[watch_root(&root)], event).is_some()
+    );
   }
 
   #[test]

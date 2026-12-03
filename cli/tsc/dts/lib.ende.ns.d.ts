@@ -3896,6 +3896,12 @@ declare namespace Ende {
    *
    * Requires `allow-read` permission.
    *
+   * Events don't name paths the program may not read: a path under a
+   * `--deny-read` or `--ignore-read` rule, or whose read access was revoked,
+   * is left out of an event's `paths`, and an event with no path left isn't
+   * reported. A rename out of a denied
+   * directory reports only where the file arrived. (Ende only.)
+   *
    * @tags allow-read
    * @category File System
    */

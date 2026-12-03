@@ -2136,6 +2136,8 @@ pub struct UnaryPermission<TAllowDesc: AllowDescriptor> {
   flag_denied_global: bool,
   flag_ignored_global: bool,
   prompt_denied_global: bool,
+  /// Whether a grant was revoked. (Ende only; see [`Self::may_narrow`].)
+  revoked: bool,
   descriptors: UnaryPermissionDescriptors<TAllowDesc>,
   prompt: bool,
 }
@@ -2147,6 +2149,7 @@ impl<TAllowDesc: AllowDescriptor> Default for UnaryPermission<TAllowDesc> {
       flag_denied_global: Default::default(),
       flag_ignored_global: Default::default(),
       prompt_denied_global: Default::default(),
+      revoked: Default::default(),
       descriptors: Default::default(),
       prompt: Default::default(),
     }
@@ -2160,6 +2163,7 @@ impl<TAllowDesc: AllowDescriptor> Clone for UnaryPermission<TAllowDesc> {
       flag_denied_global: self.flag_denied_global,
       flag_ignored_global: self.flag_ignored_global,
       prompt_denied_global: self.prompt_denied_global,
+      revoked: self.revoked,
       descriptors: self.descriptors.clone(),
       prompt: self.prompt,
     }
@@ -2185,6 +2189,16 @@ impl<
       && !self.flag_ignored_global
       && !self.descriptors.has_any_denied_or_ignored()
       && !has_broker()
+  }
+
+  /// Whether access may be narrower than what was granted: a deny or
+  /// ignore flag or a refused prompt is set here, or a grant was revoked.
+  fn may_narrow(&self) -> bool {
+    self.flag_denied_global
+      || self.flag_ignored_global
+      || self.prompt_denied_global
+      || self.revoked
+      || self.descriptors.has_any_denied_or_ignored()
   }
 
   pub fn check_all_api(
@@ -2363,6 +2377,7 @@ impl<
     &mut self,
     desc: Option<&TAllowDesc::QueryDesc<'_>>,
   ) -> PermissionState {
+    self.revoked = true;
     match desc {
       Some(desc) => {
         self.descriptors.revoke_granted(desc);
@@ -8360,6 +8375,46 @@ impl PermissionsContainer {
     self.query_app(own, |app| app.query_read(path))
   }
 
+  /// (Ende only.) Whether read access may be narrower than it was when a
+  /// path was checked: a `--deny-read` or `--ignore-read` rule or a refused
+  /// prompt is set, or a grant was revoked, here or in the app this
+  /// container is chained to. While it isn't, a path inside a folder whose
+  /// read access was checked is readable without asking [`Self::may_read`].
+  pub fn read_may_be_narrowed(&self) -> bool {
+    self.inner.lock().read.may_narrow()
+      || self
+        .app
+        .as_ref()
+        .is_some_and(|app| app.current().read_may_be_narrowed())
+  }
+
+  /// (Ende only.) Whether a read query for `path` is granted, wholly or but
+  /// for a deny rule inside it, here and in the app this container is
+  /// chained to. Never prompts: a path that would prompt isn't readable. As
+  /// [`Self::query_read`], but for any path, not only UTF-8 ones.
+  pub fn may_read(&self, path: &Path) -> bool {
+    self.own_may_read(path)
+      && self
+        .app
+        .as_ref()
+        .is_none_or(|app| app.current().may_read(path))
+  }
+
+  fn own_may_read(&self, path: &Path) -> bool {
+    let inner = self.inner.lock();
+    if inner.read.is_allow_all() {
+      return true;
+    }
+    let Ok(desc) = self.descriptor_parser.parse_path_query(Cow::Borrowed(path))
+    else {
+      return false;
+    };
+    matches!(
+      inner.read.query(Some(&desc.into_read())),
+      PermissionState::Granted | PermissionState::GrantedPartial
+    )
+  }
+
   #[inline(always)]
   pub fn query_write(
     &self,
@@ -8955,6 +9010,118 @@ mod tests {
     })
     .join()
     .unwrap()
+  }
+
+  #[test]
+  fn may_read_leaves_out_denied_and_ignored_paths_and_their_contents() {
+    let perms = container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(vec!["/watched/secret".to_string()]),
+      ignore_read: Some(vec!["/watched/ignored".to_string()]),
+      ..Default::default()
+    });
+    assert!(!perms.may_read(Path::new("/watched/secret")));
+    assert!(!perms.may_read(Path::new("/watched/secret/a.txt")));
+    assert!(!perms.may_read(Path::new("/watched/ignored/a.txt")));
+    // The folder that holds them, and what is beside them, stay readable.
+    assert!(perms.may_read(Path::new("/watched")));
+    assert!(perms.may_read(Path::new("/watched/public/a.txt")));
+    assert!(perms.may_read(Path::new("/watched/secret2")));
+  }
+
+  #[test]
+  fn may_read_leaves_out_a_refused_prompt() {
+    let parser = TestPermissionDescriptorParser;
+    let perms = container(PermissionsOptions {
+      allow_read: Some(vec!["/watched".to_string()]),
+      ..Default::default()
+    });
+    let secret = parser
+      .parse_path_query(Cow::Borrowed(Path::new("/watched/secret")))
+      .unwrap()
+      .into_read();
+    perms
+      .inner
+      .lock()
+      .read
+      .insert_prompt_denied(Some(secret.as_deny()));
+    assert!(!perms.may_read(Path::new("/watched/secret")));
+    assert!(perms.may_read(Path::new("/watched/public")));
+  }
+
+  #[test]
+  fn may_read_leaves_out_a_path_that_would_prompt() {
+    let perms = container(PermissionsOptions {
+      allow_read: Some(vec!["/watched".to_string()]),
+      ..Default::default()
+    });
+    assert!(!perms.may_read(Path::new("/elsewhere/a.txt")));
+  }
+
+  #[test]
+  fn may_read_leaves_out_a_revoked_path() {
+    let perms = container(PermissionsOptions {
+      allow_read: Some(vec![
+        "/watched".to_string(),
+        "/watched/public".to_string(),
+      ]),
+      ..Default::default()
+    });
+    perms.revoke_read(Some("/watched/secret")).unwrap();
+    assert!(!perms.may_read(Path::new("/watched/secret/a.txt")));
+    assert!(perms.may_read(Path::new("/watched/public/a.txt")));
+  }
+
+  #[test]
+  fn may_read_follows_the_app_a_sandbox_is_chained_to() {
+    let app = AppPermissions::new(container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(vec!["/watched/secret".to_string()]),
+      ..Default::default()
+    }));
+    let sandbox = container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      ..Default::default()
+    })
+    .chained_to(app);
+    assert!(!sandbox.may_read(Path::new("/watched/secret/a.txt")));
+    assert!(sandbox.may_read(Path::new("/watched/public/a.txt")));
+  }
+
+  #[test]
+  fn read_may_be_narrowed_by_a_deny_an_ignore_a_refused_prompt_or_a_revoke() {
+    let granted = || {
+      container(PermissionsOptions {
+        allow_read: Some(vec!["/watched".to_string()]),
+        ..Default::default()
+      })
+    };
+    assert!(!granted().read_may_be_narrowed());
+
+    let revoked = granted();
+    revoked.revoke_read(Some("/watched/secret")).unwrap();
+    assert!(revoked.read_may_be_narrowed());
+
+    let denied = container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(vec!["/watched/secret".to_string()]),
+      ..Default::default()
+    });
+    assert!(denied.read_may_be_narrowed());
+
+    let ignored = container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      ignore_read: Some(vec!["/watched/secret".to_string()]),
+      ..Default::default()
+    });
+    assert!(ignored.read_may_be_narrowed());
+
+    // In the app a sandbox is chained to, too.
+    assert!(
+      granted()
+        .chained_to(AppPermissions::new(denied))
+        .read_may_be_narrowed()
+    );
   }
 
   #[test]

@@ -1,0 +1,21 @@
+{
+  "tempDir": true,
+  "tests": {
+    // (Ende only.) A recursive watch on a folder doesn't report what happens
+    // in a denied folder inside it: no file names, no activity.
+    "deny_read": {
+      "args": "run --allow-read=. --deny-read=./watched/secret --allow-write main.ts",
+      "output": "main.out"
+    },
+    "ignore_read": {
+      "args": "run --allow-read=. --ignore-read=./watched/secret --allow-write main.ts",
+      "output": "main.out"
+    },
+    // Revoking read access to `watched/secret` revokes the grant for `.`
+    // that holds it too; `watched/public` keeps its own.
+    "revoke_read": {
+      "args": "run --allow-read=.,./watched/public --allow-write main.ts revoke",
+      "output": "main.out"
+    }
+  }
+}
