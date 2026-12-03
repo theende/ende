@@ -1,8 +1,13 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 import {
+  assert,
   assertEquals,
   assertStringIncludes,
   assertThrows,
+  exerciseRequest,
+  internalRecordFieldNames,
+  reachableThroughSymbols,
+  receiversOfObjectPrototypeAccessors,
 } from "./test_util.ts";
 
 Deno.test(async function fromInit() {
@@ -189,4 +194,60 @@ Deno.test(function requestCloneCopiesAllProperties() {
   assertEquals(cloned.mode, "cors");
   assertEquals(cloned.referrer, "http://example.com/");
   assertEquals(cloned.referrerPolicy, "strict-origin");
+});
+
+Deno.test(function requestDoesNotExposeInnerRequest() {
+  // The internal request record (method, header list, url list, body, client)
+  // must stay out of reach of user code, for every way a Request is made.
+  const isInnerRequest = (value: unknown) =>
+    typeof value === "object" && value !== null &&
+    Object.hasOwn(value, "urlList");
+  const original = new Request("http://foo/", {
+    method: "POST",
+    body: "hello",
+    headers: { "x-test": "1" },
+  });
+  const requests = [original, original.clone(), new Request(original)];
+  for (const request of requests) {
+    const reached = reachableThroughSymbols(request);
+    assert(reached.length > 1);
+    assertEquals(reached.filter(isInnerRequest), []);
+    assertEquals(request.url, "http://foo/");
+    assertEquals(request.headers.get("x-test"), "1");
+  }
+});
+
+Deno.test(async function requestSubclassKeepsInternalState() {
+  class TaggedRequest extends Request {
+    tag = "tagged";
+  }
+  const request = new TaggedRequest("http://foo/", {
+    method: "POST",
+    body: "hello",
+  });
+  assertEquals(request.tag, "tagged");
+  assertEquals(request.method, "POST");
+  assertEquals(request.url, "http://foo/");
+  const cloned = request.clone();
+  assertEquals(await cloned.text(), "hello");
+  assertEquals(await request.text(), "hello");
+});
+
+Deno.test(async function requestInternalsDoNotReachObjectPrototypeAccessors() {
+  // A Request's internal record must not be handed to getters or setters
+  // user code installs on Object.prototype for fields the record lacks.
+  const userObjects = new WeakSet<object>();
+  const init = { method: "POST", body: '{"a":1}' };
+  userObjects.add(init);
+  const seen = await receiversOfObjectPrototypeAccessors(
+    internalRecordFieldNames,
+    () => exerciseRequest(new Request("http://foo/", init)),
+  );
+  const leaked = seen.filter(({ receiver }) =>
+    typeof receiver !== "object" || receiver === null ||
+    !userObjects.has(receiver)
+  ).map(({ name, receiver }) =>
+    `${name} on ${(receiver as object)?.constructor?.name ?? "null-proto"}`
+  );
+  assertEquals(leaked, []);
 });

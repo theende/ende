@@ -16,7 +16,11 @@ import {
   curlRequest,
   execCode,
   execCode3,
+  exerciseRequest,
   fail,
+  internalRecordFieldNames,
+  reachableThroughSymbols,
+  receiversOfObjectPrototypeAccessors,
   tmpUnixSocketPath,
 } from "./test_util.ts";
 
@@ -135,23 +139,57 @@ Deno.test(
 
 Deno.test(
   { permissions: { net: true } },
-  async function httpServerRequestDoesNotExposeExternal() {
-    let innerRequest: object | undefined;
+  async function httpServerRequestDoesNotExposeInnerRequest() {
+    // The served request's internal record holds the raw request External and
+    // hands it to ops; user code must not be able to reach it (or its class).
+    const isInnerRequest = (value: unknown) =>
+      typeof value === "object" && value !== null &&
+      (value.constructor?.name === "InnerRequest" ||
+        typeof (value as Record<string, unknown>)._wantsUpgrade ===
+          "function");
+    let reachedFromRequest: unknown[] = [];
+    let reachedFromHeaders: unknown[] = [];
+    let host: string | null = null;
     await using server = await makeServer((req) => {
-      const requestSymbol = Object.getOwnPropertySymbols(req).find(
-        (symbol) => symbol.description === "request",
-      );
-      if (requestSymbol !== undefined) {
-        innerRequest = (req as unknown as Record<symbol, object>)[
-          requestSymbol
-        ];
-      }
+      reachedFromRequest = reachableThroughSymbols(req);
+      reachedFromHeaders = reachableThroughSymbols(req.headers);
+      host = req.headers.get("host");
       return new Response("ok");
     });
     const resp = await fetch(`http://localhost:${servePort}/`);
     await resp.text();
-    assert(innerRequest !== undefined);
-    assertEquals(Reflect.has(innerRequest, "external"), false);
+    assert(reachedFromRequest.length > 1);
+    assertEquals(reachedFromRequest.filter(isInnerRequest), []);
+    assertEquals(reachedFromHeaders.filter(isInnerRequest), []);
+    assertEquals(host, `localhost:${servePort}`);
+    await server.shutdown();
+  },
+);
+
+Deno.test(
+  { permissions: { net: true } },
+  async function httpServerRequestInternalsDoNotReachObjectPrototypeAccessors() {
+    // A served request's internal record (the InnerRequest holding the raw
+    // request External) must not be handed to getters or setters user code
+    // installs on Object.prototype for fields the record lacks.
+    let seen: { name: string; receiver: unknown }[] = [];
+    await using server = await makeServer(async (req) => {
+      seen = await receiversOfObjectPrototypeAccessors(
+        internalRecordFieldNames,
+        () => exerciseRequest(req),
+      );
+      return new Response("ok");
+    });
+    const resp = await fetch(`http://localhost:${servePort}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"a":1}',
+    });
+    assertEquals(await resp.text(), "ok");
+    const leaked = seen.map(({ name, receiver }) =>
+      `${name} on ${(receiver as object)?.constructor?.name ?? "null-proto"}`
+    );
+    assertEquals(leaked, []);
     await server.shutdown();
   },
 );

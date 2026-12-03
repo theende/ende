@@ -51,6 +51,7 @@ const {
   ArrayPrototypePush,
   ObjectHasOwn,
   ObjectPrototypeIsPrototypeOf,
+  ObjectSetPrototypeOf,
   PromisePrototype,
   PromisePrototypeCatch,
   PromiseResolve,
@@ -440,6 +441,12 @@ class InnerRequest {
     );
   }
 }
+
+// No prototype chain past InnerRequest.prototype: the Request getters read
+// optional fields (cacheMode, mode, ...) this class lacks, and those reads must
+// not reach a getter user code put on Object.prototype, which would receive
+// the InnerRequest (and with it the request External) as `this`.
+ObjectSetPrototypeOf(InnerRequest.prototype, null);
 
 class CallbackContext {
   abortController;

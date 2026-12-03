@@ -57,7 +57,6 @@ const { markNotSerializable } = core.loadExtScript(
 );
 const { internalRidSymbol } = core;
 
-const _request = Symbol("request");
 const _headers = Symbol("headers");
 const _getHeaders = Symbol("get headers");
 const _headersCache = Symbol("headers cache");
@@ -129,7 +128,10 @@ function newInnerRequest(method, url, headerList, body, maybeBlob) {
   ) {
     blobUrlEntry = blobFromObjectUrl(url);
   }
+  // No prototype: a field read the record lacks must not reach a getter user
+  // code put on Object.prototype, which would receive the record as `this`.
   return {
+    __proto__: null,
     methodInner: method,
     get method() {
       return this.methodInner;
@@ -199,7 +201,9 @@ function cloneInnerRequest(request, skipBody = false) {
     body = request.body.clone();
   }
 
+  // No prototype, as in `newInnerRequest`.
   const cloned = {
+    __proto__: null,
     method: request.method,
     headerList,
     body,
@@ -289,9 +293,25 @@ function validateAndNormalizeMethod(m) {
   return m;
 }
 
+/**
+ * Set by `Request`'s static block, which can read its private field.
+ * @type {(request: Request) => InnerRequest | undefined}
+ */
+let toInnerRequest;
+/**
+ * @type {(
+ *   inner: InnerRequest,
+ *   guard: "request" | "immutable" | "request-no-cors" | "response" | "none",
+ * ) => Request}
+ */
+let fromInnerRequest;
+
 class Request {
+  // A private field, not a symbol slot: `Object.getOwnPropertySymbols` would
+  // hand user code the inner request (for served requests, the
+  // `InnerRequest` that passes the raw request External to ops).
   /** @type {InnerRequest} */
-  [_request];
+  #request;
   /** @type {Headers} */
   [_headersCache];
   [_getHeaders];
@@ -307,7 +327,7 @@ class Request {
       if (getHeaders !== undefined && getHeaders !== null) {
         this[_headersCache] = getHeaders();
       } else {
-        const inner = this[_request];
+        const inner = this.#request;
         const guard = this[_headersGuard];
         if (typeof inner.header !== "function") {
           this[_headersCache] = headersFromHeaderList(inner.headerList, guard);
@@ -340,7 +360,7 @@ class Request {
     if (signal === undefined) {
       const signal = newSignal();
       this[_signalCache] = signal;
-      this[_request].onCancel?.(() => {
+      this.#request.onCancel?.(() => {
         signal[signalAbort](
           new DOMException(MESSAGE_REQUEST_CANCELLED, "AbortError"),
         );
@@ -359,7 +379,7 @@ class Request {
     return extractMimeType(values);
   }
   get [_body]() {
-    return this[_request].body;
+    return this.#request.body;
   }
 
   /**
@@ -405,7 +425,7 @@ class Request {
       if (!ObjectPrototypeIsPrototypeOf(RequestPrototype, input)) {
         throw new TypeError("Unreachable");
       }
-      const originalReq = input[_request];
+      const originalReq = input.#request;
       // fold in of step 12 from below
       request = cloneInnerRequest(originalReq, true);
       request.redirectCount = 0; // reset to 0 - cloneInnerRequest copies the value
@@ -522,7 +542,7 @@ class Request {
     }
 
     // 28.
-    this[_request] = request;
+    this.#request = request;
 
     // 29 & 30.
     if (signal !== null) {
@@ -596,7 +616,7 @@ class Request {
     if (this[_method]) {
       return this[_method];
     }
-    this[_method] = this[_request].method;
+    this[_method] = this.#request.method;
     return this[_method];
   }
 
@@ -606,7 +626,7 @@ class Request {
       return this[_url];
     }
 
-    this[_url] = this[_request].url();
+    this[_url] = this.#request.url();
     return this[_url];
   }
 
@@ -617,37 +637,37 @@ class Request {
 
   get redirect() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].redirectMode;
+    return this.#request.redirectMode;
   }
 
   get cache() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].cacheMode ?? "default";
+    return this.#request.cacheMode ?? "default";
   }
 
   get credentials() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].credentialsMode ?? "same-origin";
+    return this.#request.credentialsMode ?? "same-origin";
   }
 
   get integrity() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].integrity ?? "";
+    return this.#request.integrity ?? "";
   }
 
   get keepalive() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].keepalive ?? false;
+    return this.#request.keepalive ?? false;
   }
 
   get mode() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].mode ?? "cors";
+    return this.#request.mode ?? "cors";
   }
 
   get referrer() {
     webidl.assertBranded(this, RequestPrototype);
-    const referrer = this[_request].referrer;
+    const referrer = this.#request.referrer;
     if (referrer === undefined || referrer === "client") {
       return "about:client";
     }
@@ -659,7 +679,7 @@ class Request {
 
   get referrerPolicy() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_request].referrerPolicy ?? "";
+    return this.#request.referrerPolicy ?? "";
   }
 
   get signal() {
@@ -673,7 +693,7 @@ class Request {
     if (this[_body] && this[_body].unusable()) {
       throw new TypeError("Body is unusable");
     }
-    const clonedReq = cloneInnerRequest(this[_request]);
+    const clonedReq = cloneInnerRequest(this.#request);
 
     const materializedSignal = this[_signal];
     const clonedSignal = createDependentAbortSignal(
@@ -682,11 +702,24 @@ class Request {
     );
 
     const request = new Request(_brand);
-    request[_request] = clonedReq;
+    request.#request = clonedReq;
     request[_signalCache] = clonedSignal;
     headerListFromHeaders(this[_headers]);
     request[_headersGuard] = guardFromHeaders(this[_headers]);
     return request;
+  }
+
+  static {
+    toInnerRequest = (request) =>
+      typeof request === "object" && request !== null && #request in request
+        ? request.#request
+        : undefined;
+    fromInnerRequest = (inner, guard) => {
+      const request = new Request(_brand);
+      request.#request = inner;
+      request[_headersGuard] = guard;
+      return request;
+    };
   }
 
   [SymbolFor("Deno.privateCustomInspect")](inspect, inspectOptions) {
@@ -717,7 +750,7 @@ ObjectDefineProperty(RequestPrototype, "json", {
   value: function json() {
     try {
       webidl.assertBranded(this, RequestPrototype);
-      const text = this[_request].consumeTextBody?.();
+      const text = toInnerRequest(this).consumeTextBody?.();
       if (text !== null && text !== undefined) {
         return PromiseResolve(JSONParse(text));
       }
@@ -833,14 +866,6 @@ webidl.converters["RequestInit"] = webidl.createDictionaryConverter(
   ],
 );
 
-/**
- * @param {Request} request
- * @returns {InnerRequest}
- */
-function toInnerRequest(request) {
-  return request[_request];
-}
-
 function requestHeadersExposed(request) {
   return request?.[_headersCache] !== undefined;
 }
@@ -849,18 +874,6 @@ function cacheRequestHeaders(request) {
   if (request?.[_headersCache] !== undefined) {
     headerListFromHeaders(request[_headersCache]);
   }
-}
-
-/**
- * @param {InnerRequest} inner
- * @param {"request" | "immutable" | "request-no-cors" | "response" | "none"} guard
- * @returns {Request}
- */
-function fromInnerRequest(inner, guard) {
-  const request = new Request(_brand);
-  request[_request] = inner;
-  request[_headersGuard] = guard;
-  return request;
 }
 
 const MESSAGE_REQUEST_CANCELLED = "The request has been cancelled.";

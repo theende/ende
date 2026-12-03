@@ -17,6 +17,7 @@ const {
   JSONParse,
   ObjectDefineProperties,
   ObjectPrototypeIsPrototypeOf,
+  ObjectSetPrototypeOf,
   PromisePrototypeCatch,
   SafeWeakMap,
   TypedArrayPrototypeGetBuffer,
@@ -285,6 +286,11 @@ class InnerBody {
     return proxy;
   }
 }
+
+// No prototype chain past InnerBody.prototype: a field write or read the body
+// lacks must not reach an accessor user code put on Object.prototype, which
+// would receive the body as `this`.
+ObjectSetPrototypeOf(InnerBody.prototype, null);
 
 /**
  * @param {any} prototype

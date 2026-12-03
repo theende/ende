@@ -1487,3 +1487,151 @@ export function iteratorProtocolViolations(
   if (reads !== 1) violations.push(`next read ${reads} times`);
   return violations;
 }
+
+/**
+ * Collects every value user code can reach from `root` by following
+ * symbol-keyed slots: own symbol data properties and symbol getters on the
+ * prototype chain, up to `depth` hops. Internal state kept in symbol slots is
+ * findable with `Object.getOwnPropertySymbols`, so tests use this to check
+ * that runtime internals stay out of reach.
+ */
+export function reachableThroughSymbols(root: object, depth = 3): unknown[] {
+  const seen = new Set<unknown>();
+  const visit = (value: unknown, hopsLeft: number) => {
+    if (
+      value === null ||
+      (typeof value !== "object" && typeof value !== "function") ||
+      seen.has(value)
+    ) {
+      return;
+    }
+    seen.add(value);
+    if (hopsLeft === 0) return;
+    let holder: object | null = value as object;
+    while (holder !== null && holder !== Object.prototype) {
+      for (const symbol of Object.getOwnPropertySymbols(holder)) {
+        const descriptor = Object.getOwnPropertyDescriptor(holder, symbol)!;
+        if (holder === value && "value" in descriptor) {
+          visit(descriptor.value, hopsLeft - 1);
+        } else if (descriptor.get !== undefined) {
+          try {
+            visit(descriptor.get.call(value), hopsLeft - 1);
+          } catch {
+            // A getter that throws on this receiver yields nothing.
+          }
+        }
+      }
+      holder = Object.getPrototypeOf(holder);
+    }
+  };
+  visit(root, depth);
+  return [...seen];
+}
+
+/**
+ * Field names the runtime's internal request/headers/body records use. When
+ * a record lacks one of these and inherits from `Object.prototype`, a getter
+ * or setter user code put on `Object.prototype` receives the record as `this`.
+ */
+export const internalRecordFieldNames = [
+  "_throwIfUpgraded",
+  "_wantsUpgrade",
+  "blobUrlEntry",
+  "body",
+  "cacheMode",
+  "clientRid",
+  "completed",
+  "consumeTextBody",
+  "consumed",
+  "credentialsMode",
+  "currentUrl",
+  "header",
+  "headerList",
+  "headerListInner",
+  "integrity",
+  "keepalive",
+  "method",
+  "methodInner",
+  "mode",
+  "onCancel",
+  "priority",
+  "redirectCount",
+  "redirectMode",
+  "referrer",
+  "referrerPolicy",
+  "remoteAddr",
+  "request",
+  "source",
+  "stream",
+  "streamOrStatic",
+  "url",
+  "urlList",
+  "urlListProcessed",
+];
+
+/**
+ * Runs `fn` with a getter and a setter on `Object.prototype` for each of
+ * `names`, and returns every receiver those accessors saw. The setter defines
+ * an own data property so assignments to ordinary objects still work.
+ */
+export async function receiversOfObjectPrototypeAccessors(
+  names: readonly string[],
+  fn: () => unknown,
+): Promise<{ name: string; receiver: unknown }[]> {
+  const seen: { name: string; receiver: unknown }[] = [];
+  for (const name of names) {
+    Object.defineProperty(Object.prototype, name, {
+      configurable: true,
+      get() {
+        seen.push({ name, receiver: this });
+        return undefined;
+      },
+      set(value) {
+        seen.push({ name, receiver: this });
+        Object.defineProperty(this, name, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
+  }
+  try {
+    await fn();
+  } finally {
+    for (const name of names) {
+      // deno-lint-ignore no-explicit-any
+      delete (Object.prototype as any)[name];
+    }
+  }
+  return seen;
+}
+
+// Exercises every Request getter and body method on `request`, which must
+// have a JSON body.
+export async function exerciseRequest(request: Request) {
+  void [
+    request.cache,
+    request.credentials,
+    request.integrity,
+    request.keepalive,
+    request.mode,
+    request.redirect,
+    request.referrer,
+    request.referrerPolicy,
+    request.signal.aborted,
+    request.url,
+    request.method,
+    request.bodyUsed,
+    request.body,
+    [...request.headers],
+    request.headers.get("content-type"),
+  ];
+  const cloned = request.clone();
+  const copied = new Request(cloned);
+  void [copied.cache, copied.mode, copied.url, copied.headers.get("x")];
+  await copied.text();
+  await request.clone().arrayBuffer();
+  await request.json();
+}

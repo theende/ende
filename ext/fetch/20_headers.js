@@ -42,7 +42,6 @@ const _iterableHeadersCache = Symbol("iterable headers cache");
 const _guard = Symbol("guard");
 const _headerListGetter = Symbol("header list getter");
 const _headerGet = Symbol("header get");
-const _headerTarget = Symbol("header target");
 const _brand = webidl.brand;
 const webidlConverterByteString = webidl.converters.ByteString;
 const webidlConverterSequenceByteString =
@@ -349,6 +348,10 @@ function getDecodeSplitHeader(list, name) {
   return values;
 }
 
+// Set by `Headers`'s static block, which can reach its private field.
+let headerTargetOf;
+let setHeaderTarget;
+
 class Headers {
   /** @type {HeaderList} */
   [_headerList] = [];
@@ -356,7 +359,9 @@ class Headers {
   [_lowerNames] = null;
   [_headerListGetter] = null;
   [_headerGet] = null;
-  [_headerTarget] = null;
+  // A private field, not a symbol slot: the target is a request's inner
+  // record, which `Object.getOwnPropertySymbols` would hand to user code.
+  #headerTarget = null;
   /** @type {"immutable" | "request" | "request-no-cors" | "response" | "none"} */
   [_guard];
 
@@ -417,6 +422,13 @@ class Headers {
     this[_iterableHeadersCache] = entries;
 
     return entries;
+  }
+
+  static {
+    headerTargetOf = (headers) => headers.#headerTarget;
+    setHeaderTarget = (headers, target) => {
+      headers.#headerTarget = target;
+    };
   }
 
   /** @param {HeadersInit} [init] */
@@ -499,7 +511,7 @@ class Headers {
       if (headerGet !== null) {
         return headerGet(name);
       }
-      const headerTarget = this[_headerTarget];
+      const headerTarget = this.#headerTarget;
       if (headerTarget !== null) {
         return headerTarget.header(name);
       }
@@ -516,7 +528,7 @@ class Headers {
     if (headerGet !== null) {
       return headerGet(name);
     }
-    const headerTarget = this[_headerTarget];
+    const headerTarget = this.#headerTarget;
     if (headerTarget !== null) {
       return headerTarget.header(name);
     }
@@ -712,7 +724,6 @@ function headersFromHeaderListLazy(headerList, guard, getHeader) {
   headers[_lowerNames] = null;
   headers[_headerListGetter] = headerList;
   headers[_headerGet] = getHeader;
-  headers[_headerTarget] = null;
   headers[_guard] = guard;
   return headers;
 }
@@ -723,7 +734,7 @@ function headersFromHeaderListLazyTarget(target, guard) {
   headers[_lowerNames] = null;
   headers[_headerListGetter] = null;
   headers[_headerGet] = null;
-  headers[_headerTarget] = target;
+  setHeaderTarget(headers, target);
   headers[_guard] = guard;
   return headers;
 }
@@ -747,13 +758,13 @@ function headersFromHeaderListLazyTarget(target, guard) {
 function headerListFromHeaders(headers) {
   let list = headers[_headerList];
   if (list === null) {
-    const target = headers[_headerTarget];
+    const target = headerTargetOf(headers);
     list = target === null ? headers[_headerListGetter]() : target.headerList;
     headers[_headerList] = list;
     headers[_lowerNames] = null;
     headers[_headerListGetter] = null;
     headers[_headerGet] = null;
-    headers[_headerTarget] = null;
+    setHeaderTarget(headers, null);
   }
   return list;
 }
