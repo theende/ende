@@ -297,3 +297,56 @@ Deno.test(
     Deno.removeSync(tempDir, { recursive: true });
   },
 );
+
+// copyFile copies files, not folders, on every platform and whatever the
+// folder's size (on macOS a large folder used to be cloned whole). Nothing
+// is created at the destination.
+Deno.test(
+  { permissions: { read: true, write: true } },
+  function copyFileSyncDirectoryThrows() {
+    const tempDir = Deno.makeTempDirSync();
+    const fromDir = join(tempDir, "dir");
+    const toPath = join(tempDir, "copy");
+    Deno.mkdirSync(fromDir);
+    writeFileString(join(fromDir, "a.txt"), "a");
+    assertThrows(() => Deno.copyFileSync(fromDir, toPath), TypeError);
+    assertThrows(() => Deno.lstatSync(toPath), Deno.errors.NotFound);
+    Deno.removeSync(tempDir, { recursive: true });
+  },
+);
+
+Deno.test(
+  { permissions: { read: true, write: true } },
+  async function copyFileDirectoryThrows() {
+    const tempDir = await Deno.makeTempDir();
+    const fromDir = join(tempDir, "dir");
+    const toPath = join(tempDir, "copy");
+    await Deno.mkdir(fromDir);
+    writeFileString(join(fromDir, "a.txt"), "a");
+    await assertRejects(() => Deno.copyFile(fromDir, toPath), TypeError);
+    assertThrows(() => Deno.lstatSync(toPath), Deno.errors.NotFound);
+    await Deno.remove(tempDir, { recursive: true });
+  },
+);
+
+// Files on both sides of the 128 KiB line (macOS clones the larger ones)
+// still copy, also over an existing destination.
+Deno.test(
+  { permissions: { read: true, write: true } },
+  async function copyFileSmallAndLargeFiles() {
+    const tempDir = Deno.makeTempDirSync();
+    for (const size of [1, 128 * 1024, 128 * 1024 + 1, 1024 * 1024]) {
+      const data = new Uint8Array(size).map((_, i) => i % 251);
+      const fromFilename = join(tempDir, `from_${size}`);
+      const toSync = join(tempDir, `to_sync_${size}`);
+      const toAsync = join(tempDir, `to_async_${size}`);
+      Deno.writeFileSync(fromFilename, data);
+      Deno.writeTextFileSync(toSync, "existing");
+      Deno.copyFileSync(fromFilename, toSync);
+      await Deno.copyFile(fromFilename, toAsync);
+      assertEquals(Deno.readFileSync(toSync), data);
+      assertEquals(Deno.readFileSync(toAsync), data);
+    }
+    Deno.removeSync(tempDir, { recursive: true });
+  },
+);

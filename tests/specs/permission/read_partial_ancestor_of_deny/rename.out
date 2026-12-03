@@ -1,0 +1,6 @@
+renameSync parent: NotCapable: Requires read access to "[WILDLINE]parent" and everything inside it, but a path inside it is denied
+rename parent: NotCapable: Requires read access to "[WILDLINE]parent" and everything inside it, but a path inside it is denied
+moved exists: false
+parent is a directory: true
+rename file beside denied path: ok
+rename unrelated folder: a

@@ -149,6 +149,11 @@ fn denied_message(
         .flatten()
       {
         Some(reason) => format!("Requires {access}, which {reason}"),
+        // (Ende only.) A strict check (rename, recursive remove) of a folder
+        // that holds a denied path: a flag wouldn't help.
+        None if state == PermissionState::DeniedPartial => format!(
+          "Requires {access} and everything inside it, but a path inside it is denied"
+        ),
         None => {
           format!("Requires {access}, {}", format_permission_error(name))
         }
@@ -6210,6 +6215,19 @@ impl HandleChecks {
     Ok(checked)
   }
 
+  /// As [`PermissionsContainer::check_read`] (strict: a denied read path
+  /// inside `path` denies it too), against the root's opener.
+  pub fn check_read<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    api_name: &str,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    self
+      .opener
+      .check_read(path, api_name)
+      .map_err(handle_denial)
+  }
+
   /// As [`PermissionsContainer::check_write`] (strict: a denied path inside
   /// `path` denies it too), against the root's opener.
   pub fn check_write<'a>(
@@ -6909,6 +6927,43 @@ impl PermissionsContainer {
       // skip checking for special permissions because we consider
       // write_partial as WriteNoFollow because it's only used for
       // fs::remove
+      Ok(CheckedPath {
+        path: PathWithRequested {
+          path: desc.0.path,
+          requested: desc.0.requested.map(Cow::Owned),
+        },
+        canonicalized: false,
+      })
+    }
+  }
+
+  /// Strict read check: every path below the query must be readable, so a
+  /// denied or ignored read path inside it denies it too. For operations
+  /// that carry everything inside a folder along, like a rename, where the
+  /// partial check `check_open` uses would let denied files move somewhere
+  /// readable. (Ende only.)
+  #[inline(always)]
+  fn own_check_read<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    api_name: &str,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    let mut inner = self.inner.lock();
+    let inner = &mut inner.read;
+    if inner.is_allow_all() {
+      write_audit(ReadQueryDescriptor::flag_name(), &path);
+      Ok(CheckedPath {
+        path: PathWithRequested {
+          path,
+          requested: None,
+        },
+        canonicalized: false,
+      })
+    } else {
+      let desc = self.descriptor_parser.parse_path_query(path)?.into_read();
+      inner
+        .check(&desc, Some(api_name))
+        .map_err(ignored_to_not_found)?;
       Ok(CheckedPath {
         path: PathWithRequested {
           path: desc.0.path,
@@ -8004,6 +8059,24 @@ impl PermissionsContainer {
     let own = self.own_check_write_all(api_name);
     self.explained(own, |c| c.own_check_write_all(api_name).is_ok())?;
     self.check_app(|app| app.check_write_all(api_name))
+  }
+
+  /// Strict read check (see `own_check_read`): a denied or ignored read
+  /// path inside `path` denies it too. (Ende only.)
+  #[inline(always)]
+  pub fn check_read<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    api_name: &str,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    if self.app.is_none() {
+      return self.own_check_read(path, api_name);
+    }
+    let own = self.own_check_read(path.clone(), api_name);
+    let checked = self
+      .explained(own, |c| c.own_check_read(path.clone(), api_name).is_ok())?;
+    self.check_app(|app| app.check_read(path, api_name))?;
+    Ok(checked)
   }
 
   #[inline(always)]
@@ -11979,6 +12052,61 @@ mod tests {
         )
         .is_err()
     );
+  }
+
+  // A rename moves everything inside a folder, so it needs the strict read
+  // check: an ancestor of a denied or ignored read path is refused, while
+  // `check_open` (single-path ops) allows it. (Ende only.)
+  #[test]
+  fn test_check_read_strict_for_rename() {
+    let parser = TestPermissionDescriptorParser;
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![]),
+        deny_read: Some(svec!["/foo/bar"]),
+        ignore_read: Some(svec!["/baz/qux"]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), perms);
+
+    for ancestor in ["/foo", "/", "/baz"] {
+      let err = perms
+        .check_read(Cow::Borrowed(Path::new(ancestor)), "Ende.renameSync()")
+        .unwrap_err();
+      assert!(
+        matches!(
+          err,
+          PermissionCheckError::PermissionDenied(PermissionDeniedError {
+            state: PermissionState::DeniedPartial,
+            ..
+          })
+        ),
+        "{ancestor}: {err:?}"
+      );
+      perms
+        .check_open(
+          Cow::Borrowed(Path::new(ancestor)),
+          OpenAccessKind::ReadNoFollow,
+          Some("api"),
+        )
+        .unwrap();
+    }
+    assert!(
+      perms
+        .check_read(Cow::Borrowed(Path::new("/foo/bar/x")), "api")
+        .is_err()
+    );
+    // An ignored path itself reads as missing, as for `check_open`.
+    assert!(matches!(
+      perms.check_read(Cow::Borrowed(Path::new("/baz/qux")), "api"),
+      Err(PermissionCheckError::Io(_))
+    ));
+    perms
+      .check_read(Cow::Borrowed(Path::new("/foo/other")), "api")
+      .unwrap();
   }
 
   #[test]

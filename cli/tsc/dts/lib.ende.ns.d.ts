@@ -3170,8 +3170,9 @@ declare namespace Ende {
    * they are. It's always an error to rename anything to a non-empty directory.
    *
    * Requires `allow-read` and `allow-write` permissions.
-   * Write access must cover everything inside `oldpath`: a `--deny-write`
-   * scope below it denies the rename.
+   * Read and write access must cover everything inside `oldpath`: a
+   * `--deny-read`, `--ignore-read` or `--deny-write` scope below it denies
+   * the rename.
    *
    * @tags allow-read, allow-write
    * @category File System
@@ -3197,8 +3198,9 @@ declare namespace Ende {
    * directory.
    *
    * Requires `allow-read` and `allow-write` permissions.
-   * Write access must cover everything inside `oldpath`: a `--deny-write`
-   * scope below it denies the rename.
+   * Read and write access must cover everything inside `oldpath`: a
+   * `--deny-read`, `--ignore-read` or `--deny-write` scope below it denies
+   * the rename.
    *
    * @tags allow-read, allow-write
    * @category File System
@@ -3474,7 +3476,8 @@ declare namespace Ende {
 
   /** Copies the contents and permissions of one file to another specified path,
    * by default creating a new file if needed, else overwriting. Fails if target
-   * path is a directory or is unwritable.
+   * path is a directory or is unwritable, and with a `TypeError` if the source
+   * isn't a file (a directory, for example).
    *
    * ```ts
    * await Ende.copyFile("from.txt", "to.txt");
@@ -3494,7 +3497,8 @@ declare namespace Ende {
 
   /** Synchronously copies the contents and permissions of one file to another
    * specified path, by default creating a new file if needed, else overwriting.
-   * Fails if target path is a directory or is unwritable.
+   * Fails if target path is a directory or is unwritable, and with a
+   * `TypeError` if the source isn't a file (a directory, for example).
    *
    * ```ts
    * Ende.copyFileSync("from.txt", "to.txt");

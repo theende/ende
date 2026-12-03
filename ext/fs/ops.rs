@@ -841,10 +841,14 @@ pub fn op_fs_rename_sync(
     Some("Ende.renameSync()"),
   )?;
   // Renaming a directory moves everything inside it, so a deny scope below
-  // `oldpath` blocks the rename, as for a recursive remove. Stricter than
-  // upstream Deno, which only checks `oldpath` itself.
+  // `oldpath` blocks the rename, as for a recursive remove: a write deny,
+  // and a read deny too, or the denied files could be read at their new
+  // place. Stricter than upstream Deno, which only checks `oldpath` itself.
+  // `newpath` needs no read check: what lands there was readable already.
   permissions
     .check_write(Cow::Borrowed(oldpath_requested), "Ende.renameSync()")?;
+  permissions
+    .check_read(Cow::Borrowed(oldpath_requested), "Ende.renameSync()")?;
   let newpath_requested = Path::new(newpath);
   let newpath = permissions.check_open(
     Cow::Borrowed(newpath_requested),
@@ -946,7 +950,9 @@ pub async fn op_fs_rename_async(
       Some("Ende.rename()"),
     )?;
     // See op_fs_rename_sync: a deny scope below `oldpath` blocks the rename.
-    permissions.check_write(Cow::Owned(oldpath_requested), "Ende.rename()")?;
+    permissions
+      .check_write(Cow::Borrowed(&oldpath_requested), "Ende.rename()")?;
+    permissions.check_read(Cow::Owned(oldpath_requested), "Ende.rename()")?;
     let newpath_requested = PathBuf::from(newpath);
     let newpath = permissions.check_open(
       Cow::Owned(newpath_requested.clone()),

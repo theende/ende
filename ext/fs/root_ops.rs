@@ -187,6 +187,9 @@ enum Check {
   Open(OpenAccessKind),
   /// For a recursive remove: a denied path *inside* it blocks it too.
   WriteStrict,
+  /// For a rename: a denied read path *inside* it blocks it too, or the
+  /// denied files could be read at their new place. (Ende only.)
+  ReadStrict,
 }
 
 fn not_capable(api: &str, option: &str) -> FsOpsError {
@@ -259,6 +262,9 @@ fn check(
         Check::WriteStrict => {
           handle.check_write(Cow::Owned(path), api)?;
         }
+        Check::ReadStrict => {
+          handle.check_read(Cow::Owned(path), api)?;
+        }
       }
     }
     return Ok(());
@@ -270,6 +276,9 @@ fn check(
       }
       Check::WriteStrict => {
         permissions.check_write(Cow::Owned(path), api)?;
+      }
+      Check::ReadStrict => {
+        permissions.check_read(Cow::Owned(path), api)?;
       }
     }
   }
@@ -1459,10 +1468,11 @@ pub async fn op_fs_root_read_dir_async(
 
 /// `from` needs read and write, and a denied path inside it (a directory
 /// carries what's in it along) blocks the rename too, as for a recursive
-/// remove.
-const RENAME_FROM: [Check; 2] = [
+/// remove: a write deny, and a read deny too.
+const RENAME_FROM: [Check; 3] = [
   Check::Open(OpenAccessKind::ReadWriteNoFollow),
   Check::WriteStrict,
+  Check::ReadStrict,
 ];
 
 /// `to` needs write, and a denied path inside it blocks the rename too:

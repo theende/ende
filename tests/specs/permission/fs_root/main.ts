@@ -94,6 +94,11 @@ async function run(): Promise<string> {
       root.renameSync("d", "d2");
       return "renamed";
     }
+    case "rename_d_async": {
+      await using root = await Deno.openRoot("data", { write: true });
+      await root.rename("d", "d2");
+      return "renamed";
+    }
     case "plain_rename_d": {
       Deno.renameSync("data/d", "data/d2");
       return "renamed";

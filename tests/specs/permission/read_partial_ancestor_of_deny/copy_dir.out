@@ -1,0 +1,4 @@
+copyFileSync folder: TypeError
+copyFile folder: TypeError
+parent_copy exists: false
+copyFile file: other

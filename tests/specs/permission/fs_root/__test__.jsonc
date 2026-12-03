@@ -92,16 +92,38 @@
     // Renaming a directory moves what is inside it, denied paths included.
     "rename_dir_with_denied_inside": {
       "args": "run --quiet --no-prompt --unstable-fs --allow-read --allow-write --deny-write=data/d/secret main.ts rename_d",
-      "output": "NotCapable: Requires write access to \"[WILDLINE]d\", run again with the --allow-write flag\n"
+      "output": "NotCapable: Requires write access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
     },
     // Plain Ende.rename follows the same rule (stricter than upstream Deno).
     "plain_rename_dir_with_denied_inside": {
       "args": "run --quiet --no-prompt --allow-read --allow-write --deny-write=data/d/secret main.ts plain_rename_d",
-      "output": "NotCapable: Requires write access to \"[WILDLINE]d\", run again with the --allow-write flag\n"
+      "output": "NotCapable: Requires write access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
     },
     "plain_rename_dir_with_denied_inside_async": {
       "args": "run --quiet --no-prompt --allow-read --allow-write --deny-write=data/d/secret main.ts plain_rename_d_async",
-      "output": "NotCapable: Requires write access to \"[WILDLINE]d\", run again with the --allow-write flag\n"
+      "output": "NotCapable: Requires write access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
+    },
+    // (Ende only.) The same for a deny-read path inside: the moved files
+    // could be read at their new place.
+    "rename_dir_with_denied_read_inside": {
+      "args": "run --quiet --no-prompt --unstable-fs --allow-read --allow-write --deny-read=data/d/secret main.ts rename_d",
+      "output": "NotCapable: Requires read access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
+    },
+    "rename_dir_with_denied_read_inside_async": {
+      "args": "run --quiet --no-prompt --unstable-fs --allow-read --allow-write --deny-read=data/d/secret main.ts rename_d_async",
+      "output": "NotCapable: Requires read access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
+    },
+    "plain_rename_dir_with_denied_read_inside": {
+      "args": "run --quiet --no-prompt --allow-read --allow-write --deny-read=data/d/secret main.ts plain_rename_d",
+      "output": "NotCapable: Requires read access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
+    },
+    "plain_rename_dir_with_denied_read_inside_async": {
+      "args": "run --quiet --no-prompt --allow-read --allow-write --deny-read=data/d/secret main.ts plain_rename_d_async",
+      "output": "NotCapable: Requires read access to \"[WILDLINE]d\" and everything inside it, but a path inside it is denied\n"
+    },
+    "rename_allowed_beside_denied_read": {
+      "args": "run --quiet --no-prompt --unstable-fs --allow-read --allow-write --deny-read=data/secret main.ts rename_d_async",
+      "output": "renamed\n"
     },
     "plain_rename_allowed": {
       "args": "run --quiet --no-prompt --allow-read --allow-write --deny-write=data/secret main.ts plain_rename_d",

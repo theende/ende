@@ -20,6 +20,45 @@
           "output": "recursive_remove.out"
         }
       ]
+    },
+    // (Ende only.) Renaming a folder carries a denied path inside it along.
+    "rename_blocked_by_denied_read_descendant": {
+      "steps": [
+        {
+          "args": "run --allow-write setup_tree.ts",
+          "output": "setup_tree.out"
+        },
+        {
+          "args": "run --allow-read --allow-write --deny-read=parent/denied rename.ts",
+          "output": "rename.out"
+        }
+      ]
+    },
+    "rename_blocked_by_ignored_read_descendant": {
+      "steps": [
+        {
+          "args": "run --allow-write setup_tree.ts",
+          "output": "setup_tree.out"
+        },
+        {
+          "args": "run --allow-read --allow-write --ignore-read=parent/denied rename.ts",
+          "output": "rename.out"
+        }
+      ]
+    },
+    // (Ende only.) copyFile refuses a folder, so it can't copy a denied path
+    // inside one.
+    "copy_file_of_folder_with_denied_read_descendant": {
+      "steps": [
+        {
+          "args": "run --allow-write setup_tree.ts",
+          "output": "setup_tree.out"
+        },
+        {
+          "args": "run --allow-read --allow-write --deny-read=parent/denied copy_dir.ts",
+          "output": "copy_dir.out"
+        }
+      ]
     }
   }
 }

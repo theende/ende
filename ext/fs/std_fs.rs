@@ -699,77 +699,116 @@ fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
     );
   }
 
+  // (Ende only.) Copy from the file opened here, checked to be a regular
+  // file: a folder is refused rather than cloned whole (with any denied
+  // path inside it), and a path swapped after the check can't be copied
+  // instead. This matches `std::fs::copy` on Linux and its error.
   #[cfg(target_os = "macos")]
   {
     use std::ffi::CString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
 
-    use libc::clonefile;
-    use libc::stat;
-    use libc::unlink;
+    let mut from_file = fs::File::open(from)?;
+    let from_metadata = from_file.metadata()?;
+    if !from_metadata.is_file() {
+      return Err(not_a_file_error().into());
+    }
 
-    let from_str = CString::new(from.as_os_str().as_encoded_bytes())
-      .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let to_str = CString::new(to.as_os_str().as_encoded_bytes())
-      .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let perm = from_metadata.permissions();
+    let open_to = || -> io::Result<fs::File> {
+      let to_file = fs::OpenOptions::new()
+        // create the file with the correct mode right away
+        .mode(perm.mode())
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(to)?;
+      if to_file.metadata()?.is_file() {
+        // Set the correct file permissions, in case the file already
+        // existed. Don't set the permissions on already existing non-files
+        // like pipes/FIFOs or device nodes.
+        to_file.set_permissions(perm.clone())?;
+      }
+      Ok(to_file)
+    };
 
-    // SAFETY: `from` and `to` are valid C strings.
-    // std::fs::copy does open() + fcopyfile() on macOS. We try to use
-    // clonefile() instead, which is more efficient.
-    unsafe {
-      let mut st = std::mem::zeroed();
-      let ret = stat(from_str.as_ptr(), &mut st);
+    if from_metadata.len() > 128 * 1024 {
+      let to_str = CString::new(to.as_os_str().as_encoded_bytes())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+      // SAFETY: `to_str` is a valid C string and `from_file` an open file.
+      unsafe {
+        // Try unlink. If it fails, we are going to try fclonefileat()
+        // anyway.
+        let _ = libc::unlink(to_str.as_ptr());
+        if libc::fclonefileat(
+          from_file.as_raw_fd(),
+          libc::AT_FDCWD,
+          to_str.as_ptr(),
+          0,
+        ) == 0
+        {
+          return Ok(());
+        }
+      }
+      // Cloning failed (another volume, not APFS): fcopyfile() from the
+      // same file, as std::fs::copy() does.
+      let to_file = open_to()?;
+      let flags = if to_file.metadata()?.is_file() {
+        libc::COPYFILE_METADATA | libc::COPYFILE_DATA
+      } else {
+        libc::COPYFILE_DATA
+      };
+      // SAFETY: both are open files; a null state is allowed.
+      let ret = unsafe {
+        libc::fcopyfile(
+          from_file.as_raw_fd(),
+          to_file.as_raw_fd(),
+          std::ptr::null_mut(),
+          flags,
+        )
+      };
       if ret != 0 {
         return Err(io::Error::last_os_error().into());
       }
-
-      if st.st_size > 128 * 1024 {
-        // Try unlink. If it fails, we are going to try clonefile() anyway.
-        let _ = unlink(to_str.as_ptr());
-        // Matches rust stdlib behavior for io::copy.
-        // https://github.com/rust-lang/rust/blob/3fdd578d72a24d4efc2fe2ad18eec3b6ba72271e/library/std/src/sys/unix/fs.rs#L1613-L1616
-        if clonefile(from_str.as_ptr(), to_str.as_ptr(), 0) == 0 {
-          return Ok(());
-        }
-      } else {
-        // Do a regular copy. fcopyfile() is an overkill for < 128KB
-        // files.
-        let mut buf = [0u8; 128 * 1024];
-        let mut from_file = fs::File::open(from)?;
-        let perm = from_file.metadata()?.permissions();
-
-        let mut to_file = fs::OpenOptions::new()
-          // create the file with the correct mode right away
-          .mode(perm.mode())
-          .write(true)
-          .create(true)
-          .truncate(true)
-          .open(to)?;
-        let writer_metadata = to_file.metadata()?;
-        if writer_metadata.is_file() {
-          // Set the correct file permissions, in case the file already existed.
-          // Don't set the permissions on already existing non-files like
-          // pipes/FIFOs or device nodes.
-          to_file.set_permissions(perm)?;
-        }
-        loop {
-          let nread = from_file.read(&mut buf)?;
-          if nread == 0 {
-            break;
-          }
-          to_file.write_all(&buf[..nread])?;
-        }
-        return Ok(());
-      }
+      return Ok(());
     }
 
-    // clonefile() failed, fall back to std::fs::copy().
+    // A regular copy. fcopyfile() is an overkill for < 128KB files.
+    let mut buf = [0u8; 128 * 1024];
+    let mut to_file = open_to()?;
+    loop {
+      let nread = from_file.read(&mut buf)?;
+      if nread == 0 {
+        break;
+      }
+      to_file.write_all(&buf[..nread])?;
+    }
+    Ok(())
   }
 
-  fs::copy(from, to)?;
+  // (Ende only.) CopyFileExW refuses a folder too; refuse it first so the
+  // error is the one Linux and macOS give.
+  #[cfg(not(target_os = "macos"))]
+  {
+    #[cfg(windows)]
+    if fs::metadata(from)?.is_dir() {
+      return Err(not_a_file_error().into());
+    }
+    fs::copy(from, to)?;
+    Ok(())
+  }
+}
 
-  Ok(())
+/// The error `std::fs::copy` gives on Linux for a source that isn't a
+/// regular file.
+#[cfg(any(target_os = "macos", windows))]
+fn not_a_file_error() -> io::Error {
+  io::Error::new(
+    io::ErrorKind::InvalidInput,
+    "the source path is neither a regular file nor a symlink to a regular file",
+  )
 }
 
 fn cp(from: &Path, to: &Path) -> FsResult<()> {
@@ -1465,4 +1504,42 @@ pub fn open_options_for_checked_path(
   }
 
   opts
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // copyFile copies files, not folders: a folder source is refused before
+  // anything is created at `to`, whatever the folder's size (on macOS a large
+  // one used to be cloned whole, denied paths inside it included).
+  #[test]
+  fn copy_file_refuses_a_directory() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let from = tmp.path().join("dir");
+    let to = tmp.path().join("copy");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("a.txt"), "a").unwrap();
+
+    let err = copy_file(&from, &to).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+      fs::symlink_metadata(&to).is_err(),
+      "nothing created at `to`"
+    );
+  }
+
+  #[test]
+  fn copy_file_copies_small_and_large_files() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for size in [1, 128 * 1024, 128 * 1024 + 1, 1024 * 1024] {
+      let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+      let from = tmp.path().join(format!("from_{size}"));
+      let to = tmp.path().join(format!("to_{size}"));
+      fs::write(&from, &data).unwrap();
+      fs::write(&to, "existing").unwrap();
+      copy_file(&from, &to).unwrap();
+      assert_eq!(fs::read(&to).unwrap(), data);
+    }
+  }
 }
