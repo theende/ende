@@ -46,6 +46,7 @@ use ende_runtime::ende_fs::FileSystem;
 use ende_runtime::ende_os::ExitCode;
 use ende_runtime::ende_os::OpExitCallbacks;
 use ende_runtime::ende_permissions::CheckSpecifierKind;
+use ende_runtime::ende_permissions::PermissionState;
 use ende_runtime::ende_permissions::Permissions;
 use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_tls::RootCertStoreProvider;
@@ -141,6 +142,29 @@ impl EmbeddedModuleLoader {
       .permissions
       .check_specifier(specifier, CheckSpecifierKind::Dynamic)
       .map_err(JsErrorBox::from_err)
+  }
+
+  /// (Ende only.) Whether the error printer may read `specifier`: an
+  /// external source map, or a file a map names, whose line an error would
+  /// show. Embedded files are the program's own. A file that would come from
+  /// the host file system only with read access, as the program itself
+  /// would need, so a map can't show a line of any file. Never prompts.
+  fn may_read_for_source_map(&self, specifier: &Url) -> bool {
+    if specifier.scheme() != "file" {
+      return true;
+    }
+    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+      return false;
+    };
+    if self.shared.vfs.file_entry(&path).is_ok() {
+      return true;
+    }
+    path.to_str().is_some_and(|path| {
+      matches!(
+        self.permissions.query_read(Some(path)),
+        Ok(PermissionState::Granted)
+      )
+    })
   }
 
   fn resolve_inner(
@@ -532,6 +556,9 @@ impl ModuleLoader for EmbeddedModuleLoader {
     source_map_url: &str,
   ) -> Option<Cow<'_, [u8]>> {
     let url = Url::parse(source_map_url).ok()?;
+    if !self.may_read_for_source_map(&url) {
+      return None;
+    }
     let data = self.shared.modules.read(&url).ok()??;
     Some(Cow::Owned(data.data.to_vec()))
   }
@@ -546,6 +573,9 @@ impl ModuleLoader for EmbeddedModuleLoader {
     line_number: usize,
   ) -> Option<String> {
     let specifier = Url::parse(file_name).ok()?;
+    if !self.may_read_for_source_map(&specifier) {
+      return None;
+    }
     let data = self.shared.modules.read(&specifier).ok()??;
 
     let source = String::from_utf8_lossy(&data.data);

@@ -1,0 +1,36 @@
+{
+  "tempDir": true,
+  // A compiled binary's error printer reads a file a source map names from
+  // disk only if the binary may read it.
+  "steps": [
+    {
+      "if": "unix",
+      "args": "run --allow-read --allow-write make_main.js",
+      "output": ""
+    },
+    {
+      "if": "unix",
+      "args": "compile --no-prompt --output hidden main.js",
+      "output": "[WILDCARD]"
+    },
+    {
+      "if": "unix",
+      "args": "compile --no-prompt --allow-read=secret/secret.txt --output shown main.js",
+      "output": "[WILDCARD]"
+    },
+    {
+      "if": "unix",
+      "commandName": "./hidden",
+      "args": [],
+      "output": "hidden.out",
+      "exitCode": 1
+    },
+    {
+      "if": "unix",
+      "commandName": "./shown",
+      "args": [],
+      "output": "shown.out",
+      "exitCode": 1
+    }
+  ]
+}

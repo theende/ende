@@ -498,6 +498,8 @@
     },
     // A stack trace from the emitted JS points at the .ts source through the
     // linked map, on the line before type erasure.
+    // An ende.json puts dist/ and source_map_trace/ in one project folder,
+    // so the error printer may read the source the map names.
     "source_map_separate_stack_trace": {
       "steps": [
         {
@@ -505,7 +507,35 @@
           "output": "[WILDCARD]throws.js.map\n"
         },
         {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.writeTextFileSync('ende.json', '{}\\n')"
+          ],
+          "output": ""
+        },
+        {
           "args": "run dist/throws.js",
+          "output": "source_map_separate_stack_trace.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    // Without one, the project folder is dist/ and the source is outside it:
+    // the stack is still mapped, but the line isn't shown without read access.
+    "source_map_separate_stack_trace_outside_project": {
+      "steps": [
+        {
+          "args": "transpile source_map_trace/throws.ts --outdir dist --source-map separate",
+          "output": "[WILDCARD]throws.js.map\n"
+        },
+        {
+          "args": "run --no-prompt dist/throws.js",
+          "output": "source_map_separate_stack_trace_hidden.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --no-prompt --allow-read=source_map_trace dist/throws.js",
           "output": "source_map_separate_stack_trace.out",
           "exitCode": 1
         }

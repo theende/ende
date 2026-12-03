@@ -1,0 +1,59 @@
+{
+  "tempDir": true,
+  // The error printer reads a file named by a source map (to map a location,
+  // or to show the line an error points at) only if the program may read it:
+  // with read access, or from inside the project folder, where it could
+  // import the file anyway. A map can't make it show a line of any file.
+  "tests": {
+    "inline_map_outside_hidden": {
+      "args": "run --no-prompt app/inline.js",
+      "output": "secret_hidden.out",
+      "exitCode": 1
+    },
+    "inline_map_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.txt app/inline.js",
+      "output": "secret_shown.out",
+      "exitCode": 1
+    },
+    "external_map_outside_hidden": {
+      "args": "run --no-prompt app/external.js",
+      "output": "secret_hidden.out",
+      "exitCode": 1
+    },
+    "external_map_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.txt app/external.js",
+      "output": "secret_shown.out",
+      "exitCode": 1
+    },
+    "map_file_outside_not_read": {
+      "args": "run --no-prompt app/map_outside.js",
+      "output": "map_outside_hidden.out",
+      "exitCode": 1
+    },
+    "map_file_outside_allowed": {
+      "args": "run --no-prompt --allow-read=outside app/map_outside.js",
+      "output": "secret_shown.out",
+      "exitCode": 1
+    },
+    "blob_worker_map_hidden": {
+      "args": "run --no-prompt app/worker.js",
+      "output": "worker_hidden.out",
+      "exitCode": 1
+    },
+    "blob_worker_map_allowed": {
+      "args": "run --no-prompt --allow-read=outside/secret.txt app/worker.js",
+      "output": "worker_shown.out",
+      "exitCode": 1
+    },
+    "inside_shown": {
+      "args": "run --no-prompt app/inside.js",
+      "output": "inside_shown.out",
+      "exitCode": 1
+    },
+    "inside_denied_hidden": {
+      "args": "run --no-prompt --deny-read=app/inside.txt app/inside.js",
+      "output": "inside_hidden.out",
+      "exitCode": 1
+    }
+  }
+}

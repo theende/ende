@@ -62,6 +62,7 @@ use ende_resolver::loader::LoadedModuleOrAsset;
 use ende_runtime::code_cache;
 use ende_runtime::ende_permissions::CheckSpecifierKind;
 use ende_runtime::ende_permissions::PermissionCheckError;
+use ende_runtime::ende_permissions::PermissionState;
 use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_permissions::ProjectFolder;
 use ende_runtime::ende_web::Blob;
@@ -1619,6 +1620,34 @@ impl<TGraphContainer: ModuleGraphContainer>
       })
   }
 
+  /// (Ende only.) Whether the error printer may read `specifier`, a local
+  /// file no module of the graph holds: an external source map, or a file a
+  /// map names, whose line an error would show. Only if the program could
+  /// read it itself: with read access, or, for the app's own code, from
+  /// inside the project folder, which it may import without any. Otherwise a
+  /// map could show a line of any file on stderr. Never prompts.
+  fn may_read_for_source_map(&self, specifier: &ModuleSpecifier) -> bool {
+    if specifier.scheme() != "file" {
+      return true;
+    }
+    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+      return false;
+    };
+    let Some(path_str) = path.to_str() else {
+      return false;
+    };
+    match self.permissions.query_read(Some(path_str)) {
+      Ok(PermissionState::Granted) => true,
+      Ok(PermissionState::Prompt) => {
+        self.extension_name.is_none()
+          && self.sandbox.is_none()
+          && !self.shared.is_lint
+          && self.shared.project_folder.contains(&path)
+      }
+      _ => false,
+    }
+  }
+
   /// For a sandbox's worker, whether `specifier` is one of its sandbox's
   /// modules, as the app's graph holds them.
   fn in_own_sandbox(&self, specifier: &ModuleSpecifier) -> bool {
@@ -2307,6 +2336,9 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
     source_map_url: &str,
   ) -> Option<Cow<'_, [u8]>> {
     let specifier = resolve_url(source_map_url).ok()?;
+    if !self.0.may_read_for_source_map(&specifier) {
+      return None;
+    }
 
     if let Ok(Some(file)) = self
       .0
@@ -2349,6 +2381,9 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
       }
       None => {
         // Not in graph, try to read from file system (for source-mapped original files)
+        if !self.0.may_read_for_source_map(&specifier) {
+          return None;
+        }
         if let Ok(Some(file)) = self
           .0
           .shared

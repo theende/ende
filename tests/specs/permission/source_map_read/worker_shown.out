@@ -1,0 +1,6 @@
+error: Uncaught (in worker "") (in promise) Error: boom
+SOURCEMAP_SECRET = hunter2
+^
+    at file:///[WILDCARD]/outside/secret.txt:2:1
+error: Uncaught (in promise) Error: Unhandled error in child worker.
+    at Worker.#pollControl (ext:runtime/11_workers.js:[WILDCARD])

@@ -1,0 +1,4 @@
+error: Uncaught (in promise) Error: boom
+throw new Error("boom");
+      ^
+    at file:///[WILDCARD]/app/map_outside.js:3:7

@@ -1,0 +1,4 @@
+error: Uncaught (in promise) Error: boom
+SOURCEMAP_SECRET = hunter2
+^
+    at file:///[WILDCARD]/secret/secret.txt:2:1

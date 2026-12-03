@@ -1,0 +1,2 @@
+error: Uncaught (in promise) Error: boom
+    at file:///[WILDCARD]/app/inside.txt:2:1
