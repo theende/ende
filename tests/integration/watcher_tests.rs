@@ -1737,6 +1737,11 @@ async fn test_watch_doc() {
     .arg("test")
     .arg("--config")
     .arg(util::ende_config_path())
+    // (Ende only.) The import map's `@ende/assert` is outside the project.
+    .arg(format!(
+      "--allow-read={}",
+      util::tests_path().join("util/std")
+    ))
     .arg("--watch")
     .arg("--doc")
     .arg(t.path())
@@ -1882,6 +1887,11 @@ console.log("Hello world");
     .arg("test")
     .arg("--config")
     .arg(util::ende_config_path())
+    // (Ende only.) The import map's `@ende/assert` is outside the project.
+    .arg(format!(
+      "--allow-read={}",
+      util::tests_path().join("util/std")
+    ))
     .arg("--watch")
     .arg("--doc")
     .arg(t.path())
