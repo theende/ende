@@ -7,9 +7,9 @@ import {
   exerciseResponse,
   internalResponseFieldNames,
   isInnerResponse,
+  ownSymbolSlots,
   reachableThroughSymbols,
   receiversOfObjectPrototypeAccessors,
-  responseSymbolSlots,
 } from "./test_util.ts";
 
 Deno.test(async function responseText() {
@@ -140,7 +140,7 @@ Deno.test(function responseDoesNotExposeInternalState() {
     new TaggedResponse("hello", { status: 203 }),
   ];
   for (const response of responses) {
-    assertEquals(responseSymbolSlots(response), []);
+    assertEquals(ownSymbolSlots(response), []);
     assertEquals(reachableThroughSymbols(response).filter(isInnerResponse), []);
   }
   assertEquals(original.status, 201);

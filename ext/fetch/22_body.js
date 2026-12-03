@@ -296,9 +296,11 @@ ObjectSetPrototypeOf(InnerBody.prototype, null);
  * @param {any} prototype
  * @param {(object: any) => InnerBody | null} getBody
  * @param {(object: any) => any} getMimeType
+ * @param {(object: object) => boolean} isInstance whether the constructor ran
+ * for `object`; the WebIDL brand alone can be copied onto other objects
  * @returns {void}
  */
-function mixinBody(prototype, getBody, getMimeType) {
+function mixinBody(prototype, getBody, getMimeType, isInstance) {
   async function consumeBody(object, type) {
     webidl.assertBranded(object, prototype);
 
@@ -342,7 +344,10 @@ function mixinBody(prototype, getBody, getMimeType) {
           if (inner !== null) {
             return inner.consumed();
           }
-        } catch (_) {
+        } catch (error) {
+          // An object that only carries the brand fails here too, and that
+          // is an illegal invocation, not a closed request.
+          if (!isInstance(this)) throw error;
           // Request is closed.
           return true;
         }

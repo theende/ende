@@ -1,11 +1,12 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 import {
-  assert,
   assertEquals,
   assertStringIncludes,
   assertThrows,
   exerciseRequest,
   internalRecordFieldNames,
+  isInnerRequest,
+  ownSymbolSlots,
   reachableThroughSymbols,
   receiversOfObjectPrototypeAccessors,
 } from "./test_util.ts";
@@ -198,22 +199,69 @@ Deno.test(function requestCloneCopiesAllProperties() {
 
 Deno.test(function requestDoesNotExposeInnerRequest() {
   // The internal request record (method, header list, url list, body, client)
-  // must stay out of reach of user code, for every way a Request is made.
-  const isInnerRequest = (value: unknown) =>
-    typeof value === "object" && value !== null &&
-    Object.hasOwn(value, "urlList");
+  // and the state the getters cache (url, method, headers, signal) must stay
+  // out of reach of user code, for every way a Request is made.
+  class TaggedRequest extends Request {}
   const original = new Request("http://foo/", {
     method: "POST",
     body: "hello",
     headers: { "x-test": "1" },
   });
-  const requests = [original, original.clone(), new Request(original)];
+  const requests = [
+    original,
+    original.clone(),
+    new Request(original),
+    new TaggedRequest("http://foo/", { headers: { "x-test": "1" } }),
+  ];
   for (const request of requests) {
-    const reached = reachableThroughSymbols(request);
-    assert(reached.length > 1);
-    assertEquals(reached.filter(isInnerRequest), []);
+    // Fill the getters' caches first.
+    void [request.url, request.method, request.headers, request.signal];
+    assertEquals(ownSymbolSlots(request), []);
+    assertEquals(reachableThroughSymbols(request).filter(isInnerRequest), []);
     assertEquals(request.url, "http://foo/");
     assertEquals(request.headers.get("x-test"), "1");
+  }
+  assertEquals(ownSymbolSlots(new Request("http://x")), []);
+  // Only the public markers stay on the prototype; no internal accessors.
+  const publicSymbols = [
+    Symbol.toStringTag,
+    Symbol.for("Deno.privateCustomInspect"),
+    Symbol.for("Deno.nonSerializable"),
+  ];
+  const prototypeSymbols = Object.getOwnPropertySymbols(Request.prototype)
+    .filter((symbol) => !publicSymbols.includes(symbol))
+    .map((symbol) => symbol.description);
+  assertEquals(prototypeSymbols, []);
+});
+
+Deno.test(function requestBrandDoesNotBypassConstructor() {
+  // The WebIDL brand is an own symbol on every Request. Passing it back to
+  // the constructor must not make a Request that skipped its setup.
+  const brand = Object.getOwnPropertySymbols(new Request("http://x"))
+    .find((symbol) => symbol.description === "[[webidl.brand]]")!;
+  assertThrows(() => new Request(brand as unknown as string), TypeError);
+  class BrandedRequest extends Request {
+    constructor() {
+      super(brand as unknown as string);
+    }
+  }
+  assertThrows(() => new BrandedRequest(), TypeError);
+});
+
+Deno.test(function bodyUsedRejectsForgedBrandedObjects() {
+  // An object that only carries the WebIDL brand is not a Request or a
+  // Response, so reading bodyUsed on it throws, as reading body does.
+  for (const Class of [Request, Response]) {
+    const instance = Class === Request
+      ? new Request("http://x")
+      : new Response();
+    const brand = Object.getOwnPropertySymbols(instance)
+      .find((symbol) => symbol.description === "[[webidl.brand]]")!;
+    const forged = Object.create(Class.prototype);
+    forged[brand] = brand;
+    assertThrows(() => forged.bodyUsed, TypeError);
+    assertThrows(() => forged.body, TypeError);
+    assertEquals(instance.bodyUsed, false);
   }
 });
 

@@ -50,6 +50,7 @@ declare module "ext:ende_fetch/22_body.js" {
     prototype: any,
     getBody: (object: any) => InnerBody | null,
     getMimeType: (object: any) => any,
+    isInstance: (object: object) => boolean,
   ): void;
   class InnerBody {
     constructor(stream?: ReadableStream<Uint8Array>);

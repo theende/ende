@@ -20,10 +20,11 @@ import {
   fail,
   internalRecordFieldNames,
   internalResponseFieldNames,
+  isInnerRequest,
   isInnerResponse,
+  ownSymbolSlots,
   reachableThroughSymbols,
   receiversOfObjectPrototypeAccessors,
-  responseSymbolSlots,
   tmpUnixSocketPath,
 } from "./test_util.ts";
 
@@ -144,27 +145,35 @@ Deno.test(
   { permissions: { net: true } },
   async function httpServerRequestDoesNotExposeInnerRequest() {
     // The served request's internal record holds the raw request External and
-    // hands it to ops; user code must not be able to reach it (or its class).
-    const isInnerRequest = (value: unknown) =>
-      typeof value === "object" && value !== null &&
-      (value.constructor?.name === "InnerRequest" ||
-        typeof (value as Record<string, unknown>)._wantsUpgrade ===
-          "function");
+    // hands it to ops; user code must not be able to reach it (or its class),
+    // its body, or the state its getters read.
+    let slots: string[] = [];
     let reachedFromRequest: unknown[] = [];
     let reachedFromHeaders: unknown[] = [];
+    let url: string | null = null;
     let host: string | null = null;
-    await using server = await makeServer((req) => {
+    let text: string | null = null;
+    await using server = await makeServer(async (req) => {
+      void [req.url, req.method, req.headers, req.body];
+      slots = ownSymbolSlots(req);
       reachedFromRequest = reachableThroughSymbols(req);
       reachedFromHeaders = reachableThroughSymbols(req.headers);
+      url = req.url;
       host = req.headers.get("host");
+      text = await req.text();
       return new Response("ok");
     });
-    const resp = await fetch(`http://localhost:${servePort}/`);
+    const resp = await fetch(`http://localhost:${servePort}/`, {
+      method: "POST",
+      body: "hello",
+    });
     await resp.text();
-    assert(reachedFromRequest.length > 1);
+    assertEquals(slots, []);
     assertEquals(reachedFromRequest.filter(isInnerRequest), []);
     assertEquals(reachedFromHeaders.filter(isInnerRequest), []);
+    assertEquals(url, `http://localhost:${servePort}/`);
     assertEquals(host, `localhost:${servePort}`);
+    assertEquals(text, "hello");
     await server.shutdown();
   },
 );
@@ -241,7 +250,7 @@ Deno.test(
     }
     assertEquals(returned.length, responsePaths.length);
     for (const response of [...returned, ...fetched]) {
-      assertEquals(responseSymbolSlots(response), []);
+      assertEquals(ownSymbolSlots(response), []);
       assertEquals(
         reachableThroughSymbols(response).filter(isInnerResponse),
         [],

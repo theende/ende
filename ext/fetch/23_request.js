@@ -11,6 +11,7 @@ const {
   ObjectDefineProperty,
   ObjectKeys,
   ObjectPrototypeIsPrototypeOf,
+  ObjectSetPrototypeOf,
   PromiseReject,
   PromiseResolve,
   RegExpPrototypeExec,
@@ -57,17 +58,10 @@ const { markNotSerializable } = core.loadExtScript(
 );
 const { internalRidSymbol } = core;
 
-const _headers = Symbol("headers");
-const _getHeaders = Symbol("get headers");
-const _headersCache = Symbol("headers cache");
-const _headersGuard = Symbol("headers guard");
-const _signal = Symbol("signal");
-const _signalCache = Symbol("signalCache");
-const _mimeType = Symbol("mime type");
-const _body = Symbol("body");
-const _url = Symbol("url");
-const _method = Symbol("method");
 const _brand = webidl.brand;
+// Passed to the constructor to make a Request without setting it up. Unlike
+// the brand, it isn't stored on instances, so user code can't get it.
+const _internalConstruct = Symbol("internal construct");
 
 /**
  * @param {(() => string)[]} urlList
@@ -85,9 +79,9 @@ function processUrlList(urlList, urlListProcessed) {
 /**
  * Fields named `*Mode`, `mode`, `referrer*`, `integrity`, and `keepalive` are
  * only set on the inner object when the constructor's init bag customized
- * them away from the spec default. Leaving them off the object literal keeps
- * the V8 hidden class for `Ende.serve()`-created requests unchanged. The
- * getters substitute the spec defaults when a field is missing.
+ * them away from the spec default. Leaving them off the record keeps the V8
+ * hidden class for `Ende.serve()`-created requests unchanged. The getters
+ * substitute the spec defaults when a field is missing.
  *
  * @typedef InnerRequest
  * @property {() => string} method
@@ -111,6 +105,75 @@ function processUrlList(urlList, urlListProcessed) {
  * @property {Blob | null} blobUrlEntry
  */
 
+// Every inner request record fetch builds is one of these. Its prototype has
+// no prototype, so a field read a record lacks (cacheMode, mode, ...) can't
+// reach a getter user code put on Object.prototype, which would receive the
+// record as `this`. (A `__proto__: null` literal would do that too, but V8
+// gives those slow dictionary properties.)
+class InnerRequestRecord {
+  constructor(
+    method,
+    headerListThunk,
+    body,
+    urlList,
+    urlListProcessed,
+    clientRid,
+    blobUrlEntry,
+  ) {
+    this.method = method;
+    // The header list, made by `headerListThunk` when first read.
+    this.headerListInner = null;
+    this.headerListThunk = headerListThunk;
+    this.body = body;
+    this.redirectMode = "follow";
+    this.redirectCount = 0;
+    this.urlList = urlList;
+    this.urlListProcessed = urlListProcessed;
+    this.clientRid = clientRid;
+    this.blobUrlEntry = blobUrlEntry;
+  }
+
+  get headerList() {
+    if (this.headerListInner === null) {
+      const headerListThunk = this.headerListThunk;
+      try {
+        this.headerListInner = headerListThunk();
+      } catch {
+        throw new TypeError("Cannot read headers: request closed");
+      }
+    }
+    return this.headerListInner;
+  }
+
+  set headerList(value) {
+    this.headerListInner = value;
+  }
+
+  url() {
+    if (this.urlListProcessed[0] === undefined) {
+      try {
+        this.urlListProcessed[0] = this.urlList[0]();
+      } catch {
+        throw new TypeError("Cannot read url: request closed");
+      }
+    }
+    return this.urlListProcessed[0];
+  }
+
+  currentUrl() {
+    const currentIndex = this.urlList.length - 1;
+    if (this.urlListProcessed[currentIndex] === undefined) {
+      try {
+        this.urlListProcessed[currentIndex] = this.urlList[currentIndex]();
+      } catch {
+        throw new TypeError("Cannot read url: request closed");
+      }
+    }
+    return this.urlListProcessed[currentIndex];
+  }
+}
+ObjectSetPrototypeOf(InnerRequestRecord.prototype, null);
+
 /**
  * @param {string} method
  * @param {string | () => string} url
@@ -128,60 +191,15 @@ function newInnerRequest(method, url, headerList, body, maybeBlob) {
   ) {
     blobUrlEntry = blobFromObjectUrl(url);
   }
-  // No prototype: a field read the record lacks must not reach a getter user
-  // code put on Object.prototype, which would receive the record as `this`.
-  return {
-    __proto__: null,
-    methodInner: method,
-    get method() {
-      return this.methodInner;
-    },
-    set method(value) {
-      this.methodInner = value;
-    },
-    headerListInner: null,
-    get headerList() {
-      if (this.headerListInner === null) {
-        try {
-          this.headerListInner = headerList();
-        } catch {
-          throw new TypeError("Cannot read headers: request closed");
-        }
-      }
-      return this.headerListInner;
-    },
-    set headerList(value) {
-      this.headerListInner = value;
-    },
+  return new InnerRequestRecord(
+    method,
+    headerList,
     body,
-    redirectMode: "follow",
-    redirectCount: 0,
-    urlList: [typeof url === "string" ? () => url : url],
-    urlListProcessed: [],
-    clientRid: null,
+    [typeof url === "string" ? () => url : url],
+    [],
+    null,
     blobUrlEntry,
-    url() {
-      if (this.urlListProcessed[0] === undefined) {
-        try {
-          this.urlListProcessed[0] = this.urlList[0]();
-        } catch {
-          throw new TypeError("cannot read url: request closed");
-        }
-      }
-      return this.urlListProcessed[0];
-    },
-    currentUrl() {
-      const currentIndex = this.urlList.length - 1;
-      if (this.urlListProcessed[currentIndex] === undefined) {
-        try {
-          this.urlListProcessed[currentIndex] = this.urlList[currentIndex]();
-        } catch {
-          throw new TypeError("Cannot read url: request closed");
-        }
-      }
-      return this.urlListProcessed[currentIndex];
-    },
-  };
+  );
 }
 
 /**
@@ -201,40 +219,18 @@ function cloneInnerRequest(request, skipBody = false) {
     body = request.body.clone();
   }
 
-  // No prototype, as in `newInnerRequest`.
-  const cloned = {
-    __proto__: null,
-    method: request.method,
-    headerList,
+  const cloned = new InnerRequestRecord(
+    request.method,
+    null,
     body,
-    redirectMode: request.redirectMode,
-    redirectCount: request.redirectCount,
-    urlList: [() => request.url()],
-    urlListProcessed: [request.url()],
-    clientRid: request.clientRid,
-    blobUrlEntry: request.blobUrlEntry,
-    url() {
-      if (this.urlListProcessed[0] === undefined) {
-        try {
-          this.urlListProcessed[0] = this.urlList[0]();
-        } catch {
-          throw new TypeError("Cannot read url: request closed");
-        }
-      }
-      return this.urlListProcessed[0];
-    },
-    currentUrl() {
-      const currentIndex = this.urlList.length - 1;
-      if (this.urlListProcessed[currentIndex] === undefined) {
-        try {
-          this.urlListProcessed[currentIndex] = this.urlList[currentIndex]();
-        } catch {
-          throw new TypeError("Cannot read url: request closed");
-        }
-      }
-      return this.urlListProcessed[currentIndex];
-    },
-  };
+    [() => request.url()],
+    [request.url()],
+    request.clientRid,
+    request.blobUrlEntry,
+  );
+  cloned.headerList = headerList;
+  cloned.redirectMode = request.redirectMode;
+  cloned.redirectCount = request.redirectCount;
   if (request.cacheMode !== undefined) cloned.cacheMode = request.cacheMode;
   if (request.credentialsMode !== undefined) {
     cloned.credentialsMode = request.credentialsMode;
@@ -293,63 +289,54 @@ function validateAndNormalizeMethod(m) {
   return m;
 }
 
-/**
- * Set by `Request`'s static block, which can read its private field.
- * @type {(request: Request) => InnerRequest | undefined}
- */
-let toInnerRequest;
-/**
- * @type {(
- *   inner: InnerRequest,
- *   guard: "request" | "immutable" | "request-no-cors" | "response" | "none",
- * ) => Request}
- */
-let fromInnerRequest;
+// Set by `Request`'s static block, which can reach its private fields.
+let toInnerRequest,
+  fromInnerRequest,
+  isRequest,
+  requestBody,
+  requestMimeType,
+  requestHeadersExposed,
+  cacheRequestHeaders,
+  abortRequest,
+  getCachedAbortSignal;
 
 class Request {
-  // A private field, not a symbol slot: `Object.getOwnPropertySymbols` would
+  // Private fields, not symbol slots: `Object.getOwnPropertySymbols` would
   // hand user code the inner request (for served requests, the
-  // `InnerRequest` that passes the raw request External to ops).
+  // `InnerRequest` that passes the raw request External to ops) and the
+  // cached url, method and headers, which it could then rewrite. They exist
+  // only on objects the constructor ran for.
   /** @type {InnerRequest} */
   #request;
-  /** @type {Headers} */
-  [_headersCache];
-  [_getHeaders];
-  [_headersGuard];
-  [_signalCache];
-  [_url];
-  [_method];
+  /** @type {Headers | undefined} */
+  #headersCache;
+  #headersGuard;
+  /** @type {AbortSignal | false | undefined} */
+  #signalCache;
+  #url;
+  #method;
 
   /** @type {Headers} */
-  get [_headers]() {
-    if (this[_headersCache] === undefined) {
-      const getHeaders = this[_getHeaders];
-      if (getHeaders !== undefined && getHeaders !== null) {
-        this[_headersCache] = getHeaders();
+  get #headers() {
+    if (this.#headersCache === undefined) {
+      const inner = this.#request;
+      const guard = this.#headersGuard;
+      if (typeof inner.header !== "function") {
+        this.#headersCache = headersFromHeaderList(inner.headerList, guard);
       } else {
-        const inner = this.#request;
-        const guard = this[_headersGuard];
-        if (typeof inner.header !== "function") {
-          this[_headersCache] = headersFromHeaderList(inner.headerList, guard);
-        } else {
-          this[_headersCache] = headersFromHeaderListLazyTarget(inner, guard);
-        }
+        this.#headersCache = headersFromHeaderListLazyTarget(inner, guard);
       }
     }
-    return this[_headersCache];
-  }
-
-  set [_headers](value) {
-    this[_headersCache] = value;
+    return this.#headersCache;
   }
 
   /** @type {AbortSignal} */
-  get [_signal]() {
-    const signal = this[_signalCache];
+  get #signal() {
+    const signal = this.#signalCache;
     // This signal has not been created yet, but the request has already completed
     if (signal === false) {
       const signal = newSignal();
-      this[_signalCache] = signal;
+      this.#signalCache = signal;
       signal[signalAbort](
         new DOMException(MESSAGE_REQUEST_CANCELLED, "AbortError"),
       );
@@ -359,7 +346,7 @@ class Request {
     // This signal not been created yet, and the request is still in progress
     if (signal === undefined) {
       const signal = newSignal();
-      this[_signalCache] = signal;
+      this.#signalCache = signal;
       this.#request.onCancel?.(() => {
         signal[signalAbort](
           new DOMException(MESSAGE_REQUEST_CANCELLED, "AbortError"),
@@ -371,16 +358,6 @@ class Request {
 
     return signal;
   }
-  get [_mimeType]() {
-    const values = getDecodeSplitHeader(
-      headerListFromHeaders(this[_headers]),
-      "Content-Type",
-    );
-    return extractMimeType(values);
-  }
-  get [_body]() {
-    return this.#request.body;
-  }
 
   /**
    * https://fetch.spec.whatwg.org/#dom-request
@@ -388,7 +365,7 @@ class Request {
    * @param {RequestInit} init
    */
   constructor(input, init = undefined) {
-    if (input === _brand) {
+    if (input === _internalConstruct) {
       this[_brand] = _brand;
       return;
     }
@@ -429,7 +406,7 @@ class Request {
       // fold in of step 12 from below
       request = cloneInnerRequest(originalReq, true);
       request.redirectCount = 0; // reset to 0 - cloneInnerRequest copies the value
-      signal = input[_signal];
+      signal = input.#signal;
     }
 
     // 12. is folded into the else statement of step 6 above.
@@ -546,15 +523,15 @@ class Request {
 
     // 29 & 30.
     if (signal !== null) {
-      this[_signalCache] = createDependentAbortSignal([signal], prefix);
+      this.#signalCache = createDependentAbortSignal([signal], prefix);
     }
 
     // 31.
-    this[_headers] = headersFromHeaderList(request.headerList, "request");
+    this.#headersCache = headersFromHeaderList(request.headerList, "request");
 
     // 33.
     if (init.headers || ObjectKeys(init).length > 0) {
-      const headerList = headerListFromHeaders(this[_headers]);
+      const headerList = headerListFromHeaders(this.#headers);
       const headers = init.headers ?? ArrayPrototypeSlice(
         headerList,
         0,
@@ -563,13 +540,13 @@ class Request {
       if (headerList.length !== 0) {
         ArrayPrototypeSplice(headerList, 0, headerList.length);
       }
-      fillHeaders(this[_headers], headers);
+      fillHeaders(this.#headers, headers);
     }
 
     // 34.
     let inputBody = null;
     if (ObjectPrototypeIsPrototypeOf(RequestPrototype, input)) {
-      inputBody = input[_body];
+      inputBody = input.#request.body;
     }
 
     // 35.
@@ -588,8 +565,8 @@ class Request {
     if (init.body !== undefined && init.body !== null) {
       const res = extractBody(init.body);
       initBody = res.body;
-      if (res.contentType !== null && !this[_headers].has("content-type")) {
-        this[_headers].append("Content-Type", res.contentType);
+      if (res.contentType !== null && !this.#headers.has("content-type")) {
+        this.#headers.append("Content-Type", res.contentType);
       }
     }
 
@@ -601,7 +578,7 @@ class Request {
 
     // 41.
     if (initBody === null && inputBody !== null) {
-      if (input[_body] && input[_body].unusable()) {
+      if (inputBody.unusable()) {
         throw new TypeError("Input request's body is unusable");
       }
       finalBody = inputBody.createProxy();
@@ -613,26 +590,26 @@ class Request {
 
   get method() {
     webidl.assertBranded(this, RequestPrototype);
-    if (this[_method]) {
-      return this[_method];
+    if (this.#method) {
+      return this.#method;
     }
-    this[_method] = this.#request.method;
-    return this[_method];
+    this.#method = this.#request.method;
+    return this.#method;
   }
 
   get url() {
     webidl.assertBranded(this, RequestPrototype);
-    if (this[_url]) {
-      return this[_url];
+    if (this.#url) {
+      return this.#url;
     }
 
-    this[_url] = this.#request.url();
-    return this[_url];
+    this.#url = this.#request.url();
+    return this.#url;
   }
 
   get headers() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_headers];
+    return this.#headers;
   }
 
   get redirect() {
@@ -684,28 +661,29 @@ class Request {
 
   get signal() {
     webidl.assertBranded(this, RequestPrototype);
-    return this[_signal];
+    return this.#signal;
   }
 
   clone() {
     const prefix = "Failed to execute 'Request.clone'";
     webidl.assertBranded(this, RequestPrototype);
-    if (this[_body] && this[_body].unusable()) {
+    const body = this.#request.body;
+    if (body && body.unusable()) {
       throw new TypeError("Body is unusable");
     }
     const clonedReq = cloneInnerRequest(this.#request);
 
-    const materializedSignal = this[_signal];
+    const materializedSignal = this.#signal;
     const clonedSignal = createDependentAbortSignal(
       [materializedSignal],
       prefix,
     );
 
-    const request = new Request(_brand);
+    const request = new Request(_internalConstruct);
     request.#request = clonedReq;
-    request[_signalCache] = clonedSignal;
-    headerListFromHeaders(this[_headers]);
-    request[_headersGuard] = guardFromHeaders(this[_headers]);
+    request.#signalCache = clonedSignal;
+    headerListFromHeaders(this.#headers);
+    request.#headersGuard = guardFromHeaders(this.#headers);
     return request;
   }
 
@@ -715,11 +693,42 @@ class Request {
         ? request.#request
         : undefined;
     fromInnerRequest = (inner, guard) => {
-      const request = new Request(_brand);
+      const request = new Request(_internalConstruct);
       request.#request = inner;
-      request[_headersGuard] = guard;
+      request.#headersGuard = guard;
       return request;
     };
+    isRequest = (object) => #request in object;
+
+    // The body and MIME type the Body mixin reads. Not symbol getters on the
+    // prototype: those would hand user code the InnerBody.
+    requestBody = (request) => request.#request.body;
+    requestMimeType = (request) => {
+      const values = getDecodeSplitHeader(
+        headerListFromHeaders(request.#headers),
+        "Content-Type",
+      );
+      return extractMimeType(values);
+    };
+
+    requestHeadersExposed = (request) => request.#headersCache !== undefined;
+    cacheRequestHeaders = (request) => {
+      const headers = request.#headersCache;
+      if (headers !== undefined) {
+        headerListFromHeaders(headers);
+      }
+    };
+
+    abortRequest = (request) => {
+      if (request.#signalCache !== undefined) {
+        request.#signal[signalAbort](
+          new DOMException(MESSAGE_REQUEST_CANCELLED, "AbortError"),
+        );
+      } else {
+        request.#signalCache = false;
+      }
+    };
+    getCachedAbortSignal = (request) => request.#signalCache;
   }
 
   [SymbolFor("Deno.privateCustomInspect")](inspect, inspectOptions) {
@@ -743,11 +752,7 @@ class Request {
 webidl.configureInterface(Request);
 const RequestPrototype = Request.prototype;
 markNotSerializable(RequestPrototype);
-mixinBody(
-  RequestPrototype,
-  (request) => request[_body],
-  (request) => request[_mimeType],
-);
+mixinBody(RequestPrototype, requestBody, requestMimeType, isRequest);
 const requestJson = RequestPrototype.json;
 ObjectDefineProperty(RequestPrototype, "json", {
   __proto__: null,
@@ -870,31 +875,7 @@ webidl.converters["RequestInit"] = webidl.createDictionaryConverter(
   ],
 );
 
-function requestHeadersExposed(request) {
-  return request?.[_headersCache] !== undefined;
-}
-
-function cacheRequestHeaders(request) {
-  if (request?.[_headersCache] !== undefined) {
-    headerListFromHeaders(request[_headersCache]);
-  }
-}
-
 const MESSAGE_REQUEST_CANCELLED = "The request has been cancelled.";
-
-function abortRequest(request) {
-  if (request[_signalCache] !== undefined) {
-    request[_signal][signalAbort](
-      new DOMException(MESSAGE_REQUEST_CANCELLED, "AbortError"),
-    );
-  } else {
-    request[_signalCache] = false;
-  }
-}
-
-function getCachedAbortSignal(request) {
-  return request[_signalCache];
-}
 
 // For testing
 internals.getCachedAbortSignal = getCachedAbortSignal;

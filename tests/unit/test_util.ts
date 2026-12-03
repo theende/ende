@@ -1548,6 +1548,7 @@ export const internalRecordFieldNames = [
   "header",
   "headerList",
   "headerListInner",
+  "headerListThunk",
   "integrity",
   "keepalive",
   "method",
@@ -1662,11 +1663,25 @@ export function isInnerResponse(value: unknown): boolean {
 }
 
 /**
- * Descriptions of the symbol-keyed own properties of `response` other than
- * its WebIDL brand. Internal state there is reachable by user code.
+ * Whether `value` looks like the runtime's internal request record (built by
+ * fetch, or the one `Deno.serve` makes around the raw request) or its
+ * internal body.
  */
-export function responseSymbolSlots(response: Response): string[] {
-  return Object.getOwnPropertySymbols(response)
+export function isInnerRequest(value: unknown): boolean {
+  return typeof value === "object" && value !== null &&
+    (Object.hasOwn(value, "urlList") ||
+      Object.hasOwn(value, "streamOrStatic") ||
+      value.constructor?.name === "InnerRequest" ||
+      typeof (value as Record<string, unknown>)._wantsUpgrade === "function");
+}
+
+/**
+ * Descriptions of the symbol-keyed own properties of `value` (a Request or
+ * Response) other than its WebIDL brand. Internal state there is reachable
+ * by user code.
+ */
+export function ownSymbolSlots(value: object): string[] {
+  return Object.getOwnPropertySymbols(value)
     .map((symbol) => symbol.description ?? "")
     .filter((name) => name !== "[[webidl.brand]]");
 }

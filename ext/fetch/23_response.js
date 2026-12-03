@@ -266,6 +266,7 @@ function abortedNetworkError() {
 
 // Set by `Response`'s static block, which can reach its private fields.
 let responseBody,
+  isResponse,
   responseMimeType,
   responseHeaderList,
   responseHeaderGuard,
@@ -518,6 +519,8 @@ class Response {
       }
       return response.#response.body;
     };
+
+    isResponse = (object) => #response in object;
 
     responseMimeType = function (response) {
       const values = getDecodeSplitHeader(
@@ -996,7 +999,7 @@ ObjectDefineProperties(Response, {
 });
 const ResponsePrototype = Response.prototype;
 markNotSerializable(ResponsePrototype);
-mixinBody(ResponsePrototype, responseBody, responseMimeType);
+mixinBody(ResponsePrototype, responseBody, responseMimeType, isResponse);
 
 webidl.converters["Response"] = webidl.createInterfaceConverter(
   "Response",
