@@ -1147,7 +1147,6 @@ struct RawHttpRecordInner {
   upgrade: Option<Rc<RawUpgrade>>,
   response_status: u16,
   response_headers: Vec<RawHeader>,
-  response_trailers: Vec<RawHeader>,
   default_text_content_type: bool,
   content_type: Option<Vec<u8>>,
   response_body: Option<RawResponseBody>,
@@ -1202,7 +1201,6 @@ impl RawHttpRecord {
       upgrade: options.upgrade,
       response_status: 200,
       response_headers: Vec::new(),
-      response_trailers: Vec::new(),
       default_text_content_type: false,
       content_type: None,
       response_body: None,
@@ -1338,10 +1336,6 @@ impl RawHttpRecord {
       .push(RawHeader { name, value });
   }
 
-  fn set_response_trailers(&self, trailers: Vec<RawHeader>) {
-    self.0.borrow_mut().response_trailers = trailers;
-  }
-
   fn set_default_text_content_type(&self) {
     self.0.borrow_mut().default_text_content_type = true;
   }
@@ -1385,7 +1379,7 @@ impl RawHttpRecord {
         RawResponseParts {
           status: inner.response_status,
           headers: std::mem::take(&mut inner.response_headers),
-          trailers: std::mem::take(&mut inner.response_trailers),
+          trailers: Vec::new(),
           default_text_content_type: inner.default_text_content_type,
           content_type: inner.content_type.take(),
         },
@@ -1863,64 +1857,6 @@ fn set_response_status(http: &HttpRecordExternal, status: u16) {
   http.set_status(status);
 }
 
-fn raw_request_method_and_url<'scope>(
-  scope: &mut v8::PinScope<'scope, '_>,
-  http: &RawHttpRecord,
-) -> v8::Local<'scope, v8::Array> {
-  let inner = http.0.borrow();
-  let method: v8::Local<v8::Value> = raw_method_v8(scope, &inner.method).into();
-  let (authority, path, scheme) = if inner.method.is_connect() {
-    (Some(inner.path.as_str()), Cow::Borrowed(""), None)
-  } else if let Some((scheme, authority, path)) =
-    split_absolute_form_target(&inner.path)
-  {
-    (Some(authority), Cow::Borrowed(path), Some(scheme))
-  } else {
-    let host = inner
-      .headers
-      .get(b"host")
-      .and_then(|value| std::str::from_utf8(value).ok())
-      .filter(|host| !host.is_empty());
-    let path = if matches!(inner.path.as_bytes().first(), Some(b'/' | b'*')) {
-      Cow::Borrowed(inner.path.as_str())
-    } else {
-      Cow::Owned(format!("/{}", inner.path))
-    };
-    (host, path, None)
-  };
-  let authority: v8::Local<v8::Value> = if let Some(authority) = authority {
-    v8::String::new_from_utf8(
-      scope,
-      authority.as_bytes(),
-      v8::NewStringType::Normal,
-    )
-    .unwrap()
-    .into()
-  } else {
-    v8::undefined(scope).into()
-  };
-  let path: v8::Local<v8::Value> = v8::String::new_from_utf8(
-    scope,
-    path.as_bytes(),
-    v8::NewStringType::Normal,
-  )
-  .unwrap()
-  .into();
-  let scheme: v8::Local<v8::Value> = if let Some(scheme) = scheme {
-    v8::String::new_from_utf8(
-      scope,
-      scheme.as_bytes(),
-      v8::NewStringType::Normal,
-    )
-    .unwrap()
-    .into()
-  } else {
-    v8::undefined(scope).into()
-  };
-  let vec = [method, authority, path, scheme];
-  v8::Array::new_with_elements(scope, vec.as_slice())
-}
-
 fn v8_string_from_bytes<'scope>(
   scope: &mut v8::PinScope<'scope, '_>,
   bytes: &[u8],
@@ -2161,96 +2097,6 @@ where
     }
   };
   v8_string_from_bytes(scope, url.as_bytes())
-}
-
-#[op2]
-pub fn op_http_get_request_method_and_url<'scope, HTTP>(
-  scope: &mut v8::PinScope<'scope, '_>,
-  external: *const c_void,
-) -> v8::Local<'scope, v8::Array>
-where
-  HTTP: HttpPropertyExtractor,
-{
-  let http =
-    // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_method_and_url") };
-  if let HttpRecordExternal::Raw(http) = http {
-    return raw_request_method_and_url(scope, &http);
-  }
-  let HttpRecordExternal::Hyper(http) = http else {
-    unreachable!()
-  };
-  let request_info = http.request_info();
-  let request_parts = http.request_parts();
-  let request_properties = HTTP::request_properties(
-    &request_info,
-    &request_parts.uri,
-    &request_parts.headers,
-  );
-
-  let method: v8::Local<v8::Value> = v8::String::new_from_utf8(
-    scope,
-    request_parts.method.as_str().as_bytes(),
-    v8::NewStringType::Normal,
-  )
-  .unwrap()
-  .into();
-
-  let scheme: v8::Local<v8::Value> = match request_parts.uri.scheme_str() {
-    Some(scheme) => v8::String::new_from_utf8(
-      scope,
-      scheme.as_bytes(),
-      v8::NewStringType::Normal,
-    )
-    .unwrap()
-    .into(),
-    None => v8::undefined(scope).into(),
-  };
-
-  let authority: v8::Local<v8::Value> =
-    if let Some(authority) = request_parts.uri.authority() {
-      v8::String::new_from_utf8(
-        scope,
-        authority.as_str().as_ref(),
-        v8::NewStringType::Normal,
-      )
-      .unwrap()
-      .into()
-    } else if let Some(authority) = request_properties.authority {
-      v8::String::new_from_utf8(
-        scope,
-        authority.as_bytes(),
-        v8::NewStringType::Normal,
-      )
-      .unwrap()
-      .into()
-    } else {
-      v8::undefined(scope).into()
-    };
-
-  // Only extract the path part - we handle authority elsewhere
-  let path = match request_parts.uri.path_and_query() {
-    Some(path_and_query) => {
-      let path = path_and_query.as_str();
-      if matches!(path.as_bytes().first(), Some(b'/' | b'*')) {
-        Cow::Borrowed(path)
-      } else {
-        Cow::Owned(format!("/{}", path))
-      }
-    }
-    None => Cow::Borrowed(""),
-  };
-
-  let path: v8::Local<v8::Value> = v8::String::new_from_utf8(
-    scope,
-    path.as_bytes(),
-    v8::NewStringType::Normal,
-  )
-  .unwrap()
-  .into();
-
-  let vec = [method, authority, path, scheme];
-  v8::Array::new_with_elements(scope, vec.as_slice())
 }
 
 fn raw_request_remote_addr<'scope>(
@@ -2639,40 +2485,6 @@ pub fn op_http_set_response_headers(
     let v8_value = ByteString::from_v8(scope, value).unwrap();
     http.append_response_header(v8_name.into(), v8_value.into());
   }
-}
-
-#[op2]
-pub fn op_http_set_response_trailers(
-  external: *const c_void,
-  #[scoped] trailers: Vec<(ByteString, ByteString)>,
-) {
-  let http =
-    // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_set_response_trailers") };
-  let http = match http {
-    HttpRecordExternal::Hyper(http) => http,
-    HttpRecordExternal::Raw(record) => {
-      record.set_response_trailers(
-        trailers
-          .into_iter()
-          .map(|(name, value)| RawHeader {
-            name: name.into(),
-            value: value.into(),
-          })
-          .collect(),
-      );
-      return;
-    }
-  };
-  let mut trailer_map: HeaderMap = HeaderMap::with_capacity(trailers.len());
-  for (name, value) in trailers {
-    // These are valid latin-1 strings
-    let name = HeaderName::from_bytes(&name).unwrap();
-    // SAFETY: These are valid latin-1 strings
-    let value = unsafe { HeaderValue::from_maybe_shared_unchecked(value) };
-    trailer_map.append(name, value);
-  }
-  *http.trailers() = Some(trailer_map);
 }
 
 fn is_request_compressible(
@@ -3107,14 +2919,6 @@ pub fn op_http_set_response_body_static_with_content_type<'s>(
   };
   http.set_content_type(value);
   set_static_response_body_from_v8(scope, http, body, status);
-}
-
-#[op2(fast)]
-pub fn op_http_get_request_cancelled(external: *const c_void) -> bool {
-  let http =
-    // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_cancelled") };
-  http.cancelled()
 }
 
 #[op2(fast)]

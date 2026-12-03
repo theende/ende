@@ -775,7 +775,6 @@ struct HttpRecordInner {
   flat_response_body: Option<FlatResponseBody>,
   response_body_finished: bool,
   response_body_waker: Option<Waker>,
-  trailers: Option<HeaderMap>,
   been_dropped: bool,
   finished: bool,
   needs_close_after_finish: bool,
@@ -840,7 +839,6 @@ impl HttpRecord {
       flat_response_body: None,
       response_body_finished: false,
       response_body_waker: None,
-      trailers: None,
       closed_channel: None,
       been_dropped: false,
       finished: false,
@@ -1036,11 +1034,6 @@ impl HttpRecord {
     })
   }
 
-  /// Get a mutable reference to the trailers.
-  pub fn trailers(&self) -> RefMut<'_, Option<HeaderMap>> {
-    RefMut::map(self.self_mut(), |inner| &mut inner.trailers)
-  }
-
   pub fn set_response_body(&self, response_body: ResponseBytesInner) {
     let mut inner = self.self_mut();
     debug_assert!(matches!(inner.response_body, ResponseBytesInner::Empty));
@@ -1123,10 +1116,8 @@ impl HttpRecord {
       ) -> Poll<Self::Output> {
         let mut mut_self = self.0.self_mut();
         if mut_self.response_body_finished {
-          // If we sent the response body and the trailers, this body completed successfully
-          return Poll::Ready(
-            mut_self.response_body.is_complete() && mut_self.trailers.is_none(),
-          );
+          // If we sent the response body, this body completed successfully
+          return Poll::Ready(mut_self.response_body.is_complete());
         }
         mut_self.response_body_waker = Some(cx.waker().clone());
         Poll::Pending
@@ -1222,9 +1213,6 @@ impl Body for HttpRecordResponse {
           let mut inner = record.self_mut();
           let res = match &mut inner.response_body {
             ResponseBytesInner::Done | ResponseBytesInner::Empty => {
-              if let Some(trailers) = inner.trailers.take() {
-                return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-              }
               unreachable!()
             }
             ResponseBytesInner::Bytes(..) => {
@@ -1253,9 +1241,6 @@ impl Body for HttpRecordResponse {
         };
 
         if matches!(res, ResponseStreamResult::EndOfStream) {
-          if let Some(trailers) = record.self_mut().trailers.take() {
-            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-          }
           record.take_response_body();
         }
 
@@ -1282,7 +1267,7 @@ impl Body for HttpRecordResponse {
         matches!(
           inner.response_body,
           ResponseBytesInner::Done | ResponseBytesInner::Empty
-        ) && inner.trailers.is_none()
+        )
       }
       Self::Record(None) => true,
     }
