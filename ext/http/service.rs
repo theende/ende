@@ -418,13 +418,13 @@ impl ServerCallback {
     }
   }
 
-  /// Invoke the JavaScript callback with the given record-pointer
-  /// argument. The pointer is wrapped as a v8 External so the JS side
+  /// Invoke the JavaScript callback with the given record-handle
+  /// argument. The handle is wrapped as a v8 External so the JS side
   /// can pass it back to ops that take `*const c_void` parameters.
   ///
   /// # Safety
-  /// `record_ptr` must be a valid `ExternalPointer<RcHttpRecord>` raw
-  /// pointer that the JS side will eventually consume (or that will
+  /// `record_ptr` must be an `ExternalPointer<RcHttpRecord>` handle
+  /// that the JS side will eventually consume (or that will
   /// otherwise be reclaimed). The isolate pointed to by
   /// `self.isolate_ptr` must still be live (this is upheld because the
   /// `HttpJoinHandle` holding this `ServerCallback` is dropped as part

@@ -2094,9 +2094,14 @@ mod tests {
   }
 
   #[op2(fast)]
-  fn op_typed_external_take(ptr: *const std::ffi::c_void) -> u32 {
+  fn op_typed_external_take(
+    ptr: *const std::ffi::c_void,
+  ) -> Result<u32, JsErrorBox> {
     let ptr = ExternalPointer::<ExternalObject>::from_raw(ptr);
-    *unsafe { ptr.unsafely_take() }.0.borrow()
+    // SAFETY: no reference to the object outlives an op.
+    let object = unsafe { ptr.try_take() }
+      .map_err(|err| JsErrorBox::type_error(err.to_string()))?;
+    Ok(*object.0.borrow())
   }
 
   #[tokio::test]
@@ -2105,6 +2110,17 @@ mod tests {
       JIT_ITERATIONS,
       "op_typed_external, op_typed_external_process, op_typed_external_take",
       "let external = op_typed_external(); op_typed_external_process(external); assert(op_typed_external_take(external) == 43);",
+    )?;
+    Ok(())
+  }
+
+  #[tokio::test]
+  pub async fn test_typed_external_take_twice()
+  -> Result<(), Box<dyn std::error::Error>> {
+    run_test2(
+      JIT_ITERATIONS,
+      "op_typed_external, op_typed_external_take",
+      "let external = op_typed_external(); assert(op_typed_external_take(external) == 42); try { op_typed_external_take(external); assert(false) } catch (e) { assert(e instanceof TypeError); assertErrorContains(e, 'no longer valid') }",
     )?;
     Ok(())
   }

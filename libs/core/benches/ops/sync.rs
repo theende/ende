@@ -35,6 +35,9 @@ ende_core::extension!(
     op_bigint_return,
     op_external,
     op_external_nofast,
+    op_make_typed_external,
+    op_typed_external_deref,
+    op_typed_external_take,
     op_buffer,
     op_buffer_jsbuffer,
     op_buffer_nofast,
@@ -150,6 +153,28 @@ pub fn op_external(_input: *const c_void) {}
 
 #[op2(nofast)]
 pub fn op_external_nofast(_input: *const c_void) {}
+
+struct BenchExternal(u32);
+external!(BenchExternal, "bench external");
+
+#[op2(fast)]
+pub fn op_make_typed_external() -> *const c_void {
+  ExternalPointer::new(BenchExternal(1)).into_raw()
+}
+
+#[op2(fast)]
+pub fn op_typed_external_deref(input: *const c_void) -> u32 {
+  let ptr = ExternalPointer::<BenchExternal>::from_raw(input);
+  // SAFETY: the harness never takes the external it derefs.
+  unsafe { ptr.unsafely_deref() }.0
+}
+
+#[op2(fast)]
+pub fn op_typed_external_take(input: *const c_void) -> u32 {
+  let ptr = ExternalPointer::<BenchExternal>::from_raw(input);
+  // SAFETY: the harness takes each external it creates exactly once.
+  unsafe { ptr.unsafely_take() }.0
+}
 
 #[op2(fast)]
 pub fn op_buffer(#[buffer] _buffer: &[u8]) {}
@@ -571,6 +596,26 @@ fn bench_op_external_nofast(b: &mut Bencher) {
   );
 }
 
+fn bench_op_typed_external_deref(b: &mut Bencher) {
+  bench_op(
+    b,
+    BENCH_COUNT,
+    "op_typed_external_deref",
+    1,
+    "accum += op_typed_external_deref(TYPED_EXTERNAL);",
+  );
+}
+
+fn bench_op_typed_external_create_take(b: &mut Bencher) {
+  bench_op(
+    b,
+    BENCH_COUNT,
+    "op_typed_external_take",
+    1,
+    "accum += op_typed_external_take(op_make_typed_external());",
+  );
+}
+
 fn bench_op_buffer(b: &mut Bencher) {
   bench_op(b, BENCH_COUNT, "op_buffer", 1, "op_buffer(BUFFER)");
 }
@@ -643,6 +688,8 @@ benchmark_group!(
   bench_op_v8_isolate_nofast,
   bench_op_external,
   bench_op_external_nofast,
+  bench_op_typed_external_deref,
+  bench_op_typed_external_create_take,
   bench_op_buffer,
   bench_op_buffer_jsbuffer,
   bench_op_buffer_nofast,

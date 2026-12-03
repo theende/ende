@@ -521,19 +521,15 @@ pub fn op_readable_stream_resource_get_sink(
 
 external!(BoundedBufferChannel, "stream resource channel");
 
-fn get_sender(sender: *const c_void) -> BoundedBufferChannel {
-  // SAFETY: We know this is a valid v8::External
+/// The channel behind a sink handle, or None once the sink is closed (or if
+/// the handle isn't a sink).
+fn get_sender(sender: *const c_void) -> Option<BoundedBufferChannel> {
+  // SAFETY: the reference is cloned at once.
   unsafe {
     ExternalPointer::<BoundedBufferChannel>::from_raw(sender)
-      .unsafely_deref()
-      .clone()
-  }
-}
-
-fn drop_sender(sender: *const c_void) {
-  // SAFETY: We know this is a valid v8::External
-  unsafe {
-    ExternalPointer::<BoundedBufferChannel>::from_raw(sender).unsafely_take();
+      .try_deref()
+      .ok()
+      .cloned()
   }
 }
 
@@ -544,6 +540,9 @@ pub fn op_readable_stream_resource_write_buf(
 ) -> impl Future<Output = bool> {
   let sender = get_sender(sender);
   async move {
+    let Some(sender) = sender else {
+      return false;
+    };
     poll_fn(|cx| sender.poll_write_ready(cx)).await;
     sender.write(buffer.into_parts()).unwrap();
     !sender.closed()
@@ -557,7 +556,9 @@ pub fn op_readable_stream_resource_write_sync(
   sender: *const c_void,
   #[buffer] buffer: JsBuffer,
 ) -> u32 {
-  let sender = get_sender(sender);
+  let Some(sender) = get_sender(sender) else {
+    return 0;
+  };
   if sender.can_write() {
     if sender.closed() {
       0
@@ -575,7 +576,9 @@ pub fn op_readable_stream_resource_write_error(
   sender: *const c_void,
   #[string] error: String,
 ) -> bool {
-  let sender = get_sender(sender);
+  let Some(sender) = get_sender(sender) else {
+    return false;
+  };
   // We can always write an error, no polling required
   sender.write_error(StreamResourceError::Js(error));
   !sender.closed()
@@ -584,8 +587,19 @@ pub fn op_readable_stream_resource_write_error(
 #[op2(fast)]
 #[smi]
 pub fn op_readable_stream_resource_close(sender: *const c_void) {
-  get_sender(sender).close();
-  drop_sender(sender);
+  close_sender(sender);
+}
+
+/// Closes the channel and releases the sink handle. Closing a sink that is
+/// already closed does nothing.
+fn close_sender(sender: *const c_void) {
+  // SAFETY: no reference from get_sender outlives its op.
+  let sender = unsafe {
+    ExternalPointer::<BoundedBufferChannel>::from_raw(sender).try_take()
+  };
+  if let Ok(sender) = sender {
+    sender.close();
+  }
 }
 
 #[op2]
@@ -657,6 +671,21 @@ mod tests {
       // SAFETY: we just made this
       unsafe { V8Slice::from_parts(ptr.into(), 0..byte_length) }
     })
+  }
+
+  #[test]
+  fn test_sink_after_close() {
+    let channel = BoundedBufferChannel::default();
+    let sink = ExternalPointer::new(channel.clone()).into_raw();
+    assert!(get_sender(sink).is_some());
+    close_sender(sink);
+    assert!(channel.closed());
+    // The write ops report "closed" when there is no sender.
+    assert!(get_sender(sink).is_none());
+    // Closing it again does nothing.
+    close_sender(sink);
+    // Neither does a handle that was never a sink.
+    close_sender(std::ptr::without_provenance(usize::MAX));
   }
 
   #[test]

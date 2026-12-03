@@ -261,45 +261,47 @@ impl HttpRecordExternal {
 // Register the [`HttpRecord`] as an external.
 external!(RcHttpRecord, "http record");
 
-/// Construct Rc<HttpRecord> from raw external pointer, consuming
-/// refcount. You must make sure the external is deleted on the JS side.
+/// Take the Rc<HttpRecord> out of a record handle, consuming it. Fails with
+/// `HttpNextError::InvalidRecordHandle` if the handle was already taken or is
+/// not a record handle.
 macro_rules! take_external {
   ($external:expr, $args:tt) => {{
     let ptr = ExternalPointer::<RcHttpRecord>::from_raw($external);
-    let record = ptr.unsafely_take().0;
-    #[cfg(feature = "__http_tracing")]
-    {
-      if let HttpRecordExternal::Hyper(record) = &record {
-        http_trace!(record, $args);
-      }
-    }
-    record
+    ptr
+      .try_take()
+      .map(|record| {
+        let record = record.0;
+        #[cfg(feature = "__http_tracing")]
+        {
+          if let HttpRecordExternal::Hyper(record) = &record {
+            http_trace!(record, $args);
+          }
+        }
+        record
+      })
+      .map_err(|_| HttpNextError::InvalidRecordHandle)
   }};
 }
 
-/// Clone Rc<HttpRecord> from raw external pointer.
+/// Clone the Rc<HttpRecord> behind a record handle. Fails with
+/// `HttpNextError::InvalidRecordHandle` if the handle was already taken or is
+/// not a record handle.
 macro_rules! clone_external {
   ($external:expr, $args:tt) => {{
     let ptr = ExternalPointer::<RcHttpRecord>::from_raw($external);
-    ptr.unsafely_deref().0.clone()
+    ptr
+      .try_deref()
+      .map(|record| record.0.clone())
+      .map_err(|_| HttpNextError::InvalidRecordHandle)
   }};
 }
 
-/// Try to clone Rc<HttpRecord> from raw external pointer.
-/// Returns None if the pointer has already been consumed by take_external.
+/// Clone the Rc<HttpRecord> behind a record handle, or None if the handle was
+/// already taken.
 macro_rules! try_clone_external {
   ($external:expr) => {{
-    let ptr = $external;
-    if ptr.is_null()
-      || ptr.align_offset(std::mem::align_of::<usize>()) != 0
-      || std::ptr::read::<usize>(ptr as _)
-        != <RcHttpRecord as ende_core::Externalizable>::external_marker()
-    {
-      None
-    } else {
-      let ptr = ExternalPointer::<RcHttpRecord>::from_raw(ptr);
-      Some(ptr.unsafely_deref().0.clone())
-    }
+    let ptr = ExternalPointer::<RcHttpRecord>::from_raw($external);
+    ptr.try_deref().ok().map(|record| record.0.clone())
   }};
 }
 
@@ -344,6 +346,9 @@ pub enum HttpNextError {
   #[class(type)]
   #[error("{0}")]
   InvalidResponse(String),
+  #[class(type)]
+  #[error("Invalid request handle")]
+  InvalidRecordHandle,
   #[class(inherit)]
   #[error(transparent)]
   TakeNetworkStream(
@@ -1778,7 +1783,7 @@ pub async fn op_http_upgrade_websocket_next(
 ) -> Result<ResourceId, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_upgrade_websocket_next") };
+    unsafe { clone_external!(external, "op_http_upgrade_websocket_next") }?;
   match http {
     HttpRecordExternal::Raw(record) => {
       let Some(upgrade) = record.0.borrow().upgrade.clone() else {
@@ -1850,7 +1855,7 @@ pub fn op_http_set_promise_complete(
   let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
-    unsafe { take_external!(external, "op_http_set_promise_complete") };
+    unsafe { take_external!(external, "op_http_set_promise_complete") }?;
   set_promise_complete(http, status);
   Ok(())
 }
@@ -2021,14 +2026,14 @@ fn split_absolute_form_target(target: &str) -> Option<(&str, &str, &str)> {
 pub fn op_http_get_request_method<'scope, HTTP>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
-) -> v8::Local<'scope, v8::String>
+) -> Result<v8::Local<'scope, v8::String>, HttpNextError>
 where
   HTTP: HttpPropertyExtractor,
 {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_method") };
-  match http {
+    unsafe { clone_external!(external, "op_http_get_request_method") }?;
+  Ok(match http {
     HttpRecordExternal::Raw(http) => {
       let inner = http.0.borrow();
       raw_method_v8(scope, &inner.method)
@@ -2037,22 +2042,24 @@ where
       let request_parts = http.request_parts();
       v8_string_from_bytes(scope, request_parts.method.as_str().as_bytes())
     }
-  }
+  })
 }
 
 #[op2]
 pub fn op_http_get_request_url<'scope, HTTP>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
-) -> v8::Local<'scope, v8::String>
+) -> Result<v8::Local<'scope, v8::String>, HttpNextError>
 where
   HTTP: HttpPropertyExtractor,
 {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_url") };
+    unsafe { clone_external!(external, "op_http_get_request_url") }?;
   let url = match http {
-    HttpRecordExternal::Raw(http) => return raw_request_url_v8(scope, &http),
+    HttpRecordExternal::Raw(http) => {
+      return Ok(raw_request_url_v8(scope, &http));
+    }
     HttpRecordExternal::Hyper(http) => {
       let request_info = http.request_info();
       let request_parts = http.request_parts();
@@ -2106,7 +2113,7 @@ where
       }
     }
   };
-  v8_string_from_bytes(scope, url.as_bytes())
+  Ok(v8_string_from_bytes(scope, url.as_bytes()))
 }
 
 fn raw_request_remote_addr<'scope>(
@@ -2136,15 +2143,15 @@ fn raw_request_remote_addr<'scope>(
 pub fn op_http_get_request_remote_addr<'scope, HTTP>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
-) -> v8::Local<'scope, v8::Array>
+) -> Result<v8::Local<'scope, v8::Array>, HttpNextError>
 where
   HTTP: HttpPropertyExtractor,
 {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_remote_addr") };
+    unsafe { clone_external!(external, "op_http_get_request_remote_addr") }?;
   if let HttpRecordExternal::Raw(http) = http {
-    return raw_request_remote_addr(scope, &http);
+    return Ok(raw_request_remote_addr(scope, &http));
   }
   let HttpRecordExternal::Hyper(http) = http else {
     unreachable!()
@@ -2167,7 +2174,7 @@ where
   };
 
   let vec = [peer_ip, peer_port];
-  v8::Array::new_with_elements(scope, vec.as_slice())
+  Ok(v8::Array::new_with_elements(scope, vec.as_slice()))
 }
 
 #[op2]
@@ -2175,29 +2182,31 @@ pub fn op_http_get_request_header<'scope>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
   #[string(onebyte)] name: Cow<'_, [u8]>,
-) -> v8::Local<'scope, v8::Value> {
+) -> Result<v8::Local<'scope, v8::Value>, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_header") };
+    unsafe { clone_external!(external, "op_http_get_request_header") }?;
   match http {
     HttpRecordExternal::Hyper(http) => {
       let Ok(name) = HeaderName::from_bytes(&name) else {
-        return v8::null(scope).into();
+        return Ok(v8::null(scope).into());
       };
       let separator = request_header_value_separator(name.as_ref());
       let request_parts = http.request_parts();
       let mut values = request_parts.headers.get_all(name).iter();
       let Some(first) = values.next() else {
-        return v8::null(scope).into();
+        return Ok(v8::null(scope).into());
       };
       let Some(next) = values.next() else {
-        return v8::String::new_from_one_byte(
-          scope,
-          first.as_bytes(),
-          v8::NewStringType::Normal,
-        )
-        .unwrap()
-        .into();
+        return Ok(
+          v8::String::new_from_one_byte(
+            scope,
+            first.as_bytes(),
+            v8::NewStringType::Normal,
+          )
+          .unwrap()
+          .into(),
+        );
       };
       let mut value = Vec::with_capacity(
         first.as_bytes().len() + separator.len() + next.as_bytes().len(),
@@ -2209,13 +2218,15 @@ pub fn op_http_get_request_header<'scope>(
         value.extend_from_slice(separator);
         value.extend_from_slice(next.as_bytes());
       }
-      v8::String::new_from_one_byte(scope, &value, v8::NewStringType::Normal)
-        .unwrap()
-        .into()
+      Ok(
+        v8::String::new_from_one_byte(scope, &value, v8::NewStringType::Normal)
+          .unwrap()
+          .into(),
+      )
     }
     HttpRecordExternal::Raw(http) => {
       let inner = http.0.borrow();
-      raw_request_header_to_v8(scope, &inner.headers, &name)
+      Ok(raw_request_header_to_v8(scope, &inner.headers, &name))
     }
   }
 }
@@ -2224,10 +2235,10 @@ pub fn op_http_get_request_header<'scope>(
 pub fn op_http_get_request_headers<'scope>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
-) -> v8::Local<'scope, v8::Array> {
+) -> Result<v8::Local<'scope, v8::Array>, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_get_request_headers") };
+    unsafe { clone_external!(external, "op_http_get_request_headers") }?;
   if let HttpRecordExternal::Raw(http) = http {
     let inner = http.0.borrow();
     let mut vec: SmallVec<[v8::Local<v8::Value>; 32]> =
@@ -2283,7 +2294,7 @@ pub fn op_http_get_request_headers<'scope>(
         .into(),
       );
     }
-    return v8::Array::new_with_elements(scope, vec.as_slice());
+    return Ok(v8::Array::new_with_elements(scope, vec.as_slice()));
   }
   let HttpRecordExternal::Hyper(http) = http else {
     unreachable!()
@@ -2347,7 +2358,7 @@ pub fn op_http_get_request_headers<'scope>(
     );
   }
 
-  v8::Array::new_with_elements(scope, vec.as_slice())
+  Ok(v8::Array::new_with_elements(scope, vec.as_slice()))
 }
 
 /// Try to drain the entire request body without blocking.
@@ -2360,55 +2371,61 @@ pub fn op_http_get_request_headers<'scope>(
 #[buffer]
 pub fn op_http_try_take_full_request_body(
   external: *const c_void,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_try_take_full_request_body") };
-  match http {
+    unsafe { clone_external!(external, "op_http_try_take_full_request_body") }?;
+  Ok(match http {
     HttpRecordExternal::Hyper(http) => http.try_take_full_request_body(),
     HttpRecordExternal::Raw(http) => http.try_take_full_request_body(),
-  }
+  })
 }
 
 #[op2]
 pub fn op_http_try_take_full_request_body_text<'scope>(
   scope: &mut v8::PinScope<'scope, '_>,
   external: *const c_void,
-) -> v8::Local<'scope, v8::Value> {
+) -> Result<v8::Local<'scope, v8::Value>, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
     unsafe {
       clone_external!(external, "op_http_try_take_full_request_body_text")
-    };
+    }?;
   let bytes = match http {
     HttpRecordExternal::Hyper(http) => http.try_take_full_request_body(),
     HttpRecordExternal::Raw(http) => http.try_take_full_request_body(),
   };
   let Some(bytes) = bytes else {
-    return v8::null(scope).into();
+    return Ok(v8::null(scope).into());
   };
   if bytes.is_ascii() {
-    return v8::String::new_from_one_byte(
-      scope,
-      &bytes,
-      v8::NewStringType::Normal,
-    )
-    .unwrap()
-    .into();
+    return Ok(
+      v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal)
+        .unwrap()
+        .into(),
+    );
   }
   if let Ok(text) = std::str::from_utf8(&bytes) {
-    return v8::String::new_from_utf8(
+    return Ok(
+      v8::String::new_from_utf8(
+        scope,
+        text.as_bytes(),
+        v8::NewStringType::Normal,
+      )
+      .unwrap()
+      .into(),
+    );
+  }
+  let text = String::from_utf8_lossy(&bytes);
+  Ok(
+    v8::String::new_from_utf8(
       scope,
       text.as_bytes(),
       v8::NewStringType::Normal,
     )
     .unwrap()
-    .into();
-  }
-  let text = String::from_utf8_lossy(&bytes);
-  v8::String::new_from_utf8(scope, text.as_bytes(), v8::NewStringType::Normal)
-    .unwrap()
-    .into()
+    .into(),
+  )
 }
 
 #[op2(fast)]
@@ -2416,10 +2433,10 @@ pub fn op_http_try_take_full_request_body_text<'scope>(
 pub fn op_http_read_request_body(
   state: Rc<RefCell<OpState>>,
   external: *const c_void,
-) -> ResourceId {
+) -> Result<ResourceId, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_read_request_body") };
+    unsafe { clone_external!(external, "op_http_read_request_body") }?;
   if let HttpRecordExternal::Raw(http) = http {
     let rid = match http.take_request_body() {
       Some(body_resource) => {
@@ -2427,10 +2444,10 @@ pub fn op_http_read_request_body(
       }
       None => ResourceId::MAX,
     };
-    return rid;
+    return Ok(rid);
   }
   let Ok(http) = http.into_hyper("op_http_read_request_body") else {
-    return 0;
+    return Ok(0);
   };
   let rid = match http.take_request_body() {
     Some(incoming) => {
@@ -2444,7 +2461,7 @@ pub fn op_http_read_request_body(
     }
   };
   http.put_resource(HttpRequestBodyAutocloser::new(rid, state.clone()));
-  rid
+  Ok(rid)
 }
 
 // The response ops get their status, headers and body from JS. Hyper and the
@@ -2515,6 +2532,85 @@ fn header_from_v8<'s>(
     .into();
   check_header(&name, &value)?;
   Ok((name, value))
+}
+
+#[cfg(test)]
+mod record_handle_tests {
+  use deno_error::JsErrorClass;
+  use ende_net::raw::NetworkStreamType;
+
+  use super::*;
+
+  fn record_handle() -> *const c_void {
+    let record = RawHttpRecord::new(
+      HttpConnectionProperties {
+        peer_address: "".into(),
+        peer_port: None,
+        local_port: None,
+        stream_type: NetworkStreamType::Tcp,
+        scheme: "http://",
+        fallback_host: "localhost".into(),
+      },
+      RawMethod::Get,
+      "/".to_string(),
+      RawRequestHeaders::empty(),
+      RawHttpRecordOptions {
+        request_body: None,
+        upgrade: None,
+        request_size: 0,
+        automatic_compression: false,
+        server_state: HttpServerState::new(),
+      },
+    );
+    ExternalPointer::new(RcHttpRecord(HttpRecordExternal::Raw(record)))
+      .into_raw()
+  }
+
+  fn assert_type_error<T>(result: Result<T, HttpNextError>) {
+    let Err(err) = result else {
+      panic!("expected an error");
+    };
+    assert!(matches!(err, HttpNextError::InvalidRecordHandle));
+    assert_eq!(err.get_class(), "TypeError");
+  }
+
+  fn clone(handle: *const c_void) -> Result<(), HttpNextError> {
+    // SAFETY: the clone is dropped at once.
+    unsafe { clone_external!(handle, "test") }.map(drop)
+  }
+
+  fn take(handle: *const c_void) -> Result<(), HttpNextError> {
+    // SAFETY: no reference to the record is alive.
+    unsafe { take_external!(handle, "test") }.map(drop)
+  }
+
+  #[test]
+  fn taken_record_handle_is_a_type_error() {
+    let handle = record_handle();
+    clone(handle).unwrap();
+    take(handle).unwrap();
+    assert_type_error(clone(handle));
+    assert_type_error(take(handle));
+    // The otel ops skip a taken record.
+    // SAFETY: the clone is dropped at once.
+    assert!(unsafe { try_clone_external!(handle) }.is_none());
+  }
+
+  #[test]
+  fn foreign_handle_is_a_type_error() {
+    struct NotARecord;
+    ende_core::external!(NotARecord, "not a record");
+    let handle = ExternalPointer::new(NotARecord).into_raw();
+    assert_type_error(clone(handle));
+    assert_type_error(take(handle));
+    for forged in [0, 1, usize::MAX] {
+      let forged = std::ptr::without_provenance(forged);
+      assert_type_error(clone(forged));
+      assert_type_error(take(forged));
+    }
+    // SAFETY: nothing else holds the handle.
+    unsafe { ExternalPointer::<NotARecord>::from_raw(handle).unsafely_take() };
+  }
 }
 
 #[cfg(test)]
@@ -2596,7 +2692,7 @@ pub fn op_http_set_response_header(
   check_header(&name, &value)?;
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_set_response_header") };
+    unsafe { clone_external!(external, "op_http_set_response_header") }?;
   append_response_header(&http, name, value);
   Ok(())
 }
@@ -2633,7 +2729,7 @@ pub fn op_http_set_response_headers(
   }
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_set_response_headers") };
+    unsafe { clone_external!(external, "op_http_set_response_headers") }?;
   for (name, value) in checked {
     http.append_response_header(name, value);
   }
@@ -2919,7 +3015,7 @@ pub fn op_http_set_response_body_static_with_default_header<'s>(
         external,
         "op_http_set_response_body_static_with_default_header"
       )
-  };
+  }?;
   http.set_default_text_content_type();
   set_static_response_body(http, body, status);
   Ok(())
@@ -3041,15 +3137,15 @@ pub fn op_http_drop_response_native(#[cppgc] response: &NativeResponse) {
 pub fn op_http_set_response_native(
   external: *const c_void,
   #[cppgc] response: &NativeResponse,
-) -> bool {
+) -> Result<bool, HttpNextError> {
   let Some(response) = response.take() else {
-    return false;
+    return Ok(false);
   };
   let http =
     // SAFETY: external is consumed when this op commits the response.
-    unsafe { take_external!(external, "op_http_set_response_native") };
+    unsafe { take_external!(external, "op_http_set_response_native") }?;
   set_direct_response(http, response);
-  true
+  Ok(true)
 }
 
 #[op2(fast)]
@@ -3068,7 +3164,7 @@ pub fn op_http_set_response_body_static_with_header<'s>(
     // SAFETY: external is deleted before calling this op.
     unsafe {
       take_external!(external, "op_http_set_response_body_static_with_header")
-    };
+    }?;
   append_response_header(&http, name, value);
   set_static_response_body(http, body, status);
   Ok(())
@@ -3092,7 +3188,7 @@ pub fn op_http_set_response_body_static_with_content_type<'s>(
         external,
         "op_http_set_response_body_static_with_content_type"
       )
-    };
+    }?;
   let value = match value {
     Cow::Borrowed(bytes) => bytes.to_vec(),
     Cow::Owned(bytes) => bytes,
@@ -3103,28 +3199,32 @@ pub fn op_http_set_response_body_static_with_content_type<'s>(
 }
 
 #[op2(fast)]
-pub fn op_http_is_raw_request(external: *const c_void) -> bool {
+pub fn op_http_is_raw_request(
+  external: *const c_void,
+) -> Result<bool, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_is_raw_request") };
-  matches!(http, HttpRecordExternal::Raw(_))
+    unsafe { clone_external!(external, "op_http_is_raw_request") }?;
+  Ok(matches!(http, HttpRecordExternal::Raw(_)))
 }
 
 #[op2]
-pub async fn op_http_request_on_cancel(external: *const c_void) -> bool {
+pub async fn op_http_request_on_cancel(
+  external: *const c_void,
+) -> Result<bool, HttpNextError> {
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_request_on_cancel") };
+    unsafe { clone_external!(external, "op_http_request_on_cancel") }?;
   let http = match http {
     HttpRecordExternal::Hyper(http) => http,
-    HttpRecordExternal::Raw(http) => return http.request_cancelled().await,
+    HttpRecordExternal::Raw(http) => return Ok(http.request_cancelled().await),
   };
   let (tx, rx) = tokio::sync::oneshot::channel();
 
   http.on_cancel(tx);
   drop(http);
 
-  rx.await.is_ok()
+  Ok(rx.await.is_ok())
 }
 
 /// Returned promise resolves when body streaming finishes.
@@ -3140,7 +3240,7 @@ pub async fn op_http_set_response_body_resource(
   let status = checked_status(status)?;
   let http =
     // SAFETY: op is called with external.
-    unsafe { clone_external!(external, "op_http_set_response_body_resource") };
+    unsafe { clone_external!(external, "op_http_set_response_body_resource") }?;
   if let HttpRecordExternal::Raw(record) = http {
     let resource = {
       let mut state = state.borrow_mut();
@@ -3193,17 +3293,20 @@ pub async fn op_http_set_response_body_resource(
 }
 
 #[op2(fast)]
-pub fn op_http_close_after_finish(external: *const c_void) {
+pub fn op_http_close_after_finish(
+  external: *const c_void,
+) -> Result<(), HttpNextError> {
   let http =
     // SAFETY: external is deleted before calling this op.
-    unsafe { take_external!(external, "op_http_close_after_finish") };
+    unsafe { take_external!(external, "op_http_close_after_finish") }?;
   if matches!(http, HttpRecordExternal::Raw(_)) {
-    return;
+    return Ok(());
   }
   let Ok(http) = http.into_hyper("op_http_close_after_finish") else {
-    return;
+    return Ok(());
   };
   http.close_after_finish();
+  Ok(())
 }
 
 #[op2(fast)]
@@ -3215,7 +3318,7 @@ pub fn op_http_set_response_body_text(
   let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
-    unsafe { take_external!(external, "op_http_set_response_body_text") };
+    unsafe { take_external!(external, "op_http_set_response_body_text") }?;
   if !text.is_empty() {
     set_static_response_vec(http, text.into_bytes(), status);
   } else {
@@ -3233,7 +3336,7 @@ pub fn op_http_set_response_body_bytes(
   let status = checked_status(status)?;
   let http =
     // SAFETY: external is deleted before calling this op.
-    unsafe { take_external!(external, "op_http_set_response_body_bytes") };
+    unsafe { take_external!(external, "op_http_set_response_body_bytes") }?;
   if !buffer.is_empty() {
     set_static_response_bufview(http, buffer, status);
   } else {
@@ -3257,7 +3360,7 @@ pub fn op_http_set_response_body_text_with_headers(
     // SAFETY: external is deleted before calling this op.
     unsafe {
       take_external!(external, "op_http_set_response_body_text_with_headers")
-    };
+    }?;
   for (name, value) in headers {
     http.append_response_header(name.into(), value.into());
   }
@@ -3284,7 +3387,7 @@ pub fn op_http_set_response_body_bytes_with_headers(
     // SAFETY: external is deleted before calling this op.
     unsafe {
       take_external!(external, "op_http_set_response_body_bytes_with_headers")
-    };
+    }?;
   for (name, value) in headers {
     http.append_response_header(name.into(), value.into());
   }
@@ -4836,7 +4939,7 @@ async fn serve_http2_autodetect(
 
 /// Dispatch a record to the JS callback registered for the server.
 /// Wraps the record as an `ExternalPointer<RcHttpRecord>` and hands
-/// the raw pointer to the JS callback. The JS side eventually calls
+/// its handle to the JS callback. The JS side eventually calls
 /// `take_external!` (via `op_http_set_response_*`) which consumes the
 /// refcount.
 fn dispatch_to_js(callback: &ServerCallback, record: Rc<HttpRecord>) {
@@ -5435,8 +5538,8 @@ pub async fn op_http_close(
 
 #[op2(fast)]
 pub fn op_http_metric_handle_otel_error(external: *const c_void) {
-  // SAFETY: The external may have already been consumed by a take_external!
-  // call. Gracefully skip if the pointer is no longer valid.
+  // SAFETY: the record reference is cloned at once. The handle may already
+  // have been taken by a take_external! call; then there is nothing to update.
   let Some(http) = (unsafe { try_clone_external!(external) }) else {
     return;
   };
@@ -5449,10 +5552,9 @@ pub fn op_http_copy_span_to_otel_info(
   external: *const c_void,
   #[cppgc] span: &ende_telemetry::OtelSpan,
 ) {
-  // SAFETY: The external may have already been consumed by a take_external!
-  // call (e.g. op_http_set_promise_complete). On some platforms (Windows),
-  // the freed memory may be reused, causing the marker check to fail.
-  // We gracefully skip the copy in that case rather than panicking.
+  // SAFETY: the record reference is cloned at once. The handle may already
+  // have been taken by a take_external! call (e.g.
+  // op_http_set_promise_complete); then there is nothing to copy to.
   let Some(http) = (unsafe { try_clone_external!(external) }) else {
     return;
   };

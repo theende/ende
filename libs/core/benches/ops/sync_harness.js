@@ -11,6 +11,8 @@ const ARRAYBUFFER = new ArrayBuffer(1024);
 const { __OP__: op } = Ende.core.ops;
 const { op_make_external } = Ende.core.ops;
 const EXTERNAL = op_make_external();
+const { op_make_typed_external } = Ende.core.ops;
+const TYPED_EXTERNAL = op_make_typed_external();
 
 // TODO(mmastrac): Because of current v8 limitations, these ops are not always fast unless we do this.
 // The reason is not entirely clear.

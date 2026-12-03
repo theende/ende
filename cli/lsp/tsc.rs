@@ -5478,8 +5478,11 @@ fn op_log_event(op_state: &OpState, #[string] _msg: &str) {
 #[op2(fast)]
 fn op_exit_span(op_state: &mut OpState, span: *const c_void, root: bool) {
   let ptr = ende_core::ExternalPointer::<TracingSpan>::from_raw(span);
-  // SAFETY: trust me
-  let _span = unsafe { ptr.unsafely_take().0 };
+  // SAFETY: nothing holds a reference to the span.
+  let _span = unsafe { ptr.try_take() };
+  if let Err(err) = &_span {
+    super::logging::lsp_debug!("op_exit_span: {err}");
+  }
   let state = op_state.borrow_mut::<State>();
   if root {
     state.context = None;
