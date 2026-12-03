@@ -136,6 +136,10 @@ impl LspLinterResolver {
         if !lint_options.plugins.is_empty() {
           let load_plugins_result = LOAD_PLUGINS_THREAD.load_plugins(
             lint_options.plugins.clone(),
+            // Plugins come from a config, so there is one.
+            config_data
+              .map(|d| d.member_dir.dir_path())
+              .unwrap_or_default(),
             lint_options.rules.exclude.clone(),
           );
           match load_plugins_result {
@@ -165,6 +169,7 @@ impl LspLinterResolver {
 #[derive(Debug)]
 struct LoadPluginsRequest {
   plugins: Vec<Url>,
+  cwd: PathBuf,
   exclude: Option<Vec<String>>,
   response_tx: std::sync::mpsc::Sender<Result<PluginHostProxy, AnyError>>,
 }
@@ -184,6 +189,7 @@ impl LoadPluginsThread {
         while let Some(request) = request_rx.recv().await {
           let result = crate::tools::lint::create_runner_and_load_plugins(
             request.plugins,
+            request.cwd,
             crate::tools::lint::PluginLogger::new(|msg, _is_err| {
               lsp_log!("pluggin runner - {}", msg);
             }),
@@ -203,12 +209,14 @@ impl LoadPluginsThread {
   fn load_plugins(
     &self,
     plugins: Vec<Url>,
+    cwd: PathBuf,
     exclude: Option<Vec<String>>,
   ) -> Result<PluginHostProxy, AnyError> {
     let request_tx = self.request_tx.as_ref().unwrap();
     let (response_tx, response_rx) = std::sync::mpsc::channel();
     let _ = request_tx.send(LoadPluginsRequest {
       plugins,
+      cwd,
       exclude,
       response_tx,
     });

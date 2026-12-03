@@ -746,7 +746,8 @@ impl CliOptions {
   /// the current folder for subcommands without one (`test`, `bench`). A
   /// config given elsewhere with `--config` (as `ende install` does) doesn't
   /// move it. Empty for a remote main module without a config, or when that
-  /// folder is `/`, the home folder or holds it.
+  /// folder is `/`, the home folder or holds it. For `ende lint`, whose
+  /// plugins have no read access, its messages don't suggest `--allow-read`.
   pub fn project_folder(&self) -> ProjectFolder {
     let home =
       sys_traits::EnvHomeDir::env_home_dir(&sys_traits::impls::RealSys);
@@ -777,7 +778,14 @@ impl CliOptions {
       (Some(dir), None) | (None, Some(dir)) => dir,
       (None, None) => return ProjectFolder::default(),
     };
-    ProjectFolder::new(&dir, home.as_deref())
+    let folder = ProjectFolder::new(&dir, home.as_deref());
+    // `ende lint` runs code only in its plugins, which can't be given read
+    // access.
+    if matches!(self.sub_command(), EndeSubcommand::Lint(_)) {
+      folder.for_lint_plugins()
+    } else {
+      folder
+    }
   }
 
   /// (Ende only.) Refuses, before anything reads them, the `what` (test or

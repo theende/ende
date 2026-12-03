@@ -176,14 +176,14 @@ async fn run_subcommand(
       tools::run::eval_command(Arc::new(flags), eval_flags).await
     }),
     EndeSubcommand::Cache(cache_flags) => spawn_subcommand(async move {
-      cancel_on_ctrl_c(tools::installer::install_from_entrypoints(
+      cancel_on_ctrl_c(Box::pin(tools::installer::install_from_entrypoints(
         Arc::new(flags),
         self::args::InstallEntrypointsFlags {
           entrypoints: cache_flags.files,
           lockfile_only: false,
           approve: None,
         },
-      ))
+      )))
       .await
     }),
     EndeSubcommand::Check(check_flags) => spawn_subcommand(async move {

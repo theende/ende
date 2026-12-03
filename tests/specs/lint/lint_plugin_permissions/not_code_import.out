@@ -1,0 +1,2 @@
+error: Lint plugins can't import local files as data, nor as code unless the extension says so: "[WILDCARD]credentials" isn't a .ts, .tsx, .mts, .js, .jsx or .mjs file. Lint plugins have no read access; they get the file's text and AST from the linter.
+    at [WILDCARD]imports_not_code.ts:1:8

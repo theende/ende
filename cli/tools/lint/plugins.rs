@@ -20,6 +20,7 @@ use ende_core::futures::FutureExt;
 use ende_core::parking_lot::Mutex;
 use ende_core::v8;
 use ende_runtime::WorkerExecutionMode;
+use ende_runtime::ende_permissions::ProjectFolder;
 use ende_runtime::tokio_util;
 use ende_runtime::worker::MainWorker;
 use tokio::sync::mpsc;
@@ -168,6 +169,8 @@ impl PluginHostProxy {
 
 pub struct PluginHost {
   worker: MainWorker,
+  /// Where plugin files may be (see `load_plugins`).
+  project_folder: ProjectFolder,
   install_plugins_fn: v8::Global<v8::Function>,
   run_plugins_for_file_fn: v8::Global<v8::Function>,
   rx: mpsc::Receiver<PluginHostRequest>,
@@ -176,21 +179,28 @@ pub struct PluginHost {
 async fn create_plugin_runner_inner(
   logger: PluginLogger,
   rx_req: mpsc::Receiver<PluginHostRequest>,
+  cwd: PathBuf,
 ) -> Result<PluginHost, AnyError> {
   let flags = Flags {
     subcommand: EndeSubcommand::Lint(LintFlags::default()),
-    // Lint plugins have unconditional access to env vars and file reading.
+    // (Ende only.) Lint plugins get no permissions: a repo's config names
+    // them, so `ende lint` on an untrusted checkout runs its code. They get
+    // the file's text and AST from the linter, nothing else; the CLI's module
+    // loader still loads them and their imports (see `load_plugins`).
     permissions: PermissionFlags {
-      allow_env: Some(vec![]),
-      allow_read: Some(vec![]),
       no_prompt: true,
       ..Default::default()
     },
     ..Default::default()
   };
   let flags = Arc::new(flags);
-  let factory = CliFactory::from_flags(flags.clone());
+  let mut factory = CliFactory::from_flags(flags.clone());
+  // The project folder, and with it which imports the plugins may make
+  // without read access, comes from the folder linted, not from wherever
+  // the process (an editor's language server) happens to run.
+  factory.set_initial_cwd(cwd);
   let cli_options = factory.cli_options()?;
+  let project_folder = cli_options.project_folder();
   let main_module =
     resolve_url_or_path("./$ende$lint.mts", cli_options.initial_cwd()).unwrap();
   let permissions = factory.root_permissions_container()?.clone();
@@ -244,6 +254,7 @@ async fn create_plugin_runner_inner(
 
   Ok(PluginHost {
     worker,
+    project_folder,
     install_plugins_fn,
     run_plugins_for_file_fn,
     rx: rx_req,
@@ -269,7 +280,10 @@ impl PluginInfo {
 }
 
 impl PluginHost {
-  fn create(logger: PluginLogger) -> Result<PluginHostProxy, AnyError> {
+  fn create(
+    logger: PluginLogger,
+    cwd: PathBuf,
+  ) -> Result<PluginHostProxy, AnyError> {
     let (tx_req, rx_req) = mpsc::channel(10);
 
     let (worker_dropped_tx, worker_dropped_rx) = std::sync::mpsc::channel();
@@ -285,7 +299,7 @@ impl PluginHost {
           // its worker) on every path out of this future.
           let _worker_dropped_tx = worker_dropped_tx;
           let runner =
-            create_plugin_runner_inner(logger.clone(), rx_req).await?;
+            create_plugin_runner_inner(logger.clone(), rx_req, cwd).await?;
           log::debug!("Lint PlugibnHost running loop");
           runner.run_loop().await?;
           log::debug!(
@@ -352,6 +366,38 @@ impl PluginHost {
     }
     log::debug!("Lint PluginHost run loop finished");
     Ok(())
+  }
+
+  /// (Ende only.) A local plugin must be in the project folder. The config
+  /// names it, like `test.include` names test files, and a plugin has no
+  /// read access, so it may not load code (or a parse error quoting a line
+  /// of some file) from elsewhere. Its imports are held to the same rule by
+  /// the module loader.
+  fn check_plugin_location(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> Result<(), AnyError> {
+    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
+      return Ok(());
+    };
+    if self.project_folder.contains(&path) {
+      return Ok(());
+    }
+    let path = path.display();
+    match self.project_folder.path() {
+      Some(dir) => bail!(
+        "Lint plugin \"{path}\" is outside the project folder \"{}\". Lint \
+         plugins have no read access, so they load only from the project \
+         folder: move the plugin into it, or use a jsr: or https: plugin.",
+        dir.display()
+      ),
+      None => bail!(
+        "Lint plugin \"{path}\" can't be loaded while there is no project \
+         folder (the root and home folders don't count), as lint plugins \
+         have no read access. Lint from a folder with an ende.json, or use \
+         a jsr: or https: plugin."
+      ),
+    }
   }
 
   fn take_diagnostics(&mut self) -> Vec<LintDiagnostic> {
@@ -422,6 +468,9 @@ impl PluginHost {
   ) -> Result<Vec<PluginInfo>, AnyError> {
     let mut load_futures = Vec::with_capacity(plugin_specifiers.len());
     let mut specifier_strings = Vec::with_capacity(plugin_specifiers.len());
+    for specifier in &plugin_specifiers {
+      self.check_plugin_location(specifier)?;
+    }
     for specifier in plugin_specifiers {
       let mod_id = self
         .worker
@@ -578,12 +627,15 @@ impl PluginHostProxy {
   }
 }
 
+/// Starts a plugin host for linting from `cwd`, which decides the project
+/// folder the plugins must be in, and loads the plugins.
 pub async fn create_runner_and_load_plugins(
   plugin_specifiers: Vec<ModuleSpecifier>,
+  cwd: PathBuf,
   logger: PluginLogger,
   exclude: Option<Vec<String>>,
 ) -> Result<PluginHostProxy, AnyError> {
-  let host_proxy = PluginHost::create(logger)?;
+  let host_proxy = PluginHost::create(logger, cwd)?;
   host_proxy.load_plugins(plugin_specifiers, exclude).await?;
   Ok(host_proxy)
 }

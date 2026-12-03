@@ -1,0 +1,2 @@
+error: Requires read access to "[WILDCARD]outside[WILDCARD]plugin.ts", which is imported from outside the project folder "[WILDCARD]project", and lint plugins have no read access. Move it into the project folder, or put an ende.json in a folder that holds both
+    at [WILDCARD]imports_outside.ts:1:8

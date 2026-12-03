@@ -1,0 +1,1 @@
+{ "lint": { "plugins": ["./imports_outside.ts"] } }

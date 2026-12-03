@@ -1,0 +1,1 @@
+error: Lint plugin "[WILDCARD]outside[WILDCARD]plugin.ts" is outside the project folder "[WILDCARD]project". Lint plugins have no read access, so they load only from the project folder: move the plugin into it, or use a jsr: or https: plugin.

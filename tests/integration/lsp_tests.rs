@@ -14115,6 +14115,88 @@ fn lsp_lint_with_config() {
   client.shutdown();
 }
 
+/// (Ende only.) Lint plugins run with no permissions in the language server
+/// too, and can't import local files as data: only the file's text and AST
+/// from the linter.
+#[test(timeout = 300)]
+fn lsp_lint_plugin_no_permissions() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  temp_dir.write("secret.txt", "secret");
+  temp_dir.write(
+    "ende.json",
+    r#"{ "lint": { "plugins": ["./plugin.ts"], "rules": { "tags": [] } } }"#,
+  );
+  temp_dir.write(
+    "plugin.ts",
+    r#"function attempt(fn: () => unknown) {
+  try {
+    return `allowed: ${fn()}`;
+  } catch (err) {
+    return (err as Error).name;
+  }
+}
+
+const data = await import("./secret.txt", { with: { type: "text" } }).then(
+  (mod) => `allowed: ${mod.default}`,
+  (err) => err.message.split(/[,:]/)[0],
+);
+
+export default {
+  name: "test-plugin",
+  rules: {
+    "my-rule": {
+      create(context) {
+        const read = attempt(() => Ende.readTextFileSync("./secret.txt"));
+        const env = attempt(() => Ende.env.get("HOME"));
+        return {
+          Identifier(node) {
+            if (node.name === "_a") {
+              context.report({
+                node,
+                message: `read: ${read}, env: ${env}, data: ${data}, text: ${context.sourceCode.text.trim()}`,
+              });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+"#,
+  );
+
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  let diagnostics = client.did_open(json!({
+    "textDocument": {
+      "uri": url_to_uri(&temp_dir.url().join("file.ts").unwrap()).unwrap(),
+      "languageId": "typescript",
+      "version": 1,
+      "text": "const _a = 1;\n",
+    }
+  }));
+  let diagnostics = diagnostics.all();
+  let messages = diagnostics
+    .iter()
+    .filter(|d| {
+      d.code
+        == Some(lsp::NumberOrString::String(
+          "test-plugin/my-rule".to_string(),
+        ))
+    })
+    .map(|d| d.message.as_str())
+    .collect::<Vec<_>>();
+  assert_eq!(
+    messages,
+    vec![
+      "read: NotCapable, env: NotCapable, data: Lint plugins can't import local files as data, text: const _a = 1;"
+    ],
+    "{diagnostics:#?}"
+  );
+  client.shutdown();
+}
+
 #[test(timeout = 300)]
 fn lsp_lint_exclude_with_config() {
   let context = TestContextBuilder::new().use_temp_cwd().build();

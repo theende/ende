@@ -1,0 +1,1 @@
+{ "lint": { "plugins": ["../outside/plugin.ts"] } }

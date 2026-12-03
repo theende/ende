@@ -2588,6 +2588,10 @@ pub struct ProjectFolder {
   folder: Option<(PathBuf, PathBuf)>,
   /// The home folder, as compared: no project folder can hold it.
   home: Option<PathBuf>,
+  /// Whether the program is lint plugins, which can't be given read access
+  /// (messages don't suggest `--allow-read`) and import local files only as
+  /// code (see `lint_plugin_code_error`).
+  lint_plugins: bool,
 }
 
 impl ProjectFolder {
@@ -2602,7 +2606,50 @@ impl ProjectFolder {
     Self {
       folder: folder.map(|real| (dir.to_path_buf(), real)),
       home,
+      lint_plugins: false,
     }
+  }
+
+  /// For lint plugins, which can't be given read access: messages say to
+  /// move the file instead of suggesting `--allow-read`, and local imports
+  /// must be code by extension (see `lint_plugin_code_error`).
+  pub fn for_lint_plugins(mut self) -> Self {
+    self.lint_plugins = true;
+    self
+  }
+
+  /// For lint plugins, why a local code import of `path` is refused before
+  /// the file is read: neither it nor the file it links to has a code
+  /// extension, so parsing it could quote a line of it (a checkout's
+  /// `.git/config`, `.env` or `.netrc`) in a syntax error. CommonJS isn't
+  /// supported, so `.cjs` and `.cts` aren't code here. `None` when allowed,
+  /// or when this isn't for lint plugins.
+  pub fn lint_plugin_code_error(&self, path: &Path) -> Option<String> {
+    fn is_code(path: &Path) -> bool {
+      path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+          ["ts", "tsx", "mts", "js", "jsx", "mjs"]
+            .iter()
+            .any(|code| ext.eq_ignore_ascii_case(code))
+        })
+    }
+    if !self.lint_plugins {
+      return None;
+    }
+    #[allow(clippy::disallowed_methods, reason = "checks the linked file")]
+    let real = std::fs::canonicalize(path).ok();
+    if is_code(path) && real.as_deref().is_none_or(is_code) {
+      return None;
+    }
+    Some(format!(
+      "Lint plugins can't import local files as data, nor as code unless \
+       the extension says so: \"{}\" isn't a .ts, .tsx, .mts, .js, .jsx or \
+       .mjs file. Lint plugins have no read access; they get the file's text \
+       and AST from the linter.",
+      path.display()
+    ))
   }
 
   /// The folder, as given; `None` when there is none.
@@ -2620,6 +2667,21 @@ impl ProjectFolder {
       ""
     };
     let path = path.display();
+    if self.lint_plugins {
+      return match self.path() {
+        Some(dir) => format!(
+          "Requires read access to \"{path}\", which {how} from outside the \
+           project folder \"{}\", and lint plugins have no read access. Move \
+           it into the project folder{hint}",
+          dir.display()
+        ),
+        None => format!(
+          "Requires read access to \"{path}\", which {how} while there is no \
+           project folder (the root and home folders don't count), and lint \
+           plugins have no read access. Lint from a folder with an ende.json"
+        ),
+      };
+    }
     match self.path() {
       Some(dir) => format!(
         "Requires read access to \"{path}\", which {how} from outside the \
@@ -10771,6 +10833,46 @@ mod tests {
       nested
         .outside_message(&project.join("data.txt"), "is imported")
         .contains("or put an ende.json in a folder that holds both")
+    );
+    let message = folder
+      .clone()
+      .for_lint_plugins()
+      .outside_message(&dir.join("secret.txt"), "is imported");
+    assert!(
+      message.contains("lint plugins have no read access"),
+      "{message}"
+    );
+    assert!(!message.contains("--allow-read"), "{message}");
+    let lint = folder.clone().for_lint_plugins();
+    assert!(
+      folder
+        .lint_plugin_code_error(&dir.join("secret.txt"))
+        .is_none()
+    );
+    assert!(
+      lint
+        .lint_plugin_code_error(&dir.join("secret.txt"))
+        .is_some()
+    );
+    assert!(
+      lint
+        .lint_plugin_code_error(&project.join("config"))
+        .is_some()
+    );
+    assert!(
+      lint
+        .lint_plugin_code_error(&project.join("a.cjs"))
+        .is_some()
+    );
+    assert!(
+      lint
+        .lint_plugin_code_error(&project.join("a.d.ts"))
+        .is_none()
+    );
+    assert!(
+      lint
+        .lint_plugin_code_error(&project.join("a.MJS"))
+        .is_none()
     );
     #[cfg(unix)]
     {

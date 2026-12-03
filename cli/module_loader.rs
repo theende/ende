@@ -411,6 +411,9 @@ struct SharedCliModuleLoaderState {
   initial_cwd: PathBuf,
   is_inspecting: bool,
   is_repl: bool,
+  /// (Ende only.) `ende lint`, whose only code is its lint plugins (see
+  /// `check_lint_plugin_data_import`).
+  is_lint: bool,
   code_cache: Option<Arc<CodeCache>>,
   file_fetcher: Arc<CliFileFetcher>,
   main_module_graph_container: Arc<MainModuleGraphContainer>,
@@ -497,6 +500,7 @@ impl CliModuleLoaderFactory {
         initial_cwd: options.initial_cwd().to_path_buf(),
         is_inspecting: options.is_inspecting(),
         is_repl: matches!(options.sub_command(), EndeSubcommand::Repl(_)),
+        is_lint: matches!(options.sub_command(), EndeSubcommand::Lint(_)),
         project_folder: options.project_folder(),
         code_cache,
         file_fetcher,
@@ -1539,6 +1543,38 @@ impl<TGraphContainer: ModuleGraphContainer>
     }
   }
 
+  /// (Ende only.) Lint plugins have no read access, and importing a local
+  /// file as data (text, bytes, JSON, CSS) reads it, static or dynamic, even
+  /// from inside the project folder, where a checkout's `.git/config` can
+  /// hold a token. Their own code still loads, as does anything remote.
+  fn check_lint_plugin_data_import(
+    &self,
+    specifier: &ModuleSpecifier,
+    requested_module_type: &RequestedModuleType,
+  ) -> Result<(), JsErrorBox> {
+    if !self.shared.is_lint || specifier.scheme() != "file" {
+      return Ok(());
+    }
+    let how = match requested_module_type {
+      RequestedModuleType::None => return Ok(()),
+      RequestedModuleType::Json => "JSON".to_string(),
+      RequestedModuleType::Text => "text".to_string(),
+      RequestedModuleType::Bytes => "bytes".to_string(),
+      RequestedModuleType::Other(kind) => kind.to_string(),
+    };
+    let path = deno_path_util::url_to_file_path(specifier)
+      .map(|path| path.display().to_string())
+      .unwrap_or_else(|_| specifier.to_string());
+    Err(JsErrorBox::new(
+      "NotCapable",
+      format!(
+        "Lint plugins can't import local files as data: \"{path}\" is \
+         imported as {how}. Lint plugins have no read access; they get the \
+         file's text and AST from the linter."
+      ),
+    ))
+  }
+
   /// (Ende only.) A local import from outside the project folder (by where
   /// the file really is), code or data, static or dynamic, needs read
   /// access: data hands the program the file's contents, and code its
@@ -1722,10 +1758,14 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
     {
       return ende_core::ModuleLoadResponse::Sync(Err(err));
     }
-    if let Err(err) =
-      inner.check_outside_import(specifier, &options.requested_module_type)
+    if let Err(err) = inner
+      .check_lint_plugin_data_import(specifier, &options.requested_module_type)
+      .and_then(|()| {
+        inner
+          .check_outside_import(specifier, &options.requested_module_type)
+          .map_err(JsErrorBox::from_err)
+      })
     {
-      let err = JsErrorBox::from_err(err);
       return ende_core::ModuleLoadResponse::Sync(Err(match maybe_referrer {
         Some(referrer) => JsErrorBox::new(
           err.get_class(),

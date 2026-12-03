@@ -3,7 +3,43 @@
   "envs": {
     "MY_ENV_VAR": "I'm in a lint plugin"
   },
-  "args": "lint a.ts",
-  "output": "lint.out",
-  "exitCode": 1
+  // (Ende only.) A repo's config names its lint plugins, so `ende lint` on
+  // an untrusted checkout runs their code: they get no permissions, only the
+  // file's text and AST from the linter, and must be in the project folder,
+  // as must their imports. They can't import local files as data, even from
+  // inside it (a checkout's .git/config can hold a token), nor import a local
+  // file as code unless its extension says it is code: parsing anything else
+  // could quote a line of it in a syntax error.
+  "steps": [
+    {
+      "cwd": "project",
+      "args": "lint a.ts",
+      "output": "lint.out",
+      "exitCode": 1
+    },
+    {
+      "cwd": "project",
+      "args": "lint --config outside_plugin.json a.ts",
+      "output": "outside_plugin.out",
+      "exitCode": 1
+    },
+    {
+      "cwd": "project",
+      "args": "lint --config outside_import.json a.ts",
+      "output": "outside_import.out",
+      "exitCode": 1
+    },
+    {
+      "cwd": "project",
+      "args": "lint --config data_import.json a.ts",
+      "output": "data_import.out",
+      "exitCode": 1
+    },
+    {
+      "cwd": "project",
+      "args": "lint --config not_code_import.json a.ts",
+      "output": "not_code_import.out",
+      "exitCode": 1
+    }
+  ]
 }

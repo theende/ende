@@ -346,6 +346,7 @@ impl WorkspaceLinter {
       let logger = plugins::PluginLogger::new(logger_printer);
       let runner = plugins::create_runner_and_load_plugins(
         plugin_specifiers,
+        cli_options.initial_cwd().to_path_buf(),
         logger,
         exclude,
       )

@@ -1,0 +1,1 @@
+{ "lint": { "plugins": ["./imports_not_code.ts"] } }

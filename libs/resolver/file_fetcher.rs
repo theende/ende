@@ -526,7 +526,8 @@ impl<
   /// (Ende only.) For a graph of code about to run: a static import of a
   /// local file outside `folder`, code or data, needs read access, as a
   /// dynamic one does, unless the file is one of `entry_points` (named on
-  /// the command line).
+  /// the command line). For lint plugins, any local file must also be code
+  /// by extension (`ProjectFolder::lint_plugin_code_error`).
   pub fn set_project_folder(
     &mut self,
     folder: ProjectFolder,
@@ -579,6 +580,15 @@ impl<
     let sys = self.sys.clone();
 
     async move {
+      // (Ende only.) Before the entry-point exemption: a plugin the config
+      // names is held to it too.
+      if let Some((project_folder, _)) = &project_folder
+        && specifier.scheme() == "file"
+        && let Ok(path) = deno_path_util::url_to_file_path(&specifier)
+        && let Some(message) = project_folder.lint_plugin_code_error(&path)
+      {
+        return Err(load_error(JsErrorBox::new("NotCapable", message)));
+      }
       if is_statically_analyzable
         && let (Some(permissions), Some((project_folder, entry_points))) =
           (&permissions, &project_folder)
