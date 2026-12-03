@@ -1,0 +1,1 @@
+[WILDCARD]error: ende.json `version` must be a ChronVer (YYYY.MM.DD[.N]) or semver version when `desktop.release.publicKey` is set, so the app can refuse older updates; got none

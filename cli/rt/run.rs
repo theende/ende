@@ -706,6 +706,10 @@ pub struct RunOptions {
   /// Auto-update release base URL from ende.json `desktop.release.baseUrl`.
   /// Used as the default `url` for `Ende.autoUpdate` when none is passed.
   pub release_base_url: Option<String>,
+  /// (Ende only.) Base64 of the update key from ende.json
+  /// `desktop.release.publicKey`. With it, `Ende.autoUpdate` refuses another
+  /// `url` or `publicKey`.
+  pub release_public_key: Option<String>,
   /// Stop on the first line of user code. Mirrors `--inspect-brk`.
   pub inspect_brk: bool,
   /// Wait for a DevTools session to attach before running user code.
@@ -1002,6 +1006,7 @@ pub async fn run_with_options(
       options.auto_update_version.as_deref(),
       options.auto_update_rolled_back,
       options.release_base_url.as_deref(),
+      options.release_public_key.as_deref(),
       cfg!(unix),
     );
     worker

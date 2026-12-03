@@ -28,7 +28,6 @@ Deno.test(function checkExposedOps() {
 // desktop auto-update module may call these.
 const UPDATE_OPS = [
   "op_desktop_apply_patch",
-  "op_desktop_verify_ed25519",
 ];
 
 Deno.test(async function internalOpModulesAreNotImportable() {

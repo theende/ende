@@ -285,7 +285,9 @@ declare namespace Ende {
      * files. Defaults to `desktop.release.baseUrl` from `ende.json` when
      * configured; required otherwise.
      *
-     * Must be an `https:` URL — non-HTTPS URLs are refused. */
+     * Must be an `https:` URL — non-HTTPS URLs are refused. When the app
+     * was built with `desktop.release.publicKey`, the URL is pinned to
+     * `desktop.release.baseUrl`: any other URL throws. */
     url?: string;
     /** Poll interval in milliseconds. If omitted, only a single check is
      * performed ~1s after the call; pass an interval to keep checking for
@@ -294,14 +296,29 @@ declare namespace Ende {
     /** Base64-encoded 32-byte Ed25519 public key used to verify the
      * release manifest.
      *
-     * When set, `latest.json` must carry a top-level `signature` (base64
+     * @deprecated Set `desktop.release.publicKey` in `ende.json` instead.
+     * The key is then built into the app, and an update is staged only if
+     * its manifest is signed with the built-in key and offers a newer
+     * version than the running one, whatever the app's code passes here.
+     * With a key built in, a `url` other than `desktop.release.baseUrl` or a
+     * different `publicKey` throws; the same key only logs a warning.
+     *
+     * Use one key per app: with a key shared across apps, one app's signed
+     * patch can be served to another. To rotate the key, ship the new one in
+     * a signed update. If that update fails its trial launch, the app rolls
+     * back to the old build and its old key, so the release host must keep
+     * signing with the old key until the new build is confirmed.
+     *
+     * A signed `latest.json` carries a top-level `signature` (base64
      * Ed25519 signature) over a `signed` field holding the manifest JSON
-     * as a string. The signature is verified before any patch is fetched,
+     * as a string. The signature is verified before the patch is staged,
      * and only the contents of the verified `signed` payload are trusted.
      * A manifest that is unsigned or fails verification is rejected.
      *
-     * Strongly recommended for production: without it, update integrity
-     * rests solely on TLS and the per-patch SHA-256 in the manifest. */
+     * Without a key, update integrity rests solely on TLS and the
+     * per-patch SHA-256 in the manifest, and this option only protects
+     * against a tampered manifest, not against code in the app that calls
+     * `autoUpdate` with its own URL and key. */
     publicKey?: string;
     /** Called once an update has been downloaded, verified, and staged for
      * the next launch. Receives the version string being staged. */
@@ -319,8 +336,14 @@ declare namespace Ende {
    * fetched and its `version` compared against {@linkcode
    * Ende.desktopVersion}:
    *
-   * - If `publicKey` is set, the manifest signature is verified first and
-   *   an unsigned or invalid manifest is rejected.
+   * - If the app was built with `desktop.release.publicKey` (or
+   *   `publicKey` is passed), the manifest signature is verified and an
+   *   unsigned or invalid manifest is rejected, as is one whose version the
+   *   app can't order against its own: both must be ChronVer
+   *   (`YYYY.MM.DD[.N]`) or both semver.
+   * - A manifest for an older version than the running one is rejected,
+   *   signed or not, whenever the two versions use the same scheme. The
+   *   same version does nothing.
    * - If the manifest advertises a newer version and lists a patch from
    *   the currently running version (under `patches[<currentVersion>]`,
    *   as `{ name, sha256, targetSha256 }`), that patch is downloaded and
@@ -363,10 +386,11 @@ declare namespace Ende {
    * Only available in apps compiled with `ende desktop`.
    *
    * ```ts
+   * // ende.json: "desktop": { "release": {
+   * //   "baseUrl": "https://releases.example.com/myapp",
+   * //   "publicKey": "b64EncodedEd25519PublicKey=" } }
    * Ende.autoUpdate({
-   *   url: "https://releases.example.com/myapp",
    *   interval: 60 * 60 * 1000, // hourly
-   *   publicKey: "b64EncodedEd25519PublicKey==",
    *   onUpdateReady(version) {
    *     console.log(`v${version} staged; restart to apply`);
    *   },

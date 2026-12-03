@@ -1,0 +1,8 @@
+{
+  "desktop": {
+    "release": {
+      "baseUrl": "https://releases.example.com/app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    }
+  }
+}

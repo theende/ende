@@ -328,11 +328,26 @@ to the error reporter (`DesktopEvent::RuntimeError`).
   rejects with `NotSupported`.
 - **Auto-update** (`apply_pending_update`, `UpdateLaunch` in
   `cli/rt_desktop/lib.rs`; unix only, and on Windows `Ende.autoUpdate` logs that
-  it isn't supported yet): `op_desktop_apply_patch` stages `<dylib>.update`. The
-  first thing `runtime_main` does is check the files beside the dylib. A staged
-  update is swapped in, with the old dylib kept as `.backup`. The swap can't
-  change the code already loaded, so libendert then `execve`s the host
-  executable with the same argv and environment plus
+  it isn't supported yet): `op_desktop_apply_patch` stages `<dylib>.update`. It
+  takes the manifest bytes and their signature, not patch hashes
+  (`verify_manifest` in `runtime/ops/desktop.rs`). An app built with
+  `desktop.release.publicKey` carries the key and `baseUrl` in its metadata
+  (`PinnedRelease`), and the op then stages an update only if its manifest is
+  signed with the built-in key and offers a newer version than the running one
+  (both ChronVer or both semver; the same version does nothing), with the hashes
+  the signed manifest gives. The op also refuses a URL or key other than the
+  pinned ones, but that is a consistency check: the module fetches with the
+  internal fetch (`ext:ende_fetch/26_fetch.js`), yet user code can still replace
+  what reads the response (body methods, `TextEncoder`, `JSON.parse`), so the
+  guarantee is the signature and the version, not where the bytes came from. Use
+  one key per app: with a key shared across apps, one app's signed patch can be
+  served to another. A key is rotated by shipping the new one in a signed
+  update; a failed trial rolls back to the old build and its old key, so the
+  release host must keep signing with the old key until the new build is
+  confirmed. The first thing `runtime_main` does is check the files beside the
+  dylib. A staged update is swapped in, with the old dylib kept as `.backup`.
+  The swap can't change the code already loaded, so libendert then `execve`s the
+  host executable with the same argv and environment plus
   `ENDE_DESKTOP_UPDATE_REEXEC` (Ende-written, denoland/deno#36948). On macOS an
   app bundle is restarted through LaunchServices instead (`restart_plan`): after
   an `execve` the new image's `Ende.Tray` icons never reach the menu bar,

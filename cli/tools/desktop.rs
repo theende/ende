@@ -57,6 +57,11 @@ pub async fn desktop(
   let factory = CliFactory::from_flags(Arc::new(config_flags));
   let cli_options = factory.cli_options()?;
   let desktop_config = cli_options.start_dir.to_desktop_config()?.clone();
+  let app_version = cli_options
+    .workspace()
+    .root_ende_json()
+    .and_then(|c| c.json.version.clone());
+  check_release_config(&desktop_config, app_version.as_deref())?;
   let laufey_resolver = Arc::new(LaufeyBackendResolver::new(&factory)?);
   let ende_dir_root = factory.ende_dir()?.root.clone();
 
@@ -100,6 +105,40 @@ pub async fn desktop(
     ))
     .await
   }
+}
+
+/// (Ende only.) With `desktop.release.publicKey`, the updater refuses updates
+/// older than the running version, so it must be able to order the app's
+/// versions. Without it, the app installs any update the release host (or
+/// whoever controls the URL its JS passes to `Ende.autoUpdate`) serves.
+fn check_release_config(
+  desktop_config: &DesktopConfig,
+  app_version: Option<&str>,
+) -> Result<(), AnyError> {
+  let Some(release) = &desktop_config.release else {
+    return Ok(());
+  };
+  if release.public_key.is_some()
+    && !app_version
+      .is_some_and(ende_runtime::ops::desktop::is_orderable_app_version)
+  {
+    bail!(
+      "ende.json `version` must be a ChronVer (YYYY.MM.DD[.N]) or semver version when \
+       `desktop.release.publicKey` is set, so the app can refuse older updates; got {}",
+      app_version.map_or("none".to_string(), |v| format!("{v:?}"))
+    );
+  }
+  if release.base_url.is_some() && release.public_key.is_none() {
+    log::warn!(
+      "{}",
+      colors::yellow(
+        "ende.json `desktop.release.baseUrl` is set without `desktop.release.publicKey`: \
+         the app will install unsigned updates, from any https URL passed to `Ende.autoUpdate`.\n\
+         Set `publicKey` to only take updates signed with your key."
+      )
+    );
+  }
+  Ok(())
 }
 
 /// Applies `ende.json`'s `desktop` config to the CLI flags. An `ende.json` field

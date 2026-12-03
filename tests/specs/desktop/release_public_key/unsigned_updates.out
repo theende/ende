@@ -1,0 +1,3 @@
+[WILDCARD]ende.json `desktop.release.baseUrl` is set without `desktop.release.publicKey`: the app will install unsigned updates, from any https URL passed to `Ende.autoUpdate`.
+Set `publicKey` to only take updates signed with your key.
+[WILDCARD]error: [WILDCARD]can't be the host of the app's origin[WILDCARD]

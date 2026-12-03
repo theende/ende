@@ -72,5 +72,7 @@ memmap2.workspace = true
 ende_subprocess_windows.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
 sys_traits = { workspace = true, features = ["memory"] }
 test_util.workspace = true

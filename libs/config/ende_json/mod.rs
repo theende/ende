@@ -914,6 +914,11 @@ struct SerializedDesktopOutputConfig {
 struct SerializedDesktopReleaseConfig {
   #[serde(rename = "baseUrl")]
   pub base_url: Option<String>,
+  #[serde(rename = "publicKey")]
+  pub public_key: Option<String>,
+  /// `public_key`, decoded and checked by [`deserialize_desktop_release`].
+  #[serde(skip)]
+  pub public_key_bytes: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -1062,10 +1067,50 @@ fn deserialize_desktop_output<'de, D: Deserializer<'de>>(
   deserialize_desktop_object(deserializer, "output")
 }
 
+/// (Ende only.) `desktop.release`, with `publicKey` decoded and checked: a key
+/// built into the app pins its updates to manifests signed with it.
 fn deserialize_desktop_release<'de, D: Deserializer<'de>>(
   deserializer: D,
 ) -> Result<Option<SerializedDesktopReleaseConfig>, D::Error> {
-  deserialize_desktop_object(deserializer, "release")
+  use serde::de::Error;
+
+  let Some(mut release) = deserialize_desktop_object::<
+    D,
+    SerializedDesktopReleaseConfig,
+  >(deserializer, "release")?
+  else {
+    return Ok(None);
+  };
+  if let Some(public_key) = &release.public_key {
+    if release.base_url.is_none() {
+      return Err(D::Error::custom(
+        "\"release.publicKey\" needs \"release.baseUrl\", the URL to fetch updates from",
+      ));
+    }
+    release.public_key_bytes =
+      Some(parse_release_public_key(public_key).map_err(|why| {
+        D::Error::custom(format!("invalid \"release.publicKey\": {why}"))
+      })?);
+  }
+  Ok(Some(release))
+}
+
+/// Decodes a base64 Ed25519 public key, as `Ende.autoUpdate`'s `publicKey`
+/// takes it, and checks that it's a usable key.
+fn parse_release_public_key(public_key: &str) -> Result<[u8; 32], String> {
+  use base64::Engine;
+
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(public_key.trim())
+    .map_err(|err| format!("expected base64: {err}"))?;
+  let bytes: [u8; 32] = bytes
+    .as_slice()
+    .try_into()
+    .map_err(|_| format!("expected 32 bytes, got {}", bytes.len()))?;
+  match ed25519_dalek::VerifyingKey::from_bytes(&bytes) {
+    Ok(key) if !key.is_weak() => Ok(bytes),
+    _ => Err("not an Ed25519 public key".to_string()),
+  }
 }
 
 fn deserialize_desktop_error_reporting<'de, D: Deserializer<'de>>(
@@ -1148,6 +1193,7 @@ impl SerializedDesktopConfig {
       }),
       release: self.release.map(|r| DesktopReleaseConfig {
         base_url: r.base_url,
+        public_key: r.public_key_bytes,
       }),
       error_reporting: self
         .error_reporting
@@ -1207,6 +1253,9 @@ pub struct DesktopOutputConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DesktopReleaseConfig {
   pub base_url: Option<String>,
+  /// (Ende only.) `publicKey`, the Ed25519 key updates must be signed with,
+  /// decoded.
+  pub public_key: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3870,6 +3919,88 @@ mod tests {
     assert!(message.contains(r#"invalid "release""#), "{message}");
   }
 
+  /// RFC 8032 test vector 1's public key.
+  const RELEASE_PUBLIC_KEY: &str =
+    "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+
+  // (Ende only.) The update key is decoded and checked when the config is
+  // read, so a bad one fails the build instead of every update.
+  #[test]
+  fn desktop_release_public_key() {
+    fn read(release: &str) -> Result<DesktopConfig, String> {
+      let config = ConfigFile::new(
+        &format!(r#"{{ "desktop": {{ "release": {release} }} }}"#),
+        root_url().join("ende.json").unwrap(),
+      )
+      .unwrap();
+      config
+        .to_desktop_config()
+        .map_err(|err| std::error::Error::source(&err).unwrap().to_string())
+    }
+
+    let release = read(&format!(
+      r#"{{ "baseUrl": "https://example.com/releases", "publicKey": "{RELEASE_PUBLIC_KEY}" }}"#
+    ))
+    .unwrap()
+    .release
+    .unwrap();
+    assert_eq!(
+      release.public_key.map(|key| key[..4].to_vec()),
+      Some(vec![0xd7, 0x5a, 0x98, 0x01])
+    );
+    assert_eq!(
+      read(r#"{ "baseUrl": "https://example.com/releases" }"#)
+        .unwrap()
+        .release
+        .unwrap()
+        .public_key,
+      None
+    );
+
+    for (key, why) in [
+      // Not base64.
+      (r#""not a key!""#, "base64"),
+      // 31 bytes.
+      (
+        r#""AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==""#,
+        "32 bytes",
+      ),
+      // y = 2 isn't on the curve.
+      (
+        r#""AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+        "Ed25519",
+      ),
+      // The identity point: anyone can sign for it.
+      (
+        r#""AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+        "Ed25519",
+      ),
+    ] {
+      let message = read(&format!(
+        r#"{{ "baseUrl": "https://example.com/releases", "publicKey": {key} }}"#
+      ))
+      .unwrap_err();
+      assert!(
+        message.contains(r#"invalid "release.publicKey""#)
+          && message.contains(why),
+        "{key}: {message}"
+      );
+    }
+    let message =
+      read(r#"{ "baseUrl": "https://example.com/releases", "publicKey": 5 }"#)
+        .unwrap_err();
+    assert!(message.contains(r#"invalid "release""#), "{message}");
+
+    // A key with nowhere to fetch updates from is a mistake.
+    let message =
+      read(&format!(r#"{{ "publicKey": "{RELEASE_PUBLIC_KEY}" }}"#))
+        .unwrap_err();
+    assert!(
+      message.contains(r#""release.publicKey" needs "release.baseUrl""#),
+      "{message}"
+    );
+  }
+
   // (Ende only.) An unknown backend fails when the config is read, naming
   // the key and the backends there are.
   #[test]
@@ -3985,7 +4116,10 @@ mod tests {
           "windows": "dist/App.msi",
           "linux": "dist/App.deb",
         },
-        "release": { "baseUrl": "https://example.com/releases" },
+        "release": {
+          "baseUrl": "https://example.com/releases",
+          "publicKey": RELEASE_PUBLIC_KEY,
+        },
         "errorReporting": { "url": "https://example.com/errors" },
         "macos": { "codesignIdentity": "-" },
         "initialWindow": {

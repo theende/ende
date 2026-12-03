@@ -290,6 +290,11 @@
             "baseUrl": {
               "type": "string",
               "description": "Base URL for auto-update release artifacts."
+            },
+            "publicKey": {
+              "type": "string",
+              "description": "Base64 Ed25519 public key (32 bytes) that update manifests must be signed with. Built into the app, an update is staged only if its manifest is signed with this key and offers a newer version, and Ende.autoUpdate refuses another url or key. Requires `baseUrl`, and a top-level `version` that is ChronVer (YYYY.MM.DD[.N]) or semver. Use one key per app.",
+              "pattern": "^[A-Za-z0-9+/]{43}=$"
             }
           }
         },

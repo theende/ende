@@ -1472,6 +1472,26 @@ pub struct AutoUpdateState {
   /// Set only in the first run of a just-applied update, the only launch that
   /// may confirm it.
   pub update_trial: Option<Arc<UpdateTrial>>,
+  /// The release URL and key built into the app (ende.json
+  /// `desktop.release`), when it has a key. Only a manifest signed with that
+  /// key can then stage an update.
+  pub pinned: Option<PinnedRelease>,
+}
+
+/// ende.json `desktop.release.baseUrl` and `desktop.release.publicKey`, as
+/// built into the app.
+#[derive(Clone, Debug)]
+pub struct PinnedRelease {
+  pub base_url: String,
+  /// Ed25519 public key, decoded and checked at build.
+  pub public_key: [u8; 32],
+}
+
+impl PinnedRelease {
+  pub fn public_key_b64(&self) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(self.public_key)
+  }
 }
 
 /// What a just-applied update's trial launch owes: the `.update-ok` sentinel
@@ -1551,28 +1571,226 @@ fn dylib_magic_ok(bytes: &[u8]) -> bool {
   ) || m.starts_with(b"MZ")
 }
 
+/// Stages `patch_bytes` if the update manifest offers it (see
+/// [`verify_and_stage`]). Returns whether an update was staged: a manifest for
+/// the running version stages nothing.
 #[op2(fast)]
 pub fn op_desktop_apply_patch(
   state: &mut OpState,
+  #[string] base_url: &str,
+  #[buffer] manifest: &[u8],
+  #[string] signature_b64: &str,
+  #[string] public_key_b64: &str,
   #[buffer] patch_bytes: &[u8],
-  #[string] expected_sha256: &str,
-  #[string] expected_target_sha256: &str,
-) -> Result<(), deno_error::JsErrorBox> {
+) -> Result<bool, deno_error::JsErrorBox> {
   let update_state =
     state.try_borrow::<AutoUpdateState>().ok_or_else(|| {
       deno_error::JsErrorBox::generic("Auto-update state not initialized")
     })?;
-  let update_path = stage_patch(
-    &update_state.dylib_path,
-    patch_bytes,
-    expected_sha256,
-    expected_target_sha256,
+  let staged = verify_and_stage(
+    update_state,
+    &UpdateRequest {
+      base_url,
+      manifest,
+      signature_b64,
+      public_key_b64,
+      patch: patch_bytes,
+    },
   )?;
-  log::info!(
-    "Update written to {}. Will be applied on next launch.",
-    update_path.display()
-  );
-  Ok(())
+  if let Some(update_path) = &staged {
+    log::info!(
+      "Update written to {}. Will be applied on next launch.",
+      update_path.display()
+    );
+  }
+  Ok(staged.is_some())
+}
+
+/// Ende's own version scheme, `YYYY.MM.DD[.N]`.
+#[path = "../../cli/lib/chronver.rs"]
+mod chronver;
+
+/// An app version the updater can order. A version that is ChronVer is
+/// ChronVer, even if it is also valid semver (`2026.12.02`).
+enum AppVersion {
+  ChronVer(chronver::ChronVer),
+  Semver(deno_semver::Version),
+}
+
+impl AppVersion {
+  fn parse(version: &str) -> Option<Self> {
+    match chronver::ChronVer::parse(version) {
+      Ok(version) => Some(Self::ChronVer(version)),
+      Err(_) => deno_semver::Version::parse_standard(version)
+        .ok()
+        .map(Self::Semver),
+    }
+  }
+}
+
+/// How app version `offered` orders against `running`: by date when both are
+/// ChronVer (`YYYY.MM.DD[.N]`, as Ende's own), by precedence when both are
+/// semver (ignoring build metadata). `None` across schemes, or when either
+/// is neither.
+fn compare_app_versions(
+  offered: &str,
+  running: &str,
+) -> Option<std::cmp::Ordering> {
+  match (AppVersion::parse(offered)?, AppVersion::parse(running)?) {
+    (AppVersion::ChronVer(offered), AppVersion::ChronVer(running)) => {
+      Some(offered.cmp(&running))
+    }
+    (AppVersion::Semver(offered), AppVersion::Semver(running)) => {
+      Some(offered.cmp(&running))
+    }
+    _ => None,
+  }
+}
+
+/// Whether the updater can order `version`: ChronVer or semver. A build with
+/// an update key requires one.
+pub fn is_orderable_app_version(version: &str) -> bool {
+  AppVersion::parse(version).is_some()
+}
+
+/// What the auto-update module hands the patch op.
+struct UpdateRequest<'a> {
+  /// The release URL the manifest and patch were fetched from.
+  base_url: &'a str,
+  /// The exact bytes of the manifest: the `signed` string of a signed
+  /// `latest.json`, or all of an unsigned one.
+  manifest: &'a [u8],
+  /// Base64 Ed25519 signature over `manifest`; empty when unsigned.
+  signature_b64: &'a str,
+  /// The `publicKey` option of `Ende.autoUpdate`; empty when not given.
+  public_key_b64: &'a str,
+  patch: &'a [u8],
+}
+
+/// Verifies the manifest of `update` and stages its patch with the hashes the
+/// manifest gives for the running version, never hashes from JS. Returns the
+/// staged path, or `None` when the manifest is for the running version.
+///
+/// With a key built into the app, the manifest must be signed with it and
+/// fetched from the release URL built in, and a `publicKey` option must be
+/// that key. Without one, an unsigned manifest is accepted (TLS and the patch
+/// hashes are all that protect it), unless a `publicKey` option was given.
+/// Either way an update older than the running version is refused.
+fn verify_and_stage(
+  state: &AutoUpdateState,
+  update: &UpdateRequest,
+) -> Result<Option<PathBuf>, deno_error::JsErrorBox> {
+  let Some((sha256, target_sha256)) = verify_manifest(state, update)? else {
+    return Ok(None);
+  };
+  stage_patch(&state.dylib_path, update.patch, &sha256, &target_sha256)
+    .map(Some)
+}
+
+/// The patch hashes the verified manifest of `update` gives for the running
+/// version, or `None` when it's for the running version.
+fn verify_manifest(
+  state: &AutoUpdateState,
+  update: &UpdateRequest,
+) -> Result<Option<(String, String)>, deno_error::JsErrorBox> {
+  fn error(message: String) -> deno_error::JsErrorBox {
+    deno_error::JsErrorBox::generic(format!("Auto-update: {message}"))
+  }
+  fn decode_public_key(public_key_b64: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+      .decode(public_key_b64)
+      .ok()?
+      .try_into()
+      .ok()
+  }
+
+  let signature = update.signature_b64.trim();
+  let public_key = update.public_key_b64.trim();
+  let verified = match &state.pinned {
+    Some(pinned) => {
+      if update.base_url.trim_end_matches('/')
+        != pinned.base_url.trim_end_matches('/')
+      {
+        return Err(error(format!(
+          "the update URL {} isn't the one pinned at build ({})",
+          update.base_url, pinned.base_url
+        )));
+      }
+      if !public_key.is_empty()
+        && decode_public_key(public_key) != Some(pinned.public_key)
+      {
+        return Err(error(
+          "the publicKey option isn't the key pinned at build".to_string(),
+        ));
+      }
+      Some(verify_ed25519(
+        &pinned.public_key,
+        signature,
+        update.manifest,
+      ))
+    }
+    None if public_key.is_empty() => None,
+    None => Some(verify_ed25519_b64(public_key, signature, update.manifest)),
+  };
+  match verified {
+    Some(_) if signature.is_empty() => {
+      return Err(error(
+        "the manifest isn't signed, but the app only takes signed updates"
+          .to_string(),
+      ));
+    }
+    Some(false) => {
+      return Err(error("manifest signature verification failed".to_string()));
+    }
+    _ => {}
+  }
+
+  #[derive(serde::Deserialize)]
+  struct Manifest {
+    version: String,
+    #[serde(default)]
+    patches: HashMap<String, ende_core::serde_json::Value>,
+  }
+  let manifest: Manifest =
+    ende_core::serde_json::from_slice(update.manifest)
+      .map_err(|e| error(format!("invalid manifest: {e}")))?;
+  let app_version = state.app_version.as_deref().ok_or_else(|| {
+    error("the app has no version (ende.json `version`)".to_string())
+  })?;
+  match compare_app_versions(&manifest.version, app_version) {
+    Some(std::cmp::Ordering::Less) => {
+      return Err(error(format!(
+        "the manifest offers {}, older than the running {app_version}; not downgrading",
+        manifest.version
+      )));
+    }
+    Some(std::cmp::Ordering::Equal) => return Ok(None),
+    Some(std::cmp::Ordering::Greater) => {}
+    None if state.pinned.is_some() => {
+      return Err(error(format!(
+        "can't tell whether {} is older than the running {app_version}: both must be ChronVer (YYYY.MM.DD[.N]) or both semver versions",
+        manifest.version
+      )));
+    }
+    // Without a key, as before: only the running version is skipped.
+    None if manifest.version == app_version => return Ok(None),
+    None => {}
+  }
+  let entry = manifest.patches.get(app_version).ok_or_else(|| {
+    error(format!(
+      "no patch for {app_version} in the manifest for {}",
+      manifest.version
+    ))
+  })?;
+  let hash = |key: &str| {
+    entry
+      .get(key)
+      .and_then(ende_core::serde_json::Value::as_str)
+      .unwrap_or_default()
+      .to_string()
+  };
+  Ok(Some((hash("sha256"), hash("targetSha256"))))
 }
 
 /// A manifest SHA-256, checked and lowercased.
@@ -1655,7 +1873,7 @@ fn stage_patch(
   // we trust them with `bspatch`. Without this, anyone who can MITM the patch
   // download (or compromise the release host) could deliver arbitrary native
   // code. The hash itself is only as trustworthy as the manifest delivery
-  // (TLS) and, when configured, the manifest signature checked in JS.
+  // (TLS) and, when configured, the manifest signature (`verify_manifest`).
   let expected_sha256 = manifest_sha256(expected_sha256, "patch hash")?;
   let expected_target_sha256 =
     manifest_sha256(expected_target_sha256, "of the patched library")?;
@@ -1723,8 +1941,7 @@ fn stage_patch(
 
 /// Verify an Ed25519 signature over `message` using the base64-encoded
 /// 32-byte public key and base64-encoded 64-byte signature. Inner pure
-/// function so it's directly callable from unit tests (the `#[op2]`
-/// wrapper replaces the surface name with an `OpDecl`).
+/// function so it's directly callable from unit tests.
 fn verify_ed25519_b64(
   public_key_b64: &str,
   signature_b64: &str,
@@ -1735,34 +1952,33 @@ fn verify_ed25519_b64(
   let Ok(pk_bytes) = engine.decode(public_key_b64.trim()) else {
     return false;
   };
-  let Ok(sig_bytes) = engine.decode(signature_b64.trim()) else {
+  let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.as_slice().try_into() else {
     return false;
   };
-  let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.as_slice().try_into() else {
+  verify_ed25519(&pk_arr, signature_b64, message)
+}
+
+/// [`verify_ed25519_b64`] with the public key already decoded.
+fn verify_ed25519(
+  public_key: &[u8; 32],
+  signature_b64: &str,
+  message: &[u8],
+) -> bool {
+  use base64::Engine;
+  let Ok(sig_bytes) =
+    base64::engine::general_purpose::STANDARD.decode(signature_b64.trim())
+  else {
     return false;
   };
   let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.as_slice().try_into() else {
     return false;
   };
-  let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
+  let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(public_key)
   else {
     return false;
   };
   let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
-  use ed25519_dalek::Verifier;
-  verifying_key.verify(message, &signature).is_ok()
-}
-
-/// Verify an Ed25519 signature over `message` using the base64-encoded
-/// 32-byte public key and base64-encoded 64-byte signature. Used by the JS
-/// auto-update path to validate `latest.json` before fetching any patch.
-#[op2(fast)]
-pub fn op_desktop_verify_ed25519(
-  #[string] public_key_b64: &str,
-  #[string] signature_b64: &str,
-  #[buffer] message: &[u8],
-) -> bool {
-  verify_ed25519_b64(public_key_b64, signature_b64, message)
+  verifying_key.verify_strict(message, &signature).is_ok()
 }
 
 #[op2]
@@ -2673,7 +2889,6 @@ ende_core::extension!(
   ende_desktop,
   ops = [
     op_desktop_apply_patch,
-    op_desktop_verify_ed25519,
     op_desktop_exiting_on_error,
     op_desktop_init,
     op_desktop_recv_event,
@@ -2879,6 +3094,438 @@ mod tests {
       !dir.path().join("app.dylib.update").exists(),
       "nothing staged"
     );
+  }
+
+  // --- auto-update manifest verification ---
+  //
+  // The patch op gets the manifest bytes and their signature, not hashes:
+  // it verifies the signature with the key pinned at build and takes the
+  // hashes from the verified manifest. So a script that can call
+  // `Ende.autoUpdate`, or even the op, can't stage a patch of its own.
+
+  const RELEASE_URL: &str = "https://releases.example/app";
+
+  /// A v1 app on disk with a v1 -> v2 patch, and the release key.
+  struct Release {
+    dir: test_util::TempDir,
+    v2: Vec<u8>,
+    patch: Vec<u8>,
+    key: ed25519_dalek::SigningKey,
+  }
+
+  impl Release {
+    fn new() -> Self {
+      let dir = test_util::TempDir::new();
+      let (v1, v2) = (fake_library("version 1;"), fake_library("version 2;"));
+      dir.path().join("app.dylib").write(&v1);
+      let patch = make_patch(&v1, &v2);
+      let (key, _) = keypair_from_seed(&[7u8; 32]);
+      Self {
+        dir,
+        v2,
+        patch,
+        key,
+      }
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+      self.key.verifying_key().to_bytes()
+    }
+
+    /// The running app's update state, with `pinned` as the key built in.
+    fn state(&self, pinned: Option<[u8; 32]>) -> super::AutoUpdateState {
+      super::AutoUpdateState {
+        dylib_path: self.dir.path().join("app.dylib").to_path_buf(),
+        app_version: Some("1.0.0".to_string()),
+        rolled_back: false,
+        update_trial: None,
+        pinned: pinned.map(|public_key| super::PinnedRelease {
+          base_url: RELEASE_URL.to_string(),
+          public_key,
+        }),
+      }
+    }
+
+    /// A manifest offering `version` with the v1 -> v2 patch for 1.0.0.
+    fn manifest(&self, version: &str) -> String {
+      self.manifest_from("1.0.0", version)
+    }
+
+    /// A manifest offering `version` with the v1 -> v2 patch for `from`.
+    fn manifest_from(&self, from: &str, version: &str) -> String {
+      let mut patches = ende_core::serde_json::Map::new();
+      patches.insert(
+        from.to_string(),
+        json!({
+          "name": "p.bin",
+          "sha256": super::sha256_hex(&self.patch),
+          "targetSha256": super::sha256_hex(&self.v2),
+        }),
+      );
+      json!({ "version": version, "patches": patches }).to_string()
+    }
+
+    fn sign(&self, manifest: &str) -> String {
+      use ed25519_dalek::Signer;
+      b64(&self.key.sign(manifest.as_bytes()).to_bytes())
+    }
+
+    fn apply(
+      &self,
+      state: &super::AutoUpdateState,
+      manifest: &str,
+      signature: &str,
+      public_key: &str,
+    ) -> Result<Option<std::path::PathBuf>, deno_error::JsErrorBox> {
+      super::verify_and_stage(
+        state,
+        &super::UpdateRequest {
+          base_url: RELEASE_URL,
+          manifest: manifest.as_bytes(),
+          signature_b64: signature,
+          public_key_b64: public_key,
+          patch: &self.patch,
+        },
+      )
+    }
+
+    fn staged(&self) -> bool {
+      self.dir.path().join("app.dylib.update").exists()
+    }
+  }
+
+  #[test]
+  fn signed_update_is_staged() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("2.0.0");
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert_eq!(
+      staged,
+      Some(release.dir.path().join("app.dylib.update").to_path_buf())
+    );
+    assert_eq!(
+      release
+        .dir
+        .path()
+        .join("app.dylib.update")
+        .read_to_bytes_if_exists()
+        .unwrap(),
+      release.v2
+    );
+  }
+
+  #[test]
+  fn update_signed_with_another_key_is_refused() {
+    let release = Release::new();
+    let (other, _) = keypair_from_seed(&[8u8; 32]);
+    let state = release.state(Some(other.verifying_key().to_bytes()));
+    let manifest = release.manifest("2.0.0");
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert!(
+      err.to_string().contains("signature verification failed"),
+      "{err}"
+    );
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn tampered_manifest_is_refused() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let signature = release.sign(&release.manifest("2.0.0"));
+    let err = release
+      .apply(&state, &release.manifest("3.0.0"), &signature, "")
+      .unwrap_err();
+    assert!(
+      err.to_string().contains("signature verification failed"),
+      "{err}"
+    );
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn tampered_hashes_are_refused() {
+    // Hashes for a patch of the attacker's choosing, under the signature of
+    // the real manifest.
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("2.0.0");
+    let signature = release.sign(&manifest);
+    let evil = fake_library("evil;");
+    let evil_patch = make_patch(&fake_library("version 1;"), &evil);
+    let tampered = manifest
+      .replace(
+        &super::sha256_hex(&release.patch),
+        &super::sha256_hex(&evil_patch),
+      )
+      .replace(&super::sha256_hex(&release.v2), &super::sha256_hex(&evil));
+    assert_ne!(tampered, manifest);
+    let err = super::verify_and_stage(
+      &state,
+      &super::UpdateRequest {
+        base_url: RELEASE_URL,
+        manifest: tampered.as_bytes(),
+        signature_b64: &signature,
+        public_key_b64: "",
+        patch: &evil_patch,
+      },
+    )
+    .unwrap_err();
+    assert!(
+      err.to_string().contains("signature verification failed"),
+      "{err}"
+    );
+    // The signed hashes don't fit another patch either.
+    let err = super::verify_and_stage(
+      &state,
+      &super::UpdateRequest {
+        base_url: RELEASE_URL,
+        manifest: manifest.as_bytes(),
+        signature_b64: &signature,
+        public_key_b64: "",
+        patch: &evil_patch,
+      },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("patch SHA-256 mismatch"), "{err}");
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn unsigned_update_is_refused_when_a_key_is_pinned() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let err = release
+      .apply(&state, &release.manifest("2.0.0"), "", "")
+      .unwrap_err();
+    assert!(err.to_string().contains("isn't signed"), "{err}");
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn update_from_another_url_is_refused_when_a_key_is_pinned() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("2.0.0");
+    let err = super::verify_and_stage(
+      &state,
+      &super::UpdateRequest {
+        base_url: "https://evil.example/app",
+        manifest: manifest.as_bytes(),
+        signature_b64: &release.sign(&manifest),
+        public_key_b64: "",
+        patch: &release.patch,
+      },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("pinned at build"), "{err}");
+    assert!(!release.staged());
+    // A trailing slash is the same URL.
+    let staged = super::verify_and_stage(
+      &state,
+      &super::UpdateRequest {
+        base_url: &format!("{RELEASE_URL}/"),
+        manifest: manifest.as_bytes(),
+        signature_b64: &release.sign(&manifest),
+        public_key_b64: "",
+        patch: &release.patch,
+      },
+    )
+    .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn another_runtime_key_is_refused_when_a_key_is_pinned() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let (other, _) = keypair_from_seed(&[8u8; 32]);
+    let manifest = release.manifest("2.0.0");
+    let err = release
+      .apply(
+        &state,
+        &manifest,
+        &release.sign(&manifest),
+        &b64(&other.verifying_key().to_bytes()),
+      )
+      .unwrap_err();
+    assert!(err.to_string().contains("pinned at build"), "{err}");
+    assert!(!release.staged());
+    // The pinned key itself is fine.
+    let staged = release
+      .apply(
+        &state,
+        &manifest,
+        &release.sign(&manifest),
+        &b64(&release.public_key()),
+      )
+      .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn older_signed_update_is_refused() {
+    // A replayed manifest of an older release would downgrade the app to
+    // code with known bugs.
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    for version in ["0.9.0", "1.0.0-beta.1"] {
+      let manifest = release.manifest(version);
+      let err = release
+        .apply(&state, &manifest, &release.sign(&manifest), "")
+        .unwrap_err();
+      assert!(err.to_string().contains("older"), "{version}: {err}");
+    }
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn signed_update_needs_versions_it_can_order() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("2");
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert!(err.to_string().contains("ChronVer"), "{err}");
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn chronver_updates_are_ordered_by_date() {
+    // Ende's own versioning: YYYY.MM.DD[.N].
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.app_version = Some("2026.12.02".to_string());
+    for (version, outcome) in [
+      ("2026.11.30.3", Err("older")),
+      ("2026.12.02", Ok(false)),
+      ("2026.12.02.1", Ok(true)),
+    ] {
+      let manifest = release.manifest_from("2026.12.02", version);
+      let result =
+        release.apply(&state, &manifest, &release.sign(&manifest), "");
+      match outcome {
+        Ok(staged) => {
+          assert_eq!(result.unwrap().is_some(), staged, "{version}")
+        }
+        Err(why) => {
+          let err = result.unwrap_err();
+          assert!(err.to_string().contains(why), "{version}: {err}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn update_in_another_version_scheme_is_refused() {
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.app_version = Some("2026.12.02.1".to_string());
+    let manifest = release.manifest_from("2026.12.02.1", "2.0.0");
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert!(err.to_string().contains("ChronVer"), "{err}");
+    state.app_version = Some("1.0.0".to_string());
+    let manifest = release.manifest("2026.01.05");
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert!(err.to_string().contains("ChronVer"), "{err}");
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn same_version_with_other_build_metadata_is_a_no_op() {
+    // Semver orders `1.0.0+2` equal to `1.0.0`, though they aren't `==`.
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("1.0.0+build.2");
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert_eq!(staged, None);
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn update_versions_the_updater_can_order() {
+    for version in ["1.0.0", "1.0.0-beta.1", "2026.12.02", "2026.12.02.1"] {
+      assert!(super::is_orderable_app_version(version), "{version}");
+    }
+    for version in ["1.0", "2", "2026.12", "2026.12.02.01", "latest"] {
+      assert!(!super::is_orderable_app_version(version), "{version}");
+    }
+  }
+
+  #[test]
+  fn same_version_update_is_a_no_op() {
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    let manifest = release.manifest("1.0.0");
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert_eq!(staged, None);
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn update_without_a_patch_for_this_version_is_refused() {
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.app_version = Some("1.1.0".to_string());
+    let manifest = release.manifest("2.0.0");
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert!(err.to_string().contains("no patch for 1.1.0"), "{err}");
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn unsigned_update_is_staged_without_a_pinned_key() {
+    let release = Release::new();
+    let state = release.state(None);
+    let staged = release
+      .apply(&state, &release.manifest("2.0.0"), "", "")
+      .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn runtime_key_is_checked_in_rust_without_a_pinned_key() {
+    let release = Release::new();
+    let state = release.state(None);
+    let manifest = release.manifest("2.0.0");
+    let public_key = b64(&release.public_key());
+    let err = release
+      .apply(&state, &manifest, "", &public_key)
+      .unwrap_err();
+    assert!(err.to_string().contains("isn't signed"), "{err}");
+    let err = release
+      .apply(
+        &state,
+        &release.manifest("3.0.0"),
+        &release.sign(&manifest),
+        &public_key,
+      )
+      .unwrap_err();
+    assert!(
+      err.to_string().contains("signature verification failed"),
+      "{err}"
+    );
+    assert!(!release.staged());
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), &public_key)
+      .unwrap();
+    assert!(staged.is_some());
   }
 
   // --- printToPdf `path` permission ---
@@ -3626,10 +4273,10 @@ mod tests {
     // we'd write garbage as the staged dylib.
   }
 
-  // --- op_desktop_verify_ed25519 ---
+  // --- verify_ed25519_b64 ---
   //
-  // The op is the trust anchor for auto-update: the manifest is signed
-  // and verified against a baked-in pubkey before any patch hash is
+  // The trust anchor for auto-update: the manifest is signed and
+  // verified against the key built into the app before any patch hash is
   // trusted. A regression that returns true for invalid input would
   // turn the whole auto-update path into "fetch + apply arbitrary code".
 

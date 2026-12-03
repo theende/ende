@@ -680,9 +680,8 @@ const NOT_IMPORTED_OPS = [
   "Dock",
   "Tray",
   "Notification",
-  // Not `op_desktop_apply_patch` or `op_desktop_verify_ed25519`: staging a
-  // patch writes native code for the next launch. Only the desktop
-  // auto-update module imports them.
+  // Not `op_desktop_apply_patch`: staging a patch writes native code for the
+  // next launch. Only the desktop auto-update module imports it.
   "op_desktop_exiting_on_error",
   "op_desktop_init",
   "op_desktop_recv_event",

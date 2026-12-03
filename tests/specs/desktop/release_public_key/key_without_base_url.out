@@ -1,0 +1,4 @@
+[WILDCARD]error: Failed to parse "desktop" configuration
+
+Caused by:
+    "release.publicKey" needs "release.baseUrl", the URL to fetch updates from

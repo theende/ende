@@ -2912,6 +2912,19 @@ async fn run_desktop(
       None
     };
 
+  // (Ende only.) The update key and URL built in: only a manifest signed
+  // with the key, fetched from the URL, can stage an update. A key without a
+  // URL (the build refuses that) matches no URL, so nothing is staged.
+  let pinned_release = data.metadata.release_public_key.map(|public_key| {
+    endert::desktop::PinnedRelease {
+      base_url: data.metadata.release_base_url.clone().unwrap_or_default(),
+      public_key,
+    }
+  });
+  let release_public_key = pinned_release
+    .as_ref()
+    .map(endert::desktop::PinnedRelease::public_key_b64);
+
   // Desktop extension: provides Ende.desktop.* APIs + auto-update
   #[cfg(unix)]
   let auto_update_state = get_dylib_path().map(|p| {
@@ -2920,13 +2933,14 @@ async fn run_desktop(
       dylib_path: p,
       app_version: data.metadata.app_version.clone(),
       rolled_back: update_rolled_back, // from runtime_main's startup check
+      pinned: pinned_release,
     }
   });
   #[cfg(not(unix))]
   let auto_update_state: Option<endert::desktop::AutoUpdateState> = {
     // Auto-update rollback is only wired up on unix; consume the flags so the
     // parameters aren't flagged as unused on other platforms.
-    let _ = (update_rolled_back, update_trial);
+    let _ = (update_rolled_back, update_trial, pinned_release);
     None
   };
 
@@ -3046,6 +3060,7 @@ async fn run_desktop(
     auto_update_rolled_back,
     error_reporting_url: data.metadata.error_reporting_url.clone(),
     release_base_url: data.metadata.release_base_url.clone(),
+    release_public_key,
     inspect_brk,
     inspect_wait,
     is_inspecting: inspect_internal_port.is_some(),

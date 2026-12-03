@@ -3035,6 +3035,7 @@ dependencies = [
 name = "ende_config"
 version = "0.109.0"
 dependencies = [
+ "base64 0.22.1",
  "boxed_error",
  "capacity_builder",
  "chrono",
@@ -3042,6 +3043,7 @@ dependencies = [
  "deno_path_util",
  "deno_semver",
  "deno_terminal",
+ "ed25519-dalek",
  "ende_maybe_sync",
  "glob",
  "ignore",
@@ -3661,6 +3663,7 @@ dependencies = [
  "deno_ast",
  "deno_error",
  "deno_path_util",
+ "deno_semver",
  "deno_terminal",
  "ed25519-dalek",
  "encoding_rs",
@@ -3903,6 +3906,7 @@ name = "endert"
 version = "2.9.7"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bincode",
  "deno_ast",
  "deno_error",
@@ -3910,6 +3914,7 @@ dependencies = [
  "deno_path_util",
  "deno_semver",
  "deno_terminal",
+ "ed25519-dalek",
  "ende_cache_dir",
  "ende_config",
  "ende_core",

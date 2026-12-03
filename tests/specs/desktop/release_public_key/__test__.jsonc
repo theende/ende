@@ -1,0 +1,45 @@
+// Copyright 2026 the Ende authors. MIT license.
+
+// (Ende only.) `desktop.release.publicKey` pins the app's updates to manifests
+// signed with it. `ende desktop` fails on a key it can't use, and warns when
+// the app takes updates without one.
+{
+  "tempDir": true,
+  "tests": {
+    "invalid_key": {
+      "args": "desktop --config invalid_key.json main.ts",
+      "output": "invalid_key.out",
+      "exitCode": 1
+    },
+    "key_without_base_url": {
+      "args": "desktop --config key_without_base_url.json main.ts",
+      "output": "key_without_base_url.out",
+      "exitCode": 1
+    },
+    // The updater refuses older updates, so it must be able to order the
+    // app's versions.
+    "key_without_version": {
+      "args": "desktop --config key_without_version.json main.ts",
+      "output": "key_without_version.out",
+      "exitCode": 1
+    },
+    "key_with_unorderable_version": {
+      "args": "desktop --config key_with_unorderable_version.json main.ts",
+      "output": "key_with_unorderable_version.out",
+      "exitCode": 1
+    },
+    // A ChronVer version passes; the invalid identifier then stops the build
+    // before it fetches anything.
+    "key_with_chronver_version": {
+      "args": "desktop --config key_with_chronver_version.json main.ts",
+      "output": "key_with_chronver_version.out",
+      "exitCode": 1
+    },
+    // The invalid identifier stops the build before it fetches anything.
+    "unsigned_updates": {
+      "args": "desktop --config unsigned_updates.json main.ts",
+      "output": "unsigned_updates.out",
+      "exitCode": 1
+    }
+  }
+}

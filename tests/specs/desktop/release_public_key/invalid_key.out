@@ -1,0 +1,4 @@
+[WILDCARD]error: Failed to parse "desktop" configuration
+
+Caused by:
+    invalid "release.publicKey": not an Ed25519 public key

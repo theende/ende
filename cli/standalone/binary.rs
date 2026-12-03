@@ -926,6 +926,20 @@ impl<'a> EndeCompileBinaryWriter<'a> {
       InitialWindowConfig::default()
     };
 
+    // Like `initial_window`: an invalid config must not build an app
+    // without its update key.
+    let release_public_key = if self.is_desktop {
+      self
+        .cli_options
+        .start_dir
+        .to_desktop_config()?
+        .release
+        .as_ref()
+        .and_then(|r| r.public_key)
+    } else {
+      None
+    };
+
     let metadata = Metadata {
       argv: compile_flags.args.clone(),
       seed: self.cli_options.seed(),
@@ -1020,6 +1034,7 @@ impl<'a> EndeCompileBinaryWriter<'a> {
         .to_desktop_config()
         .ok()
         .and_then(|c| c.release.as_ref()?.base_url.clone()),
+      release_public_key,
       app_identifier,
       app_origin_host,
       desktop_backend: self

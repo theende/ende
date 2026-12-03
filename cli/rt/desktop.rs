@@ -13,6 +13,7 @@ use ende_core::OpState;
 pub use ende_runtime::ops::desktop::AutoUpdateState;
 pub use ende_runtime::ops::desktop::DesktopApi;
 pub use ende_runtime::ops::desktop::MenuItem;
+pub use ende_runtime::ops::desktop::PinnedRelease;
 pub use ende_runtime::ops::desktop::UpdateTrial;
 
 /// JS code that exposes desktop APIs via `Ende.BrowserWindow` and `Ende.desktop`.
@@ -1065,7 +1066,10 @@ pub fn confirm_update_after_startup(state: &OpState) {
 
 /// JS module that initializes auto-update APIs, with version and rollback
 /// state baked in as literals. `supported` is false where the runtime can't
-/// apply updates (Windows).
+/// apply updates (Windows). With `release_public_key` (base64, from ende.json
+/// `desktop.release.publicKey`), `Ende.autoUpdate` throws on a `url` other
+/// than `release_base_url` or another `publicKey`; the patch op enforces the
+/// same and verifies the manifest signature.
 ///
 /// Load it as an internal module (`lazy_load_es_module_with_code` with an
 /// `ext:` specifier), not as a script: it imports `op_desktop_apply_patch`
@@ -1081,22 +1085,24 @@ pub fn desktop_auto_update_js(
   version: Option<&str>,
   rolled_back: bool,
   release_base_url: Option<&str>,
+  release_public_key: Option<&str>,
   supported: bool,
 ) -> String {
   format!(
     r#"import {{ core, primordials }} from "ext:core/mod.js";
-import {{
-  op_desktop_apply_patch,
-  op_desktop_verify_ed25519,
-}} from "ext:core/ops";
+import {{ op_desktop_apply_patch }} from "ext:core/ops";
 
 (() => {{
-  const {{ propReadOnly, propWritable }} = core;
+  // The internal fetch, not the global one, which user code can replace:
+  // with that, it could serve its own manifest and patch for the pinned URL.
+  // `loadExtScript` is captured here; the fetch module loads on first use.
+  const {{ loadExtScript, propReadOnly, propWritable }} = core;
   const {{ ObjectDefineProperties }} = primordials;
 
   const _version = {version};
   const _rolledBack = {rolled_back};
   const _releaseBaseUrl = {release_base_url};
+  const _releasePublicKey = {release_public_key};
   const _supported = {supported};
 
   const ROLLBACK_REASON = "Update failed to start, rolled back.";
@@ -1132,6 +1138,32 @@ import {{
       }});
     }}
 
+    if (_releasePublicKey !== null) {{
+      // The key built into the app pins its updates to the release URL built
+      // in. The patch op checks both again; this tells the developer.
+      if (
+        typeof url !== "string" ||
+        url.replace(/\/$/, "") !== _releaseBaseUrl.replace(/\/$/, "")
+      ) {{
+        throw new Error(
+          `Ende.autoUpdate: url ${{url}} isn't the update URL built into the app (ende.json desktop.release.baseUrl)`,
+        );
+      }}
+      if (publicKey !== undefined) {{
+        if (
+          typeof publicKey !== "string" ||
+          publicKey.trim() !== _releasePublicKey
+        ) {{
+          throw new Error(
+            "Ende.autoUpdate: publicKey isn't the key built into the app (ende.json desktop.release.publicKey)",
+          );
+        }}
+        console.warn(
+          "Ende.autoUpdate: the publicKey option is deprecated; the app checks updates with the key from ende.json desktop.release.publicKey",
+        );
+      }}
+    }}
+
     if (!_supported) {{
       console.warn(
         "Ende.autoUpdate: auto-update isn't supported on Windows yet, skipping",
@@ -1158,7 +1190,10 @@ import {{
 
     const check = async () => {{
       try {{
-        const resp = await fetch(base + "/latest.json", {{
+        const {{ fetch: internalFetch }} = loadExtScript(
+          "ext:ende_fetch/26_fetch.js",
+        );
+        const resp = await internalFetch(base + "/latest.json", {{
           cache: "no-store",
           redirect: "error",
         }});
@@ -1173,11 +1208,16 @@ import {{
         }}
         if (manifest.version === _version) return;
 
-        if (publicKey) {{
+        // The bytes and signature the patch op checks. It verifies the
+        // signature and takes the patch hashes from these bytes, so nothing
+        // here is trusted.
+        let payload = manifestText;
+        let signature = "";
+        if (_releasePublicKey !== null || publicKey) {{
           const sig = manifest.signature;
           if (typeof sig !== "string" || !sig) {{
             console.error(
-              "Ende.autoUpdate: publicKey configured but manifest has no signature",
+              "Ende.autoUpdate: the manifest has no signature, but updates must be signed",
             );
             return;
           }}
@@ -1185,7 +1225,7 @@ import {{
           // removed, serialized canonically. To avoid depending on a JCS
           // implementation, signers must put the signature on a top-level
           // `signature` field and include the rest of the manifest verbatim
-          // under a `signed` field (string). We then verify over that string.
+          // under a `signed` field (string). The patch op verifies that string.
           const signed = manifest.signed;
           if (typeof signed !== "string") {{
             console.error(
@@ -1193,11 +1233,8 @@ import {{
             );
             return;
           }}
-          if (!op_desktop_verify_ed25519(publicKey, sig, te.encode(signed))) {{
-            console.error("Ende.autoUpdate: manifest signature verification failed");
-            return;
-          }}
-          // Re-parse the signed payload — only its contents are trusted.
+          payload = signed;
+          signature = sig;
           try {{
             manifest = JSON.parse(signed);
           }} catch {{
@@ -1214,8 +1251,9 @@ import {{
           return;
         }}
         // Accept either a string (legacy/unsafe) or
-        // {{ name, sha256, targetSha256 }}. Both SHA-256s are required — Rust
-        // will reject the patch otherwise. Without `targetSha256` (manifests
+        // {{ name, sha256, targetSha256 }}. Both SHA-256s are required — the
+        // patch op reads them from the manifest and refuses the patch
+        // otherwise. Without `targetSha256` (manifests
         // written for older Ende versions), nothing is downloaded: a patch
         // applied to the wrong library would be staged unnoticed.
         const patchName = typeof patchEntry === "string"
@@ -1243,13 +1281,14 @@ import {{
           );
           return;
         }}
-        const patchResp = await fetch(base + "/" + patchName, {{
+        const patchResp = await internalFetch(base + "/" + patchName, {{
           cache: "no-store",
           redirect: "error",
         }});
         if (!patchResp.ok) return;
         const patchBytes = new Uint8Array(await patchResp.arrayBuffer());
-        op_desktop_apply_patch(patchBytes, patchSha256, targetSha256);
+        const staged = op_desktop_apply_patch(base, te.encode(payload), signature, publicKey ?? "", patchBytes);
+        if (!staged) return;
         if (typeof onUpdateReady === "function") {{
           try {{ onUpdateReady(manifest.version); }} catch (e) {{
             console.error("Ende.autoUpdate onUpdateReady threw:", e);
@@ -1279,6 +1318,7 @@ import {{
     version = serde_json::to_string(&version).unwrap(),
     rolled_back = if rolled_back { "true" } else { "false" },
     release_base_url = serde_json::to_string(&release_base_url).unwrap(),
+    release_public_key = serde_json::to_string(&release_public_key).unwrap(),
     supported = if supported { "true" } else { "false" },
   )
 }
@@ -1603,7 +1643,7 @@ mod tests {
 
   #[test]
   fn auto_update_js_inlines_version_as_json_literal() {
-    let js = desktop_auto_update_js(Some("1.2.3"), false, None, true);
+    let js = desktop_auto_update_js(Some("1.2.3"), false, None, None, true);
     // The version must be a JSON-quoted string, not a bare identifier:
     // we feed it through serde_json::to_string. A regression that
     // dropped the quoting would produce invalid JS for any non-trivial
@@ -1621,11 +1661,12 @@ mod tests {
 
   #[test]
   fn auto_update_js_needs_the_patched_library_hash() {
-    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, None, true);
     assert!(js.contains("patchEntry?.targetSha256"));
     assert!(js.contains("must include targetSha256"));
+    // The op takes the hashes from the manifest it verifies, not from JS.
     assert!(js.contains(
-      "op_desktop_apply_patch(patchBytes, patchSha256, targetSha256)"
+      "op_desktop_apply_patch(base, te.encode(payload), signature, publicKey ?? \"\", patchBytes)"
     ));
   }
 
@@ -1640,7 +1681,7 @@ mod tests {
 
   #[test]
   fn auto_update_js_serializes_none_as_null_literal() {
-    let js = desktop_auto_update_js(None, true, None, true);
+    let js = desktop_auto_update_js(None, true, None, None, true);
     assert!(js.contains("const _version = null"));
     assert!(js.contains("const _rolledBack = true"));
     assert!(js.contains("const _releaseBaseUrl = null"));
@@ -1654,6 +1695,7 @@ mod tests {
       Some("1.0.0"),
       false,
       Some("https://releases.example/app"),
+      None,
       true,
     );
     assert!(
@@ -1668,7 +1710,7 @@ mod tests {
     // Windows has no auto-update; an app there has no version to offer
     // either, so saying "no version in ende.json" would send its developer
     // looking in the wrong place.
-    let js = desktop_auto_update_js(None, false, None, false);
+    let js = desktop_auto_update_js(None, false, None, None, false);
     assert!(js.contains("const _supported = false"));
     let check = js.find("if (!_supported)").expect("no platform check");
     assert!(
@@ -1684,7 +1726,7 @@ mod tests {
     assert!(message < js.find("no version in ende.json").unwrap());
     // The rollback report comes first, as on other platforms.
     assert!(js.find("onRollback(ROLLBACK_REASON)").unwrap() < check);
-    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, None, true);
     assert!(js.contains("const _supported = true"));
   }
 
@@ -1694,79 +1736,25 @@ mod tests {
     // user code must not reach it through `Ende[Ende.internal].core.ops`
     // (bootstrap strips it from there). The updater module imports it from
     // `ext:core/ops` instead. This runtime's user-visible ops are empty, and
-    // the stubbed `fetch` serves a manifest and a few dummy patch bytes. With
+    // the internal fetch serves a manifest and a few dummy patch bytes. With
     // no `AutoUpdateState` the op refuses, which shows it was reached.
-    use ende_core::JsRuntime;
-    use ende_core::PollEventLoopOptions;
-    use ende_core::RuntimeOptions;
-
-    let mut runtime = JsRuntime::new(RuntimeOptions {
-      extensions: vec![ende_runtime::ops::desktop::ende_desktop::init()],
-      ..Default::default()
-    });
-    runtime
-      .execute_script(
-        "setup.js",
-        r#"
-        Ende.internal = Symbol("Deno.internal");
-        Ende[Ende.internal] = {
-          core: {
-            propReadOnly: Ende.core.propReadOnly,
-            propWritable: Ende.core.propWritable,
-            ops: {},
-          },
-        };
-        globalThis.warnings = [];
-        globalThis.console = {
-          warn: (...args) => warnings.push(args.join(" ")),
-          error: (...args) => warnings.push(args.join(" ")),
-        };
-        globalThis.URL = class {
-          constructor(url) {
-            this.protocol = url.slice(0, url.indexOf(":") + 1);
-          }
-        };
-        globalThis.TextEncoder = class {};
-        globalThis.setTimeout = (fn) => { globalThis.check = fn; };
-        const sha = "0".repeat(64);
-        const manifest = {
-          version: "2.0.0",
-          patches: {
-            "1.0.0": { name: "p.bin", sha256: sha, targetSha256: sha },
-          },
-        };
-        globalThis.fetch = async () => ({
-          ok: true,
-          text: async () => JSON.stringify(manifest),
-          arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
-        });
-        "#,
-      )
-      .unwrap();
-    runtime
-      .lazy_load_es_module_with_code(
-        "ext:ende_desktop/auto_update.js",
-        desktop_auto_update_js(Some("1.0.0"), false, None, true),
-      )
-      .unwrap();
-    runtime
-      .execute_script(
-        "check.js",
-        r#"Ende.autoUpdate("https://releases.example"); check();"#,
-      )
-      .unwrap();
-    runtime
-      .run_event_loop(PollEventLoopOptions::default())
-      .await
-      .unwrap();
-    let warnings = runtime
-      .execute_script("warnings.js", "warnings.join('\\n')")
-      .unwrap();
-    ende_core::scope!(scope, runtime);
-    let warnings =
-      ende_core::v8::Local::new(scope, warnings).to_rust_string_lossy(scope);
+    let sha = "0".repeat(64);
+    let manifest = serde_json::json!({
+      "version": "2.0.0",
+      "patches": {
+        "1.0.0": { "name": "p.bin", "sha256": sha, "targetSha256": sha },
+      },
+    })
+    .to_string();
+    let mut runtime = updater_runtime(false, None, &manifest);
+    let messages = run_js(
+      &mut runtime,
+      r#"Ende.autoUpdate("https://releases.example"); check();"#.to_string(),
+      "messages.join('\\n')",
+    )
+    .await;
     assert_eq!(
-      warnings,
+      messages,
       "Ende.autoUpdate: check failed: Auto-update state not initialized"
     );
   }
@@ -1784,6 +1772,7 @@ mod tests {
       app_version: Some("1.0.0".to_string()),
       rolled_back: false,
       update_trial: Some(super::UpdateTrial::new(dylib)),
+      pinned: None,
     });
     runtime
       .execute_script(
@@ -1842,9 +1831,290 @@ mod tests {
     // Anti-downgrade defence: the auto-update path must refuse to
     // fetch its manifest over http://, gopher://, file://, etc. A
     // change that loosened this check is a security regression.
-    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, None, true);
     assert!(js.contains("isHttpsUrl"));
     assert!(js.contains("https:"));
+  }
+
+  // --- update key and URL pinned at build ---
+
+  const RELEASE_URL: &str = "https://releases.example/app";
+
+  fn release_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+  }
+
+  fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+  }
+
+  /// A bare runtime with the auto-update module of a 1.0.0 app built with
+  /// `RELEASE_URL` and, if `pinned`, `release_key()`. The internal fetch
+  /// (`ext:ende_fetch/26_fetch.js`, here a stand-in) serves `latest_json` and
+  /// three dummy patch bytes and records what it fetched in `fetched`. There
+  /// is no global `fetch`. `console` collects messages in `messages`;
+  /// `check()` runs the scheduled update check.
+  fn updater_runtime(
+    pinned: bool,
+    auto_update: Option<super::AutoUpdateState>,
+    latest_json: &str,
+  ) -> ende_core::JsRuntime {
+    // Lazy ext scripts are an IIFE returning their exports.
+    let internal_fetch = format!(
+      r#"(function () {{
+      const fetched = [];
+      globalThis.fetched = fetched;
+      async function fetch(url, init) {{
+        if (init?.redirect !== "error") throw new Error("follows redirects");
+        fetched.push(url);
+        return {{
+          ok: true,
+          text: async () => {latest_json},
+          arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+        }};
+      }}
+      return {{ fetch }};
+      }})();"#,
+      latest_json = serde_json::to_string(latest_json).unwrap(),
+    );
+    let fetch_ext = ende_core::Extension {
+      name: "ende_fetch",
+      lazy_loaded_js_files: std::borrow::Cow::Owned(vec![
+        ende_core::ExtensionFileSource::new_computed(
+          "ext:ende_fetch/26_fetch.js",
+          internal_fetch.into(),
+        ),
+      ]),
+      ..Default::default()
+    };
+    let mut runtime = ende_core::JsRuntime::new(ende_core::RuntimeOptions {
+      extensions: vec![
+        fetch_ext,
+        ende_runtime::ops::desktop::ende_desktop::init(),
+      ],
+      ..Default::default()
+    });
+    if let Some(state) = auto_update {
+      runtime.op_state().borrow_mut().put(state);
+    }
+    runtime
+      .execute_script(
+        "setup.js",
+        r#"
+        Ende.internal = Symbol("Deno.internal");
+        Ende[Ende.internal] = { core: { ops: {} } };
+        globalThis.messages = [];
+        globalThis.console = {
+          warn: (...args) => messages.push(args.join(" ")),
+          error: (...args) => messages.push(args.join(" ")),
+        };
+        globalThis.URL = class {
+          constructor(url) {
+            this.protocol = url.slice(0, url.indexOf(":") + 1);
+          }
+        };
+        globalThis.TextEncoder = class {
+          encode(text) {
+            return new Uint8Array([...text].map((c) => c.charCodeAt(0)));
+          }
+        };
+        globalThis.setTimeout = (fn) => { globalThis.check = fn; };
+        "#,
+      )
+      .unwrap();
+    let public_key =
+      pinned.then(|| b64(&release_key().verifying_key().to_bytes()));
+    runtime
+      .lazy_load_es_module_with_code(
+        "ext:ende_desktop/auto_update.js",
+        desktop_auto_update_js(
+          Some("1.0.0"),
+          false,
+          Some(RELEASE_URL),
+          public_key.as_deref(),
+          true,
+        ),
+      )
+      .unwrap();
+    runtime
+  }
+
+  /// Runs `code`, then the event loop, and returns `expression`.
+  async fn run_js(
+    runtime: &mut ende_core::JsRuntime,
+    code: String,
+    expression: &'static str,
+  ) -> String {
+    runtime.execute_script("user.js", code).unwrap();
+    runtime
+      .run_event_loop(ende_core::PollEventLoopOptions::default())
+      .await
+      .unwrap();
+    let value = runtime.execute_script("value.js", expression).unwrap();
+    ende_core::scope!(scope, runtime);
+    ende_core::v8::Local::new(scope, value).to_rust_string_lossy(scope)
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn pinned_key_refuses_another_url_or_key() {
+    // A script that can call `Ende.autoUpdate` must not point the app at its
+    // own server or key.
+    let mut runtime = updater_runtime(true, None, "{}");
+    let other = b64(
+      &ed25519_dalek::SigningKey::from_bytes(&[8u8; 32])
+        .verifying_key()
+        .to_bytes(),
+    );
+    let pinned = b64(&release_key().verifying_key().to_bytes());
+    let messages = run_js(
+      &mut runtime,
+      format!(
+        r#"
+        for (const opts of [
+          "https://evil.example/app",
+          {{ url: "https://evil.example/app" }},
+          {{ publicKey: "{other}" }},
+        ]) {{
+          try {{
+            Ende.autoUpdate(opts);
+            messages.push("accepted");
+          }} catch (e) {{
+            messages.push(e.message);
+          }}
+        }}
+        messages.push(`scheduled: ${{globalThis.check !== undefined}}`);
+        // The pinned URL (with a trailing slash) and key are fine.
+        Ende.autoUpdate({{ url: "{RELEASE_URL}/", publicKey: "{pinned}" }});
+        messages.push(`scheduled: ${{globalThis.check !== undefined}}`);
+        "#
+      ),
+      "messages.join('\\n')",
+    )
+    .await;
+    let lines: Vec<_> = messages.lines().collect();
+    assert_eq!(lines.len(), 6, "{messages}");
+    for line in &lines[..2] {
+      assert_eq!(
+        *line,
+        "Ende.autoUpdate: url https://evil.example/app isn't the update URL built into the app (ende.json desktop.release.baseUrl)"
+      );
+    }
+    assert_eq!(
+      lines[2],
+      "Ende.autoUpdate: publicKey isn't the key built into the app (ende.json desktop.release.publicKey)"
+    );
+    assert_eq!(lines[3], "scheduled: false");
+    assert!(
+      lines[4].contains("publicKey option is deprecated"),
+      "{messages}"
+    );
+    assert_eq!(lines[5], "scheduled: true");
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn pinned_key_is_checked_in_rust() {
+    // The module hands the op the signed bytes and the signature; the op
+    // verifies them with the key built in and takes the hashes from them.
+    use ed25519_dalek::Signer;
+    let signed = serde_json::json!({
+      "version": "2.0.0",
+      "patches": {
+        "1.0.0": {
+          "name": "p.bin",
+          "sha256": "0".repeat(64),
+          "targetSha256": "0".repeat(64),
+        },
+      },
+    })
+    .to_string();
+    for (key, expected) in [
+      // Verified, so the op got as far as the dummy patch bytes.
+      (release_key(), "Auto-update: patch SHA-256 mismatch"),
+      (
+        ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]),
+        "Auto-update: manifest signature verification failed",
+      ),
+    ] {
+      let dir = test_util::TempDir::new();
+      let dylib = dir.path().join("libapp.dylib");
+      dylib.write(b"\x7fELF v1");
+      let state = super::AutoUpdateState {
+        dylib_path: dylib.to_path_buf(),
+        app_version: Some("1.0.0".to_string()),
+        rolled_back: false,
+        update_trial: None,
+        pinned: Some(super::PinnedRelease {
+          base_url: RELEASE_URL.to_string(),
+          public_key: release_key().verifying_key().to_bytes(),
+        }),
+      };
+      let latest_json = serde_json::json!({
+        "signed": signed,
+        "signature": b64(&key.sign(signed.as_bytes()).to_bytes()),
+      })
+      .to_string();
+      let mut runtime = updater_runtime(true, Some(state), &latest_json);
+      let result = run_js(
+        &mut runtime,
+        "Ende.autoUpdate(); check();".to_string(),
+        "[fetched.join(' '), ...messages].join('\\n')",
+      )
+      .await;
+      let (fetched, messages) = result.split_once('\n').unwrap();
+      assert_eq!(
+        fetched,
+        format!("{RELEASE_URL}/latest.json {RELEASE_URL}/p.bin")
+      );
+      assert!(
+        messages
+          .starts_with(&format!("Ende.autoUpdate: check failed: {expected}")),
+        "{messages}"
+      );
+      assert!(!dir.path().join("libapp.dylib.update").exists());
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn replaced_global_fetch_does_not_reach_the_updater() {
+    // With the global `fetch`, user code could serve its own manifest and
+    // patch for the pinned URL. The module fetches with the internal one.
+    let dir = test_util::TempDir::new();
+    let dylib = dir.path().join("libapp.dylib");
+    dylib.write(b"\x7fELF v1");
+    let state = super::AutoUpdateState {
+      dylib_path: dylib.to_path_buf(),
+      app_version: Some("1.0.0".to_string()),
+      rolled_back: false,
+      update_trial: None,
+      pinned: Some(super::PinnedRelease {
+        base_url: RELEASE_URL.to_string(),
+        public_key: release_key().verifying_key().to_bytes(),
+      }),
+    };
+    let mut runtime = updater_runtime(true, Some(state), "{}");
+    let result = run_js(
+      &mut runtime,
+      r#"
+      globalThis.replacedFetchCalls = 0;
+      globalThis.fetch = async () => {
+        replacedFetchCalls++;
+        throw new Error("the replaced fetch was called");
+      };
+      Ende.autoUpdate();
+      check();
+      "#
+      .to_string(),
+      "[replacedFetchCalls, fetched.join(' '), ...messages].join('\\n')",
+    )
+    .await;
+    // The internal fetch served `{}`, an unsigned manifest.
+    assert_eq!(
+      result,
+      format!(
+        "0\n{RELEASE_URL}/latest.json\nEnde.autoUpdate: the manifest has no signature, but updates must be signed"
+      )
+    );
   }
 
   // --- NOT_IMPORTED_OPS ---
@@ -1908,11 +2178,11 @@ mod tests {
     // skipping the checks in the auto-update module, which imports its ops
     // from `ext:core/ops` instead. The update is confirmed from Rust.
     let kept = not_imported_ops();
-    for op in ["op_desktop_apply_patch", "op_desktop_verify_ed25519"] {
-      assert!(!kept.contains(&op.to_string()), "{op} is user-visible");
-    }
-    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    assert!(!kept.contains(&"op_desktop_apply_patch".to_string()));
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, None, true);
     assert!(js.contains(r#"} from "ext:core/ops";"#));
+    // The signature is checked in the patch op, not in JS.
+    assert!(!js.contains("op_desktop_verify_ed25519"));
     assert!(!js.contains("Ende.internal"));
   }
 
@@ -1921,7 +2191,7 @@ mod tests {
     // It loads as an internal module, which may import internals until the
     // load returns. Only primordials run before then: no globals and no
     // internals that user code could have replaced.
-    let js = desktop_auto_update_js(Some("1.0.0"), false, None, true);
+    let js = desktop_auto_update_js(Some("1.0.0"), false, None, None, true);
     assert!(js.contains("ObjectDefineProperties(Ende, {"));
     assert!(!js.contains("Object.defineProperties"));
     assert!(!js.contains("Ende.internal"));

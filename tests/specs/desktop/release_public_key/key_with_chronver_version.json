@@ -1,0 +1,12 @@
+{
+  "version": "2026.12.02",
+  "desktop": {
+    "app": {
+      "identifier": "com.example.2048"
+    },
+    "release": {
+      "baseUrl": "https://releases.example.com/app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    }
+  }
+}
