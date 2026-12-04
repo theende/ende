@@ -16631,6 +16631,16 @@ mod tests {
     }
   }
 
+  /// `path` (absolute, `/`-separated) on the platform's root: deny rules
+  /// also match their resolved form, which on Windows has a drive letter.
+  fn root_path(path: &str) -> String {
+    if cfg!(windows) {
+      format!("C:{}", path.replace('/', "\\"))
+    } else {
+      path.to_string()
+    }
+  }
+
   fn open_read(
     perms: &PermissionsContainer,
     path: &str,
@@ -16648,13 +16658,16 @@ mod tests {
   fn check_open_returns_the_path_it_matched_deny_rules_against() {
     let options = PermissionsOptions {
       allow_read: Some(vec![]),
-      deny_read: Some(svec!["/w1/secret"]),
+      deny_read: Some(svec![root_path("/w1/secret")]),
       ..Default::default()
     };
     // `/w1/a` is a symlink to the denied folder when the path is resolved
     // first, then a plain folder: the open must not get the denied path.
-    let sys = flip_sys("/w1/secret/f", "/w1/real/f");
-    let result = open_read(&flip_container(options.clone(), &sys), "/w1/a/f");
+    let sys = flip_sys(&root_path("/w1/secret/f"), &root_path("/w1/real/f"));
+    let result = open_read(
+      &flip_container(options.clone(), &sys),
+      &root_path("/w1/a/f"),
+    );
     assert!(
       matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
       "{result:?}"
@@ -16662,19 +16675,20 @@ mod tests {
 
     // The other way round, the open gets the path that was checked, and the
     // path is resolved once.
-    let sys = flip_sys("/w1/real/f", "/w1/secret/f");
-    let result = open_read(&flip_container(options, &sys), "/w1/a/f");
-    assert_eq!(result.unwrap(), PathBuf::from("/w1/real/f"));
+    let sys = flip_sys(&root_path("/w1/real/f"), &root_path("/w1/secret/f"));
+    let result =
+      open_read(&flip_container(options, &sys), &root_path("/w1/a/f"));
+    assert_eq!(result.unwrap(), PathBuf::from(root_path("/w1/real/f")));
     assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
   }
 
   #[test]
   fn app_rules_match_the_path_a_sandbox_check_resolved() {
-    let sys = flip_sys("/w1/secret/f", "/w1/real/f");
+    let sys = flip_sys(&root_path("/w1/secret/f"), &root_path("/w1/real/f"));
     let app = flip_container(
       PermissionsOptions {
         allow_read: Some(vec![]),
-        deny_read: Some(svec!["/w1/secret"]),
+        deny_read: Some(svec![root_path("/w1/secret")]),
         ..Default::default()
       },
       &sys,
@@ -16687,7 +16701,7 @@ mod tests {
       &sys,
     )
     .chained_to(AppPermissions::new(app));
-    let result = open_read(&sandbox, "/w1/a/f");
+    let result = open_read(&sandbox, &root_path("/w1/a/f"));
     assert!(
       matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
       "{result:?}"
@@ -16697,11 +16711,11 @@ mod tests {
 
   #[test]
   fn all_granted_sandbox_gets_the_path_the_app_resolved() {
-    let sys = flip_sys("/w1/real/f", "/w1/secret/f");
+    let sys = flip_sys(&root_path("/w1/real/f"), &root_path("/w1/secret/f"));
     let app = flip_container(
       PermissionsOptions {
         allow_read: Some(vec![]),
-        deny_read: Some(svec!["/w1/secret"]),
+        deny_read: Some(svec![root_path("/w1/secret")]),
         ..Default::default()
       },
       &sys,
@@ -16713,13 +16727,14 @@ mod tests {
     .chained_to(AppPermissions::new(app));
     // The op gets the path the app's rules matched, not the path as
     // written (which it would resolve again).
-    let result = open_read(&sandbox, "/w1/a/f");
-    assert_eq!(result.unwrap(), PathBuf::from("/w1/real/f"));
+    let result = open_read(&sandbox, &root_path("/w1/a/f"));
+    assert_eq!(result.unwrap(), PathBuf::from(root_path("/w1/real/f")));
     assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
   }
 
   /// A deny rule on `link`, as `--deny-read` gives it, and a container
   /// with that rule and read access otherwise.
+  #[cfg(unix)]
   fn deny_read_link(link: &Path) -> (PathDescriptor, PermissionsContainer) {
     let parser =
       RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
@@ -16743,11 +16758,13 @@ mod tests {
     )
   }
 
+  #[cfg(unix)]
   fn query_denied(rule: &PathDescriptor, path: &Path) -> bool {
     PathQueryDescriptor::new_known_absolute(Cow::Borrowed(path))
       .is_within_deny(rule)
   }
 
+  #[cfg(unix)]
   fn opens(perms: &PermissionsContainer, path: &Path) -> bool {
     open_read(perms, &path.to_string_lossy()).is_ok()
   }
