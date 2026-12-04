@@ -3571,6 +3571,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sys_traits",
+ "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
  "url",

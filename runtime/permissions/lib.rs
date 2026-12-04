@@ -2517,6 +2517,12 @@ pub struct PathQueryDescriptor<'a> {
   /// Custom requested display name when differs from resolved.
   requested: Option<String>,
   is_windows_device_path: bool,
+  /// (Ende only.) Where the path really is, in comparison form, when it was
+  /// resolved once for the operation it gates (see
+  /// `own_check_open_with_requested`): rules then match this instead of
+  /// resolving the path again, so the path matched is the path the
+  /// operation gets. `None`: resolved on each match.
+  real: Option<PathBuf>,
 }
 
 impl PartialEq for PathQueryDescriptor<'_> {
@@ -2595,6 +2601,52 @@ fn real_comparison_path(
     rest.push(existing.file_name()?.to_os_string());
     existing = existing.parent()?;
   }
+}
+
+/// `path` (absolute) with every symlink on it followed by reading the link,
+/// so a link whose target doesn't exist (yet), which `canonicalize` can't
+/// resolve, still counts as its target. Past the target's first missing
+/// component, the rest is joined as written. `None` after 40 links.
+#[allow(clippy::disallowed_methods, reason = "deny rules match real paths")]
+fn follow_links(path: &Path) -> Option<PathBuf> {
+  let parts = |path: &Path| {
+    path
+      .components()
+      .rev()
+      .map(|part| part.as_os_str().to_os_string())
+      .collect::<Vec<_>>()
+  };
+  let mut pending = parts(path);
+  let mut current = PathBuf::new();
+  let mut missing = false;
+  let mut links = 0;
+  while let Some(part) = pending.pop() {
+    if part == "." {
+      continue;
+    }
+    if part == ".." {
+      current.pop();
+      continue;
+    }
+    current.push(&part);
+    if missing {
+      continue;
+    }
+    match std::fs::symlink_metadata(&current) {
+      Ok(meta) if meta.is_symlink() => {
+        links += 1;
+        if links > 40 {
+          return None;
+        }
+        let target = std::fs::read_link(&current).ok()?;
+        current.pop();
+        pending.extend(parts(&target));
+      }
+      Ok(_) => {}
+      Err(_) => missing = true,
+    }
+  }
+  Some(current)
 }
 
 /// (Ende only.) The folder whose files a program may import, as code or
@@ -2804,7 +2856,7 @@ impl PathQueryDescriptor<'_> {
       return true;
     }
     match (
-      real_comparison_path(&self.path, self.is_windows_device_path),
+      self.real_path(),
       real_comparison_path(&base.path, base.is_windows_device_path),
     ) {
       (Some(path), Some(base)) => matches(&path, &base),
@@ -2812,34 +2864,51 @@ impl PathQueryDescriptor<'_> {
     }
   }
 
-  /// Whether this path is inside `deny` (or is it): as written, or with
-  /// symlinks resolved on both sides. See [`real_comparison_path`].
-  fn is_within_deny(&self, deny: &PathDescriptor) -> bool {
-    if self.cmp_path.starts_with(&deny.cmp_path) {
-      return true;
-    }
-    match (
-      real_comparison_path(&deny.path, deny.is_windows_device_path),
-      real_comparison_path(&self.path, self.is_windows_device_path),
-    ) {
-      (Some(deny), Some(path)) => path.starts_with(deny),
-      _ => false,
+  /// Where this path really is, in comparison form: as resolved for the
+  /// operation it gates, else resolved now.
+  fn real_path(&self) -> Option<Cow<'_, Path>> {
+    match &self.real {
+      Some(real) => Some(Cow::Borrowed(real)),
+      None => real_comparison_path(&self.path, self.is_windows_device_path)
+        .map(Cow::Owned),
     }
   }
 
-  /// Whether `deny` is inside this path (or is it), as written or with
-  /// symlinks resolved: what a recursive operation on this path would reach.
+  /// Whether this path is inside `deny` (or is it). See
+  /// [`Self::matches_deny_forms`].
+  fn is_within_deny(&self, deny: &PathDescriptor) -> bool {
+    self.matches_deny_forms(deny, |path, deny| path.starts_with(deny))
+  }
+
+  /// Whether `deny` is inside this path (or is it): what a recursive
+  /// operation on this path would reach. See [`Self::matches_deny_forms`].
   fn holds_deny(&self, deny: &PathDescriptor) -> bool {
-    if deny.cmp_path.starts_with(&self.cmp_path) {
+    self.matches_deny_forms(deny, |path, deny| deny.starts_with(path))
+  }
+
+  /// Whether `matches(path, deny)` holds for this path as written or where
+  /// it really is, against the rule as written, where it pointed when the
+  /// rule was given, or where it points now. A rule naming a symlink keeps
+  /// covering the link's target after the link is deleted or re-pointed,
+  /// as the labelled write guard does (Ende only; see
+  /// [`real_comparison_path`]).
+  fn matches_deny_forms(
+    &self,
+    deny: &PathDescriptor,
+    matches: impl Fn(&Path, &Path) -> bool,
+  ) -> bool {
+    if matches(&self.cmp_path, &deny.cmp_path) {
       return true;
     }
-    match (
-      real_comparison_path(&deny.path, deny.is_windows_device_path),
-      real_comparison_path(&self.path, self.is_windows_device_path),
-    ) {
-      (Some(deny), Some(path)) => deny.starts_with(path),
-      _ => false,
+    let real = self.real_path();
+    let paths =
+      || std::iter::once(self.cmp_path.as_path()).chain(real.as_deref());
+    let matches_any = |deny: &Path| paths().any(|path| matches(path, deny));
+    if deny.real_at_start.as_deref().is_some_and(matches_any) {
+      return true;
     }
+    real_comparison_path(&deny.path, deny.is_windows_device_path)
+      .is_some_and(|deny| matches_any(&deny))
   }
 }
 
@@ -2878,6 +2947,7 @@ impl<'a> PathQueryDescriptor<'a> {
       cmp_path,
       requested,
       is_windows_device_path,
+      real: None,
     })
   }
 
@@ -2900,6 +2970,7 @@ impl<'a> PathQueryDescriptor<'a> {
       cmp_path,
       requested: None,
       is_windows_device_path,
+      real: None,
     }
   }
 
@@ -2927,6 +2998,7 @@ impl<'a> PathQueryDescriptor<'a> {
       cmp_path: self.cmp_path.clone(),
       requested: self.requested.clone(),
       is_windows_device_path: self.is_windows_device_path,
+      real_at_start: self.real.clone(),
     }
   }
 
@@ -2936,6 +3008,7 @@ impl<'a> PathQueryDescriptor<'a> {
       cmp_path: self.cmp_path,
       requested: self.requested,
       is_windows_device_path: self.is_windows_device_path,
+      real_at_start: self.real,
     }
   }
 
@@ -3022,6 +3095,11 @@ pub struct PathDescriptor {
   /// Custom requested display name when differs from resolved.
   requested: Option<String>,
   is_windows_device_path: bool,
+  /// (Ende only.) Where the path really was, in comparison form, when the
+  /// rule was given: a deny rule naming a symlink keeps covering its target
+  /// after the link is deleted or re-pointed (see
+  /// [`PathQueryDescriptor::matches_deny_forms`]).
+  real_at_start: Option<PathBuf>,
 }
 
 impl PartialEq for PathDescriptor {
@@ -3070,7 +3148,20 @@ impl PathDescriptor {
       cmp_path,
       requested: display,
       is_windows_device_path,
+      real_at_start: None,
     }
+  }
+
+  /// Records where the path really is now (see `real_at_start`), for a
+  /// deny or ignore rule. A symlink whose target doesn't exist yet counts
+  /// as its target.
+  fn with_real_at_start(mut self) -> Self {
+    if !self.is_windows_device_path {
+      self.real_at_start = follow_links(&self.path)
+        .and_then(|path| real_comparison_path(&path, false))
+        .or_else(|| real_comparison_path(&self.path, false));
+    }
+    self
   }
 
   pub fn new_known_absolute(path: Cow<'_, Path>) -> Self {
@@ -3094,6 +3185,7 @@ impl PathDescriptor {
       cmp_path: self.cmp_path.clone(),
       requested: self.requested.clone(),
       is_windows_device_path: self.is_windows_device_path,
+      real: None,
     }
   }
 
@@ -4151,6 +4243,7 @@ impl<'a> RunQueryDescriptor<'a> {
             cmp_path,
             requested: Some(requested.to_string()),
             is_windows_device_path: false,
+            real: None,
           }))
         }
         Err(_) => Ok(RunQueryDescriptor::Name(requested.to_string())),
@@ -4449,6 +4542,7 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
       path,
       cmp_path: _,
       requested,
+      real: _,
     } = path;
     // On Linux, /proc may contain magic links that we don't want to resolve
     let is_linux_special_path = cfg!(target_os = "linux")
@@ -4475,6 +4569,25 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
         canonicalized: false,
       })
     }
+  }
+
+  /// As [`Self::parse`] for a path already resolved to `real` (by the
+  /// sandbox's own check, for the app's check of the same operation).
+  fn resolved_as(path: PathQueryDescriptor<'a>, real: &Path) -> Self {
+    Self {
+      requested: path
+        .requested
+        .or_else(|| Some(path.path.to_string_lossy().into_owned())),
+      path: Cow::Owned(real.to_path_buf()),
+      canonicalized: true,
+    }
+  }
+
+  /// Where the path really is, in comparison form, when it was resolved.
+  fn real_for_match(&self) -> Option<PathBuf> {
+    self.canonicalized.then(|| {
+      comparison_path(&strip_verbatim_prefix(Cow::Borrowed(&self.path)))
+    })
   }
 }
 
@@ -5814,18 +5927,27 @@ impl Permissions {
           .map(|item| WriteDescriptor(item.0.clone())),
       );
     }
+    // (Ende only.) Deny and ignore rules also match where they point at
+    // start (see `PathDescriptor::real_at_start`).
+    let deny_write = deny_write.map(|rules| {
+      rules
+        .into_iter()
+        .map(|rule| WriteDescriptor(rule.0.with_real_at_start()))
+        .collect::<Vec<_>>()
+    });
+    let read_rule = |text: &str| {
+      parser
+        .parse_read_descriptor(text)
+        .map(|rule| ReadDescriptor(rule.0.with_real_at_start()))
+    };
 
     Ok(Self {
       read: Permissions::new_unary_with_ignore(
         parse_maybe_vec(opts.allow_read.as_deref(), |item| {
           parser.parse_read_descriptor(item)
         })?,
-        parse_maybe_vec(opts.deny_read.as_deref(), |item| {
-          parser.parse_read_descriptor(item)
-        })?,
-        parse_maybe_vec(opts.ignore_read.as_deref(), |text| {
-          parser.parse_read_descriptor(text)
-        })?,
+        parse_maybe_vec(opts.deny_read.as_deref(), read_rule)?,
+        parse_maybe_vec(opts.ignore_read.as_deref(), read_rule)?,
         opts.prompt,
       ),
       write: Permissions::new_unary(
@@ -6814,6 +6936,8 @@ impl PermissionsContainer {
     self.check_open_with_requested(path, access_kind, Some(display), api_name)
   }
 
+  /// `resolved`: where the path was already resolved to for this operation
+  /// (by a sandbox's own check, for the app's), so it isn't resolved again.
   #[inline(always)]
   fn own_check_open_with_requested<'a>(
     &self,
@@ -6821,32 +6945,55 @@ impl PermissionsContainer {
     access_kind: OpenAccessKind,
     blind_requested: Option<&str>,
     api_name: Option<&str>,
+    resolved: Option<&Path>,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    if self.inner.lock().all_granted() {
+      write_audit(ReadQueryDescriptor::flag_name(), &path);
+      write_audit(WriteQueryDescriptor::flag_name(), &path);
+      return Ok(CheckedPath {
+        path: PathWithRequested {
+          path,
+          requested: None,
+        },
+        canonicalized: false,
+      });
+    }
+    let path_descriptor =
+      self.descriptor_parser.parse_path_query(path.clone())?;
+    let mut path_descriptor = match blind_requested {
+      Some(display) => path_descriptor.with_requested(format!("<{}>", display)),
+      None => path_descriptor,
+    };
+    // (Ende only.) Resolve symlinks once, outside the lock (a hung file
+    // system mustn't block every check): deny rules match the path the
+    // operation gets, and the special-file guard below checks it too.
+    // Resolving again after the check let a symlink swapped in between
+    // steer the operation past a deny rule. No-follow operations act on the
+    // path as written. On a resolve error the rules resolve the path
+    // themselves, so a denial still wins over that error.
+    let special_path = if access_kind.is_no_follow() {
+      None
+    } else {
+      let special_path = match resolved {
+        Some(real) => Ok(SpecialFilePathQueryDescriptor::resolved_as(
+          path_descriptor.clone(),
+          real,
+        )),
+        None => self
+          .descriptor_parser
+          .parse_special_file_descriptor(path_descriptor.clone()),
+      };
+      if let Ok(special_path) = &special_path {
+        path_descriptor.real = special_path.real_for_match();
+      }
+      Some(special_path)
+    };
     let path = {
       let mut inner = self.inner.lock();
-      if inner.all_granted() {
-        write_audit(ReadQueryDescriptor::flag_name(), &path);
-        write_audit(WriteQueryDescriptor::flag_name(), &path);
-        return Ok(CheckedPath {
-          path: PathWithRequested {
-            path,
-            requested: None,
-          },
-          canonicalized: false,
-        });
-      }
       let should_check_read =
         access_kind.is_read() && !inner.read.is_allow_all();
       let should_check_write =
         access_kind.is_write() && !inner.write.is_allow_all();
-      let path_descriptor =
-        self.descriptor_parser.parse_path_query(path.clone())?;
-      let path_descriptor = match blind_requested {
-        Some(display) => {
-          path_descriptor.with_requested(format!("<{}>", display))
-        }
-        None => path_descriptor,
-      };
       if !should_check_read && !should_check_write {
         write_audit(ReadQueryDescriptor::flag_name(), &path);
         write_audit(WriteQueryDescriptor::flag_name(), &path);
@@ -6880,14 +7027,15 @@ impl PermissionsContainer {
       }
     };
 
-    let special_path = if access_kind.is_no_follow() {
+    let special_path = match special_path {
+      Some(special_path) => special_path?,
       // Don't canonicalize: lstat/readlink/readdir need to operate on the
       // un-resolved path. The /proc, /dev, /sys prefix guard inside
       // `check_special_file` still fires when the caller-supplied path is
       // itself a kernel-magic location (e.g. `/proc/self/root/...`).
-      SpecialFilePathQueryDescriptor::from_path_query_no_canonicalize(path)
-    } else {
-      self.descriptor_parser.parse_special_file_descriptor(path)?
+      None => {
+        SpecialFilePathQueryDescriptor::from_path_query_no_canonicalize(path)
+      }
     };
     self.check_special_file(special_path, access_kind, api_name)
   }
@@ -8008,6 +8156,20 @@ impl PermissionsContainer {
     blind_requested: Option<&str>,
     api_name: Option<&str>,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    self.check_open_resolved(path, access_kind, blind_requested, api_name, None)
+  }
+
+  /// As `check_open_with_requested`; `resolved` is where a sandbox's own
+  /// check resolved the path, so the app's rules match the path the
+  /// operation gets rather than resolving it again.
+  fn check_open_resolved<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    access_kind: OpenAccessKind,
+    blind_requested: Option<&str>,
+    api_name: Option<&str>,
+    resolved: Option<&Path>,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
     if access_kind.is_write()
       && let Some(err) = labelled_write_denial(&path)
     {
@@ -8019,6 +8181,7 @@ impl PermissionsContainer {
         access_kind,
         blind_requested,
         api_name,
+        resolved,
       );
     }
     let own = self.own_check_open_with_requested(
@@ -8026,6 +8189,7 @@ impl PermissionsContainer {
       access_kind,
       blind_requested,
       api_name,
+      resolved,
     );
     let checked = self.explained(own, |c| {
       c.own_check_open_with_requested(
@@ -8033,18 +8197,32 @@ impl PermissionsContainer {
         access_kind,
         blind_requested,
         api_name,
+        resolved,
       )
       .is_ok()
     })?;
+    let resolved = checked
+      .canonicalized
+      .then(|| checked.path.path.to_path_buf());
+    let mut by_app = None;
     self.check_app(|app| {
-      app.check_open_with_requested(
+      by_app = Some(app.check_open_resolved(
         path,
         access_kind,
         blind_requested,
         api_name,
-      )
+        resolved.as_deref(),
+      )?);
+      Ok(())
     })?;
-    Ok(checked)
+    // A sandbox granted everything doesn't resolve the path; then the
+    // operation gets the path the app's rules were matched against.
+    match by_app {
+      Some(by_app) if !checked.canonicalized && by_app.canonicalized => {
+        Ok(by_app)
+      }
+      _ => Ok(checked),
+    }
   }
 
   #[inline(always)]
@@ -9710,6 +9888,7 @@ mod tests {
         cmp_path,
         requested: None,
         is_windows_device_path: false,
+        real_at_start: None,
       }
     }
   }
@@ -9794,6 +9973,7 @@ mod tests {
         cmp_path,
         requested: None,
         is_windows_device_path: false,
+        real: None,
       })
     }
 
@@ -16317,5 +16497,310 @@ mod tests {
     ] {
       assert!(!is_localhost_subdomain(host), "{host}");
     }
+  }
+
+  /// A file system whose `canonicalize` answers `answers[0]` first and
+  /// `answers[1]` after: a symlink swapped between two resolutions.
+  #[derive(Debug, Clone)]
+  struct FlipSys {
+    answers: [PathBuf; 2],
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+  }
+
+  impl sys_traits::BaseFsCanonicalize for FlipSys {
+    fn base_fs_canonicalize(&self, _path: &Path) -> std::io::Result<PathBuf> {
+      let call = self
+        .calls
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .min(1);
+      Ok(self.answers[call].clone())
+    }
+  }
+
+  /// [`TestPermissionDescriptorParser`], but resolving special-file paths
+  /// (the path an open gets) with a [`FlipSys`].
+  #[derive(Debug)]
+  struct FlipParser(FlipSys);
+
+  impl PermissionDescriptorParser for FlipParser {
+    fn parse_read_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<ReadDescriptor, PathResolveError> {
+      TestPermissionDescriptorParser.parse_read_descriptor(text)
+    }
+
+    fn parse_write_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<WriteDescriptor, PathResolveError> {
+      TestPermissionDescriptorParser.parse_write_descriptor(text)
+    }
+
+    fn parse_net_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<NetDescriptor, NetDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_net_descriptor(text)
+    }
+
+    fn parse_import_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<ImportDescriptor, NetDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_import_descriptor(text)
+    }
+
+    fn parse_env_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<EnvDescriptor, EnvDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_env_descriptor(text)
+    }
+
+    fn parse_sys_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<SysDescriptor, SysDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_sys_descriptor(text)
+    }
+
+    fn parse_allow_run_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<AllowRunDescriptorParseResult, RunDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_allow_run_descriptor(text)
+    }
+
+    fn parse_deny_run_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<DenyRunDescriptor, PathResolveError> {
+      TestPermissionDescriptorParser.parse_deny_run_descriptor(text)
+    }
+
+    fn parse_ffi_descriptor(
+      &self,
+      text: &str,
+    ) -> Result<FfiDescriptor, PathResolveError> {
+      TestPermissionDescriptorParser.parse_ffi_descriptor(text)
+    }
+
+    fn parse_path_query<'a>(
+      &self,
+      path: Cow<'a, Path>,
+    ) -> Result<PathQueryDescriptor<'a>, PathResolveError> {
+      TestPermissionDescriptorParser.parse_path_query(path)
+    }
+
+    fn parse_special_file_descriptor<'a>(
+      &self,
+      path: PathQueryDescriptor<'a>,
+    ) -> Result<SpecialFilePathQueryDescriptor<'a>, PathResolveError> {
+      SpecialFilePathQueryDescriptor::parse(&self.0, path)
+    }
+
+    fn parse_net_query(
+      &self,
+      text: &str,
+    ) -> Result<NetDescriptor, NetDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_net_query(text)
+    }
+
+    fn parse_run_query<'a>(
+      &self,
+      requested: &'a str,
+    ) -> Result<RunQueryDescriptor<'a>, RunDescriptorParseError> {
+      TestPermissionDescriptorParser.parse_run_query(requested)
+    }
+  }
+
+  fn flip_container(
+    options: PermissionsOptions,
+    sys: &FlipSys,
+  ) -> PermissionsContainer {
+    let parser = FlipParser(sys.clone());
+    let permissions = Permissions::from_options(&parser, &options).unwrap();
+    PermissionsContainer::new(Arc::new(parser), permissions)
+  }
+
+  fn flip_sys(first: &str, then: &str) -> FlipSys {
+    FlipSys {
+      answers: [PathBuf::from(first), PathBuf::from(then)],
+      calls: Default::default(),
+    }
+  }
+
+  fn open_read(
+    perms: &PermissionsContainer,
+    path: &str,
+  ) -> Result<PathBuf, PermissionCheckError> {
+    perms
+      .check_open(
+        Cow::Owned(PathBuf::from(path)),
+        OpenAccessKind::Read,
+        Some("test"),
+      )
+      .map(|checked| checked.path.path.into_owned())
+  }
+
+  #[test]
+  fn check_open_returns_the_path_it_matched_deny_rules_against() {
+    let options = PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(svec!["/w1/secret"]),
+      ..Default::default()
+    };
+    // `/w1/a` is a symlink to the denied folder when the path is resolved
+    // first, then a plain folder: the open must not get the denied path.
+    let sys = flip_sys("/w1/secret/f", "/w1/real/f");
+    let result = open_read(&flip_container(options.clone(), &sys), "/w1/a/f");
+    assert!(
+      matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
+      "{result:?}"
+    );
+
+    // The other way round, the open gets the path that was checked, and the
+    // path is resolved once.
+    let sys = flip_sys("/w1/real/f", "/w1/secret/f");
+    let result = open_read(&flip_container(options, &sys), "/w1/a/f");
+    assert_eq!(result.unwrap(), PathBuf::from("/w1/real/f"));
+    assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn app_rules_match_the_path_a_sandbox_check_resolved() {
+    let sys = flip_sys("/w1/secret/f", "/w1/real/f");
+    let app = flip_container(
+      PermissionsOptions {
+        allow_read: Some(vec![]),
+        deny_read: Some(svec!["/w1/secret"]),
+        ..Default::default()
+      },
+      &sys,
+    );
+    let sandbox = flip_container(
+      PermissionsOptions {
+        allow_read: Some(vec![]),
+        ..Default::default()
+      },
+      &sys,
+    )
+    .chained_to(AppPermissions::new(app));
+    let result = open_read(&sandbox, "/w1/a/f");
+    assert!(
+      matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
+      "{result:?}"
+    );
+    assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn all_granted_sandbox_gets_the_path_the_app_resolved() {
+    let sys = flip_sys("/w1/real/f", "/w1/secret/f");
+    let app = flip_container(
+      PermissionsOptions {
+        allow_read: Some(vec![]),
+        deny_read: Some(svec!["/w1/secret"]),
+        ..Default::default()
+      },
+      &sys,
+    );
+    let sandbox = PermissionsContainer::new(
+      Arc::new(FlipParser(sys.clone())),
+      Permissions::allow_all(),
+    )
+    .chained_to(AppPermissions::new(app));
+    // The op gets the path the app's rules matched, not the path as
+    // written (which it would resolve again).
+    let result = open_read(&sandbox, "/w1/a/f");
+    assert_eq!(result.unwrap(), PathBuf::from("/w1/real/f"));
+    assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
+  /// A deny rule on `link`, as `--deny-read` gives it, and a container
+  /// with that rule and read access otherwise.
+  fn deny_read_link(link: &Path) -> (PathDescriptor, PermissionsContainer) {
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let rule = parser
+      .parse_read_descriptor(&link.to_string_lossy())
+      .unwrap()
+      .0
+      .with_real_at_start();
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![]),
+        deny_read: Some(vec![link.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    (
+      rule,
+      PermissionsContainer::new(Arc::new(parser), permissions),
+    )
+  }
+
+  fn query_denied(rule: &PathDescriptor, path: &Path) -> bool {
+    PathQueryDescriptor::new_known_absolute(Cow::Borrowed(path))
+      .is_within_deny(rule)
+  }
+
+  fn opens(perms: &PermissionsContainer, path: &Path) -> bool {
+    open_read(perms, &path.to_string_lossy()).is_ok()
+  }
+
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn deny_rule_naming_a_symlink_survives_the_link_changing() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let secret = dir.join("secret");
+    let other = dir.join("other");
+    let link = dir.join("link");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    let (rule, perms) = deny_read_link(&link);
+
+    // Deleting the link doesn't make its target readable.
+    std::fs::remove_file(&link).unwrap();
+    assert!(query_denied(&rule, &secret.join("f")));
+    assert!(!opens(&perms, &secret.join("f")));
+    assert!(opens(&perms, &other.join("f")));
+
+    // Nor does pointing it elsewhere; where it points now is denied too.
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    assert!(query_denied(&rule, &secret.join("f")));
+    assert!(query_denied(&rule, &other.join("f")));
+    assert!(!opens(&perms, &secret.join("f")));
+    assert!(!opens(&perms, &other.join("f")));
+    assert!(opens(&perms, &dir.join("elsewhere")));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn deny_rule_naming_a_dangling_symlink_covers_its_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    // `link` -> `hop` -> `sub/../later`, which doesn't exist yet.
+    let later = dir.join("later");
+    let link = dir.join("link");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink("sub/../later", dir.join("hop")).unwrap();
+    std::os::unix::fs::symlink("hop", &link).unwrap();
+    let (rule, perms) = deny_read_link(&link);
+
+    // The target appears later, then the links go: still denied.
+    std::fs::create_dir(&later).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::fs::remove_file(dir.join("hop")).unwrap();
+    assert!(query_denied(&rule, &later.join("f")));
+    assert!(!opens(&perms, &later.join("f")));
+    assert!(opens(&perms, &dir.join("sub").join("f")));
   }
 }

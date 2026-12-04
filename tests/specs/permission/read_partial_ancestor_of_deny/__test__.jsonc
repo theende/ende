@@ -46,6 +46,19 @@
         }
       ]
     },
+    // (Ende only.) Nor does renaming the denied path itself work.
+    "rename_blocked_for_denied_read_path": {
+      "steps": [
+        {
+          "args": "run --allow-write setup_tree.ts",
+          "output": "setup_tree.out"
+        },
+        {
+          "args": "run --unstable-fs --allow-read --allow-write --deny-read=parent/denied rename_denied.ts",
+          "output": "rename_denied.out"
+        }
+      ]
+    },
     // (Ende only.) copyFile refuses a folder, so it can't copy a denied path
     // inside one.
     "copy_file_of_folder_with_denied_read_descendant": {

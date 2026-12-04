@@ -132,6 +132,40 @@
         }
       ]
     },
+    "deny_read_link_removed": {
+      // The rule also matches where `link` pointed at start, so deleting
+      // the link (with write access to its folder) doesn't disarm it.
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.symlinkSync('real', 'link')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write --deny-read=link disarm.ts remove real/secret.txt",
+          "output": "NotCapable\n"
+        }
+      ]
+    },
+    "deny_read_link_retargeted": {
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.symlinkSync('real', 'link'); Deno.symlinkSync('other.txt', 'link2')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write --deny-read=link disarm.ts retarget real/secret.txt",
+          "output": "NotCapable\n"
+        }
+      ]
+    },
     "deny_read_elsewhere_still_allowed": {
       "steps": [
         {

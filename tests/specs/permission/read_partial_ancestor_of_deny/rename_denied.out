@@ -1,0 +1,5 @@
+renameSync: NotCapable
+rename: NotCapable
+Root.renameSync: NotCapable
+Root.rename: NotCapable
+parent holds: denied, other.txt
