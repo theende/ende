@@ -43,9 +43,12 @@ use ende_runtime::WorkerExecutionMode;
 use ende_runtime::WorkerLogLevel;
 use ende_runtime::code_cache::CodeCache;
 use ende_runtime::ende_fs::FileSystem;
+use ende_runtime::ende_fs::FsError;
 use ende_runtime::ende_os::ExitCode;
 use ende_runtime::ende_os::OpExitCallbacks;
 use ende_runtime::ende_permissions::CheckSpecifierKind;
+use ende_runtime::ende_permissions::CheckedPathBuf;
+use ende_runtime::ende_permissions::PermissionCheckError;
 use ende_runtime::ende_permissions::PermissionState;
 use ende_runtime::ende_permissions::Permissions;
 use ende_runtime::ende_permissions::PermissionsContainer;
@@ -125,23 +128,57 @@ impl EmbeddedModuleLoader {
   /// Local files that aren't embedded in the binary are read from the host
   /// file system. When loaded via `import()` or as a worker's main module,
   /// they must pass the read permission check, the same as in `ende run`.
+  /// (Ende only.) Such a file's path, as the check resolved it, for
+  /// [`Self::read_checked_host_file`].
   fn check_host_fs_read_permission(
     &self,
     specifier: &Url,
     is_dynamic_import: bool,
-  ) -> Result<(), JsErrorBox> {
+  ) -> Result<Option<CheckedPathBuf>, JsErrorBox> {
     if specifier.scheme() != "file" || !(is_dynamic_import || self.is_worker) {
-      return Ok(());
+      return Ok(None);
     }
     if let Ok(path) = deno_path_util::url_to_file_path(specifier)
       && self.shared.vfs.file_entry(&path).is_ok()
     {
-      return Ok(());
+      return Ok(None);
     }
     self
       .permissions
-      .check_specifier(specifier, CheckSpecifierKind::Dynamic)
+      .check_file_import(specifier, CheckSpecifierKind::Dynamic, None)
+      .map(Some)
       .map_err(JsErrorBox::from_err)
+  }
+
+  /// (Ende only.) Reads the host file `specifier` where its check resolved
+  /// it (`checked`), so the read reaches the file the check approved: if
+  /// the path changed since, where it led is checked and opened once more
+  /// (see `ende_fs::verified`).
+  /// A denial of where a changed path led is returned as is; the read's
+  /// own result goes in the `Ok`.
+  fn read_checked_host_file(
+    &self,
+    specifier: &Url,
+    checked: &CheckedPathBuf,
+  ) -> Result<std::io::Result<Cow<'static, [u8]>>, PermissionCheckError> {
+    use std::io::Read;
+
+    let open = |checked: &CheckedPathBuf| {
+      ende_runtime::ende_fs::verified::open_read(&checked.as_checked_path())
+    };
+    let opened = match open(checked) {
+      Err(FsError::Moved(real)) => open(&self.permissions.check_file_import(
+        specifier,
+        CheckSpecifierKind::Dynamic,
+        Some(real),
+      )?),
+      result => result,
+    };
+    Ok(opened.map_err(FsError::into_io_error).and_then(|mut file| {
+      let mut bytes = Vec::new();
+      file.read_to_end(&mut bytes)?;
+      Ok(Cow::Owned(bytes))
+    }))
   }
 
   /// (Ende only.) Whether the error printer may read `specifier`: an
@@ -234,14 +271,33 @@ impl EmbeddedModuleLoader {
     original_specifier: &Url,
     options: ModuleLoadOptions,
   ) -> ende_core::ModuleLoadResponse {
-    if let Err(err) = self.check_host_fs_read_permission(
+    let checked = match self.check_host_fs_read_permission(
       original_specifier,
       options.is_dynamic_import,
     ) {
-      return ende_core::ModuleLoadResponse::Sync(Err(err));
-    }
+      Ok(checked) => checked,
+      Err(err) => return ende_core::ModuleLoadResponse::Sync(Err(err)),
+    };
 
-    match self.shared.modules.read(original_specifier) {
+    let read = match &checked {
+      Some(checked) => {
+        let host =
+          match self.read_checked_host_file(original_specifier, checked) {
+            Ok(host) => host,
+            Err(err) => {
+              return ende_core::ModuleLoadResponse::Sync(Err(
+                JsErrorBox::from_err(err),
+              ));
+            }
+          };
+        self
+          .shared
+          .modules
+          .read_or_else(original_specifier, move |_| host)
+      }
+      None => self.shared.modules.read(original_specifier),
+    };
+    match read {
       Ok(Some(module)) => {
         match options.requested_module_type {
           RequestedModuleType::Text | RequestedModuleType::Bytes => {
@@ -300,7 +356,10 @@ impl EmbeddedModuleLoader {
       }
       Ok(None) => {
         // Fall back to reading from disk (used by dev entrypoint in HMR mode).
-        if original_specifier.scheme() == "file"
+        // (Ende only.) Not for a file just checked and found missing there:
+        // read by its path, it could be another file.
+        if checked.is_none()
+          && original_specifier.scheme() == "file"
           && let Ok(path) = original_specifier.to_file_path()
           && let Ok(source) = std::fs::read_to_string(&path)
         {

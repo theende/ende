@@ -596,6 +596,22 @@ impl StandaloneModules {
     &'a self,
     specifier: &'a Url,
   ) -> Result<Option<EndeCompileModuleData<'a>>, JsErrorBox> {
+    self.read_or_else(specifier, |path| {
+      #[allow(
+        clippy::disallowed_types,
+        reason = "use real file system because not in vfs"
+      )]
+      sys_traits::impls::RealSys.fs_read(path)
+    })
+  }
+
+  /// As [`Self::read`], reading a local file that isn't embedded with
+  /// `read_host`. (Ende only.)
+  pub fn read_or_else<'a>(
+    &'a self,
+    specifier: &'a Url,
+    read_host: impl FnOnce(&Path) -> std::io::Result<Cow<'static, [u8]>>,
+  ) -> Result<Option<EndeCompileModuleData<'a>>, JsErrorBox> {
     if specifier.scheme() == "file" {
       let path = deno_path_util::url_to_file_path(specifier)
         .map_err(JsErrorBox::from_err)?;
@@ -618,11 +634,7 @@ impl StandaloneModules {
           bytes
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-          #[allow(
-            clippy::disallowed_types,
-            reason = "use real file system because not in vfs"
-          )]
-          let bytes = match sys_traits::impls::RealSys.fs_read(&path) {
+          let bytes = match read_host(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == ErrorKind::NotFound => {
               return Ok(None);

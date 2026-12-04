@@ -149,6 +149,13 @@ pub(crate) fn open_verified(
   Ok(file)
 }
 
+/// Opens the checked path `path` for reading, as `Ende.readFile` opens it:
+/// for a module loader reading a local import where
+/// `PermissionsContainer::check_file_import` resolved it.
+pub fn open_read(path: &CheckedPath) -> FsResult<fs::File> {
+  crate::std_fs::open_with_checked_path(OpenOptions::read(), path)
+}
+
 /// `file`, opened by the checked path `path`, if that is where it is.
 fn verified(file: fs::File, path: &Path) -> FsResult<fs::File> {
   match landed(&file, path) {

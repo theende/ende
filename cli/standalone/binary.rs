@@ -1094,6 +1094,7 @@ impl<'a> EndeCompileBinaryWriter<'a> {
           maybe_cache_setting: Some(
             &ende_cache_dir::file_fetcher::CacheSetting::Use,
           ),
+          project_boundary: None,
         },
       )
       .await

@@ -2647,6 +2647,36 @@ fn leaf_comparison_path(path: &Path) -> Option<PathBuf> {
   )
 }
 
+/// (Ende only.) A local import's path, as imported and where it really is,
+/// resolved once for the read its check gates (see
+/// [`PermissionsContainer::check_file_import`]).
+#[derive(Clone, Copy)]
+struct ResolvedImport<'a> {
+  as_imported: &'a PathQueryDescriptor<'a>,
+  real: &'a Path,
+}
+
+impl<'a> ResolvedImport<'a> {
+  /// The path as imported, for `read`'s rules to match: those that ask
+  /// where it really is (a rule denying or ignoring reads, or a grant on a
+  /// labelled thread) get the path resolved, rather than resolving it again.
+  /// Making that comparison form is skipped where no rule would ask.
+  fn descriptor(
+    &self,
+    read: &UnaryPermission<ReadDescriptor>,
+  ) -> PathQueryDescriptor<'a> {
+    let mut desc = self.as_imported.clone();
+    if read.descriptors.has_any_denied_or_ignored()
+      || current_thread_label().is_some()
+    {
+      desc.real = Some(comparison_path(&strip_verbatim_prefix(Cow::Borrowed(
+        self.real,
+      ))));
+    }
+    desc
+  }
+}
+
 /// `path` (absolute) with every symlink on it followed by reading the link,
 /// so a link whose target doesn't exist (yet), which `canonicalize` can't
 /// resolve, still counts as its target. Past the target's first missing
@@ -2840,6 +2870,16 @@ impl ProjectFolder {
     };
     real_comparison_path(path, false)
       .is_some_and(|path| path.starts_with(folder))
+  }
+
+  /// As [`Self::contains`] for `real`, a path already resolved (by
+  /// [`PermissionsContainer::check_file_import`]): not resolved again.
+  pub fn contains_resolved(&self, real: &Path) -> bool {
+    let Some((_, folder)) = &self.folder else {
+      return false;
+    };
+    comparison_path(&strip_verbatim_prefix(Cow::Borrowed(real)))
+      .starts_with(folder)
   }
 }
 
@@ -6889,11 +6929,16 @@ impl PermissionsContainer {
     Ok(child)
   }
 
+  /// `resolved`: the file's path as imported and where it really is, when
+  /// that was resolved once for the read the check gates (see
+  /// [`Self::check_file_import`]): rules then match that path instead of
+  /// resolving it again.
   #[inline(always)]
   fn own_check_specifier(
     &self,
     specifier: &Url,
     kind: CheckSpecifierKind,
+    resolved: Option<ResolvedImport<'_>>,
   ) -> Result<(), PermissionCheckError> {
     let mut inner = self.inner.lock();
     match specifier.scheme() {
@@ -6911,11 +6956,15 @@ impl PermissionsContainer {
           // `--ignore-read=<path>`, a denied prompt) refuses it, code or
           // data. A bare `--deny-read` keeps upstream's behaviour: without
           // it no local program could load its own code.
-          let path = url_to_file_path(specifier).map_err(|_| {
-            PermissionCheckError::InvalidFilePath(specifier.clone())
-          })?;
-          let desc = PathQueryDescriptor::new_known_absolute(Cow::Owned(path))
-            .into_read();
+          let desc = match resolved {
+            Some(resolved) => resolved.descriptor(&inner.read),
+            None => PathQueryDescriptor::new_known_absolute(Cow::Owned(
+              url_to_file_path(specifier).map_err(|_| {
+                PermissionCheckError::InvalidFilePath(specifier.clone())
+              })?,
+            )),
+          }
+          .into_read();
           return match inner.read.query_allowed_desc_for_exact_match(
             Some(&desc),
             AllowPartial::TreatAsGranted,
@@ -6936,29 +6985,33 @@ impl PermissionsContainer {
         match url_to_file_path(specifier) {
           Ok(path) => {
             let file_imports = self.file_imports.as_deref();
-            let path: Cow<'_, Path> =
-              if file_imports.is_some_and(|imports| imports.resolve_symlinks) {
-                // The file the import will actually read, not the link.
-                Cow::Owned(
-                  self
-                    .descriptor_parser
-                    .parse_special_file_descriptor(
-                      PathQueryDescriptor::new_known_absolute(Cow::Owned(path)),
-                    )?
-                    .path
-                    .into_owned(),
-                )
-              } else {
-                Cow::Owned(path)
-              };
+            let resolve_symlinks =
+              file_imports.is_some_and(|imports| imports.resolve_symlinks);
+            let path: Cow<'_, Path> = if resolve_symlinks {
+              // The file the import will actually read, not the link.
+              Cow::Owned(match resolved {
+                Some(resolved) => resolved.real.to_path_buf(),
+                None => self
+                  .descriptor_parser
+                  .parse_special_file_descriptor(
+                    PathQueryDescriptor::new_known_absolute(Cow::Owned(path)),
+                  )?
+                  .path
+                  .into_owned(),
+              })
+            } else {
+              Cow::Owned(path)
+            };
+            // a file: specifier will always go to absolute
+            let desc = match resolved {
+              Some(resolved) if !resolve_symlinks => {
+                resolved.descriptor(&inner.read)
+              }
+              _ => PathQueryDescriptor::new_known_absolute(path.clone()),
+            };
             inner
               .read
-              .check(
-                // a file: specifier will always go to absolute
-                &PathQueryDescriptor::new_known_absolute(path.clone())
-                  .into_read(),
-                Some("import()"),
-              )
+              .check(&desc.into_read(), Some("import()"))
               .map_err(ignored_to_not_found)
               .map_err(|err| {
                 match (file_imports.and_then(|i| i.scope.as_ref()), err) {
@@ -8255,9 +8308,127 @@ impl PermissionsContainer {
     specifier: &Url,
     kind: CheckSpecifierKind,
   ) -> Result<(), PermissionCheckError> {
-    let own = self.own_check_specifier(specifier, kind);
-    self.explained(own, |c| c.own_check_specifier(specifier, kind).is_ok())?;
-    self.check_app(|app| app.check_specifier(specifier, kind))
+    self.check_specifier_resolved(specifier, kind, None)
+  }
+
+  /// As [`Self::check_specifier`]; `resolved` as for
+  /// `own_check_specifier`.
+  fn check_specifier_resolved(
+    &self,
+    specifier: &Url,
+    kind: CheckSpecifierKind,
+    resolved: Option<ResolvedImport<'_>>,
+  ) -> Result<(), PermissionCheckError> {
+    let own = self.own_check_specifier(specifier, kind, resolved);
+    self.explained(own, |c| {
+      c.own_check_specifier(specifier, kind, resolved).is_ok()
+    })?;
+    self
+      .check_app(|app| app.check_specifier_resolved(specifier, kind, resolved))
+  }
+
+  /// (Ende only.) As [`Self::check_specifier`] for a local file about to
+  /// be read, resolving its path once: rules match where the file really
+  /// is, and that path is returned for the read to open without following
+  /// symlinks (`ende_fs::verified`), so the read reaches the file the check
+  /// approved. `moved_to`: where an open of the path returned earlier
+  /// landed instead (the path changed since), to check before a second
+  /// attempt there. A denial names the path as imported.
+  ///
+  /// As `Ende.readFile` checks a path ([`Self::check_open`]): the
+  /// special-file guard applies to the path resolved (a link into `/dev`,
+  /// or on Linux `/proc` and `/sys`, needs more than read access), and
+  /// under `-A` (every permission granted, here and up the sandbox chain)
+  /// nothing is resolved or verified. A path that can't be resolved (a
+  /// folder on it is a file, a link loop, a folder that can't be searched)
+  /// is returned as written, to be read only if no symlink is on it; a
+  /// Linux `/proc` or `/dev` path isn't resolved and is read as written.
+  pub fn check_file_import(
+    &self,
+    specifier: &Url,
+    kind: CheckSpecifierKind,
+    moved_to: Option<PathBuf>,
+  ) -> Result<CheckedPathBuf, PermissionCheckError> {
+    let path = url_to_file_path(specifier)
+      .map_err(|_| PermissionCheckError::InvalidFilePath(specifier.clone()))?;
+    if moved_to.is_none() && self.all_granted_up_the_chain() {
+      self.check_specifier(specifier, kind)?;
+      return Ok(CheckedPathBuf::unsafe_new(path));
+    }
+    let as_imported =
+      PathQueryDescriptor::new_known_absolute(Cow::Borrowed(&path));
+    // (path, whether it was resolved, whether it is to be verified,
+    // whether it is a path the parser leaves as written on purpose: a
+    // Windows device path, a Linux `/proc` or `/dev` path)
+    let (real, resolved, verified, special) = match moved_to {
+      Some(real) => (real, true, true, false),
+      None => match self
+        .descriptor_parser
+        .parse_special_file_descriptor(as_imported.clone())
+      {
+        Ok(special) => {
+          let resolved = special.canonicalized;
+          (special.path.into_owned(), resolved, resolved, !resolved)
+        }
+        Err(_) => (as_imported.path.to_path_buf(), false, true, false),
+      },
+    };
+    if resolved {
+      self.check_specifier_resolved(
+        specifier,
+        kind,
+        Some(ResolvedImport {
+          as_imported: &as_imported,
+          real: &real,
+        }),
+      )?;
+    } else {
+      self.check_specifier(specifier, kind)?;
+    }
+    // On Windows the guard refuses every path not on a drive letter, so
+    // it runs only for a device path there: a project on a network share
+    // or a mapped drive (resolved to `\\server\share\...`) or under a volume
+    // mount point imports its own files as it did before the guard.
+    if !cfg!(windows) || special {
+      self.check_special_file(
+        SpecialFilePathQueryDescriptor {
+          path: Cow::Borrowed(&real),
+          requested: Some(path.to_string_lossy().into_owned()),
+          canonicalized: resolved,
+        },
+        OpenAccessKind::Read,
+        Some("import()"),
+      )?;
+    }
+    Ok(CheckedPathBuf {
+      path: PathBufWithRequested {
+        requested: Some(path.to_string_lossy().into_owned()),
+        path: real,
+      },
+      canonicalized: verified,
+    })
+  }
+
+  /// Whether every permission is granted here and up the sandbox chain
+  /// (`-A`), as `check_open` skips resolving a path.
+  fn all_granted_up_the_chain(&self) -> bool {
+    self.inner.lock().all_granted()
+      && self
+        .app
+        .as_ref()
+        .is_none_or(|app| app.current().all_granted_up_the_chain())
+  }
+
+  /// Whether reads are allowed everywhere here and up the sandbox chain,
+  /// with no rule narrowing them: no read check depends on where a path
+  /// leads, and no import is refused for coming from outside the project
+  /// folder (see [`Self::check_import_outside_project`]).
+  pub fn reads_unrestricted(&self) -> bool {
+    self.inner.lock().read.is_allow_all()
+      && self
+        .app
+        .as_ref()
+        .is_none_or(|app| app.current().reads_unrestricted())
   }
 
   /// (Ende only.) Checks an import of a local file from outside the project
@@ -17147,5 +17318,128 @@ mod tests {
     assert!(query_denied(&rule, &later.join("f")));
     assert!(!opens(&perms, &later.join("f")));
     assert!(opens(&perms, &dir.join("sub").join("f")));
+  }
+
+  /// (Ende only.) A container from `options`, on the real file system.
+  #[cfg(unix)]
+  fn real_container(options: PermissionsOptions) -> PermissionsContainer {
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let permissions = Permissions::from_options(&parser, &options).unwrap();
+    PermissionsContainer::new(Arc::new(parser), permissions)
+  }
+
+  /// A local import whose path can't be resolved (a folder on it is a
+  /// file) is still read where it was checked: as written, with no symlink
+  /// allowed on the way, never by its path following links.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn file_import_that_doesnt_resolve_is_read_as_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::write(dir.join("a"), "").unwrap();
+    let perms = real_container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(vec![dir.join("secret").to_string_lossy().into()]),
+      ..Default::default()
+    });
+    let path = dir.join("a").join("f.json");
+    let specifier = Url::from_file_path(&path).unwrap();
+    for kind in [CheckSpecifierKind::Static, CheckSpecifierKind::Dynamic] {
+      let checked = perms.check_file_import(&specifier, kind, None).unwrap();
+      assert!(checked.as_checked_path().canonicalized(), "{kind:?}");
+      assert_eq!(&*checked, path.as_path(), "{kind:?}");
+    }
+  }
+
+  /// On Windows the special-file guard holds an import only on a device
+  /// path: a project on a network share imports its files with no flags.
+  #[cfg(windows)]
+  #[test]
+  fn file_import_on_windows_guards_device_paths_only() {
+    let perms = PermissionsContainer::new(
+      Arc::new(RuntimePermissionDescriptorParser::new(
+        sys_traits::impls::RealSys,
+      )),
+      Permissions::none_without_prompt(),
+    );
+    // Where a share's path resolves to (given as where an open landed, so
+    // nothing is looked up on the network).
+    let share = PathBuf::from(r"\\server\share\project\main.ts");
+    let specifier = deno_path_util::url_from_file_path(&share).unwrap();
+    let checked = perms
+      .check_file_import(&specifier, CheckSpecifierKind::Static, Some(share))
+      .unwrap();
+    assert!(checked.as_checked_path().canonicalized());
+    // `\\.\PhysicalDrive0`.
+    let device = Url::parse("file://./PhysicalDrive0").unwrap();
+    assert!(
+      perms
+        .check_file_import(&device, CheckSpecifierKind::Static, None)
+        .is_err()
+    );
+  }
+
+  /// An import is held to the special-file guard `Ende.readFile` applies,
+  /// on the path it resolves to, with bare `--allow-read` too: a link into
+  /// `/dev` needs all permissions. Under `-A` nothing is resolved.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn file_import_through_a_link_into_dev_needs_all_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::os::unix::fs::symlink("/dev", dir.join("l")).unwrap();
+    let specifier =
+      Url::from_file_path(dir.join("l").join("ende-not-a-device")).unwrap();
+    let bare = real_container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      ..Default::default()
+    });
+    for kind in [CheckSpecifierKind::Static, CheckSpecifierKind::Dynamic] {
+      assert!(
+        bare.check_file_import(&specifier, kind, None).is_err(),
+        "{kind:?}"
+      );
+    }
+    let all = PermissionsContainer::allow_all(Arc::new(
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys),
+    ));
+    let checked = all
+      .check_file_import(&specifier, CheckSpecifierKind::Static, None)
+      .unwrap();
+    assert!(!checked.as_checked_path().canonicalized());
+  }
+
+  /// On Linux, as `Ende.readFile`: an import of a link to
+  /// `/proc/self/environ` needs env access, with bare `--allow-read` too.
+  #[cfg(target_os = "linux")]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn file_import_through_a_link_to_environ_needs_env_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::os::unix::fs::symlink("/proc/self/environ", dir.join("env")).unwrap();
+    let specifier = Url::from_file_path(dir.join("env")).unwrap();
+    let bare = real_container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      ..Default::default()
+    });
+    assert!(
+      bare
+        .check_file_import(&specifier, CheckSpecifierKind::Static, None)
+        .is_err()
+    );
+    let with_env = real_container(PermissionsOptions {
+      allow_read: Some(vec![]),
+      allow_env: Some(vec![]),
+      ..Default::default()
+    });
+    assert!(
+      with_env
+        .check_file_import(&specifier, CheckSpecifierKind::Static, None)
+        .is_ok()
+    );
   }
 }

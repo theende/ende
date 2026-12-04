@@ -17,11 +17,16 @@ use ende_core::ModuleSpecifier;
 use ende_core::anyhow::Context;
 use ende_core::error::AnyError;
 use ende_core::url::Url;
+use ende_resolver::file_fetcher::CheckedFileOpener;
+use ende_resolver::file_fetcher::CheckedOpen;
 use ende_resolver::file_fetcher::PermissionedFileFetcherOptions;
 use ende_resolver::loader::MemoryFiles;
+use ende_runtime::ende_fs::FsError;
+use ende_runtime::ende_permissions::CheckedPath;
 use ende_runtime::ende_web::BlobStoreTrait;
 use http::HeaderMap;
 use http::StatusCode;
+use sys_traits::impls::RealFsFile;
 
 use crate::colors;
 use crate::http_util::HttpClientProvider;
@@ -107,8 +112,27 @@ pub fn create_cli_file_fetcher(
       allow_remote: options.allow_remote,
       cache_setting: options.cache_setting,
       auth_tokens: Some(auth_tokens(&sys_for_tokens)),
+      checked_opener: Some(Arc::new(VerifiedFileOpener)),
     },
   )
+}
+
+/// (Ende only.) Opens a local import where its permission check resolved
+/// it, as `Ende.readFile` opens a path (see `ende_fs::verified`).
+#[derive(Debug)]
+struct VerifiedFileOpener;
+
+impl CheckedFileOpener<RealFsFile> for VerifiedFileOpener {
+  fn open_checked(
+    &self,
+    path: &CheckedPath,
+  ) -> std::io::Result<CheckedOpen<RealFsFile>> {
+    match ende_runtime::ende_fs::verified::open_read(path) {
+      Ok(file) => Ok(CheckedOpen::Opened(RealFsFile::from_raw(file))),
+      Err(FsError::Moved(real)) => Ok(CheckedOpen::Moved(real)),
+      Err(err) => Err(err.into_io_error()),
+    }
+  }
 }
 
 /// (Ende only.) The tokens file, `<config dir>/auth_tokens` (see
@@ -1098,6 +1122,216 @@ mod tests {
     assert!(result.is_ok());
     let file = TextDecodedFile::decode(result.unwrap()).unwrap();
     assert_eq!(&*file.source, r#"console.log("goodbye deno");"#);
+  }
+
+  /// (Ende only.) A folder on a local import's path swapped for a symlink
+  /// into a denied folder between the import's check and its read: the
+  /// read refuses rather than return the denied file.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn checked_local_read_refuses_a_folder_swapped_since_the_check() {
+    use ende_runtime::ende_permissions::CheckSpecifierKind;
+    use ende_runtime::ende_permissions::Permissions;
+    use ende_runtime::ende_permissions::PermissionsContainer;
+    use ende_runtime::ende_permissions::PermissionsOptions;
+    use ende_runtime::ende_permissions::RuntimePermissionDescriptorParser;
+
+    let (file_fetcher, temp_dir) = setup(CacheSetting::Use, None);
+    let root = temp_dir.path().canonicalize().join("d");
+    root.join("secret").create_dir_all();
+    root.join("secret").join("f.json").write(r#""SECRET""#);
+    let parser =
+      Arc::new(RuntimePermissionDescriptorParser::new(CliSys::default()));
+    let permissions = PermissionsContainer::new(
+      parser.clone(),
+      Permissions::from_options(
+        parser.as_ref(),
+        &PermissionsOptions {
+          allow_read: Some(vec![root.to_string()]),
+          deny_read: Some(vec![root.join("secret").to_string()]),
+          ..Default::default()
+        },
+      )
+      .unwrap(),
+    );
+    for (name, kind) in [
+      ("static", CheckSpecifierKind::Static),
+      ("dynamic", CheckSpecifierKind::Dynamic),
+    ] {
+      let folder = root.join(name).join("a");
+      folder.create_dir_all();
+      folder.join("f.json").write(r#""public""#);
+      let specifier = folder.join("f.json").url_file();
+      let read = |checked| {
+        file_fetcher.fetch_checked_local(
+          &specifier,
+          checked,
+          &permissions,
+          kind,
+          &Default::default(),
+          None,
+        )
+      };
+
+      let checked = permissions.check_file_import(&specifier, kind, None);
+      let file = read(checked.unwrap()).unwrap();
+      assert_eq!(&*file.source, br#""public""#, "{name}");
+      assert_eq!(file.url, specifier, "{name}");
+
+      let checked = permissions.check_file_import(&specifier, kind, None);
+      folder.rename(root.join(name).join("held"));
+      root.symlink_dir("secret", PathBuf::from(name).join("a"));
+      match read(checked.unwrap()) {
+        Ok(file) => panic!(
+          "{name}: read {:?} through the swapped folder",
+          String::from_utf8_lossy(&file.source)
+        ),
+        Err(err) => assert!(!err.to_string().contains("SECRET"), "{name}"),
+      }
+    }
+  }
+
+  /// (Ende only.) As above, for a path that didn't resolve when checked (a
+  /// folder on it was a file): it is read as written, so a symlink swapped
+  /// in on the way refuses the read rather than lead to the denied file.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn checked_local_read_of_a_path_that_didnt_resolve_refuses_a_link() {
+    use ende_runtime::ende_permissions::CheckSpecifierKind;
+    use ende_runtime::ende_permissions::Permissions;
+    use ende_runtime::ende_permissions::PermissionsContainer;
+    use ende_runtime::ende_permissions::PermissionsOptions;
+    use ende_runtime::ende_permissions::RuntimePermissionDescriptorParser;
+
+    let (file_fetcher, temp_dir) = setup(CacheSetting::Use, None);
+    let d = temp_dir.path().canonicalize().join("d");
+    d.join("secret").create_dir_all();
+    d.join("secret").join("f.json").write(r#""SECRET""#);
+    d.join("x").create_dir_all();
+    d.join("x").join("a").write("");
+    d.join("hold").create_dir_all();
+    d.symlink_dir("secret", PathBuf::from("hold").join("a"));
+    d.symlink_dir("x", "y");
+    let parser =
+      Arc::new(RuntimePermissionDescriptorParser::new(CliSys::default()));
+    let permissions = PermissionsContainer::new(
+      parser.clone(),
+      Permissions::from_options(
+        parser.as_ref(),
+        &PermissionsOptions {
+          allow_read: Some(vec![d.to_string()]),
+          deny_read: Some(vec![d.join("secret").to_string()]),
+          ..Default::default()
+        },
+      )
+      .unwrap(),
+    );
+    let specifier = d.join("y").join("a").join("f.json").url_file();
+    for kind in [CheckSpecifierKind::Static, CheckSpecifierKind::Dynamic] {
+      let checked = permissions.check_file_import(&specifier, kind, None);
+      d.join("y").remove_file();
+      d.symlink_dir("hold", "y");
+      let result = file_fetcher.fetch_checked_local(
+        &specifier,
+        checked.unwrap(),
+        &permissions,
+        kind,
+        &Default::default(),
+        None,
+      );
+      match result {
+        Ok(file) => panic!(
+          "{kind:?}: read {:?} through the swapped link",
+          String::from_utf8_lossy(&file.source)
+        ),
+        Err(err) => assert!(!err.to_string().contains("SECRET"), "{kind:?}"),
+      }
+      d.join("y").remove_file();
+      d.symlink_dir("x", "y");
+    }
+  }
+
+  /// (Ende only.) A folder inside the project swapped for a symlink out of
+  /// it after the importer checked the path (as `check_outside_import`
+  /// does): the read checks the project folder where it finds the file, and
+  /// refuses it with no read access there.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn checked_local_read_refuses_a_file_outside_the_project() {
+    use ende_cache_dir::file_fetcher::FileOrRedirect;
+    use ende_resolver::file_fetcher::FetchNoFollowOptions;
+    use ende_resolver::file_fetcher::ProjectBoundary;
+    use ende_runtime::ende_permissions::CheckSpecifierKind;
+    use ende_runtime::ende_permissions::Permissions;
+    use ende_runtime::ende_permissions::PermissionsContainer;
+    use ende_runtime::ende_permissions::ProjectFolder;
+    use ende_runtime::ende_permissions::RuntimePermissionDescriptorParser;
+
+    let (file_fetcher, temp_dir) = setup(CacheSetting::Use, None);
+    let root = temp_dir.path().canonicalize();
+    let project = root.join("project");
+    project.join("d").join("a").create_dir_all();
+    project
+      .join("d")
+      .join("a")
+      .join("f.json")
+      .write(r#""public""#);
+    root.join("outside").create_dir_all();
+    root.join("outside").join("f.json").write(r#""SECRET""#);
+    let parser =
+      Arc::new(RuntimePermissionDescriptorParser::new(CliSys::default()));
+    let permissions = PermissionsContainer::new(
+      parser.clone(),
+      Permissions::from_options(parser.as_ref(), &Default::default()).unwrap(),
+    );
+    let folder = ProjectFolder::new(project.as_path(), None);
+    let path = project.join("d").join("a").join("f.json");
+    let specifier = path.url_file();
+    let fetch = || {
+      file_fetcher.fetch_no_follow(
+        &specifier,
+        FetchPermissionsOptionRef::Restricted(
+          &permissions,
+          CheckSpecifierKind::Static,
+        ),
+        FetchNoFollowOptions {
+          local: Default::default(),
+          maybe_auth: None,
+          maybe_accept: None,
+          maybe_cache_setting: None,
+          maybe_checksum: None,
+          project_boundary: Some(ProjectBoundary {
+            folder: &folder,
+            how: "is imported",
+          }),
+        },
+      )
+    };
+
+    let file = match fetch().await.unwrap() {
+      FileOrRedirect::File(file) => file,
+      FileOrRedirect::Redirect(url) => panic!("redirected to {url}"),
+    };
+    assert_eq!(&*file.source, br#""public""#);
+
+    assert!(folder.contains(path.as_path()));
+    project
+      .join("d")
+      .join("a")
+      .rename(project.join("d").join("held"));
+    project.symlink_dir(root.join("outside"), PathBuf::from("d").join("a"));
+    match fetch().await {
+      Ok(FileOrRedirect::File(file)) => panic!(
+        "read {:?} from outside the project",
+        String::from_utf8_lossy(&file.source)
+      ),
+      Ok(FileOrRedirect::Redirect(url)) => panic!("redirected to {url}"),
+      Err(err) => {
+        let message = err.to_string();
+        assert!(message.contains("outside the project folder"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+      }
+    }
   }
 
   #[tokio::test]

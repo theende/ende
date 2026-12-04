@@ -60,6 +60,62 @@
           "output": "never saw the denied folder\n"
         }
       ]
+    },
+    // A Worker points the symlink `d/y` at `d/x` and at a folder whose `a`
+    // links into `d/secret` in turn, while the main thread imports
+    // `d/y/a/f.json`, `d/y/a/f` (as text and bytes) and `d/y/a/m.js`,
+    // dynamically and through static imports of fresh modules: what
+    // `d/secret`, where reads are denied, holds under those names must
+    // never load. (Ende.symlink needs unscoped read and write access.)
+    "imports_never_load_the_denied_file": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup_import.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --unstable-raw-imports --allow-read --allow-write --deny-read=d/secret race_import.ts 3000 flip_link.ts",
+          "output": "never imported the denied file\n"
+        }
+      ]
+    },
+    // The same with `d/y` pointed outside the project folder, where the
+    // program has no read access, so only imports that need none (see
+    // race_import.ts) may reach `d/y`. Write access to `d` lets the Worker
+    // rename links in `d/pool` over `d/y`; read access to `d/pool` and to
+    // the Worker's module is what renaming and starting the Worker need.
+    // Neither covers `d/y` or the outside folder. `--no-prompt`: a refused
+    // prompt is remembered, slowing every later check.
+    "imports_never_load_from_outside_the_project": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup_outside.ts",
+          "output": ""
+        },
+        {
+          "cwd": "proj",
+          "args": "run --quiet --no-config --no-prompt --unstable-raw-imports --allow-read=d/pool,flip_pool.ts --allow-write=d race_import.ts 5000 flip_pool.ts outside",
+          "output": "never imported the denied file\n"
+        }
+      ]
+    },
+    // As imports_never_load_the_denied_file with `d/x/a` a file: while
+    // `d/y` points at `x`, the imported paths can't be resolved when
+    // checked, and still mustn't be read by their paths afterwards.
+    "imports_that_dont_resolve_never_load_the_denied_file": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup_import.ts enotdir",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --unstable-raw-imports --allow-read --allow-write --deny-read=d/secret race_import.ts 3000 flip_link.ts enotdir",
+          "output": "never imported the denied file\n"
+        }
+      ]
     }
   }
 }

@@ -785,6 +785,18 @@ fn patch_react_cves_source(
   }
 }
 
+/// (Ende only.) How a local import of `requested_module_type` is worded in
+/// a denial: "is imported as text".
+fn import_how(requested_module_type: &RequestedModuleType) -> String {
+  match requested_module_type {
+    RequestedModuleType::None => "is imported".to_string(),
+    RequestedModuleType::Json => "is imported as JSON".to_string(),
+    RequestedModuleType::Text => "is imported as text".to_string(),
+    RequestedModuleType::Bytes => "is imported as bytes".to_string(),
+    RequestedModuleType::Other(kind) => format!("is imported as {kind}"),
+  }
+}
+
 fn has_prepared_dynamic_import(
   graph: &ModuleGraph,
   specifier: &ModuleSpecifier,
@@ -1025,6 +1037,15 @@ impl<TGraphContainer: ModuleGraphContainer>
     } else {
       (&self.permissions, check_specifier_kind)
     };
+    // (Ende only.) Checked again where the read finds the file (see
+    // `check_outside_import`, which checks it by its path first).
+    let how = import_how(requested_module_type);
+    let project_boundary = self.needs_project_boundary(specifier).then(|| {
+      ende_resolver::file_fetcher::ProjectBoundary {
+        folder: &self.shared.project_folder,
+        how: &how,
+      }
+    });
     let file = self
       .shared
       .file_fetcher
@@ -1052,6 +1073,7 @@ impl<TGraphContainer: ModuleGraphContainer>
           maybe_cache_setting: Some(
             &ende_cache_dir::file_fetcher::CacheSetting::Use,
           ),
+          project_boundary,
         },
       )
       .await?;
@@ -1589,11 +1611,7 @@ impl<TGraphContainer: ModuleGraphContainer>
     specifier: &ModuleSpecifier,
     requested_module_type: &RequestedModuleType,
   ) -> Result<(), PermissionCheckError> {
-    if specifier.scheme() != "file"
-      || self.extension_name.is_some()
-      || self.sandbox.is_some()
-      || self.entry_points.borrow().contains(specifier)
-    {
+    if !self.needs_project_boundary(specifier) {
       return Ok(());
     }
     let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
@@ -1606,18 +1624,21 @@ impl<TGraphContainer: ModuleGraphContainer>
     {
       return Ok(());
     }
-    let how = match requested_module_type {
-      RequestedModuleType::None => "is imported".to_string(),
-      RequestedModuleType::Json => "is imported as JSON".to_string(),
-      RequestedModuleType::Text => "is imported as text".to_string(),
-      RequestedModuleType::Bytes => "is imported as bytes".to_string(),
-      RequestedModuleType::Other(kind) => format!("is imported as {kind}"),
-    };
     self
       .permissions
       .check_import_outside_project(specifier, || {
-        project_folder.outside_message(&path, &how)
+        project_folder
+          .outside_message(&path, &import_how(requested_module_type))
       })
+  }
+
+  /// (Ende only.) Whether `specifier`, imported here, needs read access
+  /// when outside the project folder (see `check_outside_import`).
+  fn needs_project_boundary(&self, specifier: &ModuleSpecifier) -> bool {
+    specifier.scheme() == "file"
+      && self.extension_name.is_none()
+      && self.sandbox.is_none()
+      && !self.entry_points.borrow().contains(specifier)
   }
 
   /// (Ende only.) Whether the error printer may read `specifier`, a local

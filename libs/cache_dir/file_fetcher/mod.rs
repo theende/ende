@@ -1157,6 +1157,41 @@ impl<TBlobStore: BlobStore, TSys: FileFetcherSys, THttpClient: HttpClient>
     }
   }
 
+  /// (Ende only.) As [`Self::fetch_local`] for `file`, already opened for
+  /// `url` (where a permission check resolved its path, so that the read
+  /// reaches the file the check approved), with `metadata`, the open file's:
+  /// whether it is a folder and its mtime come from it, not from its path.
+  pub fn fetch_local_opened(
+    &self,
+    url: &Url,
+    file: TSys::File,
+    metadata: &impl FsMetadataValue,
+    options: &FetchLocalOptions,
+  ) -> Result<File, FetchLocalError> {
+    let local = url_to_file_path(url)?;
+    if metadata.file_type().is_dir() {
+      return Err(
+        FetchLocalErrorKind::UnsupportedDirImport(UnsupportedDirImportError {
+          url: url.clone(),
+        })
+        .into_box(),
+      );
+    }
+    let mtime = options
+      .include_mtime
+      .then(|| metadata.modified().ok())
+      .flatten();
+    self
+      .fetch_local_inner(file, url, &local, mtime)
+      .map_err(|err| {
+        FetchLocalErrorKind::ReadingFile(FailedReadingLocalFileError {
+          url: url.clone(),
+          source: err,
+        })
+        .into_box()
+      })
+  }
+
   fn handle_open_file(
     &self,
     url: &Url,
