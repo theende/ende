@@ -1,0 +1,24 @@
+{
+  "tempDir": true,
+  // A Worker swaps `d/x` between a folder holding a real `a/f` and one
+  // whose `a` is a symlink into the denied `d/secret`, while the main
+  // thread reads `d/x/a/f` through each read API. The read is checked and
+  // then opened, so it must never return the denied file's contents.
+  "tests": {
+    "reads_never_see_the_denied_file": {
+      // Windows: the swap fails while a file under d/x is open, and links
+      // need privileges there.
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read=d,flipper.ts --allow-write=d --deny-read=d/secret race.ts 3000",
+          "output": "never read the denied file\n"
+        }
+      ]
+    }
+  }
+}

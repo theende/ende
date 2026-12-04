@@ -120,6 +120,9 @@ pub enum NetError {
   #[class(inherit)]
   #[error("{0}")]
   Io(#[from] std::io::Error),
+  #[class(inherit)]
+  #[error(transparent)]
+  Fs(#[from] ende_fs::FsError),
   #[class("Busy")]
   #[error("Another accept task is ongoing")]
   AcceptTaskOngoing,

@@ -41,6 +41,8 @@ use crate::interface::FileSystemRc;
 use crate::interface::FsDirEntry;
 use crate::interface::FsFileType;
 use crate::interface::FsReadDirRc;
+use crate::verified::recheck_moved;
+use crate::verified::retry_moved;
 
 #[derive(Debug, Boxed, deno_error::JsError)]
 pub struct FsOpsError(pub Box<FsOpsErrorKind>);
@@ -96,6 +98,9 @@ impl From<FsError> for FsOpsError {
       }
       FsError::PermissionCheck(err) => FsOpsErrorKind::Permission(err),
       FsError::JoinError(err) => {
+        FsOpsErrorKind::Other(JsErrorBox::from_err(err))
+      }
+      err @ FsError::Moved(_) => {
         FsOpsErrorKind::Other(JsErrorBox::from_err(err))
       }
     }
@@ -214,7 +219,16 @@ pub fn op_fs_open_sync(
       Some("Ende.openSync()"),
     )?;
   check_labelled_mode(&path, &options)?;
-  let file = fs.open_sync(&path, options).context_path("open", &path)?;
+  // (Ende only.) If the path changed between check and open, check where
+  // it led and try once more there.
+  let file = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    options.access_kind(),
+    "Ende.openSync()",
+    |path| fs.open_sync(path, options),
+  )?
+  .context_path("open", &path)?;
   let rid = state
     .resource_table
     .add(FileResource::new(file, "fsFile".to_string()));
@@ -248,10 +262,23 @@ pub async fn op_fs_open_async(
     )
   };
   check_labelled_mode(&path, &options)?;
-  let file = fs
-    .open_async(path.as_owned(), options)
-    .await
-    .context_path("open", &path)?;
+  let file = match fs.clone().open_async(path.as_owned(), options).await {
+    // (Ende only.) See op_fs_open_sync.
+    Err(FsError::Moved(real)) => {
+      let real = recheck_moved(
+        state
+          .borrow()
+          .borrow::<ende_permissions::PermissionsContainer>(),
+        real,
+        &path,
+        options.access_kind(),
+        "Ende.open()",
+      )?;
+      fs.open_async(real, options).await
+    }
+    result => result,
+  }
+  .context_path("open", &path)?;
 
   let rid = state
     .borrow_mut()
@@ -1702,9 +1729,15 @@ pub fn op_fs_read_file_sync(
       Some("Ende.readFileSync()"),
     )?;
 
-  let buf = fs
-    .read_file_sync(&path, options)
-    .context_path("readfile", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let buf = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    options.access_kind(),
+    "Ende.readFileSync()",
+    |path| fs.read_file_sync(path, options),
+  )?
+  .context_path("readfile", &path)?;
 
   // todo(https://github.com/denoland/deno/issues/27107): do not clone here
   Ok(buf.into_owned().to_vec().into())
@@ -1738,7 +1771,28 @@ pub async fn op_fs_read_file_async(
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
   };
 
-  let fut = fs.read_file_async(path.as_owned(), options);
+  let fut = {
+    let state = state.clone();
+    async move {
+      match fs.clone().read_file_async(path.as_owned(), options).await {
+        // (Ende only.) See op_fs_open_sync.
+        Err(FsError::Moved(real)) => {
+          let real = recheck_moved(
+            state
+              .borrow()
+              .borrow::<ende_permissions::PermissionsContainer>(),
+            real,
+            &path,
+            options.access_kind(),
+            "Ende.readFile()",
+          )?;
+          fs.read_file_async(real, options).await
+        }
+        result => result,
+      }
+      .context_path("readfile", &path)
+    }
+  };
 
   let buf = if let Some(cancel_handle) = cancel_handle {
     let res = fut.or_cancel(cancel_handle).await;
@@ -1749,9 +1803,9 @@ pub async fn op_fs_read_file_async(
       res.close();
     };
 
-    res?.context_path("readfile", &path)?
+    res??
   } else {
-    fut.await.context_path("readfile", &path)?
+    fut.await?
   };
 
   // todo(https://github.com/denoland/deno/issues/27107): do not clone here
@@ -1773,9 +1827,15 @@ pub fn op_fs_read_file_text_sync(
       OpenAccessKind::Read,
       Some("Ende.readTextFileSync()"),
     )?;
-  let str = fs
-    .read_text_file_lossy_sync(&path)
-    .context_path("readfile", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let str = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    OpenAccessKind::Read,
+    "Ende.readTextFileSync()",
+    |path| fs.read_text_file_lossy_sync(path),
+  )?
+  .context_path("readfile", &path)?;
   Ok(match str {
     Cow::Borrowed(text) => FastString::from_static(text),
     Cow::Owned(value) => value.into(),
@@ -1804,7 +1864,28 @@ pub async fn op_fs_read_file_text_async(
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
   };
 
-  let fut = fs.read_text_file_lossy_async(path.as_owned());
+  let fut = {
+    let state = state.clone();
+    async move {
+      match fs.clone().read_text_file_lossy_async(path.as_owned()).await {
+        // (Ende only.) See op_fs_open_sync.
+        Err(FsError::Moved(real)) => {
+          let real = recheck_moved(
+            state
+              .borrow()
+              .borrow::<ende_permissions::PermissionsContainer>(),
+            real,
+            &path,
+            OpenAccessKind::Read,
+            "Ende.readTextFile()",
+          )?;
+          fs.read_text_file_lossy_async(real).await
+        }
+        result => result,
+      }
+      .context_path("readfile", &path)
+    }
+  };
 
   let str = if let Some(cancel_handle) = cancel_handle {
     let res = fut.or_cancel(cancel_handle).await;
@@ -1815,9 +1896,9 @@ pub async fn op_fs_read_file_text_async(
       res.close();
     };
 
-    res?.context_path("readfile", &path)?
+    res??
   } else {
-    fut.await.context_path("readfile", &path)?
+    fut.await?
   };
 
   Ok(match str {
@@ -2110,9 +2191,16 @@ pub struct OperationError {
 
 impl std::fmt::Display for OperationError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    if let FsError::Io(e) = &self.err {
-      std::fmt::Display::fmt(&e, f)?;
-      f.write_str(": ")?;
+    match &self.err {
+      FsError::Io(e) => {
+        std::fmt::Display::fmt(&e, f)?;
+        f.write_str(": ")?;
+      }
+      FsError::Moved(_) => {
+        std::fmt::Display::fmt(&self.err, f)?;
+        f.write_str(": ")?;
+      }
+      _ => {}
     }
 
     f.write_str(self.operation)?;

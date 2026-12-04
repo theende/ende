@@ -1349,7 +1349,7 @@ fn truncate(path: &Path, len: u64) -> FsResult<()> {
   Ok(())
 }
 
-fn open_options(options: OpenOptions) -> fs::OpenOptions {
+pub(crate) fn open_options(options: OpenOptions) -> fs::OpenOptions {
   let mut open_options = fs::OpenOptions::new();
   if let Some(mode) = options.mode {
     // mode only used if creating the file on Unix
@@ -1420,6 +1420,10 @@ pub fn open_with_checked_path(
     };
     return Ok(open_path_with_options(read_opts, path)?);
   }
+  // (Ende only.) A read reaches the file the check matched rules against.
+  if crate::verified::applies(path, &opts) {
+    return crate::verified::open_verified(opts, path);
+  }
   Ok(open_path_with_options(opts, path)?)
 }
 
@@ -1429,7 +1433,7 @@ pub fn open_with_checked_path(
 // for regular files and return `ERROR_INVALID_FUNCTION` (1). Retry without
 // the flag in that case so reads/writes succeed on those volumes.
 // See https://github.com/denoland/deno/issues/26257.
-fn open_path_with_options(
+pub(crate) fn open_path_with_options(
   opts: OpenOptions,
   path: &CheckedPath,
 ) -> io::Result<fs::File> {

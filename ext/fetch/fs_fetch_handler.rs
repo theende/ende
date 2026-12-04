@@ -8,6 +8,7 @@ use ende_core::OpState;
 use ende_core::futures::FutureExt;
 use ende_core::url::Url;
 use ende_fs::FileSystemRc;
+use ende_fs::FsError;
 use ende_fs::OpenOptions;
 use ende_io::fs::FileResource;
 use ende_permissions::CheckedPath;
@@ -43,16 +44,33 @@ impl FetchHandler for FsFetchHandler {
       }
     };
     let fs = state.borrow::<FileSystemRc>().clone();
-    let path = state
-      .borrow::<PermissionsContainer>()
+    let permissions = state.borrow::<PermissionsContainer>().clone();
+    let path = permissions
       .check_open(Cow::Owned(path), OpenAccessKind::Read, Some("fetch()"))
       .map(CheckedPath::into_owned);
     let url_string = url.to_string();
     let response_fut = async move {
-      let file = fs
-        .open_async(path?, OpenOptions::read())
+      let checked = path?;
+      let file = match fs
+        .clone()
+        .open_async(checked.clone(), OpenOptions::read())
         .await
-        .map_err(|err| super::FetchError::FileFetch(url_string, err))?;
+      {
+        // (Ende only.) The path changed between check and open: check
+        // where it led, and try once more there (see ende_fs::verified).
+        Err(FsError::Moved(real)) => {
+          let real = ende_fs::verified::recheck_moved(
+            &permissions,
+            real,
+            &checked.as_checked_path(),
+            OpenAccessKind::Read,
+            "fetch()",
+          )?;
+          fs.open_async(real, OpenOptions::read()).await
+        }
+        result => result,
+      }
+      .map_err(|err| super::FetchError::FileFetch(url_string, err))?;
       let resource = Rc::new(FileResource::new(file, "".to_owned()));
       let body = BoxBody::new(ResourceToBodyAdapter::new(resource));
       let response = http::Response::new(body);

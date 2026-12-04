@@ -3,10 +3,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::convert::From;
-use std::fs::File;
 use std::io::BufReader;
 use std::io::ErrorKind;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -26,6 +24,7 @@ use ende_core::ResourceId;
 use ende_core::futures::TryFutureExt;
 use ende_core::op2;
 use ende_core::v8;
+use ende_fs::FileSystem;
 use ende_permissions::OpenAccessKind;
 use ende_permissions::PermissionsContainer;
 use ende_tls::ServerConfigProvider;
@@ -436,11 +435,13 @@ pub async fn op_net_connect_tls(
       .check_net(&(&addr.hostname, Some(addr.port)), "Ende.connectTls()")
       .map_err(NetError::Permission)?;
     if let Some(path) = cert_file {
+      // Read (not ReadNoFollow): the file is read through any symlink, so
+      // the check resolves it too, and the read is verified against it.
       Some(
         permissions
           .check_open(
             Cow::Borrowed(Path::new(path)),
-            OpenAccessKind::ReadNoFollow,
+            OpenAccessKind::Read,
             Some("Ende.connectTls()"),
           )
           .map_err(NetError::Permission)?,
@@ -457,9 +458,17 @@ pub async fn op_net_connect_tls(
     .collect::<Vec<_>>();
 
   if let Some(path) = cert_file {
-    let mut buf = Vec::new();
-    File::open(path)?.read_to_end(&mut buf)?;
-    ca_certs.push(buf);
+    // (Ende only.) If the path changed between check and open, check
+    // where it led and try once more there.
+    let buf = ende_fs::verified::retry_moved(
+      state.borrow().borrow::<PermissionsContainer>(),
+      &path,
+      OpenAccessKind::Read,
+      "Ende.connectTls()",
+      |path| ende_fs::RealFs.read_file_sync(path, ende_fs::OpenOptions::read()),
+    )
+    .map_err(NetError::Permission)??;
+    ca_certs.push(buf.into_owned());
   };
 
   let root_cert_store = state

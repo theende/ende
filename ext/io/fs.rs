@@ -38,6 +38,11 @@ pub enum FsError {
   PermissionCheck(PermissionCheckError),
   #[class(inherit)]
   JoinError(JoinError),
+  /// (Ende only.) An open of a checked path reached a file somewhere else:
+  /// the path changed between its check and the open. Carries where the
+  /// file really is, for the op to check before trying there.
+  #[class("NotCapable")]
+  Moved(std::path::PathBuf),
 }
 
 impl std::fmt::Display for FsError {
@@ -48,6 +53,9 @@ impl std::fmt::Display for FsError {
       FsError::NotSupported => f.write_str("not supported"),
       FsError::PermissionCheck(err) => std::fmt::Display::fmt(err, f),
       FsError::JoinError(err) => std::fmt::Display::fmt(err, f),
+      FsError::Moved(_) => {
+        f.write_str("the path changed while it was being opened")
+      }
     }
   }
 }
@@ -62,6 +70,7 @@ impl FsError {
       Self::NotSupported => io::ErrorKind::Other,
       Self::PermissionCheck(e) => e.kind(),
       Self::JoinError(_) => io::ErrorKind::Other,
+      Self::Moved(_) => io::ErrorKind::PermissionDenied,
     }
   }
 
@@ -74,6 +83,7 @@ impl FsError {
       FsError::JoinError(ref err) => {
         io::Error::new(self.kind(), format!("join error: {err}"))
       }
+      FsError::Moved(_) => io::Error::new(self.kind(), self.to_string()),
     }
   }
 }

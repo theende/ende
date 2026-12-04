@@ -7,6 +7,7 @@ mod root_ops;
 #[cfg(all(test, unix))]
 mod root_proptest;
 mod std_fs;
+pub mod verified;
 
 pub use ende_io::fs::FsError;
 pub use ende_maybe_sync as sync;
