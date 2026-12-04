@@ -127,6 +127,26 @@ pub fn op_fs_cwd(state: &mut OpState) -> Result<String, FsOpsError> {
   Ok(path_str)
 }
 
+/// (Ende only.) The check for an op that reads a path's metadata or lists
+/// it by its name, following symlinks (stat, readDir, chdir, realPath): it
+/// resolves the path, so the op can act on the path the check matched
+/// rules against (see `verified`), and checks again where it led if that
+/// changed in between. Windows keeps the unresolved check until its ops
+/// are verified there.
+const READ_RESOLVED: OpenAccessKind = if cfg!(windows) {
+  OpenAccessKind::ReadNoFollow
+} else {
+  OpenAccessKind::Read
+};
+
+/// (Ende only.) As [`READ_RESOLVED`], for an op on a path's last component
+/// itself (lstat, readLink): the folder holding it is resolved.
+const READ_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
+  OpenAccessKind::ReadNoFollow
+} else {
+  OpenAccessKind::ReadNoFollowLeaf
+};
+
 #[op2(fast, stack_trace)]
 pub fn op_fs_chdir(
   state: &mut OpState,
@@ -143,13 +163,19 @@ pub fn op_fs_chdir(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(directory)),
-      OpenAccessKind::ReadNoFollow,
+      READ_RESOLVED,
       Some("Ende.chdir()"),
     )?;
-  state
-    .borrow::<FileSystemRc>()
-    .chdir(&d)
-    .context_path("chdir", &d)
+  let fs = state.borrow::<FileSystemRc>();
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &d,
+    READ_RESOLVED,
+    "Ende.chdir()",
+    |d| fs.chdir(d),
+  )?
+  .context_path("chdir", &d)
 }
 
 #[op2]
@@ -670,11 +696,19 @@ pub fn op_fs_stat_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_RESOLVED,
       Some("Ende.statSync()"),
     )?;
   let fs = state.borrow::<FileSystemRc>();
-  let stat = fs.stat_sync(&path).context_path("stat", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let stat = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    READ_RESOLVED,
+    "Ende.statSync()",
+    |path| fs.stat_sync(path),
+  )?
+  .context_path("stat", &path)?;
   let serializable_stat = SerializableStat::from(stat);
   serializable_stat.write(stat_out_buf);
   Ok(())
@@ -691,14 +725,17 @@ pub async fn op_fs_stat_async(
       state.borrow_mut::<ende_permissions::PermissionsContainer>();
     let path = permissions.check_open(
       Cow::Owned(PathBuf::from(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_RESOLVED,
       Some("Ende.stat()"),
     )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
-  let stat = fs
-    .stat_async(path.as_owned())
-    .await
+  // (Ende only.) See op_fs_open_sync.
+  let stat =
+    retry_moved_async(&state, &path, READ_RESOLVED, "Ende.stat()", |path| {
+      fs.stat_async(path)
+    })
+    .await?
     .context_path("stat", &path)?;
   Ok(SerializableStat::from(stat))
 }
@@ -713,11 +750,19 @@ pub fn op_fs_lstat_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_LEAF_RESOLVED,
       Some("Ende.lstatSync()"),
     )?;
   let fs = state.borrow::<FileSystemRc>();
-  let stat = fs.lstat_sync(&path).context_path("lstat", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let stat = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    READ_LEAF_RESOLVED,
+    "Ende.lstatSync()",
+    |path| fs.lstat_sync(path),
+  )?
+  .context_path("lstat", &path)?;
   let serializable_stat = SerializableStat::from(stat);
   serializable_stat.write(stat_out_buf);
   Ok(())
@@ -734,15 +779,21 @@ pub async fn op_fs_lstat_async(
       state.borrow_mut::<ende_permissions::PermissionsContainer>();
     let path = permissions.check_open(
       Cow::Owned(PathBuf::from(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_LEAF_RESOLVED,
       Some("Ende.lstat()"),
     )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
-  let stat = fs
-    .lstat_async(path.as_owned())
-    .await
-    .context_path("lstat", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let stat = retry_moved_async(
+    &state,
+    &path,
+    READ_LEAF_RESOLVED,
+    "Ende.lstat()",
+    |path| fs.lstat_async(path),
+  )
+  .await?
+  .context_path("lstat", &path)?;
   Ok(SerializableStat::from(stat))
 }
 
@@ -757,11 +808,18 @@ pub fn op_fs_realpath_sync(
     state.borrow_mut::<ende_permissions::PermissionsContainer>();
   let path = permissions.check_open(
     Cow::Borrowed(Path::new(path)),
-    OpenAccessKind::ReadNoFollow,
+    READ_RESOLVED,
     Some("Ende.realPathSync()"),
   )?;
-  let resolved_path =
-    fs.realpath_sync(&path).context_path("realpath", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let resolved_path = retry_moved(
+    permissions,
+    &path,
+    READ_RESOLVED,
+    "Ende.realPathSync()",
+    |path| fs.realpath_sync(path),
+  )?
+  .context_path("realpath", &path)?;
 
   let path_string = path_into_string(resolved_path.into_os_string())?;
   Ok(path_string)
@@ -780,15 +838,21 @@ pub async fn op_fs_realpath_async(
       state.borrow_mut::<ende_permissions::PermissionsContainer>();
     let path = permissions.check_open(
       Cow::Owned(PathBuf::from(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_RESOLVED,
       Some("Ende.realPath()"),
     )?;
     (fs, path)
   };
-  let resolved_path = fs
-    .realpath_async(path.as_owned())
-    .await
-    .context_path("realpath", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let resolved_path = retry_moved_async(
+    &state,
+    &path,
+    READ_RESOLVED,
+    "Ende.realPath()",
+    |path| fs.realpath_async(path),
+  )
+  .await?
+  .context_path("realpath", &path)?;
 
   let path_string = path_into_string(resolved_path.into_os_string())?;
   Ok(path_string)
@@ -803,12 +867,20 @@ pub fn op_fs_read_dir_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_RESOLVED,
       Some("Ende.readDirSync()"),
     )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  let entries = fs.read_dir_sync(&path).context_path("readdir", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let entries = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    READ_RESOLVED,
+    "Ende.readDirSync()",
+    |path| fs.read_dir_sync(path),
+  )?
+  .context_path("readdir", &path)?;
 
   Ok(entries)
 }
@@ -824,15 +896,18 @@ pub async fn op_fs_read_dir_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::ReadNoFollow,
+        READ_RESOLVED,
         Some("Ende.readDir()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  let read_dir = fs
-    .read_dir_async(path.as_owned())
-    .await
+  // (Ende only.) See op_fs_open_sync.
+  let read_dir =
+    retry_moved_async(&state, &path, READ_RESOLVED, "Ende.readDir()", |path| {
+      fs.read_dir_async(path)
+    })
+    .await?
     .context_path("readdir", &path)?;
 
   Ok(
@@ -936,6 +1011,35 @@ fn retry_moved_open<T>(
         recheck_moved(permissions, real, checked, access_kind, api_name)?;
       check_labelled_mode(&real, options)?;
       Ok(attempt(&real.as_checked_path()))
+    }
+    result => Ok(result),
+  }
+}
+
+/// [`retry_moved`] for an async op on `checked`, whose state is `state`.
+/// (Ende only.)
+async fn retry_moved_async<T, F>(
+  state: &Rc<RefCell<OpState>>,
+  checked: &CheckedPath<'_>,
+  access_kind: OpenAccessKind,
+  api_name: &str,
+  attempt: impl Fn(CheckedPathBuf) -> F,
+) -> Result<FsResult<T>, FsOpsError>
+where
+  F: Future<Output = FsResult<T>>,
+{
+  match attempt(checked.as_owned()).await {
+    Err(FsError::Moved(real)) => {
+      let real = recheck_moved(
+        state
+          .borrow()
+          .borrow::<ende_permissions::PermissionsContainer>(),
+        real,
+        checked,
+        access_kind,
+        api_name,
+      )?;
+      Ok(attempt(real).await)
     }
     result => Ok(result),
   }
@@ -1186,13 +1290,21 @@ pub fn op_fs_read_link_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::ReadNoFollow,
+      READ_LEAF_RESOLVED,
       Some("Ende.readLink()"),
     )?;
 
   let fs = state.borrow::<FileSystemRc>();
 
-  let target = fs.read_link_sync(&path).context_path("readlink", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let target = retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    READ_LEAF_RESOLVED,
+    "Ende.readLink()",
+    |path| fs.read_link_sync(path),
+  )?
+  .context_path("readlink", &path)?;
   let target_string = path_into_string(target.into_os_string())?;
   Ok(target_string)
 }
@@ -1209,16 +1321,22 @@ pub async fn op_fs_read_link_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::ReadNoFollow,
+        READ_LEAF_RESOLVED,
         Some("Ende.readLink()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  let target = fs
-    .read_link_async(path.as_owned())
-    .await
-    .context_path("readlink", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  let target = retry_moved_async(
+    &state,
+    &path,
+    READ_LEAF_RESOLVED,
+    "Ende.readLink()",
+    |path| fs.read_link_async(path),
+  )
+  .await?
+  .context_path("readlink", &path)?;
   let target_string = path_into_string(target.into_os_string())?;
   Ok(target_string)
 }

@@ -29,6 +29,14 @@
 //! folder the check didn't see, and a `createNew` that finds a move hasn't
 //! created the file it would then find in its way. Writes and creates are
 //! verified on macOS and Linux only for now.
+//!
+//! Ops that read a path's metadata or list it by its name (stat, lstat,
+//! readLink, readDir, chdir, realPath) refuse symlinks on the way too,
+//! without opening the file itself: a stat resolves the path in the one
+//! call that reads the metadata, readDir and chdir open the folder and ask
+//! it where it is, and readLink reads the link by its name in its folder,
+//! opened as a `createNew` opens it. These are verified on macOS and Linux
+//! only for now.
 
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
@@ -42,6 +50,8 @@ use std::path::PathBuf;
 
 use ende_io::fs::FsError;
 use ende_io::fs::FsResult;
+#[cfg(unix)]
+use ende_io::fs::FsStat;
 use ende_permissions::CheckedPath;
 use ende_permissions::CheckedPathBuf;
 use ende_permissions::OpenAccessKind;
@@ -158,22 +168,271 @@ fn verified(file: fs::File, path: &Path) -> FsResult<fs::File> {
 /// otherwise), and the name in it isn't followed if it is a symlink.
 #[cfg(unix)]
 fn create_verified(options: OpenOptions, path: &Path) -> FsResult<fs::File> {
-  let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
     return verified(open_no_symlinks(path, options)?, path);
   };
-  let dir = open_no_symlinks(
-    parent,
-    OpenOptions {
-      read: true,
-      custom_flags: Some(FOLDER_FLAGS),
-      ..Default::default()
-    },
-  )?;
-  let dir = match verified(dir, parent) {
-    Err(FsError::Moved(real)) => return Err(FsError::Moved(real.join(leaf))),
-    result => result?,
-  };
   Ok(open_leaf(&dir, leaf, options)?)
+}
+
+/// Opens the folder holding the checked path `path`, with no symlink
+/// anywhere on its path, for acting on `path`'s last component by its name
+/// in it. The folder must be where it was checked: [`FsError::Moved`] to
+/// the last component's name where the folder is now, otherwise. `None`
+/// for a path without a last component (`/`).
+#[cfg(unix)]
+fn open_parent_verified(path: &Path) -> FsResult<Option<(fs::File, &OsStr)>> {
+  let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+    return Ok(None);
+  };
+  let dir = open_no_symlinks(parent, read_options(FOLDER_FLAGS))?;
+  match verified(dir, parent) {
+    Err(FsError::Moved(real)) => Err(FsError::Moved(real.join(leaf))),
+    result => Ok(Some((result?, leaf))),
+  }
+}
+
+/// Options to open read-only with `flags` (a folder with [`FOLDER_FLAGS`]).
+#[cfg(unix)]
+fn read_options(flags: libc::c_int) -> OpenOptions {
+  OpenOptions {
+    read: true,
+    custom_flags: Some(flags),
+    ..Default::default()
+  }
+}
+
+/// Whether an op acting on the checked path `path` by its name (stat,
+/// lstat, readLink, readDir, chdir, realPath) is verified: as [`applies`]
+/// for a read, on macOS and Linux only for now.
+#[cfg(unix)]
+pub(crate) fn applies_by_name(path: &CheckedPath) -> bool {
+  cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+  )) && path.canonicalized()
+    && !path.starts_with("/dev")
+}
+
+/// The metadata of the checked path `path` itself, not following a symlink
+/// there, with no symlink on the way to it: one there since the check
+/// fails the call as `NotFound` (see [`open_no_symlinks`]). The checked
+/// path of an lstat has its folder resolved and its last component as
+/// asked for (`OpenAccessKind::ReadNoFollowLeaf`).
+///
+/// macOS: `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` (macOS 11+) resolves
+/// the path once, in the call that reads the metadata, so there is nothing
+/// to verify after; no file is opened, so no read access is needed and a
+/// FIFO doesn't wait.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
+  // From <sys/fcntl.h>; not in libc.
+  const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+  let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
+  let stat = nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, path, flags)
+    .map_err(|err| symlink_as_not_found(err.into()))?;
+  Ok(fs_stat_of(&stat))
+}
+
+/// Linux: the path is opened with `O_PATH` (no access needed, a FIFO
+/// doesn't wait) and `O_NOFOLLOW` (a symlink as its last component is
+/// opened itself), by `openat2` refusing symlinks on the way, so there is
+/// nothing to verify after. Without `openat2`, only the last component
+/// refuses one, and where the file landed is checked (see [`verified`]).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
+  let file =
+    open_no_symlinks(path, read_options(libc::O_PATH | libc::O_NOFOLLOW))?;
+  let file = if openat2_available() {
+    file
+  } else {
+    verified(file, path)?
+  };
+  Ok(FsStat::from_std(file.metadata()?))
+}
+
+/// Other Unix: not verified (see [`applies_by_name`]).
+#[cfg(all(
+  unix,
+  not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+  ))
+))]
+pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
+  Ok(FsStat::from_std(fs::symlink_metadata(path)?))
+}
+
+/// `FsStat::from_std` for a `stat` from the OS, which can't be turned into
+/// a `std::fs::Metadata`. Keep the two in step.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn fs_stat_of(stat: &libc::stat) -> FsStat {
+  // Milliseconds since the epoch, truncated toward it, as `from_std` has
+  // them.
+  let msec = |sec: libc::time_t, nsec: libc::c_long| {
+    Some(((sec as i128 * 1_000_000_000 + nsec as i128) / 1_000_000) as i64)
+  };
+  let kind = stat.st_mode & libc::S_IFMT;
+  FsStat {
+    is_file: kind == libc::S_IFREG,
+    is_directory: kind == libc::S_IFDIR,
+    is_symlink: kind == libc::S_IFLNK,
+    size: stat.st_size as u64,
+    mtime: msec(stat.st_mtime, stat.st_mtime_nsec),
+    atime: msec(stat.st_atime, stat.st_atime_nsec),
+    birthtime: msec(stat.st_birthtime, stat.st_birthtime_nsec),
+    // Seconds since the epoch; 0 means unknown.
+    ctime: (stat.st_ctime != 0).then(|| stat.st_ctime * 1000),
+    dev: stat.st_dev as u64,
+    ino: Some(stat.st_ino),
+    mode: stat.st_mode as u32,
+    nlink: Some(stat.st_nlink as u64),
+    uid: stat.st_uid,
+    gid: stat.st_gid,
+    rdev: stat.st_rdev as u64,
+    blksize: stat.st_blksize as u64,
+    blocks: Some(stat.st_blocks as u64),
+    is_block_device: kind == libc::S_IFBLK,
+    is_char_device: kind == libc::S_IFCHR,
+    is_fifo: kind == libc::S_IFIFO,
+    is_socket: kind == libc::S_IFSOCK,
+  }
+}
+
+/// The metadata of the checked path `path`, as [`lstat`] reads it. A
+/// resolved path doesn't end in a symlink unless it is dangling: one there
+/// isn't followed, and isn't found, as a dangling one isn't.
+#[cfg(unix)]
+pub(crate) fn stat(path: &Path) -> FsResult<FsStat> {
+  let stat = lstat(path)?;
+  if stat.is_symlink {
+    return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
+  }
+  Ok(stat)
+}
+
+/// The real path of the checked path `path`: `path` itself, once [`stat`]
+/// finds it with no symlink on it.
+#[cfg(unix)]
+pub(crate) fn realpath(path: &Path) -> FsResult<PathBuf> {
+  stat(path)?;
+  Ok(path.to_path_buf())
+}
+
+/// The target of the symlink at the checked path `path`, read by its name
+/// in its verified folder (see [`open_parent_verified`]).
+#[cfg(unix)]
+pub(crate) fn read_link(path: &Path) -> FsResult<PathBuf> {
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
+    return Ok(fs::read_link(path)?);
+  };
+  let target = nix::fcntl::readlinkat(&dir, leaf).map_err(io::Error::from)?;
+  Ok(PathBuf::from(target))
+}
+
+/// The entries of the folder at the checked path `path` (see
+/// [`open_dir`]). Entries that can't be read are left out, as `RealFs`
+/// lists a folder by name.
+#[cfg(unix)]
+pub(crate) fn read_dir(path: &Path) -> FsResult<Vec<crate::FsDirEntry>> {
+  Ok(open_dir(path)?.filter_map(Result::ok).collect())
+}
+
+/// Opens the folder at the checked path `path` to list it, with no symlink
+/// anywhere on its path; it must be where it was checked.
+#[cfg(unix)]
+pub(crate) fn open_dir(path: &Path) -> FsResult<DirEntries> {
+  let dir = open_no_symlinks(path, read_options(libc::O_DIRECTORY))?;
+  let dir = verified(dir, path)?;
+  Ok(DirEntries {
+    // A second descriptor of the folder, to ask an entry's type by its
+    // name in it; the first one is the listing's.
+    folder: dir.try_clone()?,
+    entries: nix::dir::Dir::from_fd(dir.into())
+      .map_err(io::Error::from)?
+      .into_iter(),
+    failed: false,
+  })
+}
+
+/// The entries of a folder [`open_dir`] opened, as `RealFs` lists them:
+/// `.` and `..` left out, and a type the listing doesn't give asked of the
+/// entry itself, not following a symlink; one that can't be told is false.
+/// `I` is the folder's listing (another one in tests).
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct DirEntries<I = nix::dir::OwningIter> {
+  entries: I,
+  folder: fs::File,
+  /// Set at the first error, where the listing ends, as std's does:
+  /// reading on could repeat a lasting error forever.
+  failed: bool,
+}
+
+#[cfg(unix)]
+impl<I> Iterator for DirEntries<I>
+where
+  I: Iterator<Item = nix::Result<nix::dir::Entry>>,
+{
+  type Item = io::Result<crate::FsDirEntry>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    use nix::dir::Type;
+
+    if self.failed {
+      return None;
+    }
+    loop {
+      let entry = match self.entries.next()? {
+        Ok(entry) => entry,
+        Err(err) => {
+          self.failed = true;
+          return Some(Err(err.into()));
+        }
+      };
+      let name = entry.file_name();
+      if matches!(name.to_bytes(), b"." | b"..") {
+        continue;
+      }
+      let (is_file, is_directory, is_symlink) = match entry.file_type() {
+        Some(t) => (t == Type::File, t == Type::Directory, t == Type::Symlink),
+        None => match nix::sys::stat::fstatat(
+          &self.folder,
+          name,
+          nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+          Ok(stat) => {
+            let kind = stat.st_mode & libc::S_IFMT;
+            (
+              kind == libc::S_IFREG,
+              kind == libc::S_IFDIR,
+              kind == libc::S_IFLNK,
+            )
+          }
+          Err(_) => (false, false, false),
+        },
+      };
+      return Some(Ok(crate::FsDirEntry {
+        name: String::from_utf8_lossy(name.to_bytes()).into_owned(),
+        is_file,
+        is_directory,
+        is_symlink,
+      }));
+    }
+  }
+}
+
+/// Makes the folder at the checked path `path` the working directory,
+/// opened with no symlink anywhere on its path and where it was checked.
+#[cfg(unix)]
+pub(crate) fn chdir(path: &Path) -> FsResult<()> {
+  let dir = open_no_symlinks(path, read_options(FOLDER_FLAGS))?;
+  let dir = verified(dir, path)?;
+  nix::unistd::fchdir(&dir).map_err(io::Error::from)?;
+  Ok(())
 }
 
 /// Whether [`open_no_symlinks`] refuses a symlink anywhere on the path,
@@ -1014,5 +1273,329 @@ mod tests {
     let err = open(options, &f).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs::read_to_string(&f).unwrap(), "newer");
+  }
+
+  impl Tree {
+    /// Adds what only `d/secret` holds: the file `only` (4321 bytes) and
+    /// the symlink `link` to `target`.
+    #[cfg(unix)]
+    fn with_markers(self) -> Self {
+      fs::write(self.at(&["secret", "only"]), "x".repeat(4321)).unwrap();
+      std::os::unix::fs::symlink("target", self.at(&["secret", "link"]))
+        .unwrap();
+      self
+    }
+  }
+
+  /// The checks the metadata ops make (see `READ_RESOLVED` in `ops.rs`).
+  #[cfg(unix)]
+  fn check_kind<'a>(
+    permissions: &PermissionsContainer,
+    path: &'a Path,
+    kind: OpenAccessKind,
+  ) -> CheckedPath<'a> {
+    let checked = permissions
+      .check_open(Cow::Borrowed(path), kind, None)
+      .unwrap();
+    assert!(checked.canonicalized());
+    checked
+  }
+
+  /// A metadata op was refused, or it landed in `d/secret` and the check
+  /// there denies it; it never describes what is there.
+  #[cfg(unix)]
+  fn assert_metadata_refused<T: std::fmt::Debug>(
+    result: FsResult<T>,
+    permissions: &PermissionsContainer,
+    kind: OpenAccessKind,
+    op: &str,
+  ) {
+    match result {
+      Ok(value) => panic!("{op} gave {value:?}"),
+      Err(FsError::Moved(real)) => {
+        permissions
+          .check_open(Cow::Borrowed(&real), kind, None)
+          .expect_err(op);
+      }
+      // Linux without openat2 opens the folder with O_NOFOLLOW only: a
+      // symlink there as its last component isn't a folder.
+      Err(FsError::Io(err)) => assert!(
+        matches!(
+          err.kind(),
+          io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+        "{op}: {err:?}"
+      ),
+      Err(err) => panic!("{op}: unexpected {err:?}"),
+    }
+  }
+
+  /// The race for the metadata and listing ops, one step at a time: check
+  /// a path under `d/x/a`, swap `d/x` so that `a` links into `d/secret`,
+  /// where reads are denied, then act on what was checked. Nothing that is
+  /// only in `d/secret` is described, listed or resolved.
+  #[cfg(unix)]
+  #[test]
+  fn metadata_after_a_swap_never_describes_the_denied_folder() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let leaf = OpenAccessKind::ReadNoFollowLeaf;
+    let follow = OpenAccessKind::Read;
+    type Op = fn(&CheckedPath) -> FsResult<String>;
+    let ops: [(&str, &[&str], OpenAccessKind, Op); 6] = [
+      ("stat", &["x", "a", "only"], follow, |p| {
+        RealFs.stat_sync(p).map(|s| s.size.to_string())
+      }),
+      ("lstat", &["x", "a", "link"], leaf, |p| {
+        RealFs.lstat_sync(p).map(|s| s.is_symlink.to_string())
+      }),
+      ("readLink", &["x", "a", "link"], leaf, |p| {
+        RealFs.read_link_sync(p).map(|t| t.display().to_string())
+      }),
+      ("realPath", &["x", "a", "only"], follow, |p| {
+        RealFs.realpath_sync(p).map(|t| t.display().to_string())
+      }),
+      ("readDir", &["x", "a"], follow, |p| {
+        RealFs.read_dir_sync(p).map(|entries| {
+          let names = entries.into_iter().map(|e| e.name);
+          names.collect::<Vec<_>>().join(",")
+        })
+      }),
+      ("readDir async", &["x", "a"], follow, |p| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()
+          .unwrap();
+        let names = runtime.block_on(async {
+          let read_dir = RealFs.read_dir_async(p.as_owned()).await?;
+          let mut names = Vec::new();
+          while let Some(entry) = read_dir.next().await? {
+            names.push(entry.name);
+          }
+          FsResult::Ok(names)
+        });
+        names.map(|names| names.join(","))
+      }),
+    ];
+    for (op, parts, kind, act) in ops {
+      let t = tree().with_markers();
+      let permissions = t.permissions();
+      let path = t.at(parts);
+      let checked = check_kind(&permissions, &path, kind);
+      t.swap_in_link();
+      assert_metadata_refused(act(&checked), &permissions, kind, op);
+    }
+  }
+
+  /// Held by every test that changes the working directory, which the
+  /// tests running alongside share.
+  #[cfg(unix)]
+  static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+  /// `RealFs::chdir` to `checked`, then back: its result, and the working
+  /// directory before and after it.
+  #[cfg(unix)]
+  fn chdir_and_back(checked: &CheckedPath) -> (FsResult<()>, PathBuf, PathBuf) {
+    use crate::FileSystem;
+
+    let _cwd = CWD.lock().unwrap_or_else(|err| err.into_inner());
+    let before = std::env::current_dir().unwrap();
+    let result = crate::std_fs::RealFs.chdir(checked);
+    let after = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&before).unwrap();
+    (result, before, after)
+  }
+
+  /// `chdir` after the swap: refused, and the working directory stays.
+  #[cfg(unix)]
+  #[test]
+  fn chdir_after_a_swap_stays_put() {
+    let t = tree();
+    let permissions = t.permissions();
+    let path = t.at(&["x", "a"]);
+    let checked = check_kind(&permissions, &path, OpenAccessKind::Read);
+    t.swap_in_link();
+    let (result, cwd, now) = chdir_and_back(&checked);
+    assert_eq!(now, cwd);
+    assert_metadata_refused(
+      result,
+      &permissions,
+      OpenAccessKind::Read,
+      "chdir",
+    );
+  }
+
+  /// A folder that opens, but at another name (macOS's Data-volume form of
+  /// a path reports its firmlinked form): `Moved`, for the op to check
+  /// where the path really is. A stat resolves the path in one call and
+  /// opens nothing, so it describes the path as asked for, as before.
+  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  #[test]
+  fn listing_by_another_name_reports_moved() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let data = PathBuf::from("/System/Volumes/Data")
+      .join(t.d.strip_prefix("/").unwrap());
+    if !data.exists() {
+      return;
+    }
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![data.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let dir = data.join("x").join("a");
+    let checked = check_kind(&permissions, &dir, OpenAccessKind::Read);
+    match RealFs.read_dir_sync(&checked) {
+      Err(FsError::Moved(real)) => assert_eq!(real, t.at(&["x", "a"])),
+      other => panic!("unexpected {other:?}"),
+    }
+    let file = dir.join("f");
+    let checked = check_kind(&permissions, &file, OpenAccessKind::Read);
+    assert_eq!(RealFs.stat_sync(&checked).map(|stat| stat.size).unwrap(), 6);
+  }
+
+  /// A listing ends at its first error, as std's does: reading on could
+  /// repeat a lasting one (EIO, a stale handle) forever.
+  #[cfg(unix)]
+  #[test]
+  fn a_listing_ends_at_its_first_error() {
+    let t = tree();
+    let entries = DirEntries {
+      entries: std::iter::repeat_with(|| {
+        Err::<nix::dir::Entry, _>(nix::errno::Errno::EIO)
+      }),
+      folder: fs::File::open(&t.d).unwrap(),
+      failed: false,
+    };
+    let errors = entries
+      .take(3)
+      .map(|entry| entry.map(|entry| entry.name).unwrap_err().kind())
+      .collect::<Vec<_>>();
+    assert_eq!(errors, vec![io::Error::from_raw_os_error(libc::EIO).kind()]);
+  }
+
+  /// What a stat gives, but the access time, to compare.
+  #[cfg(unix)]
+  fn fields(stat: &FsStat) -> String {
+    format!(
+      "{:?}",
+      (
+        [
+          stat.is_file,
+          stat.is_directory,
+          stat.is_symlink,
+          stat.is_block_device,
+          stat.is_char_device,
+          stat.is_fifo,
+          stat.is_socket,
+          stat.atime.is_some(),
+        ],
+        [stat.size, stat.dev, stat.rdev, stat.blksize],
+        [stat.ino, stat.nlink, stat.blocks],
+        [stat.mtime, stat.birthtime, stat.ctime],
+        [stat.mode, stat.uid, stat.gid],
+      )
+    )
+  }
+
+  /// Unchanged paths: the metadata ops give what they gave before. A FIFO
+  /// is described without waiting for a writer, and a file without read
+  /// access is still described.
+  #[cfg(unix)]
+  #[test]
+  fn metadata_of_an_unchanged_path_behaves_as_before() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree().with_markers();
+    let permissions = t.permissions();
+    let follow = |parts: &[&str]| t.at(parts);
+    let f = follow(&["x", "a", "f"]);
+    let fifo = follow(&["x", "a", "fifo"]);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let unreadable = follow(&["x", "a", "unreadable"]);
+    fs::write(&unreadable, "hidden").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
+      .unwrap();
+    std::os::unix::fs::symlink("f", follow(&["x", "a", "to_f"])).unwrap();
+    std::os::unix::fs::symlink("gone", follow(&["x", "a", "dangling"]))
+      .unwrap();
+
+    for path in [&f, &fifo, &unreadable, &follow(&["x", "a"])] {
+      let checked = check_kind(&permissions, path, OpenAccessKind::Read);
+      let stat = RealFs.stat_sync(&checked).unwrap();
+      let expected = FsStat::from_std(fs::metadata(path).unwrap());
+      assert_eq!(fields(&stat), fields(&expected), "{}", path.display());
+    }
+    // A symlink as asked for is followed by the check, so the op gets its
+    // target.
+    let to_f = follow(&["x", "a", "to_f"]);
+    let checked = check_kind(&permissions, &to_f, OpenAccessKind::Read);
+    assert_eq!(RealFs.stat_sync(&checked).unwrap().size, 6);
+    assert_eq!(RealFs.realpath_sync(&checked).unwrap(), f);
+    let dangling = follow(&["x", "a", "dangling"]);
+    let checked = check_kind(&permissions, &dangling, OpenAccessKind::Read);
+    let err = RealFs.stat_sync(&checked).map(|s| s.size).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let err = RealFs.realpath_sync(&checked).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let missing = follow(&["x", "a", "missing"]);
+    let checked = check_kind(&permissions, &missing, OpenAccessKind::Read);
+    let err = RealFs.stat_sync(&checked).map(|s| s.size).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // lstat and readLink describe the link itself.
+    let leaf = OpenAccessKind::ReadNoFollowLeaf;
+    let checked = check_kind(&permissions, &to_f, leaf);
+    let stat = RealFs.lstat_sync(&checked).unwrap();
+    let expected = FsStat::from_std(fs::symlink_metadata(&to_f).unwrap());
+    assert_eq!(fields(&stat), fields(&expected));
+    assert!(stat.is_symlink);
+    assert_eq!(RealFs.read_link_sync(&checked).unwrap(), Path::new("f"));
+    let checked = check_kind(&permissions, &f, leaf);
+    assert!(RealFs.lstat_sync(&checked).unwrap().is_file);
+    let err = RealFs.read_link_sync(&checked).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // readDir lists every entry with its type.
+    let dir = follow(&["x", "a"]);
+    let checked = check_kind(&permissions, &dir, OpenAccessKind::Read);
+    let mut entries = RealFs
+      .read_dir_sync(&checked)
+      .unwrap()
+      .into_iter()
+      .map(|e| (e.name, e.is_file, e.is_directory, e.is_symlink))
+      .collect::<Vec<_>>();
+    entries.sort();
+    let s = |name: &str| name.to_string();
+    assert_eq!(
+      entries,
+      vec![
+        (s("dangling"), false, false, true),
+        (s("f"), true, false, false),
+        (s("fifo"), false, false, false),
+        (s("to_f"), false, false, true),
+        (s("unreadable"), true, false, false),
+      ]
+    );
+
+    // chdir moves into the folder.
+    let (result, _, now) = chdir_and_back(&checked);
+    result.unwrap();
+    assert_eq!(now, dir);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))
+      .unwrap();
   }
 }

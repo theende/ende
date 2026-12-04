@@ -35,6 +35,31 @@
           "output": "never wrote the denied folder\n"
         }
       ]
+    },
+    // The same swap while the main thread stats, lstats, lists, reads the
+    // link in, and asks the real path of `d/x/a` and what is in it, through
+    // each API: what is only in `d/secret`, where reads are denied, must
+    // never show.
+    "metadata_never_shows_the_denied_folder": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup.ts",
+          "output": ""
+        },
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.writeTextFileSync('d/secret/probe', 'x'.repeat(4321)); Deno.symlinkSync('secret_target', 'd/secret/probe_link'); Deno.writeTextFileSync('d/secret/only_secret', ''); Deno.writeTextFileSync('d/x/a/probe', 'public text'); Deno.symlinkSync('pub', 'd/x/a/probe_link')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read=d,flipper.ts --allow-write=d --deny-read=d/secret race_meta.ts 3000",
+          "output": "never saw the denied folder\n"
+        }
+      ]
     }
   }
 }

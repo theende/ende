@@ -1389,6 +1389,11 @@ pub enum PermissionState {
 pub enum OpenAccessKind {
   Read,
   ReadNoFollow,
+  /// (Ende only.) A read of a path's last component itself, not following
+  /// it if it is a symlink (lstat, readLink), where the folder holding it
+  /// is resolved: the operation gets that folder's real path joined with
+  /// the last component, and deny rules match that path.
+  ReadNoFollowLeaf,
   Write,
   WriteNoFollow,
   ReadWrite,
@@ -1399,6 +1404,7 @@ impl OpenAccessKind {
   pub fn is_no_follow(&self) -> bool {
     match self {
       OpenAccessKind::ReadNoFollow
+      | OpenAccessKind::ReadNoFollowLeaf
       | OpenAccessKind::WriteNoFollow
       | OpenAccessKind::ReadWriteNoFollow => true,
       OpenAccessKind::Read
@@ -1411,6 +1417,7 @@ impl OpenAccessKind {
     match self {
       OpenAccessKind::Read
       | OpenAccessKind::ReadNoFollow
+      | OpenAccessKind::ReadNoFollowLeaf
       | OpenAccessKind::ReadWrite
       | OpenAccessKind::ReadWriteNoFollow => true,
       OpenAccessKind::Write | OpenAccessKind::WriteNoFollow => false,
@@ -1419,7 +1426,9 @@ impl OpenAccessKind {
 
   pub fn is_write(&self) -> bool {
     match self {
-      OpenAccessKind::Read | OpenAccessKind::ReadNoFollow => false,
+      OpenAccessKind::Read
+      | OpenAccessKind::ReadNoFollow
+      | OpenAccessKind::ReadNoFollowLeaf => false,
       OpenAccessKind::Write
       | OpenAccessKind::WriteNoFollow
       | OpenAccessKind::ReadWrite
@@ -2544,6 +2553,10 @@ pub struct PathQueryDescriptor<'a> {
   /// resolving the path again, so the path matched is the path the
   /// operation gets. `None`: resolved on each match.
   real: Option<PathBuf>,
+  /// (Ende only.) Whether `real` has only the folder resolved and the last
+  /// component as written (`OpenAccessKind::ReadNoFollowLeaf`): the path
+  /// is then a link itself, where it lives.
+  real_keeps_leaf: bool,
 }
 
 impl PartialEq for PathQueryDescriptor<'_> {
@@ -2622,6 +2635,16 @@ fn real_comparison_path(
     rest.push(existing.file_name()?.to_os_string());
     existing = existing.parent()?;
   }
+}
+
+/// `path` with its folder resolved and its last component as written, in
+/// comparison form: where a link at `path` lives. `None` for a path
+/// without a last component, or when nothing resolves. (Ende only.)
+fn leaf_comparison_path(path: &Path) -> Option<PathBuf> {
+  let (parent, leaf) = (path.parent()?, path.file_name()?);
+  Some(
+    real_comparison_path(parent, false)?.join(comparison_path(Path::new(leaf))),
+  )
 }
 
 /// `path` (absolute) with every symlink on it followed by reading the link,
@@ -2898,13 +2921,13 @@ impl PathQueryDescriptor<'_> {
   /// Whether this path is inside `deny` (or is it). See
   /// [`Self::matches_deny_forms`].
   fn is_within_deny(&self, deny: &PathDescriptor) -> bool {
-    self.matches_deny_forms(deny, |path, deny| path.starts_with(deny))
+    self.matches_deny_forms(deny, true, |path, deny| path.starts_with(deny))
   }
 
   /// Whether `deny` is inside this path (or is it): what a recursive
   /// operation on this path would reach. See [`Self::matches_deny_forms`].
   fn holds_deny(&self, deny: &PathDescriptor) -> bool {
-    self.matches_deny_forms(deny, |path, deny| deny.starts_with(path))
+    self.matches_deny_forms(deny, false, |path, deny| deny.starts_with(path))
   }
 
   /// Whether `matches(path, deny)` holds for this path as written or where
@@ -2913,9 +2936,13 @@ impl PathQueryDescriptor<'_> {
   /// covering the link's target after the link is deleted or re-pointed,
   /// as the labelled write guard does (Ende only; see
   /// [`real_comparison_path`]).
+  ///
+  /// `within`: `matches` holds only for a path that is the rule's form or
+  /// inside it, so only for a path holding the rule's last component.
   fn matches_deny_forms(
     &self,
     deny: &PathDescriptor,
+    within: bool,
     matches: impl Fn(&Path, &Path) -> bool,
   ) -> bool {
     if matches(&self.cmp_path, &deny.cmp_path) {
@@ -2928,8 +2955,36 @@ impl PathQueryDescriptor<'_> {
     if deny.real_at_start.as_deref().is_some_and(matches_any) {
       return true;
     }
-    real_comparison_path(&deny.path, deny.is_windows_device_path)
+    if real_comparison_path(&deny.path, deny.is_windows_device_path)
       .is_some_and(|deny| matches_any(&deny))
+    {
+      return true;
+    }
+    // (Ende only.) A link itself, where it lives (lstat, readLink), also
+    // matches a rule naming that link through any alias of its folder: as
+    // written, as given, and where the rule's folder is now.
+    if !self.real_keeps_leaf {
+      return false;
+    }
+    if real
+      .as_deref()
+      .is_some_and(|real| matches(real, &deny.cmp_path))
+      || deny.leaf_at_start.as_deref().is_some_and(matches_any)
+    {
+      return true;
+    }
+    // Resolving the rule's folder now is skipped where its form can't
+    // match: a path inside it (or it) holds its last component, in the
+    // same comparison form.
+    let holds_leaf = || {
+      deny.cmp_path.file_name().is_some_and(|leaf| {
+        paths()
+          .any(|path| path.components().any(|part| part.as_os_str() == leaf))
+      })
+    };
+    !deny.is_windows_device_path
+      && (!within || holds_leaf())
+      && leaf_comparison_path(&deny.path).is_some_and(|deny| matches_any(&deny))
   }
 }
 
@@ -2969,6 +3024,7 @@ impl<'a> PathQueryDescriptor<'a> {
       requested,
       is_windows_device_path,
       real: None,
+      real_keeps_leaf: false,
     })
   }
 
@@ -2992,6 +3048,7 @@ impl<'a> PathQueryDescriptor<'a> {
       requested: None,
       is_windows_device_path,
       real: None,
+      real_keeps_leaf: false,
     }
   }
 
@@ -3020,6 +3077,7 @@ impl<'a> PathQueryDescriptor<'a> {
       requested: self.requested.clone(),
       is_windows_device_path: self.is_windows_device_path,
       real_at_start: self.real.clone(),
+      leaf_at_start: None,
     }
   }
 
@@ -3030,6 +3088,7 @@ impl<'a> PathQueryDescriptor<'a> {
       requested: self.requested,
       is_windows_device_path: self.is_windows_device_path,
       real_at_start: self.real,
+      leaf_at_start: None,
     }
   }
 
@@ -3121,6 +3180,10 @@ pub struct PathDescriptor {
   /// after the link is deleted or re-pointed (see
   /// [`PathQueryDescriptor::matches_deny_forms`]).
   real_at_start: Option<PathBuf>,
+  /// (Ende only.) Where the path was when the rule was given with only its
+  /// folder resolved, its last component as written: where a link the rule
+  /// names lives (see [`leaf_comparison_path`]).
+  leaf_at_start: Option<PathBuf>,
 }
 
 impl PartialEq for PathDescriptor {
@@ -3170,6 +3233,7 @@ impl PathDescriptor {
       requested: display,
       is_windows_device_path,
       real_at_start: None,
+      leaf_at_start: None,
     }
   }
 
@@ -3181,6 +3245,7 @@ impl PathDescriptor {
       self.real_at_start = follow_links(&self.path)
         .and_then(|path| real_comparison_path(&path, false))
         .or_else(|| real_comparison_path(&self.path, false));
+      self.leaf_at_start = leaf_comparison_path(&self.path);
     }
     self
   }
@@ -3207,6 +3272,7 @@ impl PathDescriptor {
       requested: self.requested.clone(),
       is_windows_device_path: self.is_windows_device_path,
       real: None,
+      real_keeps_leaf: false,
     }
   }
 
@@ -4265,6 +4331,7 @@ impl<'a> RunQueryDescriptor<'a> {
             requested: Some(requested.to_string()),
             is_windows_device_path: false,
             real: None,
+            real_keeps_leaf: false,
           }))
         }
         Err(_) => Ok(RunQueryDescriptor::Name(requested.to_string())),
@@ -4564,6 +4631,7 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
       cmp_path: _,
       requested,
       real: _,
+      real_keeps_leaf: _,
     } = path;
     // On Linux, /proc may contain magic links that we don't want to resolve
     let is_linux_special_path = cfg!(target_os = "linux")
@@ -6990,9 +7058,12 @@ impl PermissionsContainer {
     // operation gets, and the special-file guard below checks it too.
     // Resolving again after the check let a symlink swapped in between
     // steer the operation past a deny rule. No-follow operations act on the
-    // path as written. On a resolve error the rules resolve the path
-    // themselves, so a denial still wins over that error.
-    let special_path = if access_kind.is_no_follow() {
+    // path as written, except `ReadNoFollowLeaf`, whose folder is resolved.
+    // On a resolve error the rules resolve the path themselves, so a denial
+    // still wins over that error.
+    let special_path = if access_kind.is_no_follow()
+      && access_kind != OpenAccessKind::ReadNoFollowLeaf
+    {
       None
     } else {
       let special_path = match resolved {
@@ -7000,12 +7071,17 @@ impl PermissionsContainer {
           path_descriptor.clone(),
           real,
         )),
+        None if access_kind == OpenAccessKind::ReadNoFollowLeaf => {
+          self.parse_leaf_descriptor(path_descriptor.clone())
+        }
         None => self
           .descriptor_parser
           .parse_special_file_descriptor(path_descriptor.clone()),
       };
       if let Ok(special_path) = &special_path {
         path_descriptor.real = special_path.real_for_match();
+        path_descriptor.real_keeps_leaf =
+          access_kind == OpenAccessKind::ReadNoFollowLeaf;
       }
       Some(special_path)
     };
@@ -7059,6 +7135,45 @@ impl PermissionsContainer {
       }
     };
     self.check_special_file(special_path, access_kind, api_name)
+  }
+
+  /// For [`OpenAccessKind::ReadNoFollowLeaf`]: `path` with the folder
+  /// holding its last component resolved, as
+  /// `parse_special_file_descriptor` resolves a path, and that component
+  /// joined as written. A path without one (`/`) is resolved whole.
+  /// (Ende only.)
+  fn parse_leaf_descriptor<'a>(
+    &self,
+    path: PathQueryDescriptor<'a>,
+  ) -> Result<SpecialFilePathQueryDescriptor<'a>, PathResolveError> {
+    let (Some(parent), Some(leaf)) =
+      (path.path.parent(), path.path.file_name())
+    else {
+      return self.descriptor_parser.parse_special_file_descriptor(path);
+    };
+    let folder = self.descriptor_parser.parse_special_file_descriptor(
+      PathQueryDescriptor {
+        // The comparison form changes each component on its own, so its
+        // folder is the folder's.
+        cmp_path: path.cmp_path.parent().unwrap_or(parent).to_path_buf(),
+        path: Cow::Owned(parent.to_path_buf()),
+        requested: None,
+        is_windows_device_path: path.is_windows_device_path,
+        real: None,
+        real_keeps_leaf: false,
+      },
+    )?;
+    Ok(SpecialFilePathQueryDescriptor {
+      requested: if folder.canonicalized {
+        path
+          .requested
+          .or_else(|| Some(path.path.to_string_lossy().into_owned()))
+      } else {
+        path.requested
+      },
+      path: Cow::Owned(folder.path.join(leaf)),
+      canonicalized: folder.canonicalized,
+    })
   }
 
   #[inline(always)]
@@ -9915,6 +10030,7 @@ mod tests {
         requested: None,
         is_windows_device_path: false,
         real_at_start: None,
+        leaf_at_start: None,
       }
     }
   }
@@ -10000,6 +10116,7 @@ mod tests {
         requested: None,
         is_windows_device_path: false,
         real: None,
+        real_keeps_leaf: false,
       })
     }
 
@@ -16794,6 +16911,79 @@ mod tests {
     assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
   }
 
+  fn check_leaf(
+    perms: &PermissionsContainer,
+    path: &str,
+  ) -> Result<(PathBuf, bool), PermissionCheckError> {
+    perms
+      .check_open(
+        Cow::Owned(PathBuf::from(path)),
+        OpenAccessKind::ReadNoFollowLeaf,
+        Some("test"),
+      )
+      .map(|checked| (checked.path.path.to_path_buf(), checked.canonicalized))
+  }
+
+  /// lstat and readLink act on a path's last component in the folder
+  /// holding it: that folder is resolved once, and deny rules match the
+  /// path the operation gets, as for a read that follows symlinks.
+  #[test]
+  fn no_follow_leaf_check_returns_the_path_it_matched_deny_rules_against() {
+    let options = PermissionsOptions {
+      allow_read: Some(vec![]),
+      deny_read: Some(svec![root_path("/w1/secret")]),
+      ..Default::default()
+    };
+    // `/w1/a` is a symlink to the denied folder when the folder is resolved
+    // first, then a plain folder.
+    let sys = flip_sys(&root_path("/w1/secret"), &root_path("/w1/real"));
+    let result = check_leaf(
+      &flip_container(options.clone(), &sys),
+      &root_path("/w1/a/l"),
+    );
+    assert!(
+      matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
+      "{result:?}"
+    );
+
+    let sys = flip_sys(&root_path("/w1/real"), &root_path("/w1/secret"));
+    let result =
+      check_leaf(&flip_container(options, &sys), &root_path("/w1/a/l"));
+    assert_eq!(
+      result.unwrap(),
+      (PathBuf::from(root_path("/w1/real/l")), true)
+    );
+    assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
+  /// The last component isn't followed: a symlink there is the path the
+  /// operation gets, in its folder's real place.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn no_follow_leaf_check_resolves_only_the_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("/elsewhere", dir.join("real").join("l"))
+      .unwrap();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), permissions);
+    let asked = dir.join("link").join("l");
+    let result = check_leaf(&perms, &asked.to_string_lossy());
+    assert_eq!(result.unwrap(), (dir.join("real").join("l"), true));
+  }
+
   /// A deny rule on `link`, as `--deny-read` gives it, and a container
   /// with that rule and read access otherwise.
   #[cfg(unix)]
@@ -16858,6 +17048,82 @@ mod tests {
     assert!(!opens(&perms, &secret.join("f")));
     assert!(!opens(&perms, &other.join("f")));
     assert!(opens(&perms, &dir.join("elsewhere")));
+  }
+
+  /// `dir/link` -> `../secret/t`, and `alias` -> `dir`, under a fresh
+  /// folder (returned resolved, with its temp dir to keep).
+  #[cfg(unix)]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn aliased_link() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir(dir.join("secret")).unwrap();
+    std::fs::write(dir.join("secret").join("t"), "secret").unwrap();
+    std::fs::create_dir(dir.join("dir")).unwrap();
+    std::os::unix::fs::symlink("../secret/t", dir.join("dir").join("link"))
+      .unwrap();
+    std::os::unix::fs::symlink("dir", dir.join("alias")).unwrap();
+    (temp, dir)
+  }
+
+  #[cfg(unix)]
+  fn leaf_readable(perms: &PermissionsContainer, path: &Path) -> bool {
+    check_leaf(perms, &path.to_string_lossy()).is_ok()
+  }
+
+  /// lstat and readLink act on a link where it lives: a rule naming the
+  /// link covers it reached through an alias of its folder, as it covers
+  /// it as written.
+  #[cfg(unix)]
+  #[test]
+  fn deny_rule_naming_a_link_covers_it_through_an_aliased_folder() {
+    let (_temp, dir) = aliased_link();
+    let (_, perms) = deny_read_link(&dir.join("dir").join("link"));
+    assert!(!leaf_readable(&perms, &dir.join("dir").join("link")));
+    assert!(!leaf_readable(&perms, &dir.join("alias").join("link")));
+  }
+
+  /// A rule written through an alias of the link's folder covers the link
+  /// reached through its real folder.
+  #[cfg(unix)]
+  #[test]
+  fn deny_rule_written_through_an_aliased_folder_covers_the_link() {
+    let (_temp, dir) = aliased_link();
+    let (_, perms) = deny_read_link(&dir.join("alias").join("link"));
+    assert!(!leaf_readable(&perms, &dir.join("dir").join("link")));
+    assert!(!leaf_readable(&perms, &dir.join("alias").join("link")));
+  }
+
+  /// A rule written through an alias that points elsewhere since covers
+  /// the link of that name where the alias points now; another name there
+  /// stays readable.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn deny_rule_written_through_a_retargeted_alias_covers_the_link_now() {
+    let (_temp, dir) = aliased_link();
+    let (_, perms) = deny_read_link(&dir.join("alias").join("link"));
+    std::fs::create_dir(dir.join("dir2")).unwrap();
+    for name in ["link", "other"] {
+      std::os::unix::fs::symlink("../secret/t", dir.join("dir2").join(name))
+        .unwrap();
+    }
+    std::fs::remove_file(dir.join("alias")).unwrap();
+    std::os::unix::fs::symlink("dir2", dir.join("alias")).unwrap();
+    assert!(!leaf_readable(&perms, &dir.join("dir2").join("link")));
+    assert!(leaf_readable(&perms, &dir.join("dir2").join("other")));
+  }
+
+  /// A link no rule names is judged by where it lives, not by where it
+  /// points: one into a denied folder is readable itself.
+  #[cfg(unix)]
+  #[test]
+  fn a_link_into_a_denied_folder_is_readable_itself() {
+    let (_temp, dir) = aliased_link();
+    let (_, perms) = deny_read_link(&dir.join("secret"));
+    assert!(leaf_readable(&perms, &dir.join("dir").join("link")));
+    assert!(leaf_readable(&perms, &dir.join("alias").join("link")));
+    assert!(!opens(&perms, &dir.join("dir").join("link")));
   }
 
   #[cfg(unix)]

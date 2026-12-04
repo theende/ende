@@ -3,6 +3,8 @@
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
 use std::borrow::Cow;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
@@ -75,6 +77,12 @@ impl FileSystem for RealFs {
   }
 
   fn chdir(&self, path: &CheckedPath) -> FsResult<()> {
+    // (Ende only.) Ops by name on a resolved path act on the path the check
+    // matched rules against; see `verified`.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::chdir(path);
+    }
     std::env::set_current_dir(path).map_err(Into::into)
   }
 
@@ -246,17 +254,27 @@ impl FileSystem for RealFs {
   }
 
   fn stat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::stat(path);
+    }
     stat(path)
   }
   async fn stat_async(&self, path: CheckedPathBuf) -> FsResult<FsStat> {
-    spawn_blocking(move || stat(&path)).await?
+    spawn_blocking(move || RealFs.stat_sync(&path.as_checked_path())).await?
   }
 
   fn lstat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::lstat(path);
+    }
     lstat(path)
   }
   async fn lstat_async(&self, path: CheckedPathBuf) -> FsResult<FsStat> {
-    spawn_blocking(move || lstat(&path)).await?
+    spawn_blocking(move || RealFs.lstat_sync(&path.as_checked_path())).await?
   }
 
   fn statfs_sync(
@@ -284,19 +302,37 @@ impl FileSystem for RealFs {
   }
 
   fn realpath_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::realpath(path);
+    }
     realpath(path)
   }
   async fn realpath_async(&self, path: CheckedPathBuf) -> FsResult<PathBuf> {
-    spawn_blocking(move || realpath(&path)).await?
+    spawn_blocking(move || RealFs.realpath_sync(&path.as_checked_path()))
+      .await?
   }
 
   fn read_dir_sync(&self, path: &CheckedPath) -> FsResult<Vec<FsDirEntry>> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::read_dir(path);
+    }
     read_dir(path)
   }
   async fn read_dir_async(
     &self,
     path: CheckedPathBuf,
   ) -> FsResult<FsReadDirRc> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(&path.as_checked_path()) {
+      let entries =
+        spawn_blocking(move || crate::verified::open_dir(&path)).await??;
+      return Ok(new_rc(VerifiedReadDir::new(entries)));
+    }
     Ok(new_rc(RealFsReadDir(Mutex::new(
       tokio::fs::read_dir(path).await?,
     ))))
@@ -366,12 +402,16 @@ impl FileSystem for RealFs {
   }
 
   fn read_link_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
+    // (Ende only.) See chdir.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::read_link(path);
+    }
     fs::read_link(path).map_err(Into::into)
   }
   async fn read_link_async(&self, path: CheckedPathBuf) -> FsResult<PathBuf> {
-    spawn_blocking(move || fs::read_link(path))
+    spawn_blocking(move || RealFs.read_link_sync(&path.as_checked_path()))
       .await?
-      .map_err(Into::into)
   }
 
   fn rmdir_sync(&self, path: &CheckedPath) -> FsResult<()> {
@@ -1237,6 +1277,79 @@ fn read_dir(path: &Path) -> FsResult<Vec<FsDirEntry>> {
 #[derive(Debug)]
 struct RealFsReadDir(Mutex<tokio::fs::ReadDir>);
 
+/// (Ende only.) The entries of a verified folder (see `read_dir_async`),
+/// read on the blocking pool a batch at a time, as `tokio::fs::ReadDir`
+/// reads them. `U` is the folder's listing (another one in tests).
+#[cfg(unix)]
+#[derive(Debug)]
+struct VerifiedReadDir<U = crate::verified::DirEntries>(
+  Mutex<VerifiedEntries<U>>,
+);
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct VerifiedEntries<U> {
+  /// Read, not given out yet.
+  read: VecDeque<io::Result<FsDirEntry>>,
+  /// The rest, while there may be more.
+  unread: Option<U>,
+  /// The blocking task reading a batch failed, and the rest with it.
+  lost: bool,
+}
+
+#[cfg(unix)]
+impl<U> VerifiedReadDir<U> {
+  fn new(unread: U) -> Self {
+    Self(Mutex::new(VerifiedEntries {
+      read: VecDeque::new(),
+      unread: Some(unread),
+      lost: false,
+    }))
+  }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait(?Send)]
+impl<U> FsReadDir for VerifiedReadDir<U>
+where
+  U: Iterator<Item = io::Result<FsDirEntry>> + std::fmt::Debug + Send + 'static,
+{
+  #[allow(
+    clippy::await_holding_lock,
+    reason = "as RealFsReadDir: a next() while one is reading is refused as busy"
+  )]
+  async fn next(&self) -> FsResult<Option<FsDirEntry>> {
+    const BATCH: usize = 32;
+    let mut entries = self.0.try_lock().map_err(|_| FsError::FileBusy)?;
+    if entries.lost {
+      return Err(
+        io::Error::other("an earlier read of the folder's entries failed")
+          .into(),
+      );
+    }
+    if entries.read.is_empty()
+      && let Some(mut unread) = entries.unread.take()
+    {
+      let read = spawn_blocking(move || {
+        let batch = unread.by_ref().take(BATCH).collect::<VecDeque<_>>();
+        let more = batch.len() == BATCH;
+        (batch, more.then_some(unread))
+      })
+      .await;
+      let (batch, unread) = match read {
+        Ok(read) => read,
+        Err(err) => {
+          entries.lost = true;
+          return Err(err.into());
+        }
+      };
+      entries.read = batch;
+      entries.unread = unread;
+    }
+    Ok(entries.read.pop_front().transpose()?)
+  }
+}
+
 #[async_trait::async_trait(?Send)]
 impl FsReadDir for RealFsReadDir {
   #[allow(
@@ -1540,6 +1653,33 @@ mod tests {
       fs::symlink_metadata(&to).is_err(),
       "nothing created at `to`"
     );
+  }
+
+  /// A verified listing whose blocking read is lost (the task failed)
+  /// keeps failing, rather than ending as if the folder held no more.
+  #[cfg(unix)]
+  #[test]
+  fn a_verified_listing_fails_after_a_lost_read() {
+    #[derive(Debug)]
+    struct Lost;
+
+    impl Iterator for Lost {
+      type Item = io::Result<FsDirEntry>;
+
+      fn next(&mut self) -> Option<Self::Item> {
+        panic!("the read is lost");
+      }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    runtime.block_on(async {
+      let dir = VerifiedReadDir::new(Lost);
+      assert!(dir.next().await.is_err());
+      assert!(dir.next().await.is_err());
+    });
   }
 
   #[test]

@@ -166,6 +166,68 @@
         }
       ]
     },
+    // lstat and readLink describe a link where it lives: a rule naming the
+    // link covers it through any alias of its folder, and a rule written
+    // through an alias covers it in its real folder.
+    "deny_read_link_itself_via_aliased_folder": {
+      // Windows checks lstat and readLink as before until they are
+      // verified there.
+      "if": "unix",
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.mkdirSync('dir'); Deno.symlinkSync('../real/secret.txt', 'dir/link'); Deno.symlinkSync('dir', 'alias')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --deny-read=dir/link leaf.ts alias/link",
+          "output": "NotCapable\nNotCapable\n"
+        }
+      ]
+    },
+    "deny_read_link_itself_written_via_alias": {
+      // Windows checks lstat and readLink as before until they are
+      // verified there.
+      "if": "unix",
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.mkdirSync('dir'); Deno.symlinkSync('../real/secret.txt', 'dir/link'); Deno.symlinkSync('dir', 'alias')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --deny-read=alias/link leaf.ts dir/link",
+          "output": "NotCapable\nNotCapable\n"
+        }
+      ]
+    },
+    // A link not named by a rule is judged by where it lives, not by where
+    // it points.
+    "link_into_denied_folder_is_readable_itself": {
+      // Windows checks lstat and readLink as before until they are
+      // verified there.
+      "if": "unix",
+      "steps": [
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "Deno.mkdirSync('dir'); Deno.symlinkSync('../real/secret.txt', 'dir/link')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --deny-read=real leaf.ts dir/link",
+          "output": "read\nread\n"
+        }
+      ]
+    },
     "deny_read_elsewhere_still_allowed": {
       "steps": [
         {

@@ -162,7 +162,9 @@ enum Needs {
 impl Needs {
   fn of(options: &OpenOptions) -> Self {
     match options.access_kind() {
-      OpenAccessKind::Read | OpenAccessKind::ReadNoFollow => Needs::Read,
+      OpenAccessKind::Read
+      | OpenAccessKind::ReadNoFollow
+      | OpenAccessKind::ReadNoFollowLeaf => Needs::Read,
       OpenAccessKind::Write | OpenAccessKind::WriteNoFollow => Needs::Write,
       OpenAccessKind::ReadWrite | OpenAccessKind::ReadWriteNoFollow => {
         Needs::ReadWrite
