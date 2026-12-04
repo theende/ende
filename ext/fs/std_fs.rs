@@ -489,7 +489,7 @@ impl FileSystem for RealFs {
     &'a self,
     path: CheckedPathBuf,
     options: OpenOptions,
-    data: Box<[u8]>,
+    data: bytes::Bytes,
   ) -> FsResult<()> {
     // Open on the blocking pool as well: open() can block (e.g. FIFOs,
     // network filesystems) and must not stall the runtime thread.
@@ -1394,6 +1394,15 @@ pub fn open_with_checked_path(
   // exist, then open for reading). Handle this by creating the file first
   // if needed, then opening for read only.
   if opts.create && !opts.write && !opts.append {
+    // (Ende only.) Both opens reach the file the check matched rules
+    // against, as below.
+    let open = |opts: OpenOptions| {
+      if crate::verified::applies(path, &opts) {
+        crate::verified::open_verified(opts, path)
+      } else {
+        Ok(open_path_with_options(opts, path)?)
+      }
+    };
     if !path.exists() {
       let create_opts = OpenOptions {
         read: false,
@@ -1406,7 +1415,7 @@ pub fn open_with_checked_path(
         mode: opts.mode,
       };
       // Create and immediately close the file
-      drop(open_path_with_options(create_opts, path)?);
+      drop(open(create_opts)?);
     }
     let read_opts = OpenOptions {
       read: true,
@@ -1418,9 +1427,9 @@ pub fn open_with_checked_path(
       custom_flags: opts.custom_flags,
       mode: None,
     };
-    return Ok(open_path_with_options(read_opts, path)?);
+    return open(read_opts);
   }
-  // (Ende only.) A read reaches the file the check matched rules against.
+  // (Ende only.) An open reaches the file the check matched rules against.
   if crate::verified::applies(path, &opts) {
     return crate::verified::open_verified(opts, path);
   }

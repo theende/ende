@@ -26,6 +26,7 @@ use ende_core::error::ResourceError;
 use ende_core::op2;
 use ende_io::fs::FileResource;
 use ende_io::fs::FsError;
+use ende_io::fs::FsResult;
 use ende_io::fs::FsStat;
 use ende_permissions::CheckedPath;
 use ende_permissions::CheckedPathBuf;
@@ -221,9 +222,10 @@ pub fn op_fs_open_sync(
   check_labelled_mode(&path, &options)?;
   // (Ende only.) If the path changed between check and open, check where
   // it led and try once more there.
-  let file = retry_moved(
+  let file = retry_moved_open(
     state.borrow::<ende_permissions::PermissionsContainer>(),
     &path,
+    &options,
     options.access_kind(),
     "Ende.openSync()",
     |path| fs.open_sync(path, options),
@@ -274,6 +276,7 @@ pub async fn op_fs_open_async(
         options.access_kind(),
         "Ende.open()",
       )?;
+      check_labelled_mode(&real, &options)?;
       fs.open_async(real, options).await
     }
     result => result,
@@ -916,6 +919,28 @@ fn check_labelled_mode(
   Ok(())
 }
 
+/// [`retry_moved`] for an open with `options`: where the path led is also
+/// checked by [`check_labelled_mode`] before the second attempt, as the
+/// path asked for was before the first. (Ende only.)
+fn retry_moved_open<T>(
+  permissions: &ende_permissions::PermissionsContainer,
+  checked: &CheckedPath,
+  options: &OpenOptions,
+  access_kind: OpenAccessKind,
+  api_name: &str,
+  mut attempt: impl FnMut(&CheckedPath) -> FsResult<T>,
+) -> Result<FsResult<T>, FsOpsError> {
+  match attempt(checked) {
+    Err(FsError::Moved(real)) => {
+      let real =
+        recheck_moved(permissions, real, checked, access_kind, api_name)?;
+      check_labelled_mode(&real, options)?;
+      Ok(attempt(&real.as_checked_path()))
+    }
+    result => Ok(result),
+  }
+}
+
 /// On an extension's or a sandbox's thread, a copy keeps its source's
 /// mode, so an executable copied out of its own folder is refused as a
 /// chmod would be. (Ende only.)
@@ -1406,16 +1431,24 @@ pub fn op_fs_make_temp_file_sync(
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
-    // The dir was checked, but not the name: a sandbox may not create a
-    // code file outside its own folder (Ende only).
-    ende_permissions::check_labelled_write(&path)?;
-    // PERMISSIONS: this is fine because the dir was checked
-    let path = CheckedPath::unsafe_new(Cow::Owned(path));
-    match fs.open_sync(&path, open_opts) {
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
+    let checked = make_temp_check_name(
+      permissions,
+      &path,
+      dir_arg.is_none(),
+      "Ende.makeTempFileSync()",
+    )?;
+    // (Ende only.) See op_fs_open_sync.
+    match retry_moved(
+      permissions,
+      &checked,
+      OpenAccessKind::Write,
+      "Ende.makeTempFileSync()",
+      |checked| fs.open_sync(checked, open_opts),
+    )? {
       Ok(_) => {
         // PERMISSIONS: ensure the absolute path is not leaked
-        let path =
-          strip_dir_prefix(&dir, dir_arg.as_deref(), path.into_owned_path())?;
+        let path = strip_dir_prefix(&dir, dir_arg.as_deref(), path)?;
         return path_into_string(path.into_os_string());
       }
       Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1440,8 +1473,11 @@ pub async fn op_fs_make_temp_file_async(
   #[string] prefix: Option<String>,
   #[string] suffix: Option<String>,
 ) -> Result<String, FsOpsError> {
-  let (dir, fs) =
-    make_temp_check_async(state, dir_arg.as_deref(), "Ende.makeTempFile()")?;
+  let (dir, fs) = make_temp_check_async(
+    state.clone(),
+    dir_arg.as_deref(),
+    "Ende.makeTempFile()",
+  )?;
 
   let open_opts = OpenOptions {
     write: true,
@@ -1455,16 +1491,35 @@ pub async fn op_fs_make_temp_file_async(
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
-    // The dir was checked, but not the name: a sandbox may not create a
-    // code file outside its own folder (Ende only).
-    ende_permissions::check_labelled_write(&path)?;
-    // PERMISSIONS: this is fine because the dir was checked
-    let path = CheckedPathBuf::unsafe_new(path);
-    match fs.clone().open_async(path.clone(), open_opts).await {
+    let checked = make_temp_check_name(
+      state
+        .borrow()
+        .borrow::<ende_permissions::PermissionsContainer>(),
+      &path,
+      dir_arg.is_none(),
+      "Ende.makeTempFile()",
+    )?
+    .into_owned();
+    let result = match fs.clone().open_async(checked.clone(), open_opts).await {
+      // (Ende only.) See op_fs_open_sync.
+      Err(FsError::Moved(real)) => {
+        let real = recheck_moved(
+          state
+            .borrow()
+            .borrow::<ende_permissions::PermissionsContainer>(),
+          real,
+          &checked.as_checked_path(),
+          OpenAccessKind::Write,
+          "Ende.makeTempFile()",
+        )?;
+        fs.clone().open_async(real, open_opts).await
+      }
+      result => result,
+    };
+    match result {
       Ok(_) => {
         // PERMISSIONS: ensure the absolute path is not leaked
-        let path =
-          strip_dir_prefix(&dir, dir_arg.as_deref(), path.into_path_buf())?;
+        let path = strip_dir_prefix(&dir, dir_arg.as_deref(), path)?;
         return path_into_string(path.into_os_string());
       }
       Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1495,6 +1550,30 @@ fn strip_dir_prefix(
   } else {
     Ok(result_path)
   }
+}
+
+/// Checks `path`, a temp file's name in a folder `make_temp_check_*`
+/// checked, by its own name (blind when the folder is the temp dir): so
+/// it is created where that check resolved it (see `verified`), not in a
+/// folder swapped in since, and a sandbox may not create a code file
+/// outside its own folder. (Ende only.)
+fn make_temp_check_name<'a>(
+  permissions: &ende_permissions::PermissionsContainer,
+  path: &'a Path,
+  blind: bool,
+  api_name: &str,
+) -> Result<CheckedPath<'a>, FsOpsError> {
+  let path = Cow::Borrowed(path);
+  Ok(if blind {
+    permissions.check_open_blind(
+      path,
+      OpenAccessKind::Write,
+      "TMP",
+      Some(api_name),
+    )?
+  } else {
+    permissions.check_open(path, OpenAccessKind::Write, Some(api_name))?
+  })
 }
 
 fn make_temp_check_sync<'a>(
@@ -1645,8 +1724,20 @@ pub fn op_fs_write_file_sync(
     )?;
   check_labelled_mode(&path, &options)?;
 
-  fs.write_file_sync(&path, options, &data)
-    .context_path("writefile", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_open(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    &options,
+    OpenAccessKind::Write,
+    if text {
+      "Ende.writeTextFileSync()"
+    } else {
+      "Ende.writeFileSync()"
+    },
+    |path| fs.write_file_sync(path, options, &data),
+  )?
+  .context_path("writefile", &path)?;
 
   Ok(())
 }
@@ -1688,7 +1779,40 @@ pub async fn op_fs_write_file_async(
     (state.borrow::<FileSystemRc>().clone(), cancel_handle, path)
   };
 
-  let fut = fs.write_file_async(path.as_owned(), options, data.0);
+  let fut = {
+    let state = state.clone();
+    // Shared, not copied, for a second attempt.
+    let data = bytes::Bytes::from(data.0);
+    async move {
+      match fs
+        .clone()
+        .write_file_async(path.as_owned(), options, data.clone())
+        .await
+      {
+        // (Ende only.) See op_fs_open_sync. Nothing was written: the open
+        // found the move.
+        Err(FsError::Moved(real)) => {
+          let real = recheck_moved(
+            state
+              .borrow()
+              .borrow::<ende_permissions::PermissionsContainer>(),
+            real,
+            &path,
+            OpenAccessKind::Write,
+            if text {
+              "Ende.writeTextFile()"
+            } else {
+              "Ende.writeFile()"
+            },
+          )?;
+          check_labelled_mode(&real, &options)?;
+          fs.write_file_async(real, options, data).await
+        }
+        result => result,
+      }
+      .context_path("writefile", &path)
+    }
+  };
 
   if let Some(cancel_handle) = cancel_handle {
     let res = fut.or_cancel(cancel_handle).await;
@@ -1699,9 +1823,9 @@ pub async fn op_fs_write_file_async(
       res.close();
     };
 
-    res?.context_path("writefile", &path)?;
+    res??;
   } else {
-    fut.await.context_path("writefile", &path)?;
+    fut.await?;
   }
 
   Ok(())
@@ -2424,5 +2548,82 @@ impl From<FsStat> for SerializableStat {
       is_fifo: stat.is_fifo,
       is_socket: stat.is_socket,
     }
+  }
+}
+
+#[cfg(all(test, unix))]
+#[allow(
+  clippy::disallowed_types,
+  reason = "PermissionsContainer takes a std Arc"
+)]
+mod tests {
+  use std::sync::Arc;
+
+  use ende_permissions::LabelledWriteGuard;
+  use ende_permissions::Permissions;
+  use ende_permissions::PermissionsContainer;
+  use ende_permissions::PermissionsOptions;
+  use ende_permissions::RuntimePermissionDescriptorParser;
+  use ende_permissions::ThreadLabel;
+
+  use super::*;
+
+  /// On a sandbox's thread, an executable created in its own folder is
+  /// fine, but one a move sends elsewhere (a folder renamed between the
+  /// check and the open) is refused before the second attempt, as it
+  /// would have been if asked for there.
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_moved_executable_create_is_checked_where_it_led() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::create_dir_all(real.join("own").join("x")).unwrap();
+    std::fs::create_dir_all(real.join("data")).unwrap();
+    let label = ThreadLabel::Sandbox("ops-moved-mode".to_string());
+    ende_permissions::set_labelled_write_guard(LabelledWriteGuard {
+      own_folders: vec![(label.clone(), vec![real.join("own")])],
+      ..Default::default()
+    });
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_write: Some(vec![real.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let asked = real.join("own").join("x").join("run.sh");
+    let moved = real.join("data").join("x").join("run.sh");
+    let options = OpenOptions::write(true, false, false, Some(0o755));
+    ende_permissions::set_thread_label(Some(label));
+    let checked = permissions
+      .check_open(Cow::Borrowed(&asked), OpenAccessKind::Write, None)
+      .unwrap();
+    // In its own folder, as asked for: allowed.
+    check_labelled_mode(&checked, &options).unwrap();
+    let mut attempts = 0;
+    let result = retry_moved_open(
+      &permissions,
+      &checked,
+      &options,
+      OpenAccessKind::Write,
+      "t",
+      |_| {
+        attempts += 1;
+        if attempts == 1 {
+          Err(FsError::Moved(moved.clone()))
+        } else {
+          Ok(())
+        }
+      },
+    );
+    ende_permissions::set_thread_label(None);
+    ende_permissions::set_labelled_write_guard(LabelledWriteGuard::default());
+    let err = result.expect_err("the moved create was attempted");
+    assert!(err.to_string().contains("executable"), "{err}");
+    assert_eq!(attempts, 1);
   }
 }

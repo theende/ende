@@ -749,16 +749,6 @@ fn folded_forms(path: &Path) -> Vec<FoldedPath> {
     .collect()
 }
 
-/// Errors if the current thread is labelled and may not write `path` (see
-/// [`labelled_write_denial`]), for a file an op creates under a name the
-/// permission checks didn't see (a temp file's).
-pub fn check_labelled_write(path: &Path) -> Result<(), PermissionCheckError> {
-  match labelled_write_denial(path) {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
-}
-
 /// Errors if `label` (the thread's, read on it) is set and a hard link at
 /// `to` would give a file of its own folder (`from`, by where it really
 /// is) a name outside that folder: the file, and every later write to it
@@ -857,16 +847,28 @@ pub fn check_labelled_mode(
 /// own folder (decided 2026-11-28): code a sandbox or extension writes
 /// could run with the app's permissions on a later run, where the
 /// in-process fence doesn't reach.
-fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
+///
+/// `resolved` is where a permission check resolved `requested` for the
+/// operation, when it did: then that is where it really lands, rather than
+/// where resolving it here finds it.
+fn labelled_write_denial(
+  requested: &Path,
+  resolved: Option<&Path>,
+) -> Option<PermissionCheckError> {
   let label = current_thread_label()?;
   LABELLED_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
   let guard = prepared_guard().unwrap_or_default();
   // The path as written (made absolute) and where it really lands: the
   // only paths resolved here.
-  let paths = [absolute_path(requested), resolve_write_path(requested)]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+  let paths = [
+    absolute_path(requested),
+    resolved
+      .map(Path::to_path_buf)
+      .or_else(|| resolve_write_path(requested)),
+  ]
+  .into_iter()
+  .flatten()
+  .collect::<Vec<_>>();
   let forms = paths.iter().map(|path| fold_path(path)).collect::<Vec<_>>();
   if let Some(written) = forms.first() {
     record_grant_targets(&guard, written);
@@ -900,7 +902,7 @@ fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
     && !within_own_folder(&guard, &label, &forms)
   {
     "is a file Ende could load as code (by its extension), and no sandbox or extension may write code outside its own folder: it could run with the app's permissions on a later run".to_string()
-  } else if has_other_names(requested) {
+  } else if has_other_names(resolved.unwrap_or(requested)) {
     "has more than one name (a hard link), so writing it would change it under its other names too, which may be outside what this sandbox or extension may write".to_string()
   } else {
     return None;
@@ -917,6 +919,25 @@ fn labelled_write_denial(requested: &Path) -> Option<PermissionCheckError> {
       state: PermissionState::Denied,
     },
   ))
+}
+
+/// The labelled-write guard again for `requested` (when kept: a write on a
+/// labelled thread), against where `checked` resolved it. The guard first
+/// resolved `requested` on its own, before the permission check did; a
+/// folder swapped in between would send the operation to a path the guard
+/// never saw. (Ende only.)
+fn labelled_write_recheck<'a>(
+  requested: Option<&Path>,
+  checked: CheckedPath<'a>,
+) -> Result<CheckedPath<'a>, PermissionCheckError> {
+  if let Some(requested) = requested
+    && checked.canonicalized
+    && let Some(err) =
+      labelled_write_denial(requested, Some(&checked.path.path))
+  {
+    return Err(err);
+  }
+  Ok(checked)
 }
 
 /// Errors if the current thread is labelled (an extension's or a
@@ -8171,18 +8192,24 @@ impl PermissionsContainer {
     resolved: Option<&Path>,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
     if access_kind.is_write()
-      && let Some(err) = labelled_write_denial(&path)
+      && let Some(err) = labelled_write_denial(&path, None)
     {
       return Err(err);
     }
+    // (Ende only.) Kept to check the labelled-write guard again where the
+    // check below resolves the path.
+    let labelled_write = (access_kind.is_write()
+      && THREAD_LABEL.with(|cell| cell.borrow().is_some()))
+    .then(|| path.clone());
     if self.app.is_none() {
-      return self.own_check_open_with_requested(
+      let checked = self.own_check_open_with_requested(
         path,
         access_kind,
         blind_requested,
         api_name,
         resolved,
-      );
+      )?;
+      return labelled_write_recheck(labelled_write.as_deref(), checked);
     }
     let own = self.own_check_open_with_requested(
       path.clone(),
@@ -8217,12 +8244,11 @@ impl PermissionsContainer {
     })?;
     // A sandbox granted everything doesn't resolve the path; then the
     // operation gets the path the app's rules were matched against.
-    match by_app {
-      Some(by_app) if !checked.canonicalized && by_app.canonicalized => {
-        Ok(by_app)
-      }
-      _ => Ok(checked),
-    }
+    let checked = match by_app {
+      Some(by_app) if !checked.canonicalized && by_app.canonicalized => by_app,
+      _ => checked,
+    };
+    labelled_write_recheck(labelled_write.as_deref(), checked)
   }
 
   #[inline(always)]
@@ -8278,7 +8304,7 @@ impl PermissionsContainer {
     path: Cow<'a, Path>,
     api_name: &str,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
-    if let Some(err) = labelled_write_denial(&path) {
+    if let Some(err) = labelled_write_denial(&path, None) {
       return Err(err);
     }
     if self.app.is_none() {
@@ -8298,7 +8324,7 @@ impl PermissionsContainer {
     path: Cow<'a, Path>,
     api_name: &str,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
-    if let Some(err) = labelled_write_denial(&path) {
+    if let Some(err) = labelled_write_denial(&path, None) {
       return Err(err);
     }
     if self.app.is_none() {
@@ -16680,6 +16706,42 @@ mod tests {
       open_read(&flip_container(options, &sys), &root_path("/w1/a/f"));
     assert_eq!(result.unwrap(), PathBuf::from(root_path("/w1/real/f")));
     assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
+  /// On a labelled thread the labelled-write guard resolves a write's path
+  /// on its own, before the permission check resolves it for the
+  /// operation. A folder swapped for a symlink in between must not take the
+  /// write past the guard: it is checked again where the check resolved
+  /// the path.
+  #[cfg(unix)]
+  #[test]
+  fn labelled_write_guard_checks_where_the_check_resolved() {
+    // Nothing under /w1 exists, so the guard keeps the path as written,
+    // inside the sandbox's own folder; the check's resolution answers the
+    // app's folder, as if `/w1/own/x` had become a symlink to it since.
+    let label = ThreadLabel::Sandbox("flip-mine".to_string());
+    set_labelled_write_guard(LabelledWriteGuard {
+      own_folders: vec![(label.clone(), vec![PathBuf::from("/w1/own")])],
+      ..Default::default()
+    });
+    let sys = flip_sys("/w1/app/src/gen.ts", "/w1/app/src/gen.ts");
+    let perms = flip_container(
+      PermissionsOptions {
+        allow_write: Some(vec![]),
+        ..Default::default()
+      },
+      &sys,
+    );
+    set_thread_label(Some(label));
+    let result = perms.check_open(
+      Cow::Borrowed(Path::new("/w1/own/x/gen.ts")),
+      OpenAccessKind::Write,
+      Some("test"),
+    );
+    set_thread_label(None);
+    set_labelled_write_guard(LabelledWriteGuard::default());
+    let err = result.expect_err("the write was allowed");
+    assert!(err.to_string().contains("load as code"), "{err}");
   }
 
   #[test]

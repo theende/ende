@@ -19,6 +19,22 @@
           "output": "never read the denied file\n"
         }
       ]
+    },
+    // The same swap while the main thread writes `d/x/a/f`, truncates it,
+    // and creates files in `d/x/a` through each write API: `d/secret`,
+    // where writes are denied, must be left as it was.
+    "writes_never_touch_the_denied_folder": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup.ts",
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read=d,flipper.ts --allow-write=d --deny-write=d/secret race_write.ts 3000",
+          "output": "never wrote the denied folder\n"
+        }
+      ]
     }
   }
 }

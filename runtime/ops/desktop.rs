@@ -1281,7 +1281,11 @@ impl BrowserWindow {
       })?
       .map_err(deno_error::JsErrorBox::generic)?;
     if let Some((fs, path)) = output {
-      write_pdf(fs, path, &bytes).await?;
+      let permissions = state
+        .borrow()
+        .borrow::<ende_permissions::PermissionsContainer>()
+        .clone();
+      write_pdf(&permissions, fs, path, &bytes).await?;
     }
     Ok(DesktopValue::Binary(bytes))
   }
@@ -1396,17 +1400,34 @@ fn check_pdf_output(
 /// Writes a rendered PDF to a path `check_pdf_output` allowed, through the
 /// runtime's file system like `Ende.writeFile`. The backend never writes it.
 async fn write_pdf(
+  permissions: &ende_permissions::PermissionsContainer,
   fs: ende_fs::FileSystemRc,
   path: ende_permissions::CheckedPathBuf,
   bytes: &[u8],
 ) -> Result<(), deno_error::JsErrorBox> {
   let display = path.display().to_string();
-  fs.write_file_async(
-    path,
-    ende_fs::OpenOptions::write(true, false, false, None),
-    bytes.into(),
-  )
-  .await
+  let options = ende_fs::OpenOptions::write(true, false, false, None);
+  match fs
+    .clone()
+    .write_file_async(path.clone(), options, bytes.to_vec().into())
+    .await
+  {
+    // If the path changed between check and open, check where it led and
+    // try once more there, as `Ende.writeFile` does.
+    Err(ende_fs::FsError::Moved(real)) => {
+      let real = ende_fs::verified::recheck_moved(
+        permissions,
+        real,
+        &path.as_checked_path(),
+        ende_permissions::OpenAccessKind::Write,
+        "BrowserWindow.printToPdf()",
+      )
+      .map_err(deno_error::JsErrorBox::from_err)?;
+      fs.write_file_async(real, options, bytes.to_vec().into())
+        .await
+    }
+    result => result,
+  }
   .map_err(|err| {
     let err = ende_fs::FsOpsError::from(err);
     deno_error::JsErrorBox::new(
@@ -3581,7 +3602,14 @@ mod tests {
     let (fs, path) = check_pdf_output(&state, Some(target.to_string()))
       .unwrap()
       .unwrap();
-    super::write_pdf(fs, path, b"%PDF-1.4").await.unwrap();
+    super::write_pdf(
+      state.borrow::<ende_permissions::PermissionsContainer>(),
+      fs,
+      path,
+      b"%PDF-1.4",
+    )
+    .await
+    .unwrap();
     assert_eq!(target.read_to_string(), "%PDF-1.4");
 
     // The grant covers only that directory.

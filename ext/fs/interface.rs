@@ -433,7 +433,7 @@ pub trait FileSystem: std::fmt::Debug + MaybeSend + MaybeSync {
     &'a self,
     path: CheckedPathBuf,
     options: OpenOptions,
-    data: Box<[u8]>,
+    data: bytes::Bytes,
   ) -> FsResult<()> {
     let file = self.open_async(path, options).await?;
     if let Some(mode) = options.mode {

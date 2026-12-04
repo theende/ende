@@ -20,6 +20,7 @@ sync_fs = ["ende_maybe_sync/sync"]
 [dependencies]
 async-trait.workspace = true
 boxed_error.workspace = true
+bytes.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 deno_error.workspace = true
