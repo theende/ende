@@ -529,7 +529,9 @@ mod tests {
   fn retry_moved_denies_where_the_path_led() {
     let t = tree();
     let permissions = t.permissions();
-    let path = t.d.join("x/a/f");
+    // Joined per component so the message check below matches on Windows,
+    // where "x/a/f" would keep its forward slashes.
+    let path = t.d.join("x").join("a").join("f");
     let checked = check(&permissions, &path).unwrap();
     let secret = t.d.join("secret/f");
     let mut attempts = 0;
