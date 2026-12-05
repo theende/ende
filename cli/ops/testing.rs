@@ -1,6 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -12,6 +13,12 @@ use ende_core::ModuleSpecifier;
 use ende_core::OpState;
 use ende_core::op2;
 use ende_core::v8;
+use ende_runtime::ende_fs::FileSystem;
+use ende_runtime::ende_fs::OpenOptions;
+use ende_runtime::ende_fs::RealFs;
+use ende_runtime::ende_fs::verified;
+use ende_runtime::ende_fs::verified::retry_moved;
+use ende_runtime::ende_io::fs::FsError;
 use ende_runtime::ende_permissions::ChildPermissionsArg;
 use ende_runtime::ende_permissions::OpenAccessKind;
 use ende_runtime::ende_permissions::PermissionsContainer;
@@ -329,6 +336,9 @@ fn op_test_event_exit(state: &mut OpState, #[smi] exit_code: i32) {
   std::process::exit(exit_code);
 }
 
+/// The API a snapshot's permission checks name.
+const SNAPSHOT_API: &str = "Ende.TestContext.assertSnapshot";
+
 /// Marker put into `OpState` by the test runner when `ende test` was invoked
 /// with `--update-snapshots`. Its presence is what authorizes
 /// `op_test_snapshot_write` - JS cannot enable update mode on its own.
@@ -402,20 +412,33 @@ fn op_test_snapshot_read(
   #[serde] args: SnapshotLocationArgs,
 ) -> Result<SnapshotReadResult, JsErrorBox> {
   let (path, is_custom_location) = resolve_snapshot_path(state, &args)?;
-  let path = if is_custom_location {
+  let (path, read) = if is_custom_location {
     let permissions = state.borrow::<PermissionsContainer>();
-    permissions
-      .check_open(
-        Cow::Owned(path),
-        OpenAccessKind::Read,
-        Some("Ende.TestContext.assertSnapshot"),
-      )
-      .map_err(JsErrorBox::from_err)?
-      .into_owned_path()
+    let checked = permissions
+      .check_open(Cow::Owned(path), OpenAccessKind::Read, Some(SNAPSHOT_API))
+      .map_err(JsErrorBox::from_err)?;
+    // (Ende only.) Read the file the check matched rules against, and
+    // check where the path led if that changed in between (see
+    // `ende_fs::verified`).
+    let read = retry_moved(
+      permissions,
+      &checked,
+      OpenAccessKind::Read,
+      SNAPSHOT_API,
+      |path| {
+        let mut content = String::new();
+        verified::open_read(path)?.read_to_string(&mut content)?;
+        Ok(content)
+      },
+    )
+    .map_err(JsErrorBox::from_err)?
+    .map_err(FsError::into_io_error);
+    (checked.into_owned_path(), read)
   } else {
-    path
+    let read = std::fs::read_to_string(&path);
+    (path, read)
   };
-  let content = match std::fs::read_to_string(&path) {
+  let content = match read {
     Ok(content) => Some(content),
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
     Err(err) => {
@@ -444,19 +467,47 @@ fn op_test_snapshot_write(
     ));
   }
   let (path, is_custom_location) = resolve_snapshot_path(state, &args)?;
-  let path = if is_custom_location {
+  if is_custom_location {
     let permissions = state.borrow::<PermissionsContainer>();
-    permissions
-      .check_open(
-        Cow::Owned(path),
-        OpenAccessKind::Write,
-        Some("Ende.TestContext.assertSnapshot"),
-      )
-      .map_err(JsErrorBox::from_err)?
-      .into_owned_path()
-  } else {
-    path
-  };
+    let checked = permissions
+      .check_open(Cow::Owned(path), OpenAccessKind::Write, Some(SNAPSHOT_API))
+      .map_err(JsErrorBox::from_err)?;
+    // (Ende only.) Make the folders and write the file where the check
+    // resolved the path, and check where it led if that changed in between
+    // (see `ende_fs::verified`).
+    let written = retry_moved(
+      permissions,
+      &checked,
+      OpenAccessKind::Write,
+      SNAPSHOT_API,
+      |path| {
+        match verified::create_parent_dirs(path) {
+          Ok(()) => {}
+          Err(err @ FsError::Moved(_)) => return Err(err),
+          // A folder that can't be made.
+          Err(err) => return Ok(Err(err)),
+        }
+        let options = OpenOptions::write(true, false, false, None);
+        RealFs.write_file_sync(path, options, content.as_bytes())?;
+        Ok(Ok(()))
+      },
+    )
+    .map_err(JsErrorBox::from_err)?;
+    let path = checked.into_owned_path();
+    return match written {
+      Ok(Ok(())) => Ok(()),
+      Ok(Err(err)) => Err(JsErrorBox::generic(format!(
+        "Failed to create snapshot directory \"{}\": {}",
+        path.parent().unwrap_or(&path).display(),
+        err
+      ))),
+      Err(err) => Err(JsErrorBox::generic(format!(
+        "Failed to write snapshot file \"{}\": {}",
+        path.display(),
+        err
+      ))),
+    };
+  }
   if let Some(parent) = path.parent() {
     std::fs::create_dir_all(parent).map_err(|err| {
       JsErrorBox::generic(format!(

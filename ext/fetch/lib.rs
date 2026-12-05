@@ -275,7 +275,8 @@ impl From<ende_fs::FsError> for FetchError {
       ende_fs::FsError::JoinError(err) => {
         FetchError::Other(JsErrorBox::from_err(err))
       }
-      err @ ende_fs::FsError::Moved(_) => {
+      err @ (ende_fs::FsError::Moved(_)
+      | ende_fs::FsError::DestinationMoved(_)) => {
         FetchError::Other(JsErrorBox::from_err(err))
       }
     }

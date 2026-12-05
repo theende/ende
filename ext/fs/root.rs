@@ -259,6 +259,29 @@ impl FsRoot {
       .map_err(|err| FsRootError::from_io(from, err))
   }
 
+  /// The target of the symlink `leaf` in this directory, as stored in it;
+  /// `None` for what isn't a symlink. (Ende only; see
+  /// `verified::source_link_target`.)
+  #[cfg(unix)]
+  pub(crate) fn link_target(
+    &self,
+    leaf: &OsStr,
+  ) -> io::Result<Option<PathBuf>> {
+    crate::verified::link_at(&self.dir, leaf)
+  }
+
+  /// Whether what is at `leaf` here, the folder of `checked`, is what
+  /// `source` says. (Ende only; see `verified::check_source`.)
+  #[cfg(unix)]
+  pub(crate) fn check_source(
+    &self,
+    leaf: &OsStr,
+    checked: &Path,
+    source: &crate::SourceLink,
+  ) -> ende_io::fs::FsResult<()> {
+    crate::verified::check_source(&self.dir, leaf, checked, source)
+  }
+
   /// Opens a directory under the root as a root of its own: names under it
   /// can't escape it, even into the rest of this root.
   pub fn open_root(&self, name: &Path) -> Result<FsRoot, FsRootError> {

@@ -28,6 +28,22 @@
         }
       ]
     },
+    // The sandbox may move a link the app made in its grant, but not one
+    // that leads outside its grants onto a grant's name (replacing the
+    // grant's link, or after removing it), nor link it there: the grant
+    // would then reach that file.
+    "grant_link_replaced_by_a_moved_link": {
+      "if": "unix",
+      "args": "run --quiet -A move_link.ts",
+      "output": "move_link.out"
+    },
+    // The same through a write root the app hands the sandbox: the link
+    // is judged by the sandbox's own grants too.
+    "grant_link_replaced_through_a_root": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config root_link.json root_link.ts",
+      "output": "root_link.out"
+    },
     "grant_symlink_re_pointed_by_the_app": {
       "if": "unix",
       "args": "run --quiet -A --config grant_link.json relink_by_app.ts",

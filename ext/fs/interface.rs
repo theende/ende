@@ -180,7 +180,7 @@ mod tests {
   }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub enum FsFileType {
   #[serde(rename = "file")]
   File,
@@ -188,6 +188,22 @@ pub enum FsFileType {
   Directory,
   #[serde(rename = "junction")]
   Junction,
+}
+
+/// (Ende only.) What a rename or link must find at its source when it
+/// acts. On an extension's or a sandbox's thread a symlink there is
+/// checked where it will lead from its new place before the op (it may be
+/// moved onto a name a grant follows), so the op must then move or link
+/// that same link, or something that isn't a link; else it reports
+/// `FsError::Moved` to its source, for the op to look again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceLink {
+  /// Anything (an app's own op: its grants don't follow its links).
+  Any,
+  /// Something that isn't a symlink.
+  NotALink,
+  /// A symlink to this target, as stored in the link.
+  To(PathBuf),
 }
 
 /// WARNING: This is part of the public JS Ende API.
@@ -334,29 +350,35 @@ pub trait FileSystem: std::fmt::Debug + MaybeSend + MaybeSync {
   async fn read_dir_async(&self, path: CheckedPathBuf)
   -> FsResult<FsReadDirRc>;
 
+  /// `source`: see [`SourceLink`].
   fn rename_sync(
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()>;
   async fn rename_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()>;
 
   fn rmdir_sync(&self, path: &CheckedPath) -> FsResult<()>;
   async fn rmdir_async(&self, path: CheckedPathBuf) -> FsResult<()>;
 
+  /// `source`: see [`SourceLink`].
   fn link_sync(
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()>;
   async fn link_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()>;
 
   fn symlink_sync(

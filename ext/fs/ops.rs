@@ -42,7 +42,9 @@ use crate::interface::FileSystemRc;
 use crate::interface::FsDirEntry;
 use crate::interface::FsFileType;
 use crate::interface::FsReadDirRc;
+use crate::interface::SourceLink;
 use crate::verified::recheck_moved;
+use crate::verified::recheck_moved_strict;
 use crate::verified::retry_moved;
 
 #[derive(Debug, Boxed, deno_error::JsError)]
@@ -101,7 +103,7 @@ impl From<FsError> for FsOpsError {
       FsError::JoinError(err) => {
         FsOpsErrorKind::Other(JsErrorBox::from_err(err))
       }
-      err @ FsError::Moved(_) => {
+      err @ (FsError::Moved(_) | FsError::DestinationMoved(_)) => {
         FsOpsErrorKind::Other(JsErrorBox::from_err(err))
       }
     }
@@ -145,6 +147,32 @@ const READ_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
   OpenAccessKind::ReadNoFollow
 } else {
   OpenAccessKind::ReadNoFollowLeaf
+};
+
+/// (Ende only.) As [`READ_LEAF_RESOLVED`], for an op that changes a path's
+/// last component itself (mkdir, remove, truncate, and the new name of a
+/// rename, link or symlink).
+const WRITE_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
+  OpenAccessKind::WriteNoFollow
+} else {
+  OpenAccessKind::WriteNoFollowLeaf
+};
+
+/// (Ende only.) As [`READ_LEAF_RESOLVED`], for what a rename moves and a
+/// link links.
+const READ_WRITE_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
+  OpenAccessKind::ReadWriteNoFollow
+} else {
+  OpenAccessKind::ReadWriteNoFollowLeaf
+};
+
+/// (Ende only.) As [`READ_RESOLVED`], for an op that changes what a path
+/// leads to, following symlinks (chmod, chown, utime, and where copyFile
+/// copies to).
+const WRITE_RESOLVED: OpenAccessKind = if cfg!(windows) {
+  OpenAccessKind::WriteNoFollow
+} else {
+  OpenAccessKind::Write
 };
 
 #[op2(fast, stack_trace)]
@@ -329,13 +357,20 @@ pub fn op_fs_mkdir_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_LEAF_RESOLVED,
       Some("Ende.mkdirSync()"),
     )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.mkdir_sync(&path, recursive, Some(mode))
-    .context_path("mkdir", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    WRITE_LEAF_RESOLVED,
+    "Ende.mkdirSync()",
+    |path| fs.mkdir_sync(path, recursive, Some(mode)),
+  )?
+  .context_path("mkdir", &path)?;
 
   Ok(())
 }
@@ -355,15 +390,22 @@ pub async fn op_fs_mkdir_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_LEAF_RESOLVED,
         Some("Ende.mkdir()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  fs.mkdir_async(path.as_owned(), recursive, Some(mode))
-    .await
-    .context_path("mkdir", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_async(
+    &state,
+    &path,
+    WRITE_LEAF_RESOLVED,
+    "Ende.mkdir()",
+    |path| fs.mkdir_async(path, recursive, Some(mode)),
+  )
+  .await?
+  .context_path("mkdir", &path)?;
 
   Ok(())
 }
@@ -379,16 +421,34 @@ pub fn op_fs_chmod_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_RESOLVED,
       Some("Ende.chmodSync()"),
     )?;
+  check_labelled_chmod(&path, mode)?;
+  let fs = state.borrow::<FileSystemRc>();
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_then(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    Recheck::of(WRITE_RESOLVED),
+    "Ende.chmodSync()",
+    |real| check_labelled_chmod(real, mode),
+    |path| fs.chmod_sync(path, mode),
+  )?
+  .context_path("chmod", &path)?;
+  Ok(())
+}
+
+/// On an extension's or a sandbox's thread, a mode that makes a file
+/// executable is only set in its own folder (see
+/// `ende_permissions::check_labelled_mode`). (Ende only.)
+#[cfg(unix)]
+fn check_labelled_chmod(path: &Path, mode: u32) -> Result<(), FsOpsError> {
   ende_permissions::check_labelled_mode(
     ende_permissions::current_thread_label().as_ref(),
-    Some(&path),
+    Some(path),
     mode,
   )?;
-  let fs = state.borrow::<FileSystemRc>();
-  fs.chmod_sync(&path, mode).context_path("chmod", &path)?;
   Ok(())
 }
 
@@ -424,19 +484,23 @@ pub async fn op_fs_chmod_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_RESOLVED,
         Some("Ende.chmod()"),
       )?;
-    ende_permissions::check_labelled_mode(
-      ende_permissions::current_thread_label().as_ref(),
-      Some(&path),
-      mode,
-    )?;
+    check_labelled_chmod(&path, mode)?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
-  fs.chmod_async(path.as_owned(), mode)
-    .await
-    .context_path("chmod", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_then_async(
+    &state,
+    &path,
+    Recheck::of(WRITE_RESOLVED),
+    "Ende.chmod()",
+    |real| check_labelled_chmod(real, mode),
+    |path| fs.chmod_async(path, mode),
+  )
+  .await?
+  .context_path("chmod", &path)?;
   Ok(())
 }
 
@@ -475,12 +539,19 @@ pub fn op_fs_chown_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_RESOLVED,
       Some("Ende.chownSync()"),
     )?;
   let fs = state.borrow::<FileSystemRc>();
-  fs.chown_sync(&path, uid, gid)
-    .context_path("chown", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    WRITE_RESOLVED,
+    "Ende.chownSync()",
+    |path| fs.chown_sync(path, uid, gid),
+  )?
+  .context_path("chown", &path)?;
   Ok(())
 }
 
@@ -497,14 +568,17 @@ pub async fn op_fs_chown_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_RESOLVED,
         Some("Ende.chown()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
-  fs.chown_async(path.as_owned(), uid, gid)
-    .await
-    .context_path("chown", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_async(&state, &path, WRITE_RESOLVED, "Ende.chown()", |path| {
+    fs.chown_async(path, uid, gid)
+  })
+  .await?
+  .context_path("chown", &path)?;
   Ok(())
 }
 
@@ -574,26 +648,63 @@ pub fn op_fs_remove_sync(
   #[string] path: &str,
   recursive: bool,
 ) -> Result<(), FsOpsError> {
-  let path = Cow::Borrowed(Path::new(path));
-  let path = if recursive {
-    // Recursive remove descends into the whole tree, so it must use the strict
-    // write check: a deny scope *inside* the requested path has to block the
-    // operation. `check_open` uses partial-deny semantics and would let a
-    // recursive delete bypass a denied descendant.
-    state
-      .borrow_mut::<ende_permissions::PermissionsContainer>()
-      .check_write(path, "Ende.removeSync()")?
-  } else {
-    state
-      .borrow_mut::<ende_permissions::PermissionsContainer>()
-      .check_write_partial(path, "Ende.removeSync()")?
-  };
+  let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
+  let path = check_remove(
+    permissions,
+    Cow::Borrowed(Path::new(path)),
+    recursive,
+    "Ende.removeSync()",
+  )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.remove_sync(&path, recursive)
-    .context_path("remove", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_then(
+    permissions,
+    &path,
+    remove_recheck(recursive),
+    "Ende.removeSync()",
+    |_| Ok(()),
+    |path| fs.remove_sync(path, recursive),
+  )?
+  .context_path("remove", &path)?;
 
   Ok(())
+}
+
+/// The check for a remove. A recursive remove descends into the whole tree,
+/// so it must use the strict write check: a deny scope *inside* the
+/// requested path has to block the operation. `check_open` uses
+/// partial-deny semantics and would let a recursive delete bypass a denied
+/// descendant. (Ende only.) Off Windows, the folder holding the path is
+/// resolved (see [`WRITE_LEAF_RESOLVED`]), and rules match the path the op
+/// gets; Windows keeps the unresolved check until its ops are verified
+/// there.
+fn check_remove<'a>(
+  permissions: &ende_permissions::PermissionsContainer,
+  path: Cow<'a, Path>,
+  recursive: bool,
+  api_name: &str,
+) -> Result<CheckedPath<'a>, FsOpsError> {
+  Ok(match (cfg!(windows), recursive) {
+    (true, true) => permissions.check_write(path, api_name)?,
+    (true, false) => permissions.check_write_partial(path, api_name)?,
+    (false, true) => permissions.check_open_strict(
+      path,
+      WRITE_LEAF_RESOLVED,
+      Some(api_name),
+    )?,
+    (false, false) => {
+      permissions.check_open(path, WRITE_LEAF_RESOLVED, Some(api_name))?
+    }
+  })
+}
+
+/// How a remove whose path moved is checked where it led. (Ende only.)
+fn remove_recheck(recursive: bool) -> Recheck {
+  Recheck {
+    kind: WRITE_LEAF_RESOLVED,
+    strict: recursive,
+  }
 }
 
 #[op2(stack_trace)]
@@ -603,28 +714,28 @@ pub async fn op_fs_remove_async(
   recursive: bool,
 ) -> Result<(), FsOpsError> {
   let (fs, path) = {
-    let mut state = state.borrow_mut();
-    let path = Cow::Owned(PathBuf::from(path));
-    let path = if recursive {
-      // Recursive remove descends into the whole tree, so it must use the
-      // strict write check: a deny scope *inside* the requested path has to
-      // block the operation. `check_open` uses partial-deny semantics and would
-      // let a recursive delete bypass a denied descendant.
-      state
-        .borrow_mut::<ende_permissions::PermissionsContainer>()
-        .check_write(path, "Ende.remove()")?
-    } else {
-      state
-        .borrow_mut::<ende_permissions::PermissionsContainer>()
-        .check_write_partial(path, "Ende.remove()")?
-    };
+    let state = state.borrow();
+    let path = check_remove(
+      state.borrow::<ende_permissions::PermissionsContainer>(),
+      Cow::Owned(PathBuf::from(path)),
+      recursive,
+      "Ende.remove()",
+    )?;
 
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  fs.remove_async(path.as_owned(), recursive)
-    .await
-    .context_path("remove", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_then_async(
+    &state,
+    &path,
+    remove_recheck(recursive),
+    "Ende.remove()",
+    |_| Ok(()),
+    |path| fs.remove_async(path, recursive),
+  )
+  .await?
+  .context_path("remove", &path)?;
 
   Ok(())
 }
@@ -635,8 +746,7 @@ pub fn op_fs_copy_file_sync(
   #[string] from: &str,
   #[string] to: &str,
 ) -> Result<(), FsOpsError> {
-  let permissions =
-    state.borrow_mut::<ende_permissions::PermissionsContainer>();
+  let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
   let from = permissions.check_open(
     Cow::Borrowed(Path::new(from)),
     OpenAccessKind::Read,
@@ -644,14 +754,21 @@ pub fn op_fs_copy_file_sync(
   )?;
   let to = permissions.check_open(
     Cow::Borrowed(Path::new(to)),
-    OpenAccessKind::WriteNoFollow,
+    WRITE_RESOLVED,
     Some("Ende.copyFileSync()"),
   )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  check_labelled_copy(fs, &from, &to)?;
-  fs.copy_file_sync(&from, &to)
-    .context_two_path("copy", &from, &to)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair(
+    permissions,
+    (&from, Recheck::of(OpenAccessKind::Read)),
+    (&to, Recheck::of(WRITE_RESOLVED)),
+    "Ende.copyFileSync()",
+    |_, _| Ok(()),
+    |from, to| fs.copy_file_sync(from, to),
+  )?;
+  raise_denial(result)?.context_two_path("copy", &from, &to)?;
 
   Ok(())
 }
@@ -673,15 +790,22 @@ pub async fn op_fs_copy_file_async(
     )?;
     let to = permissions.check_open(
       Cow::Owned(PathBuf::from(to)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_RESOLVED,
       Some("Ende.copyFile()"),
     )?;
-    check_labelled_copy(state.borrow::<FileSystemRc>(), &from, &to)?;
     (state.borrow::<FileSystemRc>().clone(), from, to)
   };
-  fs.copy_file_async(from.as_owned(), to.as_owned())
-    .await
-    .context_two_path("copy", &from, &to)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair_async(
+    &state,
+    (&from, Recheck::of(OpenAccessKind::Read)),
+    (&to, Recheck::of(WRITE_RESOLVED)),
+    "Ende.copyFile()",
+    |_, _| Ok(()),
+    |from, to| fs.copy_file_async(from, to),
+  )
+  .await?;
+  raise_denial(result)?.context_two_path("copy", &from, &to)?;
 
   Ok(())
 }
@@ -937,40 +1061,39 @@ pub fn op_fs_rename_sync(
   #[string] oldpath: &str,
   #[string] newpath: &str,
 ) -> Result<(), FsOpsError> {
-  let permissions =
-    state.borrow_mut::<ende_permissions::PermissionsContainer>();
-  let oldpath_requested = Path::new(oldpath);
-  let oldpath = permissions.check_open(
-    Cow::Borrowed(oldpath_requested),
-    OpenAccessKind::ReadWriteNoFollow,
-    Some("Ende.renameSync()"),
-  )?;
+  let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
   // Renaming a directory moves everything inside it, so a deny scope below
   // `oldpath` blocks the rename, as for a recursive remove: a write deny,
   // and a read deny too, or the denied files could be read at their new
   // place. Stricter than upstream Deno, which only checks `oldpath` itself.
   // `newpath` needs no read check: what lands there was readable already.
-  permissions
-    .check_write(Cow::Borrowed(oldpath_requested), "Ende.renameSync()")?;
-  permissions
-    .check_read(Cow::Borrowed(oldpath_requested), "Ende.renameSync()")?;
-  let newpath_requested = Path::new(newpath);
-  let newpath = permissions.check_open(
-    Cow::Borrowed(newpath_requested),
-    OpenAccessKind::WriteNoFollow,
+  let oldpath = permissions.check_open_strict(
+    Cow::Borrowed(Path::new(oldpath)),
+    READ_WRITE_LEAF_RESOLVED,
     Some("Ende.renameSync()"),
   )?;
-  check_labelled_rename(
+  let newpath = check_rename_newpath(
     permissions,
-    newpath_requested,
-    &oldpath,
-    &newpath,
+    Cow::Borrowed(Path::new(newpath)),
     "Ende.renameSync()",
   )?;
+  check_labelled_rename(&oldpath, &newpath)?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.rename_sync(&oldpath, &newpath)
-    .context_two_path("rename", &oldpath, &newpath)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair(
+    permissions,
+    (&oldpath, RENAME_OLDPATH_RECHECK),
+    (&newpath, rename_newpath_recheck()),
+    "Ende.renameSync()",
+    check_labelled_rename,
+    |oldpath, newpath| {
+      let source =
+        source_link(permissions, oldpath, newpath, "Ende.renameSync()")?;
+      fs.rename_sync(oldpath, newpath, &source)
+    },
+  )?;
+  raise_denial(result)?.context_two_path("rename", &oldpath, &newpath)?;
 
   Ok(())
 }
@@ -1003,13 +1126,66 @@ fn retry_moved_open<T>(
   options: &OpenOptions,
   access_kind: OpenAccessKind,
   api_name: &str,
+  attempt: impl FnMut(&CheckedPath) -> FsResult<T>,
+) -> Result<FsResult<T>, FsOpsError> {
+  retry_moved_then(
+    permissions,
+    checked,
+    Recheck::of(access_kind),
+    api_name,
+    |real| check_labelled_mode(real, options),
+    attempt,
+  )
+}
+
+/// (Ende only.) How a path an op got from its check is checked again where
+/// it led (see [`retry_moved`]): with the same access kind, and strictly
+/// where the first check was strict (see
+/// `PermissionsContainer::check_open_strict`).
+#[derive(Clone, Copy)]
+struct Recheck {
+  kind: OpenAccessKind,
+  strict: bool,
+}
+
+impl Recheck {
+  fn of(kind: OpenAccessKind) -> Self {
+    Self {
+      kind,
+      strict: false,
+    }
+  }
+
+  fn run(
+    self,
+    permissions: &ende_permissions::PermissionsContainer,
+    real: PathBuf,
+    checked: &CheckedPath,
+    api_name: &str,
+  ) -> Result<CheckedPathBuf, PermissionCheckError> {
+    if self.strict {
+      recheck_moved_strict(permissions, real, checked, self.kind, api_name)
+    } else {
+      recheck_moved(permissions, real, checked, self.kind, api_name)
+    }
+  }
+}
+
+/// [`retry_moved`], checking where the path led as `recheck` says and then
+/// with `then` (an extension's or a sandbox's own checks of the path), as
+/// the path asked for was checked before the first attempt. (Ende only.)
+fn retry_moved_then<T>(
+  permissions: &ende_permissions::PermissionsContainer,
+  checked: &CheckedPath,
+  recheck: Recheck,
+  api_name: &str,
+  then: impl FnOnce(&Path) -> Result<(), FsOpsError>,
   mut attempt: impl FnMut(&CheckedPath) -> FsResult<T>,
 ) -> Result<FsResult<T>, FsOpsError> {
   match attempt(checked) {
     Err(FsError::Moved(real)) => {
-      let real =
-        recheck_moved(permissions, real, checked, access_kind, api_name)?;
-      check_labelled_mode(&real, options)?;
+      let real = recheck.run(permissions, real, checked, api_name)?;
+      then(&real)?;
       Ok(attempt(&real.as_checked_path()))
     }
     result => Ok(result),
@@ -1028,65 +1204,270 @@ async fn retry_moved_async<T, F>(
 where
   F: Future<Output = FsResult<T>>,
 {
+  retry_moved_then_async(
+    state,
+    checked,
+    Recheck::of(access_kind),
+    api_name,
+    |_| Ok(()),
+    attempt,
+  )
+  .await
+}
+
+/// [`retry_moved_then`] for an async op on `checked`, whose state is
+/// `state`. (Ende only.)
+async fn retry_moved_then_async<T, F>(
+  state: &Rc<RefCell<OpState>>,
+  checked: &CheckedPath<'_>,
+  recheck: Recheck,
+  api_name: &str,
+  then: impl FnOnce(&Path) -> Result<(), FsOpsError>,
+  attempt: impl Fn(CheckedPathBuf) -> F,
+) -> Result<FsResult<T>, FsOpsError>
+where
+  F: Future<Output = FsResult<T>>,
+{
   match attempt(checked.as_owned()).await {
     Err(FsError::Moved(real)) => {
-      let real = recheck_moved(
+      let real = recheck.run(
         state
           .borrow()
           .borrow::<ende_permissions::PermissionsContainer>(),
         real,
         checked,
-        access_kind,
         api_name,
       )?;
+      then(&real)?;
       Ok(attempt(real).await)
     }
     result => Ok(result),
   }
 }
 
-/// On an extension's or a sandbox's thread, a copy keeps its source's
-/// mode, so an executable copied out of its own folder is refused as a
-/// chmod would be. (Ende only.)
-fn check_labelled_copy(
-  fs: &FileSystemRc,
-  from: &Path,
-  to: &Path,
-) -> Result<(), FsOpsError> {
-  let label = ende_permissions::current_thread_label();
-  if label.is_none() {
-    return Ok(());
+/// [`retry_moved_then`] for an op on two checked paths, `from` and `to`:
+/// where the first ([`FsError::Moved`]) or the second
+/// ([`FsError::DestinationMoved`]) led is checked again as its `Recheck`
+/// says, then both with `then`, and the op is tried once more; each path
+/// is checked again at most once. (Ende only.)
+fn retry_moved_pair<T>(
+  permissions: &ende_permissions::PermissionsContainer,
+  (from, from_recheck): (&CheckedPath, Recheck),
+  (to, to_recheck): (&CheckedPath, Recheck),
+  api_name: &str,
+  mut then: impl FnMut(&Path, &Path) -> Result<(), FsOpsError>,
+  mut attempt: impl FnMut(&CheckedPath, &CheckedPath) -> FsResult<T>,
+) -> Result<FsResult<T>, FsOpsError> {
+  let mut from_real: Option<CheckedPathBuf> = None;
+  let mut to_real: Option<CheckedPathBuf> = None;
+  loop {
+    let from_now = from_real.as_ref().map(CheckedPathBuf::as_checked_path);
+    let to_now = to_real.as_ref().map(CheckedPathBuf::as_checked_path);
+    match attempt(
+      from_now.as_ref().unwrap_or(from),
+      to_now.as_ref().unwrap_or(to),
+    ) {
+      Err(FsError::Moved(real)) if from_real.is_none() => {
+        from_real =
+          Some(from_recheck.run(permissions, real, from, api_name)?);
+      }
+      Err(FsError::DestinationMoved(real)) if to_real.is_none() => {
+        to_real = Some(to_recheck.run(permissions, real, to, api_name)?);
+      }
+      result => return Ok(result),
+    }
+    then(
+      from_real.as_deref().unwrap_or(from),
+      to_real.as_deref().unwrap_or(to),
+    )?;
   }
-  if let Some(mode) = fs
-    .stat_sync(&CheckedPath::unsafe_new(Cow::Borrowed(from)))
-    .ok()
-    .map(|stat| stat.mode)
+}
+
+/// [`retry_moved_pair`] for an async op, whose state is `state`. (Ende
+/// only.)
+async fn retry_moved_pair_async<T, F>(
+  state: &Rc<RefCell<OpState>>,
+  (from, from_recheck): (&CheckedPath<'_>, Recheck),
+  (to, to_recheck): (&CheckedPath<'_>, Recheck),
+  api_name: &str,
+  mut then: impl FnMut(&Path, &Path) -> Result<(), FsOpsError>,
+  attempt: impl Fn(CheckedPathBuf, CheckedPathBuf) -> F,
+) -> Result<FsResult<T>, FsOpsError>
+where
+  F: Future<Output = FsResult<T>>,
+{
+  let mut from_now = from.as_owned();
+  let mut to_now = to.as_owned();
+  let (mut from_rechecked, mut to_rechecked) = (false, false);
+  loop {
+    let result = attempt(from_now.clone(), to_now.clone()).await;
+    let state = state.borrow();
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
+    match result {
+      Err(FsError::Moved(real)) if !from_rechecked => {
+        from_rechecked = true;
+        from_now = from_recheck.run(permissions, real, from, api_name)?;
+      }
+      Err(FsError::DestinationMoved(real)) if !to_rechecked => {
+        to_rechecked = true;
+        to_now = to_recheck.run(permissions, real, to, api_name)?;
+      }
+      result => return Ok(result),
+    }
+    then(&from_now, &to_now)?;
+  }
+}
+
+/// An op's result, with a denial its file system gave (an extension's or a
+/// sandbox's copy of an executable out of its own folder: see
+/// `RealFs::copy_file_sync`; or its move of a link: see [`source_link`])
+/// raised as itself, not as the op failing. (Ende only.)
+fn raise_denial(result: FsResult<()>) -> Result<FsResult<()>, FsOpsError> {
+  match result {
+    Err(FsError::PermissionCheck(err)) => Err(err.into()),
+    result => Ok(result),
+  }
+}
+
+/// What a rename or link of `from` to `to` must find at `from` (see
+/// [`SourceLink`]). (Ende only.) On an extension's or a sandbox's thread a
+/// symlink there is checked as a read and write of where it will lead
+/// from `to`'s folder: the op may put it at a name a grant follows (a
+/// grant naming a link holds where that link leads now), and the grant
+/// would then reach there. Its path is judged where it lives, so this is
+/// what keeps a link to a file outside the grants from moving in. Run on
+/// the thread asking, whose grants these are.
+#[cfg(unix)]
+fn source_link(
+  permissions: &ende_permissions::PermissionsContainer,
+  from: &CheckedPath,
+  to: &CheckedPath,
+  api_name: &str,
+) -> FsResult<SourceLink> {
+  if ende_permissions::current_thread_label().is_none()
+    || !crate::verified::applies_by_name(from)
+    || !crate::verified::applies_by_name(to)
   {
-    ende_permissions::check_labelled_mode(label.as_ref(), Some(to), mode)?;
+    return Ok(SourceLink::Any);
   }
+  let Some(target) = crate::verified::source_link_target(from)? else {
+    return Ok(SourceLink::NotALink);
+  };
+  check_link_target(
+    permissions,
+    &target,
+    to,
+    &from.display().to_string(),
+    api_name,
+  )?;
+  Ok(SourceLink::To(target))
+}
+
+/// Checks the link `target` (as stored in a link an extension or a sandbox
+/// moves or links to `to`) where it will lead from `to`'s folder, as a
+/// read and write, against `permissions`, the thread's own; a denial names
+/// the link as `display`. (Ende only.) As a read *and* a write: the grant
+/// that ends up following the link may be used for either, so a thread
+/// whose grants are write-only (or read-only) can't move or link any
+/// symlink.
+#[cfg(unix)]
+pub(crate) fn check_link_target(
+  permissions: &ende_permissions::PermissionsContainer,
+  target: &Path,
+  to: &Path,
+  display: &str,
+  api_name: &str,
+) -> Result<(), PermissionCheckError> {
+  let leads_to =
+    crate::verified::resolve_now(&to.parent().unwrap_or(to).join(target));
+  permissions.check_open_blind(
+    Cow::Owned(leads_to),
+    OpenAccessKind::ReadWrite,
+    display,
+    Some(api_name),
+  )?;
   Ok(())
+}
+
+/// Windows: links aren't verified there yet (see `verified`).
+#[cfg(not(unix))]
+fn source_link(
+  _permissions: &ende_permissions::PermissionsContainer,
+  _from: &CheckedPath,
+  _to: &CheckedPath,
+  _api_name: &str,
+) -> FsResult<SourceLink> {
+  Ok(SourceLink::Any)
+}
+
+/// [`source_link`] for an async op, whose state is `state`. (Ende only.)
+fn source_link_async(
+  state: &Rc<RefCell<OpState>>,
+  from: &CheckedPathBuf,
+  to: &CheckedPathBuf,
+  api_name: &str,
+) -> FsResult<SourceLink> {
+  source_link(
+    state
+      .borrow()
+      .borrow::<ende_permissions::PermissionsContainer>(),
+    &from.as_checked_path(),
+    &to.as_checked_path(),
+    api_name,
+  )
 }
 
 /// On an extension's or a sandbox's thread a rename is checked as a move of
 /// everything `oldpath` holds: `newpath` strictly too (a denied path inside
-/// it denies it, as for `oldpath`), and nothing that configures or holds the
-/// app moves in or out (`ende_permissions::check_labelled_rename`). The
-/// app's own rename keeps upstream's check of `newpath` alone: it may move
-/// what it may write anyway, and Deno does the same. (Ende only.)
+/// it denies it, as for `oldpath`; see [`check_rename_newpath`]), and
+/// nothing that configures or holds the app moves in or out
+/// (`ende_permissions::check_labelled_rename`). The app's own rename keeps
+/// upstream's check of `newpath` alone: it may move what it may write
+/// anyway, and Deno does the same. (Ende only.)
 fn check_labelled_rename(
-  permissions: &ende_permissions::PermissionsContainer,
-  newpath_requested: &Path,
   oldpath: &Path,
   newpath: &Path,
-  api: &str,
 ) -> Result<(), FsOpsError> {
   let label = ende_permissions::current_thread_label();
   if label.is_none() {
     return Ok(());
   }
-  permissions.check_write(Cow::Borrowed(newpath_requested), api)?;
   ende_permissions::check_labelled_rename(label.as_ref(), oldpath, newpath)?;
   Ok(())
+}
+
+/// The check of a rename's `newpath`: strict on an extension's or a
+/// sandbox's thread (see [`check_labelled_rename`]). (Ende only.)
+fn check_rename_newpath<'a>(
+  permissions: &ende_permissions::PermissionsContainer,
+  newpath: Cow<'a, Path>,
+  api_name: &str,
+) -> Result<CheckedPath<'a>, FsOpsError> {
+  Ok(if ende_permissions::current_thread_label().is_some() {
+    permissions.check_open_strict(
+      newpath,
+      WRITE_LEAF_RESOLVED,
+      Some(api_name),
+    )?
+  } else {
+    permissions.check_open(newpath, WRITE_LEAF_RESOLVED, Some(api_name))?
+  })
+}
+
+/// How a rename's `oldpath` that moved is checked where it led: strictly,
+/// as at first. (Ende only.)
+const RENAME_OLDPATH_RECHECK: Recheck = Recheck {
+  kind: READ_WRITE_LEAF_RESOLVED,
+  strict: true,
+};
+
+/// How a rename's `newpath` that moved is checked where it led: as at
+/// first (see [`check_rename_newpath`]). (Ende only.)
+fn rename_newpath_recheck() -> Recheck {
+  Recheck {
+    kind: WRITE_LEAF_RESOLVED,
+    strict: ende_permissions::current_thread_label().is_some(),
+  }
 }
 
 #[op2(stack_trace)]
@@ -1096,38 +1477,39 @@ pub async fn op_fs_rename_async(
   #[string] newpath: String,
 ) -> Result<(), FsOpsError> {
   let (fs, oldpath, newpath) = {
-    let mut state = state.borrow_mut();
-    let permissions =
-      state.borrow_mut::<ende_permissions::PermissionsContainer>();
-    let oldpath_requested = PathBuf::from(oldpath);
-    let oldpath = permissions.check_open(
-      Cow::Owned(oldpath_requested.clone()),
-      OpenAccessKind::ReadWriteNoFollow,
-      Some("Ende.rename()"),
-    )?;
+    let state = state.borrow();
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
     // See op_fs_rename_sync: a deny scope below `oldpath` blocks the rename.
-    permissions
-      .check_write(Cow::Borrowed(&oldpath_requested), "Ende.rename()")?;
-    permissions.check_read(Cow::Owned(oldpath_requested), "Ende.rename()")?;
-    let newpath_requested = PathBuf::from(newpath);
-    let newpath = permissions.check_open(
-      Cow::Owned(newpath_requested.clone()),
-      OpenAccessKind::WriteNoFollow,
+    let oldpath = permissions.check_open_strict(
+      Cow::Owned(PathBuf::from(oldpath)),
+      READ_WRITE_LEAF_RESOLVED,
       Some("Ende.rename()"),
     )?;
-    check_labelled_rename(
+    let newpath = check_rename_newpath(
       permissions,
-      &newpath_requested,
-      &oldpath,
-      &newpath,
+      Cow::Owned(PathBuf::from(newpath)),
       "Ende.rename()",
     )?;
+    check_labelled_rename(&oldpath, &newpath)?;
     (state.borrow::<FileSystemRc>().clone(), oldpath, newpath)
   };
 
-  fs.rename_async(oldpath.as_owned(), newpath.as_owned())
-    .await
-    .context_two_path("rename", &oldpath, &newpath)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair_async(
+    &state,
+    (&oldpath, RENAME_OLDPATH_RECHECK),
+    (&newpath, rename_newpath_recheck()),
+    "Ende.rename()",
+    check_labelled_rename,
+    |oldpath, newpath| {
+      let source =
+        source_link_async(&state, &oldpath, &newpath, "Ende.rename()");
+      let fs = fs.clone();
+      async move { fs.rename_async(oldpath, newpath, source?).await }
+    },
+  )
+  .await?;
+  raise_denial(result)?.context_two_path("rename", &oldpath, &newpath)?;
 
   Ok(())
 }
@@ -1138,27 +1520,34 @@ pub fn op_fs_link_sync(
   #[string] oldpath: &str,
   #[string] newpath: &str,
 ) -> Result<(), FsOpsError> {
-  let permissions =
-    state.borrow_mut::<ende_permissions::PermissionsContainer>();
+  let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
   let oldpath = permissions.check_open(
     Cow::Borrowed(Path::new(oldpath)),
-    OpenAccessKind::ReadWriteNoFollow,
+    READ_WRITE_LEAF_RESOLVED,
     Some("Ende.linkSync()"),
   )?;
   let newpath = permissions.check_open(
     Cow::Borrowed(Path::new(newpath)),
-    OpenAccessKind::WriteNoFollow,
+    WRITE_LEAF_RESOLVED,
     Some("Ende.linkSync()"),
   )?;
-  ende_permissions::check_labelled_link(
-    ende_permissions::current_thread_label().as_ref(),
-    &oldpath,
-    &newpath,
-  )?;
+  check_labelled_link(&oldpath, &newpath)?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.link_sync(&oldpath, &newpath)
-    .context_two_path("link", &oldpath, &newpath)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair(
+    permissions,
+    (&oldpath, Recheck::of(READ_WRITE_LEAF_RESOLVED)),
+    (&newpath, Recheck::of(WRITE_LEAF_RESOLVED)),
+    "Ende.linkSync()",
+    check_labelled_link,
+    |oldpath, newpath| {
+      let source =
+        source_link(permissions, oldpath, newpath, "Ende.linkSync()")?;
+      fs.link_sync(oldpath, newpath, &source)
+    },
+  )?;
+  raise_denial(result)?.context_two_path("link", &oldpath, &newpath)?;
 
   Ok(())
 }
@@ -1170,31 +1559,52 @@ pub async fn op_fs_link_async(
   #[string] newpath: String,
 ) -> Result<(), FsOpsError> {
   let (fs, oldpath, newpath) = {
-    let mut state = state.borrow_mut();
-    let permissions =
-      state.borrow_mut::<ende_permissions::PermissionsContainer>();
+    let state = state.borrow();
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
     let oldpath = permissions.check_open(
       Cow::Owned(PathBuf::from(oldpath)),
-      OpenAccessKind::ReadWriteNoFollow,
+      READ_WRITE_LEAF_RESOLVED,
       Some("Ende.link()"),
     )?;
     let newpath = permissions.check_open(
       Cow::Owned(PathBuf::from(newpath)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_LEAF_RESOLVED,
       Some("Ende.link()"),
     )?;
-    ende_permissions::check_labelled_link(
-      ende_permissions::current_thread_label().as_ref(),
-      &oldpath,
-      &newpath,
-    )?;
+    check_labelled_link(&oldpath, &newpath)?;
     (state.borrow::<FileSystemRc>().clone(), oldpath, newpath)
   };
 
-  fs.link_async(oldpath.as_owned(), newpath.as_owned())
-    .await
-    .context_two_path("link", &oldpath, &newpath)?;
+  // (Ende only.) See op_fs_open_sync.
+  let result = retry_moved_pair_async(
+    &state,
+    (&oldpath, Recheck::of(READ_WRITE_LEAF_RESOLVED)),
+    (&newpath, Recheck::of(WRITE_LEAF_RESOLVED)),
+    "Ende.link()",
+    check_labelled_link,
+    |oldpath, newpath| {
+      let source = source_link_async(&state, &oldpath, &newpath, "Ende.link()");
+      let fs = fs.clone();
+      async move { fs.link_async(oldpath, newpath, source?).await }
+    },
+  )
+  .await?;
+  raise_denial(result)?.context_two_path("link", &oldpath, &newpath)?;
 
+  Ok(())
+}
+
+/// On an extension's or a sandbox's thread, a hard link is checked as
+/// `ende_permissions::check_labelled_link` says. (Ende only.)
+fn check_labelled_link(
+  oldpath: &Path,
+  newpath: &Path,
+) -> Result<(), FsOpsError> {
+  ende_permissions::check_labelled_link(
+    ende_permissions::current_thread_label().as_ref(),
+    oldpath,
+    newpath,
+  )?;
   Ok(())
 }
 
@@ -1228,6 +1638,27 @@ fn check_symlink_permissions(
     })
 }
 
+/// The new link's own path, checked off Windows as any path made in a
+/// folder is (see [`WRITE_LEAF_RESOLVED`]): so a deny rule there applies,
+/// and the link is made in the folder the check matched rules against.
+/// Windows keeps the link unchecked (the unscoped access is all it needs)
+/// until its ops are verified there. (Ende only.)
+fn check_symlink_newpath<'a>(
+  permissions: &ende_permissions::PermissionsContainer,
+  newpath: &'a Path,
+  api_name: &str,
+) -> Result<CheckedPath<'a>, FsOpsError> {
+  if cfg!(windows) {
+    // PERMISSIONS: ok because we verified --allow-write and --allow-read
+    return Ok(CheckedPath::unsafe_new(Cow::Borrowed(newpath)));
+  }
+  Ok(permissions.check_open(
+    Cow::Borrowed(newpath),
+    WRITE_LEAF_RESOLVED,
+    Some(api_name),
+  )?)
+}
+
 #[op2(stack_trace)]
 pub fn op_fs_symlink_sync(
   state: &mut OpState,
@@ -1235,17 +1666,27 @@ pub fn op_fs_symlink_sync(
   #[string] newpath: &str,
   #[serde] file_type: Option<FsFileType>,
 ) -> Result<(), FsOpsError> {
-  let permissions =
-    state.borrow_mut::<ende_permissions::PermissionsContainer>();
+  let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
   check_symlink_permissions(permissions, "Ende.symlinkSync()")?;
 
   // PERMISSIONS: ok because we verified --allow-write and --allow-read above
   let oldpath = CheckedPath::unsafe_new(Cow::Borrowed(Path::new(oldpath)));
-  let newpath = CheckedPath::unsafe_new(Cow::Borrowed(Path::new(newpath)));
+  let newpath = check_symlink_newpath(
+    permissions,
+    Path::new(newpath),
+    "Ende.symlinkSync()",
+  )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.symlink_sync(&oldpath, &newpath, file_type)
-    .context_two_path("symlink", &oldpath, &newpath)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    permissions,
+    &newpath,
+    WRITE_LEAF_RESOLVED,
+    "Ende.symlinkSync()",
+    |newpath| fs.symlink_sync(&oldpath, newpath, file_type),
+  )?
+  .context_two_path("symlink", &oldpath, &newpath)?;
 
   Ok(())
 }
@@ -1257,25 +1698,36 @@ pub async fn op_fs_symlink_async(
   #[string] newpath: String,
   #[serde] file_type: Option<FsFileType>,
 ) -> Result<(), FsOpsError> {
-  let fs = {
-    let mut state = state.borrow_mut();
-    let permissions =
-      state.borrow_mut::<ende_permissions::PermissionsContainer>();
+  let (fs, newpath) = {
+    let state = state.borrow();
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
     check_symlink_permissions(permissions, "Ende.symlink()")?;
-    state.borrow::<FileSystemRc>().clone()
+    let newpath = check_symlink_newpath(
+      permissions,
+      Path::new(&newpath),
+      "Ende.symlink()",
+    )?
+    .into_owned();
+    (state.borrow::<FileSystemRc>().clone(), newpath)
   };
 
   // PERMISSIONS: ok because we verified --allow-write and --allow-read above
   let oldpath = CheckedPathBuf::unsafe_new(PathBuf::from(&oldpath));
-  let newpath = CheckedPathBuf::unsafe_new(PathBuf::from(&newpath));
 
-  fs.symlink_async(oldpath.clone(), newpath.clone(), file_type)
-    .await
-    .context_two_path(
-      "symlink",
-      oldpath.as_checked_path(),
-      newpath.as_checked_path(),
-    )?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_async(
+    &state,
+    &newpath.as_checked_path(),
+    WRITE_LEAF_RESOLVED,
+    "Ende.symlink()",
+    |newpath| fs.symlink_async(oldpath.clone(), newpath, file_type),
+  )
+  .await?
+  .context_two_path(
+    "symlink",
+    oldpath.as_checked_path(),
+    newpath.as_checked_path(),
+  )?;
 
   Ok(())
 }
@@ -1351,13 +1803,20 @@ pub fn op_fs_truncate_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_LEAF_RESOLVED,
       Some("Ende.truncateSync()"),
     )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.truncate_sync(&path, len)
-    .context_path("truncate", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    WRITE_LEAF_RESOLVED,
+    "Ende.truncateSync()",
+    |path| fs.truncate_sync(path, len),
+  )?
+  .context_path("truncate", &path)?;
 
   Ok(())
 }
@@ -1374,15 +1833,22 @@ pub async fn op_fs_truncate_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_LEAF_RESOLVED,
         Some("Ende.truncate()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  fs.truncate_async(path.as_owned(), len)
-    .await
-    .context_path("truncate", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_async(
+    &state,
+    &path,
+    WRITE_LEAF_RESOLVED,
+    "Ende.truncate()",
+    |path| fs.truncate_async(path, len),
+  )
+  .await?
+  .context_path("truncate", &path)?;
 
   Ok(())
 }
@@ -1400,13 +1866,22 @@ pub fn op_fs_utime_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_RESOLVED,
       Some("Ende.utime()"),
     )?;
 
   let fs = state.borrow::<FileSystemRc>();
-  fs.utime_sync(&path, atime_secs, atime_nanos, mtime_secs, mtime_nanos)
-    .context_path("utime", &path)?;
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    WRITE_RESOLVED,
+    "Ende.utime()",
+    |path| {
+      fs.utime_sync(path, atime_secs, atime_nanos, mtime_secs, mtime_nanos)
+    },
+  )?
+  .context_path("utime", &path)?;
 
   Ok(())
 }
@@ -1426,20 +1901,17 @@ pub async fn op_fs_utime_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_RESOLVED,
         Some("Ende.utime()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
 
-  fs.utime_async(
-    path.as_owned(),
-    atime_secs,
-    atime_nanos,
-    mtime_secs,
-    mtime_nanos,
-  )
-  .await
+  // (Ende only.) See op_fs_open_sync.
+  retry_moved_async(&state, &path, WRITE_RESOLVED, "Ende.utime()", |path| {
+    fs.utime_async(path, atime_secs, atime_nanos, mtime_secs, mtime_nanos)
+  })
+  .await?
   .context_path("utime", &path)?;
 
   Ok(())
@@ -1461,13 +1933,25 @@ pub fn op_fs_make_temp_dir_sync(
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
-    // PERMISSIONS: this is ok because we verified the directory above
-    let path = CheckedPath::unsafe_new(Cow::Owned(path));
-    match fs.mkdir_sync(&path, false, Some(0o700)) {
+    let permissions = state.borrow::<ende_permissions::PermissionsContainer>();
+    let checked = make_temp_check_name(
+      permissions,
+      &path,
+      dir_arg.is_none(),
+      WRITE_LEAF_RESOLVED,
+      "Ende.makeTempDirSync()",
+    )?;
+    // (Ende only.) See op_fs_open_sync.
+    match retry_moved(
+      permissions,
+      &checked,
+      WRITE_LEAF_RESOLVED,
+      "Ende.makeTempDirSync()",
+      |checked| fs.mkdir_sync(checked, false, Some(0o700)),
+    )? {
       Ok(_) => {
         // PERMISSIONS: ensure the absolute path is not leaked
-        let path =
-          strip_dir_prefix(&dir, dir_arg.as_deref(), path.into_owned_path())?;
+        let path = strip_dir_prefix(&dir, dir_arg.as_deref(), path)?;
         return path_into_string(path.into_os_string());
       }
       Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1492,25 +1976,40 @@ pub async fn op_fs_make_temp_dir_async(
   #[string] prefix: Option<String>,
   #[string] suffix: Option<String>,
 ) -> Result<String, FsOpsError> {
-  let (dir, fs) =
-    make_temp_check_async(state, dir_arg.as_deref(), "Ende.makeTempDir()")?;
+  let (dir, fs) = make_temp_check_async(
+    state.clone(),
+    dir_arg.as_deref(),
+    "Ende.makeTempDir()",
+  )?;
 
   let mut rng = thread_rng();
 
   const MAX_TRIES: u32 = 10;
   for _ in 0..MAX_TRIES {
     let path = tmp_name(&mut rng, &dir, prefix.as_deref(), suffix.as_deref())?;
-    // PERMISSIONS: ok because we verified the directory above
-    let path = CheckedPathBuf::unsafe_new(path);
-    match fs
-      .clone()
-      .mkdir_async(path.clone(), false, Some(0o700))
-      .await
-    {
+    let checked = make_temp_check_name(
+      state
+        .borrow()
+        .borrow::<ende_permissions::PermissionsContainer>(),
+      &path,
+      dir_arg.is_none(),
+      WRITE_LEAF_RESOLVED,
+      "Ende.makeTempDir()",
+    )?
+    .into_owned();
+    // (Ende only.) See op_fs_open_sync.
+    let result = retry_moved_async(
+      &state,
+      &checked.as_checked_path(),
+      WRITE_LEAF_RESOLVED,
+      "Ende.makeTempDir()",
+      |checked| fs.mkdir_async(checked, false, Some(0o700)),
+    )
+    .await?;
+    match result {
       Ok(_) => {
         // PERMISSIONS: ensure the absolute path is not leaked
-        let path =
-          strip_dir_prefix(&dir, dir_arg.as_deref(), path.into_path_buf())?;
+        let path = strip_dir_prefix(&dir, dir_arg.as_deref(), path)?;
         return path_into_string(path.into_os_string());
       }
       Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1554,6 +2053,7 @@ pub fn op_fs_make_temp_file_sync(
       permissions,
       &path,
       dir_arg.is_none(),
+      OpenAccessKind::Write,
       "Ende.makeTempFileSync()",
     )?;
     // (Ende only.) See op_fs_open_sync.
@@ -1615,6 +2115,7 @@ pub async fn op_fs_make_temp_file_async(
         .borrow::<ende_permissions::PermissionsContainer>(),
       &path,
       dir_arg.is_none(),
+      OpenAccessKind::Write,
       "Ende.makeTempFile()",
     )?
     .into_owned();
@@ -1670,27 +2171,24 @@ fn strip_dir_prefix(
   }
 }
 
-/// Checks `path`, a temp file's name in a folder `make_temp_check_*`
-/// checked, by its own name (blind when the folder is the temp dir): so
-/// it is created where that check resolved it (see `verified`), not in a
-/// folder swapped in since, and a sandbox may not create a code file
-/// outside its own folder. (Ende only.)
+/// Checks `path`, a temp file's or folder's name in a folder
+/// `make_temp_check_*` checked, by its own name (blind when the folder is
+/// the temp dir): so it is created where that check resolved it (see
+/// `verified`), not in a folder swapped in since, and a sandbox may not
+/// create a code file outside its own folder. `kind`: as the op that makes
+/// it checks a path. (Ende only.)
 fn make_temp_check_name<'a>(
   permissions: &ende_permissions::PermissionsContainer,
   path: &'a Path,
   blind: bool,
+  kind: OpenAccessKind,
   api_name: &str,
 ) -> Result<CheckedPath<'a>, FsOpsError> {
   let path = Cow::Borrowed(path);
   Ok(if blind {
-    permissions.check_open_blind(
-      path,
-      OpenAccessKind::Write,
-      "TMP",
-      Some(api_name),
-    )?
+    permissions.check_open_blind(path, kind, "TMP", Some(api_name))?
   } else {
-    permissions.check_open(path, OpenAccessKind::Write, Some(api_name))?
+    permissions.check_open(path, kind, Some(api_name))?
   })
 }
 
@@ -2438,7 +2936,7 @@ impl std::fmt::Display for OperationError {
         std::fmt::Display::fmt(&e, f)?;
         f.write_str(": ")?;
       }
-      FsError::Moved(_) => {
+      FsError::Moved(_) | FsError::DestinationMoved(_) => {
         std::fmt::Display::fmt(&self.err, f)?;
         f.write_str(": ")?;
       }
@@ -2693,6 +3191,7 @@ mod tests {
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn a_moved_executable_create_is_checked_where_it_led() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
     let tmp = tempfile::TempDir::new().unwrap();
     let real = std::fs::canonicalize(tmp.path()).unwrap();
     std::fs::create_dir_all(real.join("own").join("x")).unwrap();
@@ -2743,5 +3242,367 @@ mod tests {
     let err = result.expect_err("the moved create was attempted");
     assert!(err.to_string().contains("executable"), "{err}");
     assert_eq!(attempts, 1);
+  }
+
+  /// Held by every test that sets the labelled write guard, which the
+  /// tests running alongside share.
+  static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+  /// Writes allowed under a fresh folder, denied in its `secret/inner`.
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn deny_inner() -> (tempfile::TempDir, PathBuf, PermissionsContainer) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::create_dir_all(real.join("secret").join("inner")).unwrap();
+    std::fs::create_dir_all(real.join("x")).unwrap();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let inner = real.join("secret").join("inner");
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![real.to_string_lossy().into_owned()]),
+        allow_write: Some(vec![real.to_string_lossy().into_owned()]),
+        deny_write: Some(vec![inner.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    (tmp, real, permissions)
+  }
+
+  /// An op on two paths: each path that led somewhere else is checked
+  /// there once, the first by `Moved`, the second by `DestinationMoved`;
+  /// a move into a denied folder is refused before the next attempt, and
+  /// a second move of the same path is returned.
+  #[test]
+  fn each_moved_path_of_two_is_checked_where_it_led() {
+    let (_tmp, real, permissions) = deny_inner();
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let check = |path: &Path| {
+      permissions
+        .check_open(Cow::Owned(path.to_path_buf()), leaf, None)
+        .unwrap()
+    };
+    let (from, to) = (check(&real.join("x/a")), check(&real.join("x/b")));
+    let moved = |name: &str| real.join("secret").join(name);
+    let run = |answers: Vec<FsError>| {
+      let mut answers = answers.into_iter();
+      let mut tried = Vec::new();
+      let result = retry_moved_pair(
+        &permissions,
+        (&from, Recheck::of(leaf)),
+        (&to, Recheck::of(leaf)),
+        "t",
+        |_, _| Ok(()),
+        |from, to| {
+          tried.push((from.to_path_buf(), to.to_path_buf()));
+          answers.next().map_or(Ok(()), Err)
+        },
+      );
+      (result, tried)
+    };
+
+    let (result, tried) = run(vec![
+      FsError::Moved(moved("a")),
+      FsError::DestinationMoved(moved("b")),
+    ]);
+    result.unwrap().unwrap();
+    assert_eq!(
+      tried,
+      vec![
+        (from.to_path_buf(), to.to_path_buf()),
+        (moved("a"), to.to_path_buf()),
+        (moved("a"), moved("b")),
+      ]
+    );
+
+    let (result, tried) =
+      run(vec![FsError::DestinationMoved(moved("inner").join("b"))]);
+    let err = result
+      .map(|_| ())
+      .expect_err("moved into the denied folder");
+    assert!(err.to_string().contains("x/b"), "{err}");
+    assert_eq!(tried.len(), 1);
+
+    let (result, tried) =
+      run(vec![FsError::Moved(moved("a")), FsError::Moved(moved("c"))]);
+    let err = result.unwrap().unwrap_err();
+    assert!(matches!(err, FsError::Moved(_)), "{err:?}");
+    assert_eq!(tried.len(), 2);
+  }
+
+  /// A rename moves everything in its `oldpath`: where it led is checked
+  /// strictly too, so a folder holding a denied path is refused there.
+  #[test]
+  fn a_moved_rename_is_checked_strictly_where_it_led() {
+    let (_tmp, real, permissions) = deny_inner();
+    let oldpath = permissions
+      .check_open_strict(
+        Cow::Owned(real.join("x").join("a")),
+        READ_WRITE_LEAF_RESOLVED,
+        None,
+      )
+      .unwrap();
+    let secret = real.join("secret");
+    RENAME_OLDPATH_RECHECK
+      .run(&permissions, secret.clone(), &oldpath, "t")
+      .expect_err("holds a denied path");
+    Recheck::of(READ_WRITE_LEAF_RESOLVED)
+      .run(&permissions, secret, &oldpath, "t")
+      .unwrap();
+  }
+
+  /// A path that changed twice while being opened says so, the second path
+  /// of an op on two as the first.
+  #[test]
+  fn a_second_move_is_named_in_the_error() {
+    for err in [
+      FsError::Moved(PathBuf::from("/x")),
+      FsError::DestinationMoved(PathBuf::from("/x")),
+    ] {
+      let message = OperationError {
+        operation: "rename",
+        kind: OperationErrorKind::WithTwoPaths("a".into(), "b".into()),
+        err,
+      }
+      .to_string();
+      assert_eq!(
+        message,
+        "the path changed while it was being opened: rename 'a' -> 'b'"
+      );
+    }
+  }
+
+  /// On a sandbox's thread a copy keeps its source's mode, so the copy
+  /// refuses an executable source outside the sandbox's own folder: the
+  /// file it opens is judged, not what the path held when it was checked
+  /// (here an executable renamed over the source in between). Nothing is
+  /// created.
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_copy_judges_the_mode_of_the_file_it_opened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    let own = real.join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(real.join("out")).unwrap();
+    std::fs::write(own.join("a.txt"), "text").unwrap();
+    std::fs::write(own.join("x"), "#!/bin/sh").unwrap();
+    std::fs::set_permissions(own.join("x"), PermissionsExt::from_mode(0o755))
+      .unwrap();
+    let label = ThreadLabel::Sandbox("ops-copy-mode".to_string());
+    ende_permissions::set_labelled_write_guard(LabelledWriteGuard {
+      own_folders: vec![(label.clone(), vec![own.clone()])],
+      ..Default::default()
+    });
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![real.to_string_lossy().into_owned()]),
+        allow_write: Some(vec![real.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    ende_permissions::set_thread_label(Some(label));
+    let check = |path: PathBuf, kind| {
+      permissions
+        .check_open(Cow::Owned(path), kind, None)
+        .unwrap()
+    };
+    let from = check(own.join("a.txt"), OpenAccessKind::Read);
+    let to = check(real.join("out").join("a"), WRITE_RESOLVED);
+    let to_async = check(real.join("out").join("b"), WRITE_RESOLVED);
+    std::fs::rename(own.join("x"), own.join("a.txt")).unwrap();
+    let sync = RealFs.copy_file_sync(&from, &to);
+    let r#async = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(RealFs.copy_file_async(from.as_owned(), to_async.as_owned()));
+    ende_permissions::set_thread_label(None);
+    ende_permissions::set_labelled_write_guard(LabelledWriteGuard::default());
+    for (result, name) in [(sync, "a"), (r#async, "b")] {
+      let err = result.expect_err("the executable was copied");
+      assert!(err.to_string().contains("executable"), "{err}");
+      assert!(!real.join("out").join(name).exists());
+    }
+  }
+
+  /// A rename asked for by the Data-volume form of a path (macOS) opens
+  /// its folder at the firmlinked form: `Moved`, and that is checked
+  /// strictly, so a folder holding a path denied in that form isn't moved,
+  /// though the first check, of the form asked for, let it through.
+  #[cfg(target_os = "macos")]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_moved_rename_on_disk_is_checked_strictly_where_it_led() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    let data = PathBuf::from("/System/Volumes/Data")
+      .join(real.strip_prefix("/").unwrap());
+    if !data.exists() {
+      return;
+    }
+    std::fs::create_dir_all(real.join("x").join("d").join("inner")).unwrap();
+    let grant = |path: &Path| path.to_string_lossy().into_owned();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![grant(&data), grant(&real)]),
+        allow_write: Some(vec![grant(&data), grant(&real)]),
+        deny_write: Some(vec![grant(&real.join("x").join("d").join("inner"))]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let oldpath = permissions
+      .check_open_strict(
+        Cow::Owned(data.join("x").join("d")),
+        READ_WRITE_LEAF_RESOLVED,
+        None,
+      )
+      .expect("the form asked for holds no denied path");
+    let newpath = check_rename_newpath(
+      &permissions,
+      Cow::Owned(data.join("x").join("e")),
+      "t",
+    )
+    .unwrap();
+    let mut attempts = 0;
+    let result = retry_moved_pair(
+      &permissions,
+      (&oldpath, RENAME_OLDPATH_RECHECK),
+      (&newpath, rename_newpath_recheck()),
+      "t",
+      check_labelled_rename,
+      |oldpath, newpath| {
+        attempts += 1;
+        RealFs.rename_sync(oldpath, newpath, &SourceLink::Any)
+      },
+    );
+    let err = result.map(|_| ()).expect_err("renamed");
+    assert!(err.to_string().contains("write access"), "{err}");
+    assert_eq!(attempts, 1);
+    assert!(real.join("x").join("d").join("inner").is_dir());
+    assert!(!real.join("x").join("e").exists());
+  }
+
+  /// A sandbox's grant naming a link (`linked` -> `store`) follows that
+  /// link as it is now. The sandbox may move links in its grants, so a
+  /// link it moves or links is checked where it will lead from its new
+  /// place: one to a file outside the grants can't be put at the grant's
+  /// name, onto the grant's link or once that is removed; one into the
+  /// grants moves as before.
+  #[test]
+  fn a_sandbox_cant_move_a_link_out_of_its_grants_onto_a_grant() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    for label in [
+      ThreadLabel::Sandbox("ops-moved-link".to_string()),
+      ThreadLabel::Extension("@ops/moved-link".to_string()),
+    ] {
+      cant_move_a_link_out_of_the_grants_onto_a_grant(label);
+    }
+  }
+
+  /// [`a_sandbox_cant_move_a_link_out_of_its_grants_onto_a_grant`] on the
+  /// thread of `label`, an extension's or a sandbox's.
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn cant_move_a_link_out_of_the_grants_onto_a_grant(label: ThreadLabel) {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    for folder in ["store", "out", "elsewhere"] {
+      std::fs::create_dir(real.join(folder)).unwrap();
+    }
+    let target = real.join("elsewhere").join("target.txt");
+    std::fs::write(&target, "outside").unwrap();
+    std::fs::write(real.join("out").join("data"), "in").unwrap();
+    let link = |to: &Path, at: &[&str]| {
+      let at = at.iter().fold(real.clone(), |path, part| path.join(part));
+      std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    link(Path::new("store"), &["linked"]);
+    link(&target, &["out", "l"]);
+    link(&target, &["out", "l2"]);
+    link(Path::new("data"), &["out", "in"]);
+    // Relative, into the grants from `out`, but out of them from `linked`'s
+    // folder.
+    link(Path::new("../store/y"), &["out", "rel"]);
+    let grant = |name: &str| real.join(name).to_string_lossy().into_owned();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![grant("out"), grant("linked")]),
+        allow_write: Some(vec![grant("out"), grant("linked")]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let rename = |from: &str, to: &str| -> Result<(), String> {
+      let check = |name: &str, kind| {
+        permissions
+          .check_open_strict(Cow::Owned(real.join(name)), kind, None)
+          .map_err(|err| err.to_string())
+      };
+      let from = check(from, READ_WRITE_LEAF_RESOLVED)?;
+      let to = check(to, WRITE_LEAF_RESOLVED)?;
+      let result = retry_moved_pair(
+        &permissions,
+        (&from, RENAME_OLDPATH_RECHECK),
+        (&to, rename_newpath_recheck()),
+        "t",
+        check_labelled_rename,
+        |from, to| {
+          let source = source_link(&permissions, from, to, "t")?;
+          RealFs.rename_sync(from, to, &source)
+        },
+      )
+      .map_err(|err| err.to_string())?;
+      raise_denial(result)
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+    };
+    ende_permissions::set_thread_label(Some(label));
+    let results = [
+      rename("out/in", "out/in2"),
+      rename("out/l", "linked"),
+      rename("out/rel", "linked"),
+    ];
+    std::fs::remove_file(real.join("linked")).unwrap();
+    let after_removal = rename("out/l2", "linked");
+    ende_permissions::set_thread_label(None);
+    let [moved_in, onto, relative] = results;
+    moved_in.unwrap();
+    for err in [onto, relative, after_removal] {
+      let err = err.expect_err("moved onto the grant's name");
+      assert!(err.contains("Requires read access"), "{err}");
+    }
+    assert!(std::fs::symlink_metadata(real.join("out").join("l2")).is_ok());
+    assert!(std::fs::symlink_metadata(real.join("linked")).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
   }
 }

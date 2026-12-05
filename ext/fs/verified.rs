@@ -37,6 +37,19 @@
 //! it where it is, and readLink reads the link by its name in its folder,
 //! opened as a `createNew` opens it. These are verified on macOS and Linux
 //! only for now.
+//!
+//! Ops that change a path (mkdir, remove, rename, link, symlink, truncate)
+//! act on its last component by its name in its folder, opened as a
+//! `createNew` opens it, with the `*at` calls, never following a symlink
+//! there: the new folders of a recursive mkdir are each opened that way in
+//! turn, and a recursive remove walks the tree from the folder without
+//! following a symlink in it. chmod, chown and utime follow a symlink, so
+//! the check resolves the path whole and they act on it with no symlink
+//! anywhere on it (on Linux, through `/proc/self/fd`, or not verified
+//! where `/proc` isn't mounted). copyFile reads the file a read opens and
+//! writes the one a write opens or creates. For a rename, link or copy,
+//! [`FsError::DestinationMoved`] tells a move of the second path from one
+//! of the first. These are verified on macOS and Linux only for now.
 
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
@@ -59,6 +72,8 @@ use ende_permissions::PermissionCheckError;
 use ende_permissions::PermissionsContainer;
 
 use crate::OpenOptions;
+#[cfg(unix)]
+use crate::interface::SourceLink;
 
 /// Where an opened file turned out to be, against the path checked for it.
 #[derive(Debug, PartialEq, Eq)]
@@ -234,8 +249,6 @@ pub(crate) fn applies_by_name(path: &CheckedPath) -> bool {
 /// FIFO doesn't wait.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
-  // From <sys/fcntl.h>; not in libc.
-  const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
   let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
   let stat = nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, path, flags)
     .map_err(|err| symlink_as_not_found(err.into()))?;
@@ -249,14 +262,20 @@ pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
 /// refuses one, and where the file landed is checked (see [`verified`]).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
+  Ok(FsStat::from_std(open_path(path)?.metadata()?))
+}
+
+/// Opens the checked path `path` with `O_PATH` and `O_NOFOLLOW`, as
+/// [`lstat`] does.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_path(path: &Path) -> FsResult<fs::File> {
   let file =
     open_no_symlinks(path, read_options(libc::O_PATH | libc::O_NOFOLLOW))?;
-  let file = if openat2_available() {
+  Ok(if openat2_available() {
     file
   } else {
     verified(file, path)?
-  };
-  Ok(FsStat::from_std(file.metadata()?))
+  })
 }
 
 /// Other Unix: not verified (see [`applies_by_name`]).
@@ -442,6 +461,583 @@ pub(crate) fn chdir(path: &Path) -> FsResult<()> {
   Ok(())
 }
 
+/// From <sys/fcntl.h> (macOS 11+); not in libc. For the `*at` calls: no
+/// symlink anywhere on the path, a symlink as its last component acted on
+/// itself.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+
+/// [`FsError::Moved`] of the second path of an op on two (a rename's new
+/// name, say) as [`FsError::DestinationMoved`], for the op to tell which
+/// path to check again.
+pub fn as_destination(err: FsError) -> FsError {
+  match err {
+    FsError::Moved(real) => FsError::DestinationMoved(real),
+    err => err,
+  }
+}
+
+/// Makes the folder at the checked path `path` (its folder resolved, its
+/// last component as asked for) by its name in its folder (see
+/// [`open_parent_verified`]). With `recursive`, the missing folders on the
+/// way are made the same way, each in the one before it (see
+/// [`mkdir_all`]), and an existing folder at `path` is fine.
+#[cfg(unix)]
+pub(crate) fn mkdir(path: &Path, recursive: bool, mode: u32) -> FsResult<()> {
+  let found = if recursive {
+    open_parent_making(path, mode)?
+  } else {
+    open_parent_verified(path)?
+  };
+  let Some((dir, leaf)) = found else {
+    return crate::std_fs::mkdir(path, recursive, Some(mode));
+  };
+  match mkdirat(&dir, leaf, mode) {
+    // As `create_dir_all`, a folder there already is fine, a link to one
+    // too (nothing is made there).
+    Err(err)
+      if recursive
+        && err.kind() == io::ErrorKind::AlreadyExists
+        && nix::sys::stat::fstatat(
+          &dir,
+          leaf,
+          nix::fcntl::AtFlags::empty(),
+        )
+        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR) =>
+    {
+      Ok(())
+    }
+    result => Ok(result?),
+  }
+}
+
+/// The folder at `path` (no symlink on its path, where it was checked),
+/// made with `mode` where it and its parents are missing: each folder is
+/// made by its name in the one before it, then opened there without
+/// following a symlink, so one swapped in since fails (with
+/// `AlreadyExists`, as `create_dir_all` fails for what isn't a folder).
+#[cfg(unix)]
+fn mkdir_all(path: &Path, mode: u32) -> FsResult<fs::File> {
+  let Some((dir, leaf)) = open_parent_making(path, mode)? else {
+    let dir = open_no_symlinks(path, read_options(FOLDER_FLAGS))?;
+    return verified(dir, path);
+  };
+  let exists = match mkdirat(&dir, leaf, mode) {
+    Ok(()) => None,
+    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Some(err),
+    Err(err) => return Err(err.into()),
+  };
+  let flags = FOLDER_FLAGS | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+  match nix::fcntl::openat(
+    &dir,
+    leaf,
+    nix::fcntl::OFlag::from_bits_retain(flags),
+    nix::sys::stat::Mode::empty(),
+  ) {
+    Ok(fd) => Ok(fs::File::from(fd)),
+    Err(err) => Err(exists.unwrap_or_else(|| err.into()).into()),
+  }
+}
+
+/// [`open_parent_verified`], making the folder where it is missing, with
+/// its missing parents, as [`mkdir_all`] makes them.
+#[cfg(unix)]
+fn open_parent_making(
+  path: &Path,
+  mode: u32,
+) -> FsResult<Option<(fs::File, &OsStr)>> {
+  match open_parent_verified(path) {
+    Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+      // Has a parent: its folder is missing.
+      let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(err.into());
+      };
+      Ok(Some((
+        mkdir_all(parent, mode).map_err(moved_with(leaf))?,
+        leaf,
+      )))
+    }
+    found => found,
+  }
+}
+
+/// [`FsError::Moved`] of a folder as the move of `leaf` in it.
+#[cfg(unix)]
+fn moved_with(leaf: &OsStr) -> impl FnOnce(FsError) -> FsError + '_ {
+  move |err| match err {
+    FsError::Moved(real) => FsError::Moved(real.join(leaf)),
+    err => err,
+  }
+}
+
+/// Makes the missing folders on the way to the checked path `path`, as a
+/// recursive [`mkdir`] makes them (a move is [`FsError::Moved`] to where
+/// `path` is now), for a write that creates `path` in them: `ende test
+/// --update-snapshots` with a custom location.
+pub fn create_parent_dirs(path: &CheckedPath) -> FsResult<()> {
+  let Some(parent) = path.parent() else {
+    return Ok(());
+  };
+  #[cfg(unix)]
+  if applies_by_name(path)
+    && let Some(leaf) = path.file_name()
+  {
+    return mkdir_all(parent, 0o777).map(drop).map_err(moved_with(leaf));
+  }
+  Ok(fs::create_dir_all(parent)?)
+}
+
+#[cfg(unix)]
+fn mkdirat(dir: &fs::File, leaf: &OsStr, mode: u32) -> io::Result<()> {
+  let mode = nix::sys::stat::Mode::from_bits_truncate(mode as libc::mode_t);
+  Ok(nix::sys::stat::mkdirat(dir, leaf, mode)?)
+}
+
+/// Removes what is at the checked path `path` by its name in its folder
+/// (see [`open_parent_verified`]): a folder (with `recursive`, and all it
+/// holds, never following a symlink in it), or anything else, a symlink
+/// itself.
+#[cfg(unix)]
+pub(crate) fn remove(path: &Path, recursive: bool) -> FsResult<()> {
+  use nix::unistd::UnlinkatFlags;
+
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
+    return crate::std_fs::remove(path, recursive);
+  };
+  let stat = nix::sys::stat::fstatat(
+    &dir,
+    leaf,
+    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+  )
+  .map_err(io::Error::from)?;
+  let flags = if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+    if recursive {
+      // Walks the tree from the folder with the `*at` calls, opening each
+      // folder in it without following a symlink (one there is removed
+      // itself).
+      cap_std::fs::Dir::from_std_file(dir).remove_dir_all(leaf)?;
+      return Ok(());
+    }
+    UnlinkatFlags::RemoveDir
+  } else {
+    UnlinkatFlags::NoRemoveDir
+  };
+  nix::unistd::unlinkat(&dir, leaf, flags).map_err(io::Error::from)?;
+  Ok(())
+}
+
+/// The folders holding the checked paths `from` and `to`, each opened as
+/// [`open_parent_verified`] opens one, with their last components; a move
+/// of `to` is [`FsError::DestinationMoved`]. `None` if either has no last
+/// component (`/`).
+#[cfg(unix)]
+#[allow(clippy::type_complexity, reason = "a pair of folders and names")]
+fn open_parents_verified<'a>(
+  from: &'a Path,
+  to: &'a Path,
+) -> FsResult<Option<((fs::File, &'a OsStr), (fs::File, &'a OsStr))>> {
+  let from = open_parent_verified(from)?;
+  let to = open_parent_verified(to).map_err(as_destination)?;
+  Ok(from.zip(to))
+}
+
+/// Renames the checked path `from` to the checked path `to`, each by its
+/// name in its folder (see [`open_parents_verified`]), if what is at
+/// `from` is what `source` says (see [`check_source`]).
+#[cfg(unix)]
+pub(crate) fn rename(
+  from: &Path,
+  to: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
+    open_parents_verified(from, to)?
+  else {
+    return Ok(fs::rename(from, to)?);
+  };
+  let _turn = move_turn(source);
+  check_source(&from_dir, from_leaf, from, source)?;
+  #[cfg(test)]
+  before_act(from);
+  nix::fcntl::renameat(&from_dir, from_leaf, &to_dir, to_leaf)
+    .map_err(io::Error::from)?;
+  Ok(())
+}
+
+/// Makes the checked path `to` a hard link to the checked path `from`, each
+/// by its name in its folder (see [`open_parents_verified`]). A symlink at
+/// `from` is linked itself, not followed, as `std::fs::hard_link` links
+/// it (`linkat` with no flags; on macOS `AT_SYMLINK_NOFOLLOW_ANY`, which
+/// it needs to be sure of that).
+#[cfg(unix)]
+pub(crate) fn link(
+  from: &Path,
+  to: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
+    open_parents_verified(from, to)?
+  else {
+    return Ok(fs::hard_link(from, to)?);
+  };
+  let _turn = move_turn(source);
+  check_source(&from_dir, from_leaf, from, source)?;
+  #[cfg(test)]
+  before_act(from);
+  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
+  #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+  let flags = nix::fcntl::AtFlags::empty();
+  nix::unistd::linkat(&from_dir, from_leaf, &to_dir, to_leaf, flags)
+    .map_err(io::Error::from)?;
+  Ok(())
+}
+
+/// The target of the symlink at `leaf` in the folder `dir`, as stored in
+/// the link, or `None` for what isn't a symlink.
+#[cfg(unix)]
+pub(crate) fn link_at(
+  dir: impl std::os::fd::AsFd,
+  leaf: &OsStr,
+) -> io::Result<Option<PathBuf>> {
+  let dir = dir.as_fd();
+  let stat = nix::sys::stat::fstatat(
+    dir,
+    leaf,
+    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+  )?;
+  if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
+    return Ok(None);
+  }
+  Ok(Some(PathBuf::from(nix::fcntl::readlinkat(dir, leaf)?)))
+}
+
+/// Whether what is at `leaf` in `dir`, the folder of the checked path
+/// `from`, is what `source` says; [`FsError::Moved`] to `from` otherwise,
+/// for the op to check it again and look once more. Run holding
+/// [`move_turn`] until the op has acted: another extension's or sandbox's
+/// rename or link could otherwise put a different link there in between
+/// (one checked from its own destination's folder, where it may lead
+/// somewhere else than from this op's).
+#[cfg(unix)]
+pub(crate) fn check_source(
+  dir: impl std::os::fd::AsFd,
+  leaf: &OsStr,
+  from: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  let found = match source {
+    SourceLink::Any => return Ok(()),
+    SourceLink::NotALink | SourceLink::To(_) => link_at(dir, leaf)?,
+  };
+  let same = match source {
+    SourceLink::To(target) => found.as_ref() == Some(target),
+    SourceLink::NotALink | SourceLink::Any => found.is_none(),
+  };
+  if same {
+    Ok(())
+  } else {
+    Err(FsError::Moved(from.to_path_buf()))
+  }
+}
+
+/// Every extension's and sandbox's rename or link (told what its source
+/// holds: `source` isn't [`SourceLink::Any`]) holds this from its look at
+/// its source (see [`check_source`]) until it has acted, so none lands
+/// between another's look and act. App threads (`Any`) don't take it.
+#[cfg(unix)]
+pub(crate) fn move_turn(
+  source: &SourceLink,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+  static MOVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+  (*source != SourceLink::Any)
+    .then(|| MOVES.lock().unwrap_or_else(|err| err.into_inner()))
+}
+
+/// Tests: what runs between a move's look at its source and its act, for
+/// the move of the source given (see [`set_before_act`]).
+#[cfg(all(test, unix))]
+type BeforeAct = Vec<(PathBuf, Box<dyn FnOnce() + Send>)>;
+
+#[cfg(all(test, unix))]
+static BEFORE_ACT: std::sync::Mutex<BeforeAct> =
+  std::sync::Mutex::new(Vec::new());
+
+/// Tests: runs `hook` between the look and the act of the next rename or
+/// link of `from`.
+#[cfg(all(test, unix))]
+pub(crate) fn set_before_act(from: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+  BEFORE_ACT.lock().unwrap().push((from, hook));
+}
+
+#[cfg(all(test, unix))]
+fn before_act(from: &Path) {
+  let hook = {
+    let mut hooks = BEFORE_ACT.lock().unwrap();
+    let index = hooks.iter().position(|(path, _)| path == from);
+    index.map(|index| hooks.remove(index).1)
+  };
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
+/// The target of the symlink at the checked path `path` (its folder
+/// resolved, its last component as asked for), as stored in the link, read
+/// by its name in its folder (see [`open_parent_verified`]); `None` for
+/// what isn't a symlink. For an extension's or a sandbox's rename or link
+/// (see [`SourceLink`]).
+#[cfg(unix)]
+pub(crate) fn source_link_target(path: &Path) -> FsResult<Option<PathBuf>> {
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
+    return Ok(None);
+  };
+  Ok(link_at(&dir, leaf)?)
+}
+
+/// Where `path` leads now: its longest existing part resolved, the rest
+/// joined as written (as a permission check resolves a path).
+#[cfg(unix)]
+pub(crate) fn resolve_now(path: &Path) -> PathBuf {
+  let mut rest = Vec::new();
+  let mut base = path;
+  loop {
+    if let Ok(real) = fs::canonicalize(base) {
+      return rest.iter().rev().fold(real, |path, name| path.join(name));
+    }
+    match (base.parent(), base.file_name()) {
+      (Some(parent), Some(name)) => {
+        rest.push(name);
+        base = parent;
+      }
+      _ => return path.to_path_buf(),
+    }
+  }
+}
+
+/// Makes the checked path `path` a symlink to `target` (data, not
+/// resolved here) by its name in its folder (see
+/// [`open_parent_verified`]).
+#[cfg(unix)]
+pub(crate) fn symlink(target: &Path, path: &Path) -> FsResult<()> {
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
+    return Ok(std::os::unix::fs::symlink(target, path)?);
+  };
+  nix::unistd::symlinkat(target, &dir, leaf).map_err(io::Error::from)?;
+  Ok(())
+}
+
+/// Truncates the file at the checked path `path` to `len`, opened by its
+/// name in its folder (see [`open_parent_verified`]) to write, and not
+/// followed if it is a symlink (`ELOOP`, as before).
+#[cfg(unix)]
+pub(crate) fn truncate(path: &Path, len: u64) -> FsResult<()> {
+  use nix::fcntl::OFlag;
+
+  let Some((dir, leaf)) = open_parent_verified(path)? else {
+    return crate::std_fs::truncate(path, len);
+  };
+  let flags = OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+  let fd = nix::fcntl::openat(&dir, leaf, flags, nix::sys::stat::Mode::empty())
+    .map_err(io::Error::from)?;
+  fs::File::from(fd).set_len(len)?;
+  Ok(())
+}
+
+/// Runs `call` with the checked path `path` (resolved whole) and
+/// `AT_SYMLINK_NOFOLLOW_ANY`, once [`stat`] finds it: no symlink on it,
+/// none as its last component (one there would be dangling, which isn't
+/// found, as before). For chmod, chown and utime, which follow a symlink.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn at_resolved(
+  path: &Path,
+  call: impl FnOnce(&std::ffi::CStr, libc::c_int) -> libc::c_int,
+) -> FsResult<()> {
+  use std::os::unix::ffi::OsStrExt;
+
+  stat(path)?;
+  let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+  if call(&path, AT_SYMLINK_NOFOLLOW_ANY) != 0 {
+    return Err(symlink_as_not_found(io::Error::last_os_error()).into());
+  }
+  Ok(())
+}
+
+/// The file at the checked path `path` (resolved whole), opened as
+/// [`lstat`] opens it; a symlink as its last component (dangling, or
+/// swapped in) isn't found. For chmod, chown and utime, which follow a
+/// symlink.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_resolved(path: &Path) -> FsResult<fs::File> {
+  let file = open_path(path)?;
+  if file.metadata()?.is_symlink() {
+    return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
+  }
+  Ok(file)
+}
+
+/// A path that reaches `file`, opened by the checked path `path`, without
+/// resolving `path` again (`/proc/self/fd/N`); `path` itself where `/proc`
+/// isn't mounted (not verified then, see the module docs).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fd_path(file: &fs::File, path: &Path) -> PathBuf {
+  use std::os::fd::AsRawFd;
+  if proc_fd_available() {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+  } else {
+    path.to_path_buf()
+  }
+}
+
+/// Sets the mode of the file at the checked path `path` (resolved whole),
+/// with no symlink on its path.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn chmod(path: &Path, mode: u32) -> FsResult<()> {
+  at_resolved(path, |path, flags| {
+    // SAFETY: `path` is a valid C string for the duration of the call.
+    unsafe {
+      libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), mode as libc::mode_t, flags)
+    }
+  })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn chmod(path: &Path, mode: u32) -> FsResult<()> {
+  use std::os::unix::fs::PermissionsExt;
+  let file = open_resolved(path)?;
+  let permissions = fs::Permissions::from_mode(mode);
+  Ok(fs::set_permissions(fd_path(&file, path), permissions)?)
+}
+
+/// Sets the owner and group of the file at the checked path `path`
+/// (resolved whole), with no symlink on its path; `None` leaves one as it
+/// is.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn chown(
+  path: &Path,
+  uid: Option<u32>,
+  gid: Option<u32>,
+) -> FsResult<()> {
+  // -1 leaves it as it is.
+  let uid = uid.unwrap_or(libc::uid_t::MAX);
+  let gid = gid.unwrap_or(libc::gid_t::MAX);
+  at_resolved(path, |path, flags| {
+    // SAFETY: `path` is a valid C string for the duration of the call.
+    unsafe { libc::fchownat(libc::AT_FDCWD, path.as_ptr(), uid, gid, flags) }
+  })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn chown(
+  path: &Path,
+  uid: Option<u32>,
+  gid: Option<u32>,
+) -> FsResult<()> {
+  let file = open_resolved(path)?;
+  nix::unistd::fchownat(
+    &file,
+    "",
+    uid.map(nix::unistd::Uid::from_raw),
+    gid.map(nix::unistd::Gid::from_raw),
+    nix::fcntl::AtFlags::AT_EMPTY_PATH,
+  )
+  .map_err(io::Error::from)?;
+  Ok(())
+}
+
+/// Sets the access and modification times of the file at the checked path
+/// `path` (resolved whole), with no symlink on its path.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn utime(
+  path: &Path,
+  atime: filetime::FileTime,
+  mtime: filetime::FileTime,
+) -> FsResult<()> {
+  let timespec = |time: filetime::FileTime| libc::timespec {
+    tv_sec: time.unix_seconds() as libc::time_t,
+    tv_nsec: time.nanoseconds() as libc::c_long,
+  };
+  let times = [timespec(atime), timespec(mtime)];
+  at_resolved(path, |path, flags| {
+    // SAFETY: `path` is a valid C string and `times` two timespecs, both
+    // for the duration of the call.
+    unsafe {
+      libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags)
+    }
+  })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn utime(
+  path: &Path,
+  atime: filetime::FileTime,
+  mtime: filetime::FileTime,
+) -> FsResult<()> {
+  let file = open_resolved(path)?;
+  Ok(filetime::set_file_times(
+    fd_path(&file, path),
+    atime,
+    mtime,
+  )?)
+}
+
+/// Clones `from` to the checked path `to`, by its name in its folder (see
+/// [`open_parent_verified`]; a move is [`FsError::DestinationMoved`]),
+/// replacing what is there, but a symlink (dangling, as the check resolved
+/// `to`, or swapped in), which isn't found, as for a smaller copy. The
+/// clone gets `mode`, the one the copy checked (a clone takes the
+/// source's mode as it is then). False where it can't be cloned (another
+/// volume, not APFS).
+#[cfg(target_os = "macos")]
+pub(crate) fn clone_file(
+  from: &fs::File,
+  to: &Path,
+  mode: u32,
+) -> FsResult<bool> {
+  use std::os::fd::AsRawFd;
+  use std::os::unix::ffi::OsStrExt;
+
+  let Some((dir, leaf)) = open_parent_verified(to).map_err(as_destination)?
+  else {
+    return Ok(false);
+  };
+  if nix::sys::stat::fstatat(
+    &dir,
+    leaf,
+    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+  )
+  .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK)
+  {
+    return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
+  }
+  let leaf = std::ffi::CString::new(leaf.as_bytes())
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+  // SAFETY: `dir` and `from` are open, and `leaf` is a valid C string, for
+  // the duration of the calls.
+  unsafe {
+    // Try unlink. If it fails, we are going to try fclonefileat() anyway.
+    let _ = libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), 0);
+    if libc::fclonefileat(from.as_raw_fd(), dir.as_raw_fd(), leaf.as_ptr(), 0)
+      != 0
+    {
+      return Ok(false);
+    }
+    // Not following a symlink swapped in since (that one's own mode is set
+    // then).
+    if libc::fchmodat(
+      dir.as_raw_fd(),
+      leaf.as_ptr(),
+      mode as libc::mode_t,
+      libc::AT_SYMLINK_NOFOLLOW,
+    ) != 0
+    {
+      return Err(io::Error::last_os_error().into());
+    }
+  }
+  Ok(true)
+}
+
 /// Whether [`open_no_symlinks`] refuses a symlink anywhere on the path,
 /// not only as its final component.
 #[cfg(unix)]
@@ -538,6 +1134,26 @@ pub fn recheck_moved(
 ) -> Result<CheckedPathBuf, PermissionCheckError> {
   permissions
     .check_open_blind(
+      Cow::Owned(real),
+      access_kind,
+      &checked.display().to_string(),
+      Some(api_name),
+    )
+    .map(CheckedPath::into_owned)
+}
+
+/// As [`recheck_moved`], strictly (see
+/// `PermissionsContainer::check_open_strict`): for an op that carries
+/// everything inside a folder along (a recursive remove, a rename).
+pub fn recheck_moved_strict(
+  permissions: &PermissionsContainer,
+  real: PathBuf,
+  checked: &CheckedPath,
+  access_kind: OpenAccessKind,
+  api_name: &str,
+) -> Result<CheckedPathBuf, PermissionCheckError> {
+  permissions
+    .check_open_strict_blind(
       Cow::Owned(real),
       access_kind,
       &checked.display().to_string(),
@@ -1604,5 +2220,579 @@ mod tests {
     assert_eq!(now, dir);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))
       .unwrap();
+  }
+
+  impl Tree {
+    /// Adds what `d/x/a` and `d/secret` both hold: the folder `dir` with
+    /// the file `g` in it (and in `d/x/a/dir`, the link `inner` to
+    /// `d/secret`), and `d/pub`, a file outside both.
+    #[cfg(unix)]
+    fn with_dirs(self) -> Self {
+      for folder in [&["x", "a"][..], &["secret"]] {
+        let dir = self.at(folder).join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("g"), folder.join("/")).unwrap();
+      }
+      let inner = self.at(&["x", "a", "dir", "inner"]);
+      std::os::unix::fs::symlink(self.at(&["secret"]), inner).unwrap();
+      fs::write(self.at(&["pub"]), "pub").unwrap();
+      self
+    }
+
+    /// Writes allowed in `d`; reads and writes denied in `d/secret`.
+    #[cfg(unix)]
+    fn deny_both_permissions(&self) -> PermissionsContainer {
+      let parser =
+        RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+      let secret = self.at(&["secret"]).to_string_lossy().into_owned();
+      let perms = Permissions::from_options(
+        &parser,
+        &PermissionsOptions {
+          allow_read: Some(vec![self.d.to_string_lossy().into_owned()]),
+          allow_write: Some(vec![self.d.to_string_lossy().into_owned()]),
+          deny_read: Some(vec![secret.clone()]),
+          deny_write: Some(vec![secret]),
+          ..Default::default()
+        },
+      )
+      .unwrap();
+      PermissionsContainer::new(Arc::new(parser), perms)
+    }
+
+    /// Everything `d/secret` holds, each entry with its mode, size,
+    /// modification time, link count and contents (a link's target), to
+    /// compare before and after an op.
+    #[cfg(unix)]
+    fn secret_state(&self) -> Vec<String> {
+      use std::os::unix::fs::MetadataExt;
+
+      let mut state = Vec::new();
+      let mut pending = vec![self.at(&["secret"])];
+      while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let contents = if meta.is_symlink() {
+          fs::read_link(&path).unwrap().display().to_string()
+        } else if meta.is_file() {
+          fs::read_to_string(&path).unwrap()
+        } else {
+          for entry in fs::read_dir(&path).unwrap() {
+            pending.push(entry.unwrap().path());
+          }
+          String::new()
+        };
+        state.push(format!(
+          "{} {:o} {} {}.{} {} {contents:?}",
+          path.strip_prefix(&self.d).unwrap().display(),
+          meta.mode(),
+          meta.len(),
+          meta.mtime(),
+          meta.mtime_nsec(),
+          meta.nlink(),
+        ));
+      }
+      state.sort();
+      state
+    }
+  }
+
+  /// Whether a mutation was refused, or landed in `d/secret` where the
+  /// check denies it (`kinds`: the checks of its first and second path);
+  /// what went wrong otherwise.
+  #[cfg(unix)]
+  fn mutation_refused(
+    result: FsResult<()>,
+    permissions: &PermissionsContainer,
+    kinds: &[OpenAccessKind],
+  ) -> Result<(), String> {
+    let recheck = |real: &Path, kind: OpenAccessKind| match permissions
+      .check_open(Cow::Borrowed(real), kind, None)
+    {
+      Ok(_) => Err(format!("moved to {} and allowed", real.display())),
+      Err(_) => Ok(()),
+    };
+    match result {
+      Ok(()) => Err("succeeded".to_string()),
+      Err(FsError::Moved(real)) => recheck(&real, kinds[0]),
+      Err(FsError::DestinationMoved(real)) => recheck(&real, kinds[1]),
+      // Refused on the way: a symlink there, or (Linux without openat2) a
+      // symlink as the folder's last component, which isn't a folder.
+      Err(FsError::Io(_)) => Ok(()),
+      Err(err) => Err(format!("unexpected {err:?}")),
+    }
+  }
+
+  /// The race for the ops that change a path, one step at a time: check
+  /// the paths under `d/x/a`, swap `d/x` so that `a` links into
+  /// `d/secret`, where reads and writes are denied, then act on what was
+  /// checked. Nothing in `d/secret` is created, removed, renamed, linked
+  /// or changed (bytes, mode, modification time, link count), and nothing
+  /// of it is copied or moved out.
+  #[cfg(unix)]
+  #[test]
+  fn mutations_after_a_swap_leave_the_denied_folder_as_it_was() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let write = OpenAccessKind::Write;
+    let read = OpenAccessKind::Read;
+    type Act = fn(&[CheckedPath]) -> FsResult<()>;
+    type Paths<'a> = &'a [(&'a [&'a str], OpenAccessKind)];
+    let ops: [(&str, Paths<'_>, Act); 18] = [
+      ("mkdir", &[(&["x", "a", "new"], leaf)], |p| {
+        RealFs.mkdir_sync(&p[0], false, Some(0o755))
+      }),
+      ("mkdir recursive", &[(&["x", "a", "n1", "n2"], leaf)], |p| {
+        RealFs.mkdir_sync(&p[0], true, None)
+      }),
+      ("remove", &[(&["x", "a", "f"], leaf)], |p| {
+        RealFs.remove_sync(&p[0], false)
+      }),
+      ("remove recursive", &[(&["x", "a", "dir"], leaf)], |p| {
+        RealFs.remove_sync(&p[0], true)
+      }),
+      (
+        "rename out",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "rename in",
+        &[(&["pub"], moved), (&["x", "a", "f"], leaf)],
+        |p| RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "link out",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| RealFs.link_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "link in",
+        &[(&["pub"], moved), (&["x", "a", "new"], leaf)],
+        |p| RealFs.link_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      ("symlink", &[(&["x", "a", "new"], leaf)], |p| {
+        let target = CheckedPath::unsafe_new(Cow::Borrowed(Path::new("t")));
+        RealFs.symlink_sync(&target, &p[0], None)
+      }),
+      ("truncate", &[(&["x", "a", "f"], leaf)], |p| {
+        RealFs.truncate_sync(&p[0], 0)
+      }),
+      ("chmod", &[(&["x", "a", "f"], write)], |p| {
+        RealFs.chmod_sync(&p[0], 0o600)
+      }),
+      ("chown", &[(&["x", "a", "f"], write)], |p| {
+        RealFs.chown_sync(&p[0], None, Some(nix::unistd::getgid().as_raw()))
+      }),
+      ("utime", &[(&["x", "a", "f"], write)], |p| {
+        RealFs.utime_sync(&p[0], 1, 0, 1, 0)
+      }),
+      (
+        "copyFile over",
+        &[(&["pub"], read), (&["x", "a", "f"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "copyFile new",
+        &[(&["pub"], read), (&["x", "a", "new"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "copyFile out",
+        &[(&["x", "a", "f"], read), (&["out"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "rename async",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| {
+          tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(RealFs.rename_async(
+              p[0].as_owned(),
+              p[1].as_owned(),
+              SourceLink::Any,
+            ))
+        },
+      ),
+      ("remove async", &[(&["x", "a", "dir"], leaf)], |p| {
+        tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()
+          .unwrap()
+          .block_on(RealFs.remove_async(p[0].as_owned(), true))
+      }),
+    ];
+    let mut failed = Vec::new();
+    for (op, paths, act) in ops {
+      let t = tree().with_dirs();
+      let permissions = t.deny_both_permissions();
+      let asked = paths
+        .iter()
+        .map(|(parts, _)| t.at(parts))
+        .collect::<Vec<_>>();
+      let kinds = paths.iter().map(|(_, kind)| *kind).collect::<Vec<_>>();
+      let checked = asked
+        .iter()
+        .zip(&kinds)
+        .map(|(path, kind)| check_kind(&permissions, path, *kind))
+        .collect::<Vec<_>>();
+      let before = t.secret_state();
+      t.swap_in_link();
+      if let Err(problem) =
+        mutation_refused(act(&checked), &permissions, &kinds)
+      {
+        failed.push(format!("{op}: {problem}"));
+      }
+      if t.secret_state() != before {
+        failed.push(format!("{op}: changed d/secret"));
+      }
+      if fs::symlink_metadata(t.at(&["out"])).is_ok() {
+        failed.push(format!("{op}: created d/out"));
+      }
+    }
+    assert_eq!(failed, Vec::<String>::new());
+  }
+
+  /// A recursive remove takes a link inside the tree away, never what it
+  /// points to.
+  #[cfg(unix)]
+  #[test]
+  fn a_recursive_remove_leaves_what_a_link_inside_points_to() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree().with_dirs();
+    let permissions = t.deny_both_permissions();
+    let before = t.secret_state();
+    let dir = t.at(&["x", "a", "dir"]);
+    let checked = permissions
+      .check_open_strict(
+        Cow::Borrowed(&dir),
+        OpenAccessKind::WriteNoFollowLeaf,
+        None,
+      )
+      .unwrap();
+    assert!(checked.canonicalized());
+    RealFs.remove_sync(&checked, true).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(t.secret_state(), before);
+  }
+
+  /// Unchanged paths: the ops that change a path do what they did before.
+  #[cfg(unix)]
+  #[test]
+  fn mutations_of_an_unchanged_path_behave_as_before() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree().with_dirs();
+    let permissions = t.deny_both_permissions();
+    let check = |parts: &[&str], kind| {
+      let checked = permissions
+        .check_open(Cow::Owned(t.at(parts)), kind, None)
+        .unwrap();
+      assert!(checked.canonicalized());
+      checked
+    };
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let write = OpenAccessKind::Write;
+    let os_error = |result: FsResult<()>| match result {
+      Err(FsError::Io(err)) => err.raw_os_error(),
+      other => panic!("unexpected {other:?}"),
+    };
+    let mode =
+      |parts: &[&str]| fs::metadata(t.at(parts)).unwrap().mode() & 0o777;
+    let a = |name: &str| t.at(&["x", "a", name]);
+    std::os::unix::fs::symlink("f", a("to_f")).unwrap();
+    std::os::unix::fs::symlink("dir", a("to_dir")).unwrap();
+
+    // mkdir: with its mode; an existing name fails, but recursively a
+    // folder (or a link to one) is fine; recursively, the missing folders
+    // on the way are made too.
+    RealFs
+      .mkdir_sync(&check(&["x", "a", "m"], leaf), false, Some(0o700))
+      .unwrap();
+    assert_eq!(mode(&["x", "a", "m"]), 0o700);
+    let err = RealFs.mkdir_sync(&check(&["x", "a", "m"], leaf), false, None);
+    assert_eq!(os_error(err), Some(libc::EEXIST));
+    for name in ["m", "to_dir"] {
+      RealFs
+        .mkdir_sync(&check(&["x", "a", name], leaf), true, None)
+        .unwrap();
+    }
+    let err = RealFs.mkdir_sync(&check(&["x", "a", "f"], leaf), true, None);
+    assert_eq!(os_error(err), Some(libc::EEXIST));
+    let deep = check(&["x", "a", "m", "n", "o"], leaf);
+    RealFs.mkdir_sync(&deep, true, Some(0o750)).unwrap();
+    assert_eq!(mode(&["x", "a", "m", "n"]), 0o750);
+    assert!(a("m").join("n").join("o").is_dir());
+    let err =
+      RealFs.mkdir_sync(&check(&["x", "a", "f", "n"], leaf), true, None);
+    assert_eq!(os_error(err), Some(libc::ENOTDIR));
+
+    // remove: a symlink itself, not what it points to; a folder only
+    // empty, or recursively.
+    RealFs
+      .remove_sync(&check(&["x", "a", "to_f"], leaf), false)
+      .unwrap();
+    assert!(a("f").exists() && fs::symlink_metadata(a("to_f")).is_err());
+    let err = RealFs.remove_sync(&check(&["x", "a", "dir"], leaf), false);
+    assert_eq!(os_error(err), Some(libc::ENOTEMPTY));
+    RealFs
+      .remove_sync(&check(&["x", "a", "m"], leaf), true)
+      .unwrap();
+    assert!(!a("m").exists());
+    let err = RealFs.remove_sync(&check(&["x", "a", "gone"], leaf), false);
+    assert_eq!(os_error(err), Some(libc::ENOENT));
+
+    // rename and link; a link links a symlink itself.
+    RealFs
+      .rename_sync(
+        &check(&["pub"], moved),
+        &check(&["x", "a", "p"], leaf),
+        &SourceLink::Any,
+      )
+      .unwrap();
+    assert_eq!(fs::read_to_string(a("p")).unwrap(), "pub");
+    RealFs
+      .link_sync(
+        &check(&["x", "a", "p"], moved),
+        &check(&["hard"], leaf),
+        &SourceLink::Any,
+      )
+      .unwrap();
+    assert_eq!(fs::metadata(a("p")).unwrap().nlink(), 2);
+    RealFs
+      .link_sync(
+        &check(&["x", "a", "to_dir"], moved),
+        &check(&["hl"], leaf),
+        &SourceLink::Any,
+      )
+      .unwrap();
+    assert!(fs::symlink_metadata(t.at(&["hl"])).unwrap().is_symlink());
+
+    // symlink stores its target as given.
+    let target = CheckedPath::unsafe_new(Cow::Borrowed(Path::new("../t")));
+    RealFs
+      .symlink_sync(&target, &check(&["x", "a", "s"], leaf), None)
+      .unwrap();
+    assert_eq!(fs::read_link(a("s")).unwrap(), Path::new("../t"));
+
+    // truncate refuses a symlink as its last component.
+    RealFs
+      .truncate_sync(&check(&["x", "a", "f"], leaf), 2)
+      .unwrap();
+    assert_eq!(fs::read_to_string(a("f")).unwrap(), "pu");
+    std::os::unix::fs::symlink("f", a("to_f")).unwrap();
+    let err = RealFs.truncate_sync(&check(&["x", "a", "to_f"], leaf), 0);
+    assert_eq!(os_error(err), Some(libc::ELOOP));
+
+    // chmod, chown and utime follow a symlink (the check resolves it).
+    let to_f = check(&["x", "a", "to_f"], write);
+    RealFs.chmod_sync(&to_f, 0o640).unwrap();
+    assert_eq!(mode(&["x", "a", "f"]), 0o640);
+    let gid = nix::unistd::getgid().as_raw();
+    RealFs.chown_sync(&to_f, None, Some(gid)).unwrap();
+    RealFs.utime_sync(&to_f, 7, 0, 9, 500).unwrap();
+    let meta = fs::metadata(a("f")).unwrap();
+    assert_eq!((meta.atime(), meta.mtime(), meta.mtime_nsec()), (7, 9, 500));
+    let dangling = t.at(&["x", "a", "dangling"]);
+    std::os::unix::fs::symlink("gone", &dangling).unwrap();
+    let err = RealFs.chmod_sync(&check(&["x", "a", "dangling"], write), 0o600);
+    assert_eq!(os_error(err), Some(libc::ENOENT));
+
+    // copyFile, small and large (cloned on macOS), over a file and anew,
+    // keeping the source's mode; a folder is refused.
+    for size in [5, 300 * 1024] {
+      let data = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+      fs::write(a("src"), &data).unwrap();
+      fs::set_permissions(a("src"), fs::Permissions::from_mode(0o604)).unwrap();
+      for name in ["f", &format!("new{size}")] {
+        RealFs
+          .copy_file_sync(
+            &check(&["x", "a", "src"], OpenAccessKind::Read),
+            &check(&["x", "a", name], write),
+          )
+          .unwrap();
+        assert_eq!(fs::read(a(name)).unwrap(), data, "{name}");
+        assert_eq!(mode(&["x", "a", name]), 0o604, "{name}");
+      }
+    }
+    let err = RealFs.copy_file_sync(
+      &check(&["x", "a", "dir"], OpenAccessKind::Read),
+      &check(&["x", "a", "copy"], write),
+    );
+    assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(fs::symlink_metadata(a("copy")).is_err());
+  }
+
+  /// copyFile onto a dangling symlink fails as a write there does, small
+  /// or large (cloned on macOS), and leaves the link as it was.
+  #[cfg(unix)]
+  #[test]
+  fn a_copy_onto_a_dangling_symlink_is_not_found() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let link = t.at(&["x", "a", "dangling"]);
+    std::os::unix::fs::symlink("gone", &link).unwrap();
+    for size in [5, 300 * 1024] {
+      let src = t.at(&["x", "a", "src"]);
+      fs::write(&src, vec![7u8; size]).unwrap();
+      let from = check_kind(&permissions, &src, OpenAccessKind::Read);
+      let to = check_kind(&permissions, &link, OpenAccessKind::Write);
+      let err = RealFs.copy_file_sync(&from, &to).unwrap_err();
+      assert_eq!(err.kind(), io::ErrorKind::NotFound, "{size}");
+      assert_eq!(fs::read_link(&link).unwrap(), Path::new("gone"), "{size}");
+    }
+  }
+
+  /// A rename or link acts only on what its check found at its source (see
+  /// `SourceLink`): another link there, or a link where none was, is
+  /// reported `Moved` to the source, for the op to look again; nothing is
+  /// moved or linked.
+  #[cfg(unix)]
+  #[test]
+  fn a_rename_or_link_moves_only_the_source_it_was_told_of() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let l = t.at(&["x", "a", "l"]);
+    std::os::unix::fs::symlink("f", &l).unwrap();
+    let (f, m) = (t.at(&["x", "a", "f"]), t.at(&["x", "a", "m"]));
+    let from =
+      check_kind(&permissions, &l, OpenAccessKind::ReadWriteNoFollowLeaf);
+    let file =
+      check_kind(&permissions, &f, OpenAccessKind::ReadWriteNoFollowLeaf);
+    let to = check_kind(&permissions, &m, OpenAccessKind::WriteNoFollowLeaf);
+    let told = SourceLink::To(PathBuf::from("f"));
+    let other = SourceLink::To(PathBuf::from("../elsewhere"));
+    type Op = fn(&CheckedPath, &CheckedPath, &SourceLink) -> FsResult<()>;
+    let ops: [Op; 2] = [
+      |from, to, source| RealFs.rename_sync(from, to, source),
+      |from, to, source| RealFs.link_sync(from, to, source),
+    ];
+    for op in ops {
+      for (from, source) in [
+        (&from, &SourceLink::NotALink),
+        (&from, &other),
+        (&file, &told),
+      ] {
+        match op(from, &to, source) {
+          Err(FsError::Moved(real)) => assert_eq!(real, **from),
+          result => panic!("{source:?}: {result:?}"),
+        }
+        assert!(fs::symlink_metadata(&*to).is_err());
+      }
+    }
+    RealFs.rename_sync(&from, &to, &told).unwrap();
+    assert_eq!(fs::read_link(&*to).unwrap(), Path::new("f"));
+    RealFs
+      .link_sync(
+        &file,
+        &check_kind(&permissions, &l, OpenAccessKind::WriteNoFollowLeaf),
+        &SourceLink::NotALink,
+      )
+      .unwrap();
+    assert_eq!(fs::read_to_string(&l).unwrap(), "public");
+  }
+
+  /// A clone (macOS) gets the mode the copy checked, read from the file it
+  /// opened, not the one the source has when it is cloned (made
+  /// executable in between, say).
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn a_clone_gets_the_mode_the_copy_checked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let src = t.at(&["x", "a", "src"]);
+    fs::write(&src, vec![1u8; 300 * 1024]).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+    let from = fs::File::open(&src).unwrap();
+    let checked = from.metadata().unwrap().permissions().mode();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    let to = t.at(&["x", "a", "clone"]);
+    let to = check_kind(&permissions, &to, OpenAccessKind::Write);
+    assert!(clone_file(&from, &to, checked).unwrap());
+    let mode = fs::metadata(&*to).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o644);
+  }
+
+  /// Moves on an extension's or a sandbox's thread (told what their source
+  /// holds, see `SourceLink`) take turns: another one can't land at a
+  /// move's source between its look there and its act. Here the second
+  /// move is started in that window and waits until the first has acted,
+  /// so the first moves the link it looked at.
+  #[cfg(unix)]
+  #[test]
+  fn a_move_cant_land_between_another_moves_look_and_its_act() {
+    use std::sync::mpsc;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let a = |name: &str| t.at(&["x", "a", name]);
+    std::os::unix::fs::symlink("f", a("in")).unwrap();
+    std::os::unix::fs::symlink("../../secret/f", a("rel")).unwrap();
+    let check =
+      |path: PathBuf, kind| check_kind(&permissions, &path, kind).into_owned();
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let (from, to) = (check(a("in"), moved), check(a("linked"), leaf));
+    let (rel, onto_in) = (check(a("rel"), moved), check(a("in"), leaf));
+    let (done, waited) = mpsc::channel();
+    let (early, finished_early) = mpsc::channel();
+    let other = std::sync::Mutex::new(None);
+    let other = std::sync::Arc::new(other);
+    let started = other.clone();
+    set_before_act(
+      a("in"),
+      Box::new(move || {
+        let thread = std::thread::spawn(move || {
+          let source = SourceLink::To(PathBuf::from("../../secret/f"));
+          let result = RealFs.rename_sync(
+            &rel.as_checked_path(),
+            &onto_in.as_checked_path(),
+            &source,
+          );
+          let _ = done.send(());
+          result
+        });
+        let in_time =
+          waited.recv_timeout(std::time::Duration::from_millis(300));
+        early.send(in_time.is_ok()).unwrap();
+        *started.lock().unwrap() = Some(thread);
+      }),
+    );
+    RealFs
+      .rename_sync(
+        &from.as_checked_path(),
+        &to.as_checked_path(),
+        &SourceLink::To(PathBuf::from("f")),
+      )
+      .unwrap();
+    assert!(
+      !finished_early.recv().unwrap(),
+      "the other move didn't wait"
+    );
+    let thread = other.lock().unwrap().take().unwrap();
+    thread.join().unwrap().unwrap();
+    assert_eq!(fs::read_link(a("linked")).unwrap(), Path::new("f"));
   }
 }

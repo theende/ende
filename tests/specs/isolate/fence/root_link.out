@@ -1,0 +1,4 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+root rename l linked: NotCapable
+write box/linked: ok
+outside file: outside

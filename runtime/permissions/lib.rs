@@ -1396,8 +1396,16 @@ pub enum OpenAccessKind {
   ReadNoFollowLeaf,
   Write,
   WriteNoFollow,
+  /// (Ende only.) As [`Self::ReadNoFollowLeaf`], for a write of a path's
+  /// last component itself (mkdir, remove, truncate, and where a rename,
+  /// link or symlink creates its new name).
+  WriteNoFollowLeaf,
   ReadWrite,
   ReadWriteNoFollow,
+  /// (Ende only.) As [`Self::ReadNoFollowLeaf`], for a read and write of a
+  /// path's last component itself (what a rename moves, what a link
+  /// links).
+  ReadWriteNoFollowLeaf,
 }
 
 impl OpenAccessKind {
@@ -1406,10 +1414,29 @@ impl OpenAccessKind {
       OpenAccessKind::ReadNoFollow
       | OpenAccessKind::ReadNoFollowLeaf
       | OpenAccessKind::WriteNoFollow
-      | OpenAccessKind::ReadWriteNoFollow => true,
+      | OpenAccessKind::WriteNoFollowLeaf
+      | OpenAccessKind::ReadWriteNoFollow
+      | OpenAccessKind::ReadWriteNoFollowLeaf => true,
       OpenAccessKind::Read
       | OpenAccessKind::Write
       | OpenAccessKind::ReadWrite => false,
+    }
+  }
+
+  /// (Ende only.) Whether the check resolves only the folder holding the
+  /// path's last component, which it keeps as written (see
+  /// [`Self::ReadNoFollowLeaf`]).
+  pub fn is_leaf(&self) -> bool {
+    match self {
+      OpenAccessKind::ReadNoFollowLeaf
+      | OpenAccessKind::WriteNoFollowLeaf
+      | OpenAccessKind::ReadWriteNoFollowLeaf => true,
+      OpenAccessKind::Read
+      | OpenAccessKind::ReadNoFollow
+      | OpenAccessKind::Write
+      | OpenAccessKind::WriteNoFollow
+      | OpenAccessKind::ReadWrite
+      | OpenAccessKind::ReadWriteNoFollow => false,
     }
   }
 
@@ -1419,8 +1446,11 @@ impl OpenAccessKind {
       | OpenAccessKind::ReadNoFollow
       | OpenAccessKind::ReadNoFollowLeaf
       | OpenAccessKind::ReadWrite
-      | OpenAccessKind::ReadWriteNoFollow => true,
-      OpenAccessKind::Write | OpenAccessKind::WriteNoFollow => false,
+      | OpenAccessKind::ReadWriteNoFollow
+      | OpenAccessKind::ReadWriteNoFollowLeaf => true,
+      OpenAccessKind::Write
+      | OpenAccessKind::WriteNoFollow
+      | OpenAccessKind::WriteNoFollowLeaf => false,
     }
   }
 
@@ -1431,8 +1461,10 @@ impl OpenAccessKind {
       | OpenAccessKind::ReadNoFollowLeaf => false,
       OpenAccessKind::Write
       | OpenAccessKind::WriteNoFollow
+      | OpenAccessKind::WriteNoFollowLeaf
       | OpenAccessKind::ReadWrite
-      | OpenAccessKind::ReadWriteNoFollow => true,
+      | OpenAccessKind::ReadWriteNoFollow
+      | OpenAccessKind::ReadWriteNoFollowLeaf => true,
     }
   }
 }
@@ -2554,8 +2586,8 @@ pub struct PathQueryDescriptor<'a> {
   /// operation gets. `None`: resolved on each match.
   real: Option<PathBuf>,
   /// (Ende only.) Whether `real` has only the folder resolved and the last
-  /// component as written (`OpenAccessKind::ReadNoFollowLeaf`): the path
-  /// is then a link itself, where it lives.
+  /// component as written (`OpenAccessKind::is_leaf`): the path is then a
+  /// link itself, where it lives.
   real_keeps_leaf: bool,
 }
 
@@ -2931,21 +2963,28 @@ impl PathQueryDescriptor<'_> {
 
   /// On a labelled thread, whether `matches` holds for the real paths too;
   /// a path whose real location can't be told is not allowed there.
+  ///
+  /// (Ende only.) For an op on a path's last component itself (a leaf
+  /// kind: remove, rename, mkdir…), whose real path is where a link there
+  /// lives, a grant also holds it where the grant's own last component
+  /// lives: a grant naming a link covers the link itself, as written.
   fn real_path_also(
     &self,
     base: &PathDescriptor,
-    matches: impl FnOnce(&Path, &Path) -> bool,
+    matches: impl Fn(&Path, &Path) -> bool,
   ) -> bool {
     if current_thread_label().is_none() {
       return true;
     }
-    match (
-      self.real_path(),
-      real_comparison_path(&base.path, base.is_windows_device_path),
-    ) {
-      (Some(path), Some(base)) => matches(&path, &base),
-      _ => false,
-    }
+    let Some(path) = self.real_path() else {
+      return false;
+    };
+    real_comparison_path(&base.path, base.is_windows_device_path)
+      .is_some_and(|base| matches(&path, &base))
+      || (self.real_keeps_leaf
+        && !base.is_windows_device_path
+        && leaf_comparison_path(&base.path)
+          .is_some_and(|base| matches(&path, &base)))
   }
 
   /// Where this path really is, in comparison form: as resolved for the
@@ -3000,7 +3039,8 @@ impl PathQueryDescriptor<'_> {
     {
       return true;
     }
-    // (Ende only.) A link itself, where it lives (lstat, readLink), also
+    // (Ende only.) A link itself, where it lives (lstat, readLink, remove,
+    // rename…), also
     // matches a rule naming that link through any alias of its folder: as
     // written, as given, and where the rule's folder is now.
     if !self.real_keeps_leaf {
@@ -7080,6 +7120,7 @@ impl PermissionsContainer {
 
   /// `resolved`: where the path was already resolved to for this operation
   /// (by a sandbox's own check, for the app's), so it isn't resolved again.
+  /// `strict`: see [`Self::check_open_strict`].
   #[inline(always)]
   fn own_check_open_with_requested<'a>(
     &self,
@@ -7088,6 +7129,7 @@ impl PermissionsContainer {
     blind_requested: Option<&str>,
     api_name: Option<&str>,
     resolved: Option<&Path>,
+    strict: bool,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
     if self.inner.lock().all_granted() {
       write_audit(ReadQueryDescriptor::flag_name(), &path);
@@ -7111,12 +7153,10 @@ impl PermissionsContainer {
     // operation gets, and the special-file guard below checks it too.
     // Resolving again after the check let a symlink swapped in between
     // steer the operation past a deny rule. No-follow operations act on the
-    // path as written, except `ReadNoFollowLeaf`, whose folder is resolved.
+    // path as written, except the leaf kinds, whose folder is resolved.
     // On a resolve error the rules resolve the path themselves, so a denial
     // still wins over that error.
-    let special_path = if access_kind.is_no_follow()
-      && access_kind != OpenAccessKind::ReadNoFollowLeaf
-    {
+    let special_path = if access_kind.is_no_follow() && !access_kind.is_leaf() {
       None
     } else {
       let special_path = match resolved {
@@ -7124,7 +7164,7 @@ impl PermissionsContainer {
           path_descriptor.clone(),
           real,
         )),
-        None if access_kind == OpenAccessKind::ReadNoFollowLeaf => {
+        None if access_kind.is_leaf() => {
           self.parse_leaf_descriptor(path_descriptor.clone())
         }
         None => self
@@ -7133,8 +7173,7 @@ impl PermissionsContainer {
       };
       if let Ok(special_path) = &special_path {
         path_descriptor.real = special_path.real_for_match();
-        path_descriptor.real_keeps_leaf =
-          access_kind == OpenAccessKind::ReadNoFollowLeaf;
+        path_descriptor.real_keeps_leaf = access_kind.is_leaf();
       }
       Some(special_path)
     };
@@ -7155,13 +7194,17 @@ impl PermissionsContainer {
         // act on a single path and do not recurse, so a deny scope that lies
         // *under* the queried path should not block the operation. The strict
         // `check` (which fails on partial denies inside the requested scope)
-        // remains in use for recursive operations like `fs::remove_all`.
+        // remains in use for recursive operations like `fs::remove_all`
+        // (`strict`).
         let path = if should_check_read {
           let inner = &mut inner.read;
           let desc = path_descriptor.into_read();
-          inner
-            .check_partial(&desc, api_name)
-            .map_err(ignored_to_not_found)?;
+          if strict {
+            inner.check(&desc, api_name)
+          } else {
+            inner.check_partial(&desc, api_name)
+          }
+          .map_err(ignored_to_not_found)?;
           desc.0
         } else {
           path_descriptor
@@ -7169,7 +7212,11 @@ impl PermissionsContainer {
         if should_check_write {
           let inner = &mut inner.write;
           let desc = path.into_write();
-          inner.check_partial(&desc, api_name)?;
+          if strict {
+            inner.check(&desc, api_name)?;
+          } else {
+            inner.check_partial(&desc, api_name)?;
+          }
           desc.0
         } else {
           path
@@ -7190,8 +7237,8 @@ impl PermissionsContainer {
     self.check_special_file(special_path, access_kind, api_name)
   }
 
-  /// For [`OpenAccessKind::ReadNoFollowLeaf`]: `path` with the folder
-  /// holding its last component resolved, as
+  /// For a leaf access kind ([`OpenAccessKind::is_leaf`]): `path` with the
+  /// folder holding its last component resolved, as
   /// `parse_special_file_descriptor` resolves a path, and that component
   /// joined as written. A path without one (`/`) is resolved whole.
   /// (Ende only.)
@@ -8463,12 +8510,55 @@ impl PermissionsContainer {
     blind_requested: Option<&str>,
     api_name: Option<&str>,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
-    self.check_open_resolved(path, access_kind, blind_requested, api_name, None)
+    self.check_open_resolved(
+      path,
+      access_kind,
+      blind_requested,
+      api_name,
+      None,
+      false,
+    )
+  }
+
+  /// (Ende only.) As [`Self::check_open`], but strict, as
+  /// [`Self::check_write`] and [`Self::check_read`] are: a denied path
+  /// inside `path` denies it too. For an operation that carries everything
+  /// inside a folder along (a recursive remove, a rename), matched against
+  /// the path the operation gets.
+  #[must_use = "the resolved return value to mitigate time-of-check to time-of-use issues"]
+  pub fn check_open_strict<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    access_kind: OpenAccessKind,
+    api_name: Option<&str>,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    self.check_open_resolved(path, access_kind, None, api_name, None, true)
+  }
+
+  /// (Ende only.) As [`Self::check_open_strict`], naming the path in a
+  /// denial as `display` does, as [`Self::check_open_blind`] does.
+  #[must_use = "the resolved return value to mitigate time-of-check to time-of-use issues"]
+  pub fn check_open_strict_blind<'a>(
+    &self,
+    path: Cow<'a, Path>,
+    access_kind: OpenAccessKind,
+    display: &str,
+    api_name: Option<&str>,
+  ) -> Result<CheckedPath<'a>, PermissionCheckError> {
+    self.check_open_resolved(
+      path,
+      access_kind,
+      Some(display),
+      api_name,
+      None,
+      true,
+    )
   }
 
   /// As `check_open_with_requested`; `resolved` is where a sandbox's own
   /// check resolved the path, so the app's rules match the path the
-  /// operation gets rather than resolving it again.
+  /// operation gets rather than resolving it again. `strict`: see
+  /// [`Self::check_open_strict`].
   fn check_open_resolved<'a>(
     &self,
     path: Cow<'a, Path>,
@@ -8476,6 +8566,7 @@ impl PermissionsContainer {
     blind_requested: Option<&str>,
     api_name: Option<&str>,
     resolved: Option<&Path>,
+    strict: bool,
   ) -> Result<CheckedPath<'a>, PermissionCheckError> {
     if access_kind.is_write()
       && let Some(err) = labelled_write_denial(&path, None)
@@ -8494,6 +8585,7 @@ impl PermissionsContainer {
         blind_requested,
         api_name,
         resolved,
+        strict,
       )?;
       return labelled_write_recheck(labelled_write.as_deref(), checked);
     }
@@ -8503,6 +8595,7 @@ impl PermissionsContainer {
       blind_requested,
       api_name,
       resolved,
+      strict,
     );
     let checked = self.explained(own, |c| {
       c.own_check_open_with_requested(
@@ -8511,6 +8604,7 @@ impl PermissionsContainer {
         blind_requested,
         api_name,
         resolved,
+        strict,
       )
       .is_ok()
     })?;
@@ -8525,6 +8619,7 @@ impl PermissionsContainer {
         blind_requested,
         api_name,
         resolved.as_deref(),
+        strict,
       )?);
       Ok(())
     })?;
@@ -17032,6 +17127,56 @@ mod tests {
     assert!(err.to_string().contains("load as code"), "{err}");
   }
 
+  /// On a labelled thread a grant also has to hold the path where it
+  /// really is. For an op on a path's last component itself (remove,
+  /// rename, mkdir…) that is where the link lives, so a grant naming a link
+  /// covers the link itself, and a link in a granted folder can be removed
+  /// wherever it points; what the link leads to is judged as before.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn labelled_leaf_ops_are_judged_where_a_link_lives() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(dir.join("store")).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("store", dir.join("linked")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", dir.join("out").join("l"))
+      .unwrap();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let grant = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_write: Some(vec![grant("linked"), grant("out")]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), permissions);
+    let check = |parts: &[&str], kind| {
+      let path = parts.iter().fold(dir.clone(), |path, part| path.join(part));
+      perms
+        .check_open(Cow::Owned(path), kind, Some("test"))
+        .is_ok()
+    };
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let write = OpenAccessKind::Write;
+    set_thread_label(Some(ThreadLabel::Sandbox("leaf-grant".to_string())));
+    let results = [
+      check(&["linked"], leaf),
+      check(&["linked", "x"], leaf),
+      check(&["linked", "x"], write),
+      check(&["out", "l"], leaf),
+      check(&["out", "l"], write),
+      check(&["store", "x"], leaf),
+    ];
+    set_thread_label(None);
+    assert_eq!(results, [true, true, true, true, false, false]);
+  }
+
   #[test]
   fn app_rules_match_the_path_a_sandbox_check_resolved() {
     let sys = flip_sys(&root_path("/w1/secret/f"), &root_path("/w1/real/f"));
@@ -17153,6 +17298,99 @@ mod tests {
     let asked = dir.join("link").join("l");
     let result = check_leaf(&perms, &asked.to_string_lossy());
     assert_eq!(result.unwrap(), (dir.join("real").join("l"), true));
+  }
+
+  /// The ops that change a path's last component itself (mkdir, remove,
+  /// rename, link…) resolve its folder once, as lstat does, and deny rules
+  /// match the path the operation gets.
+  #[test]
+  fn write_leaf_checks_return_the_path_they_matched_deny_rules_against() {
+    for kind in [
+      OpenAccessKind::WriteNoFollowLeaf,
+      OpenAccessKind::ReadWriteNoFollowLeaf,
+    ] {
+      let options = PermissionsOptions {
+        allow_read: Some(vec![]),
+        allow_write: Some(vec![]),
+        deny_write: Some(svec![root_path("/w1/secret")]),
+        ..Default::default()
+      };
+      let check = |sys: &FlipSys| {
+        flip_container(options.clone(), sys)
+          .check_open(
+            Cow::Owned(PathBuf::from(root_path("/w1/a/l"))),
+            kind,
+            Some("test"),
+          )
+          .map(|checked| {
+            (checked.path.path.to_path_buf(), checked.canonicalized)
+          })
+      };
+      let sys = flip_sys(&root_path("/w1/secret"), &root_path("/w1/real"));
+      let result = check(&sys);
+      assert!(
+        matches!(result, Err(PermissionCheckError::PermissionDenied(_))),
+        "{kind:?}: {result:?}"
+      );
+      let sys = flip_sys(&root_path("/w1/real"), &root_path("/w1/secret"));
+      assert_eq!(
+        check(&sys).unwrap(),
+        (PathBuf::from(root_path("/w1/real/l")), true),
+        "{kind:?}"
+      );
+      assert_eq!(sys.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+  }
+
+  /// A strict check (a recursive remove, a rename) is denied by a denied
+  /// path inside the path, where the plain one isn't, matched against the
+  /// path the operation gets (reached here through an aliased folder), and
+  /// a blind one names the path as asked for.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn strict_checks_see_what_is_inside_the_path_the_op_gets() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(dir.join("real").join("d").join("secret")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("alias")).unwrap();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![]),
+        allow_write: Some(vec![]),
+        deny_write: Some(vec![
+          dir.join("real/d/secret").to_string_lossy().into_owned(),
+        ]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), permissions);
+    let asked = dir.join("alias").join("d");
+    let kind = OpenAccessKind::WriteNoFollowLeaf;
+    let checked = perms.check_open(Cow::Borrowed(&asked), kind, None).unwrap();
+    assert_eq!(&*checked, dir.join("real").join("d"));
+    assert!(checked.canonicalized());
+    perms
+      .check_open_strict(Cow::Borrowed(&asked), kind, None)
+      .unwrap_err();
+    let err = perms
+      .check_open_strict_blind(
+        Cow::Borrowed(&dir.join("real").join("d")),
+        kind,
+        "asked",
+        None,
+      )
+      .unwrap_err();
+    assert!(err.to_string().contains("<asked>"), "{err}");
+    let other = dir.join("alias").join("other");
+    let checked = perms
+      .check_open_strict(Cow::Borrowed(&other), kind, None)
+      .unwrap();
+    assert_eq!(&*checked, dir.join("real").join("other"));
   }
 
   /// A deny rule on `link`, as `--deny-read` gives it, and a container
@@ -17283,6 +17521,62 @@ mod tests {
     std::os::unix::fs::symlink("dir2", dir.join("alias")).unwrap();
     assert!(!leaf_readable(&perms, &dir.join("dir2").join("link")));
     assert!(leaf_readable(&perms, &dir.join("dir2").join("other")));
+  }
+
+  /// The ops that change a link itself (remove, rename, link, and one put
+  /// in its place) act on it where it lives, as lstat does: a write rule
+  /// naming the link, as written or through an alias of its folder, covers
+  /// it through either; a link no rule names is judged where it lives.
+  #[cfg(unix)]
+  #[test]
+  fn write_rules_naming_a_link_cover_it_through_an_aliased_folder() {
+    let (_temp, dir) = aliased_link();
+    let checks = |perms: &PermissionsContainer, path: &Path| {
+      let path = || Cow::Owned(path.to_path_buf());
+      [
+        // remove, a recursive one, rename's oldpath, link's oldpath, and
+        // a rename or link onto the link
+        perms.check_open(path(), OpenAccessKind::WriteNoFollowLeaf, None),
+        perms.check_open_strict(
+          path(),
+          OpenAccessKind::WriteNoFollowLeaf,
+          None,
+        ),
+        perms.check_open_strict(
+          path(),
+          OpenAccessKind::ReadWriteNoFollowLeaf,
+          None,
+        ),
+        perms.check_open(path(), OpenAccessKind::ReadWriteNoFollowLeaf, None),
+      ]
+      .map(|result| result.is_ok())
+    };
+    let deny_write = |rule: &Path| {
+      let parser =
+        RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+      let permissions = Permissions::from_options(
+        &parser,
+        &PermissionsOptions {
+          allow_read: Some(vec![]),
+          allow_write: Some(vec![]),
+          deny_write: Some(vec![rule.to_string_lossy().into_owned()]),
+          ..Default::default()
+        },
+      )
+      .unwrap();
+      PermissionsContainer::new(Arc::new(parser), permissions)
+    };
+    for rule in [dir.join("dir").join("link"), dir.join("alias").join("link")] {
+      let perms = deny_write(&rule);
+      for path in [dir.join("dir").join("link"), dir.join("alias").join("link")]
+      {
+        assert_eq!(checks(&perms, &path), [false; 4], "{rule:?} {path:?}");
+      }
+    }
+    let perms = deny_write(&dir.join("secret"));
+    for path in [dir.join("dir").join("link"), dir.join("alias").join("link")] {
+      assert_eq!(checks(&perms, &path), [true; 4], "{path:?}");
+    }
   }
 
   /// A link no rule names is judged by where it lives, not by where it

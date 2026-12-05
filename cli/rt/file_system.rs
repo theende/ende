@@ -34,6 +34,7 @@ use ende_runtime::ende_fs::FsReadDir;
 use ende_runtime::ende_fs::FsReadDirRc;
 use ende_runtime::ende_fs::OpenOptions;
 use ende_runtime::ende_fs::RealFs;
+use ende_runtime::ende_fs::SourceLink;
 use ende_runtime::ende_fs::sync::new_rc;
 use ende_runtime::ende_io;
 use ende_runtime::ende_io::fs::File as EndeFile;
@@ -105,11 +106,15 @@ impl EndeRtSys {
     !self.self_extracting && self.vfs.is_path_within(path)
   }
 
+  /// Copies the embedded file `oldpath` to `newpath` on disk. (Ende only.)
+  /// A move of `newpath` between its check and the write is the copy's
+  /// destination moving: `FsError::DestinationMoved`, for the op to check
+  /// where it led and try once more there (see `ende_fs::verified`).
   fn copy_to_real_path(
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
-  ) -> std::io::Result<u64> {
+  ) -> FsResult<u64> {
     let old_file = self.vfs.file_entry(oldpath)?;
     let old_file_bytes = self.vfs.read_file_all(old_file)?;
     let len = old_file_bytes.len() as u64;
@@ -128,7 +133,7 @@ impl EndeRtSys {
         },
         &old_file_bytes,
       )
-      .map_err(|err| err.into_io_error())?;
+      .map_err(ende_runtime::ende_fs::verified::as_destination)?;
     Ok(len)
   }
 }
@@ -333,10 +338,7 @@ impl FileSystem for EndeRtSys {
   ) -> FsResult<()> {
     self.error_if_in_vfs(newpath)?;
     if self.is_vfs_path(oldpath) {
-      self
-        .copy_to_real_path(oldpath, newpath)
-        .map(|_| ())
-        .map_err(FsError::Io)
+      self.copy_to_real_path(oldpath, newpath).map(|_| ())
     } else {
       RealFs.copy_file_sync(oldpath, newpath)
     }
@@ -355,7 +357,6 @@ impl FileSystem for EndeRtSys {
           &newpath.as_checked_path(),
         )
         .map(|_| ())
-        .map_err(FsError::Io)
       })
       .await?
     } else {
@@ -474,38 +475,42 @@ impl FileSystem for EndeRtSys {
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()> {
     self.error_if_in_vfs(oldpath)?;
     self.error_if_in_vfs(newpath)?;
-    RealFs.rename_sync(oldpath, newpath)
+    RealFs.rename_sync(oldpath, newpath, source)
   }
   async fn rename_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()> {
     self.error_if_in_vfs(&oldpath)?;
     self.error_if_in_vfs(&newpath)?;
-    RealFs.rename_async(oldpath, newpath).await
+    RealFs.rename_async(oldpath, newpath, source).await
   }
 
   fn link_sync(
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()> {
     self.error_if_in_vfs(oldpath)?;
     self.error_if_in_vfs(newpath)?;
-    RealFs.link_sync(oldpath, newpath)
+    RealFs.link_sync(oldpath, newpath, source)
   }
   async fn link_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()> {
     self.error_if_in_vfs(&oldpath)?;
     self.error_if_in_vfs(&newpath)?;
-    RealFs.link_async(oldpath, newpath).await
+    RealFs.link_async(oldpath, newpath, source).await
   }
 
   fn symlink_sync(
@@ -628,6 +633,7 @@ impl sys_traits::BaseFsHardLink for EndeRtSys {
         // rather than this calling into `ende_fs::FileSystem`
         &CheckedPath::unsafe_new(Cow::Borrowed(src)),
         &CheckedPath::unsafe_new(Cow::Borrowed(dst)),
+        &SourceLink::Any,
       )
       .map_err(|err| err.into_io_error())
   }
@@ -846,13 +852,15 @@ impl sys_traits::BaseFsCopy for EndeRtSys {
       .error_if_in_vfs(to)
       .map_err(|err| err.into_io_error())?;
     if self.is_vfs_path(from) {
-      self.copy_to_real_path(
-        // PERMISSIONS: this is ok because JS code will never use sys_traits. Probably
-        // we should flip this so that the `ende_fs::FileSystem` implementation uses `sys_traits`
-        // rather than this calling into `ende_fs::FileSystem`
-        &CheckedPath::unsafe_new(Cow::Borrowed(from)),
-        &CheckedPath::unsafe_new(Cow::Borrowed(to)),
-      )
+      self
+        .copy_to_real_path(
+          // PERMISSIONS: this is ok because JS code will never use sys_traits. Probably
+          // we should flip this so that the `ende_fs::FileSystem` implementation uses `sys_traits`
+          // rather than this calling into `ende_fs::FileSystem`
+          &CheckedPath::unsafe_new(Cow::Borrowed(from)),
+          &CheckedPath::unsafe_new(Cow::Borrowed(to)),
+        )
+        .map_err(|err| err.into_io_error())
     } else {
       #[allow(
         clippy::disallowed_types,
@@ -919,6 +927,7 @@ impl sys_traits::BaseFsRename for EndeRtSys {
         // rather than this calling into `ende_fs::FileSystem`
         &CheckedPath::unsafe_new(Cow::Borrowed(from)),
         &CheckedPath::unsafe_new(Cow::Borrowed(to)),
+        &SourceLink::Any,
       )
       .map_err(|err| err.into_io_error())
   }

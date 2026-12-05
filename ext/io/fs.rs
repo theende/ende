@@ -43,6 +43,10 @@ pub enum FsError {
   /// file really is, for the op to check before trying there.
   #[class("NotCapable")]
   Moved(std::path::PathBuf),
+  /// (Ende only.) As [`Self::Moved`], for the second path of an op on two
+  /// (where a rename, link or copy puts its result).
+  #[class("NotCapable")]
+  DestinationMoved(std::path::PathBuf),
 }
 
 impl std::fmt::Display for FsError {
@@ -53,7 +57,7 @@ impl std::fmt::Display for FsError {
       FsError::NotSupported => f.write_str("not supported"),
       FsError::PermissionCheck(err) => std::fmt::Display::fmt(err, f),
       FsError::JoinError(err) => std::fmt::Display::fmt(err, f),
-      FsError::Moved(_) => {
+      FsError::Moved(_) | FsError::DestinationMoved(_) => {
         f.write_str("the path changed while it was being opened")
       }
     }
@@ -70,7 +74,9 @@ impl FsError {
       Self::NotSupported => io::ErrorKind::Other,
       Self::PermissionCheck(e) => e.kind(),
       Self::JoinError(_) => io::ErrorKind::Other,
-      Self::Moved(_) => io::ErrorKind::PermissionDenied,
+      Self::Moved(_) | Self::DestinationMoved(_) => {
+        io::ErrorKind::PermissionDenied
+      }
     }
   }
 
@@ -83,7 +89,9 @@ impl FsError {
       FsError::JoinError(ref err) => {
         io::Error::new(self.kind(), format!("join error: {err}"))
       }
-      FsError::Moved(_) => io::Error::new(self.kind(), self.to_string()),
+      FsError::Moved(_) | FsError::DestinationMoved(_) => {
+        io::Error::new(self.kind(), self.to_string())
+      }
     }
   }
 }

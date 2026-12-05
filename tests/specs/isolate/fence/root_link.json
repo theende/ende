@@ -1,0 +1,10 @@
+{
+  "isolate": {
+    "./sandboxed/": {
+      "permissions": {
+        "read": ["./box/linked"],
+        "write": ["./box/linked"]
+      }
+    }
+  }
+}

@@ -32,6 +32,7 @@ use crate::interface::FsDirEntry;
 use crate::interface::FsFileType;
 use crate::interface::FsReadDir;
 use crate::interface::FsReadDirRc;
+use crate::interface::SourceLink;
 
 // On Windows, setting file times only requires FILE_WRITE_ATTRIBUTES.
 // filetime::set_file_times opens the path with GENERIC_WRITE, which fails
@@ -170,6 +171,12 @@ impl FileSystem for RealFs {
     recursive: bool,
     mode: Option<u32>,
   ) -> FsResult<()> {
+    // (Ende only.) Ops that change a resolved path act on the path the
+    // check matched rules against; see `verified`.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::mkdir(path, recursive, mode.unwrap_or(0o777));
+    }
     mkdir(path, recursive, mode)
   }
   async fn mkdir_async(
@@ -178,11 +185,24 @@ impl FileSystem for RealFs {
     recursive: bool,
     mode: Option<u32>,
   ) -> FsResult<()> {
-    spawn_blocking(move || mkdir(&path, recursive, mode)).await?
+    spawn_blocking(move || {
+      RealFs.mkdir_sync(&path.as_checked_path(), recursive, mode)
+    })
+    .await?
   }
 
   #[cfg(unix)]
   fn chmod_sync(&self, path: &CheckedPath, mode: u32) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "linux",
+      target_os = "android"
+    ))]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::chmod(path, mode);
+    }
     chmod(path, mode)
   }
   #[cfg(not(unix))]
@@ -192,7 +212,8 @@ impl FileSystem for RealFs {
 
   #[cfg(unix)]
   async fn chmod_async(&self, path: CheckedPathBuf, mode: u32) -> FsResult<()> {
-    spawn_blocking(move || chmod(&path, mode)).await?
+    spawn_blocking(move || RealFs.chmod_sync(&path.as_checked_path(), mode))
+      .await?
   }
   #[cfg(not(unix))]
   async fn chmod_async(&self, path: CheckedPathBuf, mode: i32) -> FsResult<()> {
@@ -205,6 +226,16 @@ impl FileSystem for RealFs {
     uid: Option<u32>,
     gid: Option<u32>,
   ) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "linux",
+      target_os = "android"
+    ))]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::chown(path, uid, gid);
+    }
     chown(path, uid, gid)
   }
   async fn chown_async(
@@ -213,10 +244,16 @@ impl FileSystem for RealFs {
     uid: Option<u32>,
     gid: Option<u32>,
   ) -> FsResult<()> {
-    spawn_blocking(move || chown(&path, uid, gid)).await?
+    spawn_blocking(move || RealFs.chown_sync(&path.as_checked_path(), uid, gid))
+      .await?
   }
 
   fn remove_sync(&self, path: &CheckedPath, recursive: bool) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::remove(path, recursive);
+    }
     remove(path, recursive)
   }
   async fn remove_async(
@@ -224,7 +261,10 @@ impl FileSystem for RealFs {
     path: CheckedPathBuf,
     recursive: bool,
   ) -> FsResult<()> {
-    spawn_blocking(move || remove(&path, recursive)).await?
+    spawn_blocking(move || {
+      RealFs.remove_sync(&path.as_checked_path(), recursive)
+    })
+    .await?
   }
 
   fn copy_file_sync(
@@ -232,14 +272,24 @@ impl FileSystem for RealFs {
     from: &CheckedPath,
     to: &CheckedPath,
   ) -> FsResult<()> {
-    copy_file(from, to)
+    copy_file(from, to, ende_permissions::current_thread_label().as_ref())
   }
   async fn copy_file_async(
     &self,
     from: CheckedPathBuf,
     to: CheckedPathBuf,
   ) -> FsResult<()> {
-    spawn_blocking(move || copy_file(&from, &to)).await?
+    // (Ende only.) The label of the thread asking, for the copy made on
+    // the blocking pool (see `copy_file`).
+    let label = ende_permissions::current_thread_label();
+    spawn_blocking(move || {
+      copy_file(
+        &from.as_checked_path(),
+        &to.as_checked_path(),
+        label.as_ref(),
+      )
+    })
+    .await?
   }
 
   fn cp_sync(&self, fro: &CheckedPath, to: &CheckedPath) -> FsResult<()> {
@@ -342,17 +392,32 @@ impl FileSystem for RealFs {
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(oldpath)
+      && crate::verified::applies_by_name(newpath)
+    {
+      return crate::verified::rename(oldpath, newpath, source);
+    }
+    let _ = source;
     fs::rename(oldpath, newpath).map_err(Into::into)
   }
   async fn rename_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()> {
-    spawn_blocking(move || fs::rename(oldpath, newpath))
-      .await?
-      .map_err(Into::into)
+    spawn_blocking(move || {
+      RealFs.rename_sync(
+        &oldpath.as_checked_path(),
+        &newpath.as_checked_path(),
+        &source,
+      )
+    })
+    .await?
   }
 
   fn lchmod_sync(&self, path: &CheckedPath, mode: u32) -> FsResult<()> {
@@ -371,17 +436,32 @@ impl FileSystem for RealFs {
     &self,
     oldpath: &CheckedPath,
     newpath: &CheckedPath,
+    source: &SourceLink,
   ) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(oldpath)
+      && crate::verified::applies_by_name(newpath)
+    {
+      return crate::verified::link(oldpath, newpath, source);
+    }
+    let _ = source;
     fs::hard_link(oldpath, newpath).map_err(Into::into)
   }
   async fn link_async(
     &self,
     oldpath: CheckedPathBuf,
     newpath: CheckedPathBuf,
+    source: SourceLink,
   ) -> FsResult<()> {
-    spawn_blocking(move || fs::hard_link(oldpath, newpath))
-      .await?
-      .map_err(Into::into)
+    spawn_blocking(move || {
+      RealFs.link_sync(
+        &oldpath.as_checked_path(),
+        &newpath.as_checked_path(),
+        &source,
+      )
+    })
+    .await?
   }
 
   fn symlink_sync(
@@ -390,6 +470,11 @@ impl FileSystem for RealFs {
     newpath: &CheckedPath,
     file_type: Option<FsFileType>,
   ) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync. The target is data, stored as given.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(newpath) {
+      return crate::verified::symlink(oldpath, newpath);
+    }
     symlink(oldpath, newpath, file_type)
   }
   async fn symlink_async(
@@ -398,7 +483,14 @@ impl FileSystem for RealFs {
     newpath: CheckedPathBuf,
     file_type: Option<FsFileType>,
   ) -> FsResult<()> {
-    spawn_blocking(move || symlink(&oldpath, &newpath, file_type)).await?
+    spawn_blocking(move || {
+      RealFs.symlink_sync(
+        &oldpath.as_checked_path(),
+        &newpath.as_checked_path(),
+        file_type,
+      )
+    })
+    .await?
   }
 
   fn read_link_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
@@ -424,6 +516,11 @@ impl FileSystem for RealFs {
   }
 
   fn truncate_sync(&self, path: &CheckedPath, len: u64) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(unix)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::truncate(path, len);
+    }
     truncate(path, len)
   }
   async fn truncate_async(
@@ -431,7 +528,8 @@ impl FileSystem for RealFs {
     path: CheckedPathBuf,
     len: u64,
   ) -> FsResult<()> {
-    spawn_blocking(move || truncate(&path, len)).await?
+    spawn_blocking(move || RealFs.truncate_sync(&path.as_checked_path(), len))
+      .await?
   }
 
   fn utime_sync(
@@ -444,6 +542,16 @@ impl FileSystem for RealFs {
   ) -> FsResult<()> {
     let atime = filetime::FileTime::from_unix_time(atime_secs, atime_nanos);
     let mtime = filetime::FileTime::from_unix_time(mtime_secs, mtime_nanos);
+    // (Ende only.) See mkdir_sync.
+    #[cfg(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "linux",
+      target_os = "android"
+    ))]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::utime(path, atime, mtime);
+    }
     set_path_file_times(path, atime, mtime).map_err(Into::into)
   }
   async fn utime_async(
@@ -454,10 +562,14 @@ impl FileSystem for RealFs {
     mtime_secs: i64,
     mtime_nanos: u32,
   ) -> FsResult<()> {
-    let atime = filetime::FileTime::from_unix_time(atime_secs, atime_nanos);
-    let mtime = filetime::FileTime::from_unix_time(mtime_secs, mtime_nanos);
     spawn_blocking(move || {
-      set_path_file_times(&path, atime, mtime).map_err(Into::into)
+      RealFs.utime_sync(
+        &path.as_checked_path(),
+        atime_secs,
+        atime_nanos,
+        mtime_secs,
+        mtime_nanos,
+      )
     })
     .await?
   }
@@ -573,7 +685,11 @@ impl FileSystem for RealFs {
   }
 }
 
-fn mkdir(path: &Path, recursive: bool, mode: Option<u32>) -> FsResult<()> {
+pub(crate) fn mkdir(
+  path: &Path,
+  recursive: bool,
+  mode: Option<u32>,
+) -> FsResult<()> {
   let mut builder = fs::DirBuilder::new();
   builder.recursive(recursive);
   #[cfg(unix)]
@@ -683,7 +799,7 @@ fn lchown(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) -> FsResult<()> {
   Err(FsError::NotSupported)
 }
 
-fn remove(path: &Path, recursive: bool) -> FsResult<()> {
+pub(crate) fn remove(path: &Path, recursive: bool) -> FsResult<()> {
   // TODO: this is racy. This should open fds, and then `unlink` those.
   let metadata = fs::symlink_metadata(path)?;
 
@@ -717,7 +833,13 @@ fn remove(path: &Path, recursive: bool) -> FsResult<()> {
   res.map_err(Into::into)
 }
 
-fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
+/// `label`: the thread asking, an extension's or a sandbox's (see
+/// `ende_permissions::check_labelled_mode`).
+fn copy_file(
+  from: &CheckedPath,
+  to: &CheckedPath,
+  label: Option<&ende_permissions::ThreadLabel>,
+) -> FsResult<()> {
   // Guard against copying a file onto itself. Otherwise the destination is
   // opened with truncation (or unlinked) before the source is read, which
   // silently empties the file. Match `cp` behavior and error instead.
@@ -742,29 +864,37 @@ fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
   // (Ende only.) Copy from the file opened here, checked to be a regular
   // file: a folder is refused rather than cloned whole (with any denied
   // path inside it), and a path swapped after the check can't be copied
-  // instead. This matches `std::fs::copy` on Linux and its error.
-  #[cfg(target_os = "macos")]
+  // instead. The source is opened as a read opens it and the destination
+  // as a write opens or creates it, so each is the file its check matched
+  // rules against (see `verified`); a move of the destination is
+  // `FsError::DestinationMoved`. This matches `std::fs::copy` on Linux and
+  // its error.
+  #[cfg(unix)]
   {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
 
-    let mut from_file = fs::File::open(from)?;
+    let mut from_file = open_with_checked_path(OpenOptions::read(), from)?;
     let from_metadata = from_file.metadata()?;
     if !from_metadata.is_file() {
       return Err(not_a_file_error().into());
     }
 
     let perm = from_metadata.permissions();
-    let open_to = || -> io::Result<fs::File> {
-      let to_file = fs::OpenOptions::new()
+    // (Ende only.) On an extension's or a sandbox's thread a copy keeps the
+    // mode of the file opened here, so an executable copied out of its own
+    // folder is refused as a chmod would be, before anything is created.
+    ende_permissions::check_labelled_mode(label, Some(to), perm.mode())?;
+    let open_to = || -> FsResult<fs::File> {
+      let options = OpenOptions {
+        write: true,
+        create: true,
+        truncate: true,
         // create the file with the correct mode right away
-        .mode(perm.mode())
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(to)?;
+        mode: Some(perm.mode()),
+        ..Default::default()
+      };
+      let to_file = open_with_checked_path(options, to)
+        .map_err(crate::verified::as_destination)?;
       if to_file.metadata()?.is_file() {
         // Set the correct file permissions, in case the file already
         // existed. Don't set the permissions on already existing non-files
@@ -774,23 +904,12 @@ fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
       Ok(to_file)
     };
 
+    #[cfg(target_os = "macos")]
     if from_metadata.len() > 128 * 1024 {
-      let to_str = CString::new(to.as_os_str().as_encoded_bytes())
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-      // SAFETY: `to_str` is a valid C string and `from_file` an open file.
-      unsafe {
-        // Try unlink. If it fails, we are going to try fclonefileat()
-        // anyway.
-        let _ = libc::unlink(to_str.as_ptr());
-        if libc::fclonefileat(
-          from_file.as_raw_fd(),
-          libc::AT_FDCWD,
-          to_str.as_ptr(),
-          0,
-        ) == 0
-        {
-          return Ok(());
-        }
+      use std::os::fd::AsRawFd;
+
+      if clone_file(&from_file, to, perm.mode())? {
+        return Ok(());
       }
       // Cloning failed (another volume, not APFS): fcopyfile() from the
       // same file, as std::fs::copy() does.
@@ -812,27 +931,39 @@ fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
       if ret != 0 {
         return Err(io::Error::last_os_error().into());
       }
+      // (Ende only.) COPYFILE_METADATA copies the source's mode as it is
+      // now: give the copy the one checked above.
+      if to_file.metadata()?.is_file() {
+        to_file.set_permissions(perm.clone())?;
+      }
       return Ok(());
     }
 
-    // A regular copy. fcopyfile() is an overkill for < 128KB files.
-    let mut buf = [0u8; 128 * 1024];
     let mut to_file = open_to()?;
-    loop {
-      let nread = from_file.read(&mut buf)?;
-      if nread == 0 {
-        break;
+    // A regular copy. fcopyfile() is an overkill for < 128KB files.
+    #[cfg(target_os = "macos")]
+    {
+      let mut buf = [0u8; 128 * 1024];
+      loop {
+        let nread = from_file.read(&mut buf)?;
+        if nread == 0 {
+          break;
+        }
+        to_file.write_all(&buf[..nread])?;
       }
-      to_file.write_all(&buf[..nread])?;
     }
+    // From file to file in the kernel where it can (copy_file_range,
+    // sendfile), as std::fs::copy() does.
+    #[cfg(not(target_os = "macos"))]
+    io::copy(&mut from_file, &mut to_file)?;
     Ok(())
   }
 
   // (Ende only.) CopyFileExW refuses a folder too; refuse it first so the
   // error is the one Linux and macOS give.
-  #[cfg(not(target_os = "macos"))]
+  #[cfg(not(unix))]
   {
-    #[cfg(windows)]
+    let _ = label;
     if fs::metadata(from)?.is_dir() {
       return Err(not_a_file_error().into());
     }
@@ -841,9 +972,44 @@ fn copy_file(from: &Path, to: &Path) -> FsResult<()> {
   }
 }
 
+/// Clones `from` to the checked path `to`, replacing what is there (by its
+/// name in its folder where the check resolved it; see `verified`), with
+/// `mode`, the one the copy checked. False where it can't be cloned
+/// (another volume, not APFS).
+#[cfg(target_os = "macos")]
+fn clone_file(from: &fs::File, to: &CheckedPath, mode: u32) -> FsResult<bool> {
+  use std::ffi::CString;
+  use std::os::fd::AsRawFd;
+
+  if crate::verified::applies_by_name(to) {
+    return crate::verified::clone_file(from, to, mode);
+  }
+  let to_str = CString::new(to.as_os_str().as_encoded_bytes())
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+  // SAFETY: `to_str` is a valid C string and `from` an open file.
+  unsafe {
+    // Try unlink. If it fails, we are going to try fclonefileat() anyway.
+    let _ = libc::unlink(to_str.as_ptr());
+    if libc::fclonefileat(from.as_raw_fd(), libc::AT_FDCWD, to_str.as_ptr(), 0)
+      != 0
+    {
+      return Ok(false);
+    }
+    if libc::fchmodat(
+      libc::AT_FDCWD,
+      to_str.as_ptr(),
+      mode as libc::mode_t,
+      libc::AT_SYMLINK_NOFOLLOW,
+    ) != 0
+    {
+      return Err(io::Error::last_os_error().into());
+    }
+  }
+  Ok(true)
+}
+
 /// The error `std::fs::copy` gives on Linux for a source that isn't a
 /// regular file.
-#[cfg(any(target_os = "macos", windows))]
 fn not_a_file_error() -> io::Error {
   io::Error::new(
     io::ErrorKind::InvalidInput,
@@ -940,7 +1106,11 @@ fn cp(from: &Path, to: &Path) -> FsResult<()> {
       fs::create_dir_all(parent)?;
     }
 
-    copy_file(from, to)
+    copy_file(
+      &CheckedPath::unsafe_new(Cow::Borrowed(from)),
+      &CheckedPath::unsafe_new(Cow::Borrowed(to)),
+      None,
+    )
   }
 
   #[cfg(target_os = "macos")]
@@ -1444,7 +1614,7 @@ fn symlink(
   Ok(())
 }
 
-fn truncate(path: &Path, len: u64) -> FsResult<()> {
+pub(crate) fn truncate(path: &Path, len: u64) -> FsResult<()> {
   let mut open_options = fs::OpenOptions::new();
   open_options.write(true);
   // The permission check for truncate is performed no-follow (against the
@@ -1647,7 +1817,12 @@ mod tests {
     fs::create_dir(&from).unwrap();
     fs::write(from.join("a.txt"), "a").unwrap();
 
-    let err = copy_file(&from, &to).unwrap_err();
+    let err = copy_file(
+      &CheckedPath::unsafe_new(Cow::Borrowed(&from)),
+      &CheckedPath::unsafe_new(Cow::Borrowed(&to)),
+      None,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert!(
       fs::symlink_metadata(&to).is_err(),
@@ -1691,7 +1866,12 @@ mod tests {
       let to = tmp.path().join(format!("to_{size}"));
       fs::write(&from, &data).unwrap();
       fs::write(&to, "existing").unwrap();
-      copy_file(&from, &to).unwrap();
+      copy_file(
+        &CheckedPath::unsafe_new(Cow::Borrowed(&from)),
+        &CheckedPath::unsafe_new(Cow::Borrowed(&to)),
+        None,
+      )
+      .unwrap();
       assert_eq!(fs::read(&to).unwrap(), data);
     }
   }

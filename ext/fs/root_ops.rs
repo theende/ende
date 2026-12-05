@@ -50,6 +50,7 @@ use crate::FsRoot;
 use crate::FsRootError;
 use crate::OpenOptions;
 use crate::interface::FileSystemRc;
+use crate::interface::SourceLink;
 use crate::ops::FsOpenOptions;
 use crate::ops::FsOpsError;
 use crate::ops::FsOpsErrorKind;
@@ -165,10 +166,12 @@ impl Needs {
       OpenAccessKind::Read
       | OpenAccessKind::ReadNoFollow
       | OpenAccessKind::ReadNoFollowLeaf => Needs::Read,
-      OpenAccessKind::Write | OpenAccessKind::WriteNoFollow => Needs::Write,
-      OpenAccessKind::ReadWrite | OpenAccessKind::ReadWriteNoFollow => {
-        Needs::ReadWrite
-      }
+      OpenAccessKind::Write
+      | OpenAccessKind::WriteNoFollow
+      | OpenAccessKind::WriteNoFollowLeaf => Needs::Write,
+      OpenAccessKind::ReadWrite
+      | OpenAccessKind::ReadWriteNoFollow
+      | OpenAccessKind::ReadWriteNoFollowLeaf => Needs::ReadWrite,
     }
   }
 
@@ -1521,20 +1524,72 @@ fn resolve_rename(
   Ok(((from_parent, to_parent), paths))
 }
 
+/// What a rename through a root on an extension's or a sandbox's thread
+/// must find at `from` (see [`SourceLink`]): a symlink there is checked
+/// against the thread's own grants, not the root's opener's, as
+/// `Ende.rename()` checks one (see `ops::check_link_target`): the root may
+/// hold a name one of the thread's grants follows. (Ende only.)
+fn rename_source(
+  state: &OpState,
+  (from_parent, to_parent): &(Parent, Parent),
+  from: &Path,
+  api: &str,
+) -> Result<SourceLink, FsOpsError> {
+  #[cfg(unix)]
+  {
+    if ende_permissions::current_thread_label().is_none() {
+      return Ok(SourceLink::Any);
+    }
+    let target = from_parent
+      .dir
+      .link_target(&from_parent.leaf)
+      .map_err(|err| FsOpsError::from(FsError::Io(err)))?;
+    let Some(target) = target else {
+      return Ok(SourceLink::NotALink);
+    };
+    crate::ops::check_link_target(
+      state.borrow::<PermissionsContainer>(),
+      &target,
+      &to_parent.checked,
+      &from.display().to_string(),
+      api,
+    )?;
+    Ok(SourceLink::To(target))
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = (state, from_parent, to_parent, from, api);
+    Ok(SourceLink::Any)
+  }
+}
+
 /// Renames `from`'s leaf to `to`'s. On a labelled thread (`label`, read on
 /// that thread) nothing that configures or holds the app may move in or out
 /// with it (`ende_permissions::check_labelled_rename`), checked where both
-/// names really are, just before the move.
+/// names really are, just before the move; and what is at `from` must be
+/// what `source` says, checked in turn with other labelled moves (see
+/// `verified::move_turn`).
 fn rename_leaves(
   (from_parent, to_parent): (Parent, Parent),
   from: &Path,
   label: Option<&ThreadLabel>,
+  source: &SourceLink,
 ) -> Result<(), FsOpsError> {
   ende_permissions::check_labelled_rename(
     label,
     &from_parent.checked,
     &to_parent.checked,
   )?;
+  #[cfg(unix)]
+  let _turn = crate::verified::move_turn(source);
+  #[cfg(unix)]
+  from_parent.dir.check_source(
+    &from_parent.leaf,
+    &from_parent.checked,
+    source,
+  )?;
+  #[cfg(not(unix))]
+  let _ = source;
   from_parent
     .dir
     .rename_leaf(&from_parent.leaf, &to_parent.dir, &to_parent.leaf)
@@ -1550,15 +1605,15 @@ pub fn op_fs_root_rename_sync(
 ) -> Result<(), FsOpsError> {
   let (from, to) = (Path::new(from), Path::new(to));
   let label = ende_permissions::current_thread_label();
-  run_sync(
-    state,
-    rid,
-    Needs::ReadWrite,
-    "Ende.Root.renameSync()",
-    rename_pre(from, to),
-    |root| resolve_rename(root, from, to),
-    |parents| rename_leaves(parents, from, label.as_ref()),
-  )
+  let api = "Ende.Root.renameSync()";
+  // As run_sync, with the source checked against the thread's grants
+  // between the checks and the act.
+  let root = get_root(state, rid, Needs::ReadWrite, api)?;
+  pre_check(state, rid, &root, rename_pre(from, to), api)?;
+  let (parents, paths) = resolve_rename(&root, from, to)?;
+  check(state, Some(rid), paths, api)?;
+  let source = rename_source(state, &parents, from, api)?;
+  rename_leaves(parents, from, label.as_ref(), &source)
 }
 
 #[op2(stack_trace)]
@@ -1569,16 +1624,22 @@ pub async fn op_fs_root_rename_async(
   #[string] to: String,
 ) -> Result<(), FsOpsError> {
   let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-  let from2 = from.clone();
   let label = ende_permissions::current_thread_label();
-  run_async(
-    state,
-    rid,
-    Needs::ReadWrite,
-    "Ende.Root.rename()",
-    rename_pre(&from, &to),
-    move |root| resolve_rename(root, &from, &to),
-    move |parents| rename_leaves(parents, &from2, label.as_ref()),
-  )
+  let api = "Ende.Root.rename()";
+  // As run_async, with the source checked against the thread's grants on
+  // this thread between the checks and the act.
+  let root = get_root(&state.borrow(), rid, Needs::ReadWrite, api)?;
+  pre_check(&state.borrow(), rid, &root, rename_pre(&from, &to), api)?;
+  let (resolved, from) = spawn_blocking(move || {
+    let resolved = resolve_rename(&root, &from, &to);
+    (resolved, from)
+  })
   .await
+  .map_err(join_error)?;
+  let (parents, paths) = resolved?;
+  check(&state.borrow(), Some(rid), paths, api)?;
+  let source = rename_source(&state.borrow(), &parents, &from, api)?;
+  spawn_blocking(move || rename_leaves(parents, &from, label.as_ref(), &source))
+    .await
+    .map_err(join_error)?
 }

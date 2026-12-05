@@ -61,6 +61,32 @@
         }
       ]
     },
+    // The same swap while the main thread makes, removes, renames, links,
+    // truncates, chmods, chowns, utimes and copies paths in `d/x/a` through
+    // each API (flip_mutate.ts puts back what they take from the real
+    // folder): `d/secret`, where writes are denied, must be left as it was.
+    // Unscoped access, which Ende.symlink needs.
+    "mutations_never_change_the_denied_folder": {
+      "if": "unix",
+      "steps": [
+        {
+          "args": "run --quiet --no-config -A setup.ts",
+          "output": ""
+        },
+        {
+          "args": [
+            "eval",
+            "--no-config",
+            "for (const a of ['d/secret', 'd/x/a']) { Deno.mkdirSync(`${a}/dir`); Deno.writeTextFileSync(`${a}/dir/g`, a); } Deno.writeTextFileSync('d/pub', 'pub')"
+          ],
+          "output": ""
+        },
+        {
+          "args": "run --quiet --no-config --allow-read --allow-write --deny-write=d/secret race_mutate.ts 3000",
+          "output": "never changed the denied folder\n"
+        }
+      ]
+    },
     // A Worker points the symlink `d/y` at `d/x` and at a folder whose `a`
     // links into `d/secret` in turn, while the main thread imports
     // `d/y/a/f.json`, `d/y/a/f` (as text and bytes) and `d/y/a/m.js`,
