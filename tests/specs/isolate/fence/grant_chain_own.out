@@ -1,0 +1,14 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+save out/f (temp file renamed over it): ok
+rotate out/log: ok
+rename out/a out/c: ok
+rename out/withlink out/withlink2: ok
+rename out/outlink out/outlink2: NotCapable
+rename out2 out3: ok
+save nest/sub/linked (temp file renamed over it): ok
+rename nest/sub/x nest/y: ok
+rename nest/sub nest/sub2: ok
+rename nest/sub2 nest/sub: ok
+rotate out/sub (linked leads into it): ok
+write linked: ok
+outside file unchanged: true

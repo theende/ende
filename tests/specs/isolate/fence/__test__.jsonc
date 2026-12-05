@@ -49,6 +49,100 @@
       "args": "run --quiet -A --config grant_link.json relink_by_app.ts",
       "output": "relink_by_app.out"
     },
+    // A sandbox can't swap a folder on the path a grant follows for one
+    // holding a link the app made to a file outside its grants: moving a
+    // folder checks every link in it where it will lead from its new
+    // place, as moving a link checks the link. Here `linked` -> `out/in`
+    // -> `out/sub/data`, and `out/sub` is swapped.
+    "grant_chain_swapped_by_a_folder_move": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts chain",
+      "output": "grant_chain_chain.out"
+    },
+    // The same when the app's own grant link leads into the sandbox's folder.
+    "grant_link_into_the_sandbox_folder": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts into",
+      "output": "grant_chain_into.out"
+    },
+    // The same when the sandbox stages the swap before the app points its
+    // grant link there.
+    "swap_staged_before_the_app_re_points": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts staged",
+      "output": "grant_chain_staged.out"
+    },
+    // The same for a grant inside another: the folder holding the inner
+    // grant's name swapped, holding an absolute or a relative link out, or
+    // staged before that folder exists, or through a root or an async rename.
+    "nested_grant_folder_swapped": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts nested",
+      "output": "grant_chain_nested.out"
+    },
+    "nested_grant_folder_swapped_by_a_relative_link": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts nested_relative",
+      "output": "grant_chain_nested_relative.out"
+    },
+    "nested_grant_ancestor_staged": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts ancestor",
+      "output": "grant_chain_ancestor.out"
+    },
+    "nested_grant_folder_swapped_through_a_root": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts root",
+      "output": "grant_chain_root.out"
+    },
+    "nested_grant_folder_swapped_by_an_async_rename": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts async",
+      "output": "grant_chain_async.out"
+    },
+    // A sandbox can't move or hard-link a link to a folder at all: the
+    // folder may hold a link out, and the path may go on from it with `..`.
+    "grant_folder_replaced_by_a_link_to_a_folder": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts folder_links",
+      "output": "grant_chain_folder_links.out"
+    },
+    "grant_folder_replaced_by_a_hard_link_to_a_link_to_a_folder": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts folder_link_linked",
+      "output": "grant_chain_folder_link_linked.out"
+    },
+    // A grant link whose target climbs with `..` gives a sandbox nothing:
+    // the folder the `..` leaves could become a link to another folder, by
+    // a moved folder holding a link that leads to a folder only from its
+    // new place (refused too), or by a dangling link the sandbox moves there
+    // and then makes a folder of. The same when the app points the grant
+    // link through `..` after the sandbox started.
+    "grant_link_climbing_through_a_moved_folder": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts climb_moved",
+      "output": "grant_chain_climb_moved.out"
+    },
+    "grant_link_climbing_through_a_dangling_link": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts climb_dangling",
+      "output": "grant_chain_climb_dangling.out"
+    },
+    "grant_link_re_pointed_through_dot_dot": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts climb_repointed",
+      "output": "grant_chain_climb_repointed.out"
+    },
+    // What a sandbox does with its own data still works: saving over a
+    // file, rotating a log, moving its folders, links into its grants
+    // included, and renaming a grant folder. Moving a folder that holds a
+    // link the app made to a file outside its grants (`out/outlink`) is
+    // refused, wherever it would land.
+    "sandbox_moves_its_own_data": {
+      "if": "unix",
+      "args": "run --quiet -A --unstable-fs --config grant_chain.json grant_chain.ts own",
+      "output": "grant_chain_own.out"
+    },
     // A write grant that holds a file Ende reads to set up the run is
     // refused: the import map the config names, an env file.
     "grant_holding_the_configured_import_map": {

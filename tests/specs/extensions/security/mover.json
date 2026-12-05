@@ -1,0 +1,11 @@
+{
+  "extensions": {
+    "@sec/mover": {
+      "source": "./ext_mover/mod.ts",
+      "permissions": {
+        "read": ["./nest", "./nest/sub/linked"],
+        "write": ["./nest", "./nest/sub/linked"]
+      }
+    }
+  }
+}

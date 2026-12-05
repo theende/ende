@@ -1,0 +1,8 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+rename out/sub out/old: ok
+rename out/dirlink out/sub: NotCapable
+rename nest/sub nest/old: ok
+rename nest/dirlink nest/sub: NotCapable
+write linked: NotFound
+write nest/sub/linked: NotFound
+outside file unchanged: true

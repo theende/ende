@@ -111,6 +111,62 @@ fn denied_message(
   name: &'static str,
   state: PermissionState,
 ) -> String {
+  let message = labelled_or_app_denied_message(access, name, state);
+  // (Ende only.) Say so when no grant of this thread's could follow the
+  // path (see [`walk_grant`]).
+  match current_thread_label()
+    .and_then(|_| quoted(access))
+    .and_then(climbing_link_note)
+  {
+    Some(note) => format!("{message}. {note}"),
+    None => message,
+  }
+}
+
+thread_local! {
+  /// (Ende only.) The grants, as written, that this thread's checks found
+  /// following a symlink that climbs with `..` (see [`walk_grant`]),
+  /// for a denial to say why.
+  static CLIMBING_GRANTS: std::cell::RefCell<Vec<PathBuf>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Why an extension's or a sandbox's grant holding `path` as written gives
+/// nothing: it follows a symlink whose target climbs with `..` (see
+/// [`walk_grant`]). Only words an error message.
+fn climbing_link_note(path: &str) -> Option<String> {
+  #[allow(clippy::disallowed_methods, reason = "only words an error message")]
+  let path = std::env::current_dir().ok()?.join(path);
+  CLIMBING_GRANTS.with(|grants| {
+    grants.borrow().iter().find_map(|grant| {
+      if !path.starts_with(grant) {
+        return None;
+      }
+      let GrantWalk::Climbs(found) = walk_grant(grant) else {
+        return None;
+      };
+      Some(match found {
+        Some((link, target)) => format!(
+          "Its grant \"{}\" leads through \"{}\", a symlink whose target \"{}\" climbs with \"..\", and no sandbox or extension may use a grant that follows such a link",
+          grant.display(),
+          link.display(),
+          target.display()
+        ),
+        None => format!(
+          "Its grant \"{}\" follows more than 40 symlinks, so no sandbox or extension may use it",
+          grant.display()
+        ),
+      })
+    })
+  })
+}
+
+/// [`denied_message`] without what it adds.
+fn labelled_or_app_denied_message(
+  access: &str,
+  name: &'static str,
+  state: PermissionState,
+) -> String {
   if let Some(rule) = current_sandbox_label() {
     return sandbox_denied_message(&rule, access, name, state);
   }
@@ -950,16 +1006,52 @@ fn labelled_write_recheck<'a>(
 /// folder); and when `to` holds one of those protected paths, existing or
 /// not (a folder staged onto the missing parent of one). `label` is the
 /// thread's, read on it: the folder may be walked on another thread.
-/// (Ende only: Deno has no labelled threads.)
+///
+/// When `from` is a folder, returns the symlinks in it, at any depth, for
+/// the caller to check where each will lead from its new place; `None`
+/// when it isn't one (or on the app's thread). (Ende only: Deno has no
+/// labelled threads.)
 pub fn check_labelled_rename(
   label: Option<&ThreadLabel>,
   from: &Path,
   to: &Path,
-) -> Result<(), PermissionCheckError> {
+) -> Result<Option<Vec<HeldLink>>, PermissionCheckError> {
   let Some(label) = label else {
-    return Ok(());
+    return Ok(None);
   };
   rename_denial(label, &prepared_guard().unwrap_or_default(), from, to)
+}
+
+/// A symlink in a folder an extension or a sandbox moves (see
+/// [`check_labelled_rename`]). (Ende only.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldLink {
+  /// Its path inside the folder.
+  pub within: PathBuf,
+  /// Its target, as stored in the link.
+  pub target: PathBuf,
+}
+
+/// The denial of a move of `from` to `to` on the thread of `label` (an
+/// extension's or a sandbox's), for `reason`, worded as
+/// [`check_labelled_rename`] words one. (Ende only.)
+pub fn labelled_move_denial(
+  label: &ThreadLabel,
+  from: &Path,
+  to: &Path,
+  reason: &str,
+) -> PermissionCheckError {
+  let access = format!("write access to \"{}\"", to.display());
+  PermissionCheckError::PermissionDenied(PermissionDeniedError {
+    custom_message: Some(format!(
+      "{}: Requires {access} to move \"{}\" there, but {reason}, so no sandbox or extension may move it",
+      label.name(),
+      from.display()
+    )),
+    access,
+    name: "write",
+    state: PermissionState::Denied,
+  })
 }
 
 /// [`check_labelled_rename`] against `guard`.
@@ -968,22 +1060,9 @@ fn rename_denial(
   guard: &PreparedGuard,
   from: &Path,
   to: &Path,
-) -> Result<(), PermissionCheckError> {
-  let deny = |reason: String| {
-    let access = format!("write access to \"{}\"", to.display());
-    Err(PermissionCheckError::PermissionDenied(
-      PermissionDeniedError {
-        custom_message: Some(format!(
-          "{}: Requires {access} to move \"{}\" there, but {reason}, so no sandbox or extension may move it",
-          label.name(),
-          from.display()
-        )),
-        access,
-        name: "write",
-        state: PermissionState::Denied,
-      },
-    ))
-  };
+) -> Result<Option<Vec<HeldLink>>, PermissionCheckError> {
+  let deny =
+    |reason: String| Err(labelled_move_denial(label, from, to, &reason));
   let forms_of = |path: &Path| {
     [absolute_path(path), resolve_write_path(path)]
       .into_iter()
@@ -1021,41 +1100,51 @@ fn rename_denial(
     }
   }
   let code_too = !within_own_folder(guard, label, &to_forms);
-  if let Some(found) = config_in_folder(from, code_too) {
-    return deny(format!(
-      "it holds {}, a config file or lockfile Ende looks for (by any spelling), a file Ende could load as code or an executable file (outside its own folder), or a link it can't look into",
-      found.display()
-    ));
-  }
-  Ok(())
+  config_in_folder(from, code_too).or_else(|found| deny(format!(
+    "it holds {}, a config file or lockfile Ende looks for (by any spelling), a file Ende could load as code or an executable file (outside its own folder), or a link it can't look into",
+    found.display()
+  )))
 }
 
 /// The first entry in the folder `dir` (if it is one, not followed if it
 /// is a symlink), at any depth, whose name is a config or lockfile name,
-/// or that is a symlink to a folder or to such a name. A folder that can't
-/// be read counts as one too: it fails closed.
+/// or that is a symlink to a folder or to such a name, as `Err`. A folder
+/// that can't be read counts as one too, and so does a link that can't be
+/// read or leads nowhere: it fails closed.
 ///
 /// With `code_too` (a move out of the thread's own folder), also the first
 /// file whose name is that of a code file, or that is executable on Unix:
 /// moving it out would make code where the thread may only write data. A
 /// moved file (not a folder) is checked for its executable bit.
+///
+/// Otherwise the symlinks the folder holds, at any depth, by name (see
+/// [`check_labelled_rename`]); `None` when `dir` isn't a folder.
 #[allow(clippy::disallowed_methods, reason = "walks the folder being moved")]
-fn config_in_folder(dir: &Path, code_too: bool) -> Option<PathBuf> {
-  let metadata = std::fs::symlink_metadata(dir).ok()?;
+fn config_in_folder(
+  dir: &Path,
+  code_too: bool,
+) -> Result<Option<Vec<HeldLink>>, PathBuf> {
+  let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+    return Ok(None);
+  };
   let is_code = |path: &Path, metadata: &std::fs::Metadata| {
     code_too && (is_code_file_name(path) || is_executable(metadata))
   };
   if !metadata.is_dir() {
     // A file's own new name is checked as a write of `to`.
-    return (code_too && is_executable(&metadata)).then(|| dir.to_path_buf());
+    if code_too && is_executable(&metadata) {
+      return Err(dir.to_path_buf());
+    }
+    return Ok(None);
   }
+  let mut links = Vec::new();
   let mut pending = vec![dir.to_path_buf()];
   while let Some(folder) = pending.pop() {
     let Ok(entries) = std::fs::read_dir(&folder) else {
-      return Some(folder);
+      return Err(folder);
     };
     let Ok(mut entries) = entries.collect::<Result<Vec<_>, _>>() else {
-      return Some(folder);
+      return Err(folder);
     };
     // By name, so the entry a refusal names is the same on every file system
     // (APFS lists folders sorted, ext4 doesn't). (Ende only.)
@@ -1063,17 +1152,17 @@ fn config_in_folder(dir: &Path, code_too: bool) -> Option<PathBuf> {
     for entry in entries {
       let path = entry.path();
       if is_config_name(&path) {
-        return Some(path);
+        return Err(path);
       }
       let Ok(kind) = entry.file_type() else {
-        return Some(path);
+        return Err(path);
       };
       if code_too && kind.is_file() {
         let Ok(metadata) = entry.metadata() else {
-          return Some(path);
+          return Err(path);
         };
         if is_code(&path, &metadata) {
-          return Some(path);
+          return Err(path);
         }
       }
       if kind.is_symlink() {
@@ -1084,14 +1173,23 @@ fn config_in_folder(dir: &Path, code_too: bool) -> Option<PathBuf> {
               && (is_code_file_name(&path) || is_code_file_name(target)))
             || std::fs::metadata(target).is_ok_and(|m| m.is_dir())
         }) {
-          return Some(path);
+          return Err(path);
         }
+        let (Ok(within), Ok(target)) =
+          (path.strip_prefix(dir), std::fs::read_link(&path))
+        else {
+          return Err(path);
+        };
+        links.push(HeldLink {
+          within: within.to_path_buf(),
+          target,
+        });
       } else if kind.is_dir() {
         pending.push(path);
       }
     }
   }
-  None
+  Ok(Some(links))
 }
 
 /// Whether a file has an executable bit set (Unix only).
@@ -2709,6 +2807,135 @@ impl<'a> ResolvedImport<'a> {
   }
 }
 
+/// What [`walk_grant`] found. (Ende only.)
+#[derive(Debug, PartialEq, Eq)]
+enum GrantWalk {
+  /// Where the grant leads, as [`real_comparison_path`] resolves a path
+  /// (before its comparison form): the longest part of it that resolves,
+  /// the rest as written. No link on the way climbs.
+  Leads(PathBuf),
+  /// The first link on the way whose target as stored has a `..`
+  /// component, with that target; `None` past 40 links (fails closed).
+  Climbs(Option<(PathBuf, PathBuf)>),
+}
+
+/// Follows `path` (absolute, normalized) link by link as the OS follows
+/// it, reading each link once, and tells where it leads or that a link on
+/// the way climbs with `..` (see [`GrantWalk`]). (Ende only.) An
+/// extension's or a sandbox's grant that follows such a link gives it
+/// nothing (user decision 2026-12-04): where `..` leads depends on whether
+/// the folder before it is a link, and every folder its grants may write
+/// could be made one (a link moved there, or a dangling link's target made
+/// a folder), so it could lead anywhere. Checked each time the grant is
+/// used, so a link the app points there later counts.
+///
+/// A link that doesn't resolve (dangling, or through a file) isn't
+/// followed: the rest of the path is joined as written from the folder
+/// holding it, as `canonicalize` of the longest resolving part does. Its
+/// target is still read, so one that climbs counts.
+#[allow(clippy::disallowed_methods, reason = "where a grant leads")]
+fn walk_grant(path: &Path) -> GrantWalk {
+  let parts = |path: &Path| {
+    path
+      .components()
+      .rev()
+      .map(|part| part.as_os_str().to_os_string())
+      .collect::<Vec<_>>()
+  };
+  let written = path
+    .components()
+    .map(|part| part.as_os_str().to_os_string())
+    .collect::<Vec<_>>();
+  let mut resolved = PathBuf::new();
+  let mut links = 0;
+  for (index, part) in written.iter().enumerate() {
+    // This written part, its links followed from `resolved`, which holds
+    // no link: a `..` there is the folder's own parent.
+    let mut current = resolved.clone();
+    let mut pending = vec![part.clone()];
+    let mut found = true;
+    while let Some(part) = pending.pop() {
+      if part == "." {
+        continue;
+      }
+      if part == ".." {
+        current.pop();
+        continue;
+      }
+      current.push(&part);
+      let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+        found = false;
+        break;
+      };
+      if !metadata.is_symlink() {
+        continue;
+      }
+      let Ok(target) = std::fs::read_link(&current) else {
+        found = false;
+        break;
+      };
+      if target
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+      {
+        return GrantWalk::Climbs(Some((current, target)));
+      }
+      links += 1;
+      if links > 40 {
+        return GrantWalk::Climbs(None);
+      }
+      current.pop();
+      pending.extend(parts(&target));
+    }
+    if !found {
+      return GrantWalk::Leads(
+        written[index..]
+          .iter()
+          .fold(resolved, |path, part| path.join(part)),
+      );
+    }
+    resolved = current;
+  }
+  GrantWalk::Leads(resolved)
+}
+
+/// Tests: what runs between a grant's resolution and its walk in
+/// `real_path_also`, for the grant given (see
+/// [`set_between_grant_resolutions`]).
+#[cfg(test)]
+#[allow(clippy::type_complexity, reason = "a test hook")]
+static BETWEEN_GRANT_RESOLUTIONS: std::sync::Mutex<
+  Option<(PathBuf, Box<dyn FnOnce() + Send>)>,
+> = std::sync::Mutex::new(None);
+
+/// Tests: runs `hook` between the next resolution of the grant `grant`
+/// and its walk.
+#[cfg(all(test, unix))]
+fn set_between_grant_resolutions(
+  grant: PathBuf,
+  hook: Box<dyn FnOnce() + Send>,
+) {
+  *BETWEEN_GRANT_RESOLUTIONS.lock().unwrap() = Some((grant, hook));
+}
+
+/// Tests: see [`set_between_grant_resolutions`].
+#[cfg(test)]
+fn between_grant_resolutions(grant: &Path) {
+  let hook = {
+    let mut hook = BETWEEN_GRANT_RESOLUTIONS.lock().unwrap();
+    match hook.take() {
+      Some((at, hook)) if at == grant => Some(hook),
+      other => {
+        *hook = other;
+        None
+      }
+    }
+  };
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
 /// `path` (absolute) with every symlink on it followed by reading the link,
 /// so a link whose target doesn't exist (yet), which `canonicalize` can't
 /// resolve, still counts as its target. Past the target's first missing
@@ -2979,8 +3206,40 @@ impl PathQueryDescriptor<'_> {
     let Some(path) = self.real_path() else {
       return false;
     };
-    real_comparison_path(&base.path, base.is_windows_device_path)
-      .is_some_and(|base| matches(&path, &base))
+    let real_base =
+      real_comparison_path(&base.path, base.is_windows_device_path);
+    // (Ende only.) A grant that follows a symlink whose target climbs with
+    // `..` gives nothing here (see [`walk_grant`]). Only a grant that
+    // resolves elsewhere than as written, or names a link, is walked.
+    #[allow(clippy::disallowed_methods, reason = "where a grant leads")]
+    let follows_links = real_base.as_ref() != Some(&base.cmp_path)
+      || std::fs::symlink_metadata(&base.path).is_ok_and(|m| m.is_symlink());
+    if follows_links {
+      #[cfg(test)]
+      between_grant_resolutions(&base.path);
+      match walk_grant(&base.path) {
+        GrantWalk::Climbs(_) => {
+          CLIMBING_GRANTS.with(|grants| {
+            let mut grants = grants.borrow_mut();
+            if !grants.contains(&base.path) {
+              grants.push(base.path.clone());
+            }
+          });
+          return false;
+        }
+        // Only the walk saw whether the links climb, so the grant must
+        // lead where the walk led: it may have changed since it resolved.
+        // (Off Unix `canonicalize` gives forms the walk doesn't.)
+        GrantWalk::Leads(walked)
+          if cfg!(unix)
+            && real_base.as_ref() != Some(&comparison_path(&walked)) =>
+        {
+          return false;
+        }
+        GrantWalk::Leads(_) => {}
+      }
+    }
+    real_base.is_some_and(|base| matches(&path, &base))
       || (self.real_keeps_leaf
         && !base.is_windows_device_path
         && leaf_comparison_path(&base.path)
@@ -9931,7 +10190,9 @@ mod tests {
     });
     let label = ThreadLabel::Sandbox("mine".to_string());
     let rename = |from: &Path, to: &Path| {
-      rename_denial(&label, &guard, from, to).map_err(|err| err.to_string())
+      rename_denial(&label, &guard, from, to)
+        .map(drop)
+        .map_err(|err| err.to_string())
     };
     // A config name at any depth, in any case, stays where it is.
     let config = rename(&staged, &dir.join("member")).unwrap_err();
@@ -9952,7 +10213,9 @@ mod tests {
       ..Default::default()
     });
     let rename = |from: &Path, to: &Path| {
-      rename_denial(&label, &guard, from, to).map_err(|err| err.to_string())
+      rename_denial(&label, &guard, from, to)
+        .map(drop)
+        .map_err(|err| err.to_string())
     };
     assert_eq!(rename(&own.join("gen"), &own.join("gen2")), Ok(()));
     let out = rename(&own.join("gen"), &dir.join("gen")).unwrap_err();
@@ -17175,6 +17438,73 @@ mod tests {
     ];
     set_thread_label(None);
     assert_eq!(results, [true, true, true, true, false, false]);
+  }
+
+  /// A sandbox's grant is judged by one walk of its links: the `..` in
+  /// them and where it leads. One re-pointed between its resolution and
+  /// its walk (here from a link climbing out of the grants to a clean one
+  /// into them) leads elsewhere than it resolved, and gives nothing. A
+  /// chain longer than 40 links gives nothing either.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_grant_re_pointed_between_its_resolution_and_its_walk_gives_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    for folder in ["out/a", "elsewhere"] {
+      std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::fs::write(dir.join("out/f"), "in").unwrap();
+    std::fs::write(dir.join("elsewhere/f"), "outside").unwrap();
+    let linked = dir.join("linked");
+    std::os::unix::fs::symlink(dir.join("out/a/../../elsewhere/f"), &linked)
+      .unwrap();
+    // `long` -> `l1` -> ... -> `l41` -> `out/f`.
+    std::os::unix::fs::symlink(dir.join("out/f"), dir.join("l41")).unwrap();
+    for n in (0..41).rev() {
+      let at = if n == 0 {
+        "long".to_string()
+      } else {
+        format!("l{n}")
+      };
+      std::os::unix::fs::symlink(format!("l{}", n + 1), dir.join(at)).unwrap();
+    }
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let grant = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_write: Some(vec![grant("linked"), grant("long"), grant("out")]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), permissions);
+    let write = |name: &str| {
+      perms
+        .check_open(Cow::Owned(dir.join(name)), OpenAccessKind::Write, None)
+        .is_ok()
+    };
+    let flipped = linked.clone();
+    let clean = dir.join("out/f");
+    set_between_grant_resolutions(
+      linked.clone(),
+      Box::new(move || {
+        std::fs::remove_file(&flipped).unwrap();
+        std::os::unix::fs::symlink(&clean, &flipped).unwrap();
+      }),
+    );
+    set_thread_label(Some(ThreadLabel::Sandbox("grant-walk".to_string())));
+    let results = [write("linked"), write("linked"), write("long")];
+    set_thread_label(None);
+    assert_eq!(results, [false, true, false]);
+    // Past 40 links the walk gives up refusing, whatever the OS allows.
+    assert_eq!(walk_grant(&dir.join("long")), GrantWalk::Climbs(None));
+    assert_eq!(
+      walk_grant(&dir.join("l2")),
+      GrantWalk::Leads(dir.join("out/f"))
+    );
   }
 
   #[test]

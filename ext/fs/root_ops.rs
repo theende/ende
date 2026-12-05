@@ -1525,75 +1525,107 @@ fn resolve_rename(
 }
 
 /// What a rename through a root on an extension's or a sandbox's thread
-/// must find at `from` (see [`SourceLink`]): a symlink there is checked
-/// against the thread's own grants, not the root's opener's, as
-/// `Ende.rename()` checks one (see `ops::check_link_target`): the root may
-/// hold a name one of the thread's grants follows. (Ende only.)
+/// must find at `from` (see [`SourceLink`]), checked where both names
+/// really are as `Ende.rename()` checks a move (see
+/// `ops::check_moved_source`): nothing that configures or holds the app
+/// moves in or out with it, and a symlink there or in a folder there is
+/// checked against the thread's own grants, not the root's opener's: the
+/// root may hold a path one of the thread's grants follows. (Ende only.)
 fn rename_source(
   state: &OpState,
+  parents: &(Parent, Parent),
+  api: &str,
+) -> Result<SourceLink, FsOpsError> {
+  let Some(label) = ende_permissions::current_thread_label() else {
+    return Ok(SourceLink::Any);
+  };
+  labelled_rename_source(
+    state.borrow::<PermissionsContainer>(),
+    &label,
+    parents,
+    api,
+  )
+}
+
+/// [`rename_source`] on the thread of `label`, whose grants `permissions`
+/// are.
+fn labelled_rename_source(
+  permissions: &PermissionsContainer,
+  label: &ThreadLabel,
   (from_parent, to_parent): &(Parent, Parent),
-  from: &Path,
   api: &str,
 ) -> Result<SourceLink, FsOpsError> {
   #[cfg(unix)]
   {
-    if ende_permissions::current_thread_label().is_none() {
-      return Ok(SourceLink::Any);
-    }
-    let target = from_parent
-      .dir
-      .link_target(&from_parent.leaf)
-      .map_err(|err| FsOpsError::from(FsError::Io(err)))?;
-    let Some(target) = target else {
-      return Ok(SourceLink::NotALink);
-    };
-    crate::ops::check_link_target(
-      state.borrow::<PermissionsContainer>(),
-      &target,
+    crate::ops::check_moved_source(
+      permissions,
+      label,
+      &from_parent.checked,
       &to_parent.checked,
-      &from.display().to_string(),
       api,
-    )?;
-    Ok(SourceLink::To(target))
+      || Ok(from_parent.dir.link_target(&from_parent.leaf)?),
+    )
+    .map_err(|err| match err {
+      FsError::PermissionCheck(err) => err.into(),
+      err => FsOpsError::from(err),
+    })
   }
   #[cfg(not(unix))]
   {
-    let _ = (state, from_parent, to_parent, from, api);
+    let _ = (permissions, api);
+    ende_permissions::check_labelled_rename(
+      Some(label),
+      &from_parent.checked,
+      &to_parent.checked,
+    )?;
     Ok(SourceLink::Any)
   }
 }
 
-/// Renames `from`'s leaf to `to`'s. On a labelled thread (`label`, read on
-/// that thread) nothing that configures or holds the app may move in or out
-/// with it (`ende_permissions::check_labelled_rename`), checked where both
-/// names really are, just before the move; and what is at `from` must be
-/// what `source` says, checked in turn with other labelled moves (see
-/// `verified::move_turn`).
+/// Renames `from`'s leaf to `to`'s, if what is at `from` is what `source`
+/// says (see [`rename_source`]), checked in turn with other labelled moves
+/// (see `verified::move_turn`). `false` when it isn't (another labelled
+/// move landed since the look): nothing is moved, for the op to look again.
 fn rename_leaves(
-  (from_parent, to_parent): (Parent, Parent),
+  (from_parent, to_parent): &(Parent, Parent),
   from: &Path,
-  label: Option<&ThreadLabel>,
   source: &SourceLink,
-) -> Result<(), FsOpsError> {
-  ende_permissions::check_labelled_rename(
-    label,
-    &from_parent.checked,
-    &to_parent.checked,
-  )?;
+) -> Result<bool, FsOpsError> {
   #[cfg(unix)]
   let _turn = crate::verified::move_turn(source);
   #[cfg(unix)]
-  from_parent.dir.check_source(
+  match from_parent.dir.check_source(
     &from_parent.leaf,
     &from_parent.checked,
     source,
-  )?;
+  ) {
+    Err(FsError::Moved(_)) => return Ok(false),
+    result => result?,
+  }
   #[cfg(not(unix))]
   let _ = source;
   from_parent
     .dir
     .rename_leaf(&from_parent.leaf, &to_parent.dir, &to_parent.leaf)
-    .map_err(named("rename", from))
+    .map_err(named("rename", from))?;
+  Ok(true)
+}
+
+/// [`rename_leaves`] with what `look` (see [`rename_source`]) says must be
+/// at `from`, looked at once more if another labelled move landed between
+/// the look and the act, as `Ende.rename()` checks a moved path once more;
+/// then the move fails as one whose path changed.
+fn rename_looking_again(
+  parents: &(Parent, Parent),
+  from: &Path,
+  mut look: impl FnMut(&(Parent, Parent)) -> Result<SourceLink, FsOpsError>,
+) -> Result<(), FsOpsError> {
+  for _ in 0..2 {
+    if rename_leaves(parents, from, &look(parents)?)? {
+      return Ok(());
+    }
+  }
+  Err(FsError::Moved(parents.0.checked.clone()).into())
 }
 
 #[op2(fast, stack_trace)]
@@ -1604,7 +1636,6 @@ pub fn op_fs_root_rename_sync(
   #[string] to: &str,
 ) -> Result<(), FsOpsError> {
   let (from, to) = (Path::new(from), Path::new(to));
-  let label = ende_permissions::current_thread_label();
   let api = "Ende.Root.renameSync()";
   // As run_sync, with the source checked against the thread's grants
   // between the checks and the act.
@@ -1612,8 +1643,9 @@ pub fn op_fs_root_rename_sync(
   pre_check(state, rid, &root, rename_pre(from, to), api)?;
   let (parents, paths) = resolve_rename(&root, from, to)?;
   check(state, Some(rid), paths, api)?;
-  let source = rename_source(state, &parents, from, api)?;
-  rename_leaves(parents, from, label.as_ref(), &source)
+  rename_looking_again(&parents, from, |parents| {
+    rename_source(state, parents, api)
+  })
 }
 
 #[op2(stack_trace)]
@@ -1624,7 +1656,6 @@ pub async fn op_fs_root_rename_async(
   #[string] to: String,
 ) -> Result<(), FsOpsError> {
   let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-  let label = ende_permissions::current_thread_label();
   let api = "Ende.Root.rename()";
   // As run_async, with the source checked against the thread's grants on
   // this thread between the checks and the act.
@@ -1636,10 +1667,118 @@ pub async fn op_fs_root_rename_async(
   })
   .await
   .map_err(join_error)?;
-  let (parents, paths) = resolved?;
+  let (mut parents, paths) = resolved?;
   check(&state.borrow(), Some(rid), paths, api)?;
-  let source = rename_source(&state.borrow(), &parents, &from, api)?;
-  spawn_blocking(move || rename_leaves(parents, &from, label.as_ref(), &source))
+  // As rename_looking_again, looking on this thread and acting on the
+  // blocking pool.
+  let mut from = from;
+  for _ in 0..2 {
+    let source = rename_source(&state.borrow(), &parents, api)?;
+    let (renamed, back) = spawn_blocking(move || {
+      (rename_leaves(&parents, &from, &source), (parents, from))
+    })
     .await
-    .map_err(join_error)?
+    .map_err(join_error)?;
+    if renamed? {
+      return Ok(());
+    }
+    (parents, from) = back;
+  }
+  Err(FsError::Moved(parents.0.checked.clone()).into())
+}
+
+#[cfg(all(test, unix))]
+#[allow(
+  clippy::disallowed_types,
+  reason = "PermissionsContainer takes a std Arc"
+)]
+mod tests {
+  use std::sync::Arc;
+
+  use ende_permissions::Permissions;
+  use ende_permissions::PermissionsOptions;
+  use ende_permissions::RuntimePermissionDescriptorParser;
+
+  use super::*;
+
+  /// A rename through a root looks at its source once more when another
+  /// labelled move lands between its look and its act (here a link moved
+  /// into the folder it moves, fine from `out/x/box`, out of the grants
+  /// from `out/box`), and refuses then; with no move in between it renames
+  /// with one look.
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_root_rename_looks_again_when_a_move_lands_in_between() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _turn = crate::verified::TEST_TURN
+      .lock()
+      .unwrap_or_else(|err| err.into_inner());
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    let out = real.join("out");
+    std::fs::create_dir_all(out.join("x/box")).unwrap();
+    std::fs::create_dir_all(out.join("y/box")).unwrap();
+    std::fs::write(out.join("f"), "in").unwrap();
+    std::fs::write(real.join("f"), "outside").unwrap();
+    std::os::unix::fs::symlink("../../f", out.join("l")).unwrap();
+    let grant = vec![out.to_string_lossy().into_owned()];
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(grant.clone()),
+        allow_write: Some(grant),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let label = ThreadLabel::Sandbox("root-looks-again".to_string());
+    let root = FsRoot::open_ambient(&out).unwrap();
+    let rename = |from: &str, to: &str, between: &mut dyn FnMut()| {
+      let (from, to) = (Path::new(from), Path::new(to));
+      let (parents, _) = resolve_rename(&root, from, to).unwrap();
+      let mut looks = 0;
+      let result = rename_looking_again(&parents, from, |parents| {
+        looks += 1;
+        let source = labelled_rename_source(&permissions, &label, parents, "t");
+        if looks == 1 {
+          between();
+        }
+        source
+      });
+      (result.map_err(|err| err.to_string()), looks)
+    };
+    ende_permissions::set_thread_label(Some(label.clone()));
+    let plain = rename("y/box", "y/box2", &mut || {});
+    let raced = rename("x/box", "box", &mut || {
+      let checked = |name: &str| {
+        permissions
+          .check_open_strict(
+            std::borrow::Cow::Owned(out.join(name)),
+            OpenAccessKind::WriteNoFollowLeaf,
+            None,
+          )
+          .unwrap()
+      };
+      RealFs
+        .rename_sync(
+          &checked("l"),
+          &checked("x/box/l"),
+          &SourceLink::To(PathBuf::from("../../f")),
+        )
+        .unwrap();
+    });
+    ende_permissions::set_thread_label(None);
+    assert_eq!(plain, (Ok(()), 1));
+    let (result, looks) = raced;
+    let err = result.expect_err("moved the folder unchecked");
+    assert!(err.contains("box/l\", a link to \"../../f\""), "{err}");
+    assert_eq!(looks, 2);
+    assert!(std::fs::symlink_metadata(out.join("x/box/l")).is_ok());
+    assert!(!out.join("box").exists());
+  }
 }

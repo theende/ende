@@ -718,7 +718,7 @@ pub(crate) fn link_at(
 /// [`move_turn`] until the op has acted: another extension's or sandbox's
 /// rename or link could otherwise put a different link there in between
 /// (one checked from its own destination's folder, where it may lead
-/// somewhere else than from this op's).
+/// somewhere else than from this op's), or into the folder there.
 #[cfg(unix)]
 pub(crate) fn check_source(
   dir: impl std::os::fd::AsFd,
@@ -726,13 +726,30 @@ pub(crate) fn check_source(
   from: &Path,
   source: &SourceLink,
 ) -> FsResult<()> {
-  let found = match source {
-    SourceLink::Any => return Ok(()),
-    SourceLink::NotALink | SourceLink::To(_) => link_at(dir, leaf)?,
-  };
+  if *source == SourceLink::Any {
+    return Ok(());
+  }
+  let dir = dir.as_fd();
+  let stat = nix::sys::stat::fstatat(
+    dir,
+    leaf,
+    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+  )
+  .map_err(io::Error::from)?;
+  let kind = stat.st_mode & libc::S_IFMT;
   let same = match source {
-    SourceLink::To(target) => found.as_ref() == Some(target),
-    SourceLink::NotALink | SourceLink::Any => found.is_none(),
+    SourceLink::Any => true,
+    SourceLink::NotALink => kind != libc::S_IFLNK,
+    SourceLink::File => kind != libc::S_IFLNK && kind != libc::S_IFDIR,
+    SourceLink::Folder(seen) => {
+      kind == libc::S_IFDIR && labelled_moves() == *seen
+    }
+    SourceLink::To(target) => {
+      kind == libc::S_IFLNK
+        && Path::new(
+          &nix::fcntl::readlinkat(dir, leaf).map_err(io::Error::from)?,
+        ) == target
+    }
   };
   if same {
     Ok(())
@@ -741,18 +758,57 @@ pub(crate) fn check_source(
   }
 }
 
+/// How many labelled moves that can carry a link (of a symlink or a
+/// folder: see [`MoveTurn`]) have been made, for a rename of a folder to
+/// tell whether one landed since it walked the folder (see
+/// [`SourceLink::Folder`]).
+#[cfg(unix)]
+static LABELLED_MOVES: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(0);
+
+/// See [`LABELLED_MOVES`]: read before a rename walks the folder it moves.
+#[cfg(unix)]
+pub(crate) fn labelled_moves() -> u64 {
+  LABELLED_MOVES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Every extension's and sandbox's rename or link (told what its source
 /// holds: `source` isn't [`SourceLink::Any`]) holds this from its look at
 /// its source (see [`check_source`]) until it has acted, so none lands
 /// between another's look and act. App threads (`Any`) don't take it.
 #[cfg(unix)]
-pub(crate) fn move_turn(
-  source: &SourceLink,
-) -> Option<std::sync::MutexGuard<'static, ()>> {
+pub(crate) fn move_turn(source: &SourceLink) -> Option<MoveTurn> {
   static MOVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-  (*source != SourceLink::Any)
-    .then(|| MOVES.lock().unwrap_or_else(|err| err.into_inner()))
+  (*source != SourceLink::Any).then(|| MoveTurn {
+    carries_links: matches!(source, SourceLink::To(_) | SourceLink::Folder(_)),
+    _turn: MOVES.lock().unwrap_or_else(|err| err.into_inner()),
+  })
 }
+
+/// A labelled move's turn (see [`move_turn`]). A move of a symlink or a
+/// folder, which may put a link into a folder another rename has walked,
+/// counts in [`labelled_moves`] as its turn ends, still holding it, moved
+/// or not.
+#[cfg(unix)]
+pub(crate) struct MoveTurn {
+  carries_links: bool,
+  _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl Drop for MoveTurn {
+  fn drop(&mut self) {
+    if self.carries_links {
+      LABELLED_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+}
+
+/// Tests: held by each test that sets the labelled write guard or makes
+/// labelled moves: the tests running alongside would see them (a folder
+/// rename looks again when one lands in between; see [`labelled_moves`]).
+#[cfg(all(test, unix))]
+pub(crate) static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Tests: what runs between a move's look at its source and its act, for
 /// the move of the source given (see [`set_before_act`]).
@@ -793,6 +849,12 @@ pub(crate) fn source_link_target(path: &Path) -> FsResult<Option<PathBuf>> {
     return Ok(None);
   };
   Ok(link_at(&dir, leaf)?)
+}
+
+/// Whether `path` leads to a folder now (following symlinks).
+#[cfg(unix)]
+pub(crate) fn is_folder(path: &Path) -> bool {
+  fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Where `path` leads now: its longest existing part resolved, the rest
@@ -2667,6 +2729,7 @@ mod tests {
     use crate::FileSystem;
     use crate::std_fs::RealFs;
 
+    let _turn = TEST_TURN.lock().unwrap_or_else(|err| err.into_inner());
     let t = tree();
     let permissions = t.write_permissions();
     let l = t.at(&["x", "a", "l"]);
@@ -2745,6 +2808,7 @@ mod tests {
     use crate::FileSystem;
     use crate::std_fs::RealFs;
 
+    let _turn = TEST_TURN.lock().unwrap_or_else(|err| err.into_inner());
     let t = tree();
     let permissions = t.write_permissions();
     let a = |name: &str| t.at(&["x", "a", name]);

@@ -1,0 +1,7 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+remove nest/sub: ok
+link nest/dirlink nest/sub: NotCapable
+write nest/sub/linked: NotFound
+chmod nest/sub/linked: NotFound
+utime nest/sub/linked: NotFound
+outside file unchanged: true

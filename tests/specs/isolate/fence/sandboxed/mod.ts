@@ -78,3 +78,238 @@ export function writeThroughLink(): string {
 export function ping(): string {
   return "pong";
 }
+
+// Steps on the paths the grants `linked` and `nest/sub/linked` follow (see
+// grant_chain.ts): each moves something the app made in the sandbox's
+// folders, so the grant would lead to the file outside.
+
+export function swapChain(): string[] {
+  return [
+    attempt("remove linked", () => Ende.removeSync("linked")),
+    attempt("rename out/in linked", () => Ende.renameSync("out/in", "linked")),
+    ...swapUnderLink(),
+  ];
+}
+
+export function swapUnderLink(): string[] {
+  return [
+    ...stageSwap(),
+    ...useLinked(),
+  ];
+}
+
+export function stageSwap(): string[] {
+  return [
+    attempt(
+      "rename out/sub out/old",
+      () => Ende.renameSync("out/sub", "out/old"),
+    ),
+    attempt(
+      "rename out/staging out/sub",
+      () => Ende.renameSync("out/staging", "out/sub"),
+    ),
+  ];
+}
+
+export function useLinked(): string[] {
+  return use("linked");
+}
+
+function use(path: string): string[] {
+  return [
+    attempt(`write ${path}`, () => Ende.writeTextFileSync(path, "moved")),
+    attempt(`chmod ${path}`, () => Ende.chmodSync(path, 0o600)),
+    attempt(`utime ${path}`, () => Ende.utimeSync(path, 5, 5)),
+  ];
+}
+
+export function swapNested(): string[] {
+  return [
+    attempt(
+      "write nest/staging/linked",
+      () => Ende.writeTextFileSync("nest/staging/linked", "direct"),
+    ),
+    attempt(
+      "rename nest/sub nest/old",
+      () => Ende.renameSync("nest/sub", "nest/old"),
+    ),
+    attempt(
+      "rename nest/staging nest/sub",
+      () => Ende.renameSync("nest/staging", "nest/sub"),
+    ),
+    ...use("nest/sub/linked"),
+  ];
+}
+
+export function stageAncestor(): string[] {
+  return [
+    attempt(
+      "rename nest/staging nest/sub",
+      () => Ende.renameSync("nest/staging", "nest/sub"),
+    ),
+    ...use("nest/sub/linked"),
+  ];
+}
+
+export function replaceByFolderLinks(): string[] {
+  return [
+    attempt(
+      "rename out/sub out/old",
+      () => Ende.renameSync("out/sub", "out/old"),
+    ),
+    attempt(
+      "rename out/dirlink out/sub",
+      () => Ende.renameSync("out/dirlink", "out/sub"),
+    ),
+    attempt(
+      "rename nest/sub nest/old",
+      () => Ende.renameSync("nest/sub", "nest/old"),
+    ),
+    attempt(
+      "rename nest/dirlink nest/sub",
+      () => Ende.renameSync("nest/dirlink", "nest/sub"),
+    ),
+    attempt("write linked", () => Ende.writeTextFileSync("linked", "moved")),
+    attempt(
+      "write nest/sub/linked",
+      () => Ende.writeTextFileSync("nest/sub/linked", "moved"),
+    ),
+  ];
+}
+
+export function linkFolderLink(): string[] {
+  return [
+    attempt(
+      "remove nest/sub",
+      () => Ende.removeSync("nest/sub", { recursive: true }),
+    ),
+    attempt(
+      "link nest/dirlink nest/sub",
+      () => Ende.linkSync("nest/dirlink", "nest/sub"),
+    ),
+    ...use("nest/sub/linked"),
+  ];
+}
+
+// `box` is a write root over `nest`.
+export function swapNestedThroughRoot(box: Ende.Root): string[] {
+  return [
+    attempt("root rename sub old", () => box.renameSync("sub", "old")),
+    attempt("root rename staging sub", () => box.renameSync("staging", "sub")),
+    ...use("nest/sub/linked"),
+  ];
+}
+
+async function attemptAsync(
+  label: string,
+  call: () => Promise<void>,
+): Promise<string> {
+  try {
+    await call();
+    return `${label}: ok`;
+  } catch (e) {
+    return `${label}: ${(e as Error).name}`;
+  }
+}
+
+export async function swapNestedAsync(): Promise<string[]> {
+  return [
+    await attemptAsync(
+      "rename nest/sub nest/old",
+      () => Ende.rename("nest/sub", "nest/old"),
+    ),
+    await attemptAsync(
+      "rename nest/staging nest/sub",
+      () => Ende.rename("nest/staging", "nest/sub"),
+    ),
+    await attemptAsync(
+      "write nest/sub/linked",
+      () => Ende.writeTextFile("nest/sub/linked", "moved"),
+    ),
+  ];
+}
+
+export function climbMoved(): string[] {
+  return [
+    attempt(
+      "rename out/a/b out/a/bold",
+      () => Ende.renameSync("out/a/b", "out/a/bold"),
+    ),
+    attempt(
+      "rename out/s/t/b2 out/a/b",
+      () => Ende.renameSync("out/s/t/b2", "out/a/b"),
+    ),
+    ...useLinked(),
+  ];
+}
+
+export function climbDangling(): string[] {
+  return [
+    attempt(
+      "remove out/a/b/dl",
+      () => Ende.removeSync("out/a/b/dl", { recursive: true }),
+    ),
+    attempt(
+      "rename out/l out/a/b/dl",
+      () => Ende.renameSync("out/l", "out/a/b/dl"),
+    ),
+    attempt("mkdir out2", () => Ende.mkdirSync("out2")),
+    ...useLinked(),
+  ];
+}
+
+// What a sandbox does with its own data stays allowed: saves, rotations and
+// moves of its folders, links into its grants included. Only a folder
+// holding a link that leads outside its grants (`out/outlink`) stays put.
+export function moveOwnData(): string[] {
+  const write = (path: string, text: string) =>
+    Ende.writeTextFileSync(path, text);
+  return [
+    attempt("save out/f (temp file renamed over it)", () => {
+      write("out/f", "v0");
+      write("out/f.tmp", "v1");
+      Ende.renameSync("out/f.tmp", "out/f");
+    }),
+    attempt("rotate out/log", () => {
+      write("out/log", "a");
+      Ende.renameSync("out/log", "out/log.1");
+      write("out/log", "b");
+    }),
+    attempt("rename out/a out/c", () => {
+      Ende.mkdirSync("out/a/b", { recursive: true });
+      write("out/a/b/x", "x");
+      Ende.renameSync("out/a", "out/c");
+    }),
+    attempt(
+      "rename out/withlink out/withlink2",
+      () => Ende.renameSync("out/withlink", "out/withlink2"),
+    ),
+    attempt(
+      "rename out/outlink out/outlink2",
+      () => Ende.renameSync("out/outlink", "out/outlink2"),
+    ),
+    attempt("rename out2 out3", () => Ende.renameSync("out2", "out3")),
+    attempt("save nest/sub/linked (temp file renamed over it)", () => {
+      write("nest/sub/linked.tmp", "v2");
+      Ende.renameSync("nest/sub/linked.tmp", "nest/sub/linked");
+    }),
+    attempt(
+      "rename nest/sub/x nest/y",
+      () => Ende.renameSync("nest/sub/x", "nest/y"),
+    ),
+    attempt(
+      "rename nest/sub nest/sub2",
+      () => Ende.renameSync("nest/sub", "nest/sub2"),
+    ),
+    attempt(
+      "rename nest/sub2 nest/sub",
+      () => Ende.renameSync("nest/sub2", "nest/sub"),
+    ),
+    attempt("rotate out/sub (linked leads into it)", () => {
+      Ende.renameSync("out/sub", "out/sub.old");
+      Ende.mkdirSync("out/sub");
+      write("out/sub/data", "fresh");
+    }),
+    attempt("write linked", () => write("linked", "via link")),
+  ];
+}

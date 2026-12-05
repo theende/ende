@@ -1,0 +1,7 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+root rename sub old: ok
+root rename staging sub: NotCapable
+write nest/sub/linked: NotFound
+chmod nest/sub/linked: NotFound
+utime nest/sub/linked: NotFound
+outside file unchanged: true

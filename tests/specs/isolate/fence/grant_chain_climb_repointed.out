@@ -1,0 +1,9 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+write linked: ok
+chmod linked: ok
+utime linked: ok
+app re-points linked to out/a/b/../b/data
+write linked: NotCapable
+chmod linked: NotCapable
+utime linked: NotCapable
+outside file unchanged: true

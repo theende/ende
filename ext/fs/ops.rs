@@ -1077,7 +1077,6 @@ pub fn op_fs_rename_sync(
     Cow::Borrowed(Path::new(newpath)),
     "Ende.renameSync()",
   )?;
-  check_labelled_rename(&oldpath, &newpath)?;
 
   let fs = state.borrow::<FileSystemRc>();
   // (Ende only.) See op_fs_open_sync.
@@ -1086,10 +1085,10 @@ pub fn op_fs_rename_sync(
     (&oldpath, RENAME_OLDPATH_RECHECK),
     (&newpath, rename_newpath_recheck()),
     "Ende.renameSync()",
-    check_labelled_rename,
+    |_, _| Ok(()),
     |oldpath, newpath| {
       let source =
-        source_link(permissions, oldpath, newpath, "Ende.renameSync()")?;
+        rename_source(permissions, oldpath, newpath, "Ende.renameSync()")?;
       fs.rename_sync(oldpath, newpath, &source)
     },
   )?;
@@ -1320,7 +1319,8 @@ where
 
 /// An op's result, with a denial its file system gave (an extension's or a
 /// sandbox's copy of an executable out of its own folder: see
-/// `RealFs::copy_file_sync`; or its move of a link: see [`source_link`])
+/// `RealFs::copy_file_sync`; or its move of a link: see [`source_link`] and
+/// [`rename_source`])
 /// raised as itself, not as the op failing. (Ende only.)
 fn raise_denial(result: FsResult<()>) -> Result<FsResult<()>, FsOpsError> {
   match result {
@@ -1344,49 +1344,170 @@ fn source_link(
   to: &CheckedPath,
   api_name: &str,
 ) -> FsResult<SourceLink> {
-  if ende_permissions::current_thread_label().is_none()
-    || !crate::verified::applies_by_name(from)
-    || !crate::verified::applies_by_name(to)
-  {
+  let label = ende_permissions::current_thread_label().filter(|_| {
+    crate::verified::applies_by_name(from)
+      && crate::verified::applies_by_name(to)
+  });
+  let Some(label) = label else {
     return Ok(SourceLink::Any);
-  }
+  };
   let Some(target) = crate::verified::source_link_target(from)? else {
     return Ok(SourceLink::NotALink);
   };
-  check_link_target(
-    permissions,
-    &target,
-    to,
-    &from.display().to_string(),
-    api_name,
-  )?;
+  check_link_target(permissions, &label, &target, from, to, api_name)?;
   Ok(SourceLink::To(target))
 }
 
-/// Checks the link `target` (as stored in a link an extension or a sandbox
-/// moves or links to `to`) where it will lead from `to`'s folder, as a
-/// read and write, against `permissions`, the thread's own; a denial names
-/// the link as `display`. (Ende only.) As a read *and* a write: the grant
-/// that ends up following the link may be used for either, so a thread
-/// whose grants are write-only (or read-only) can't move or link any
-/// symlink.
+/// Checks the link `target` (as stored in the link `from`, which the
+/// thread of `label`, an extension's or a sandbox's, moves or links to
+/// `to`) where it will lead from `to`'s folder, as a read and write,
+/// against `permissions`, the thread's own; and refuses it if it leads to
+/// a folder. (Ende only.) As a read *and* a write: the grant that ends up
+/// following the link may be used for either, so a thread whose grants
+/// are write-only (or read-only) can't move or link any symlink. Not to a
+/// folder: what that folder holds isn't checked, and a grant's path may
+/// go on from it with `..`.
 #[cfg(unix)]
 pub(crate) fn check_link_target(
   permissions: &ende_permissions::PermissionsContainer,
+  label: &ende_permissions::ThreadLabel,
   target: &Path,
+  from: &Path,
   to: &Path,
-  display: &str,
   api_name: &str,
 ) -> Result<(), PermissionCheckError> {
   let leads_to =
     crate::verified::resolve_now(&to.parent().unwrap_or(to).join(target));
   permissions.check_open_blind(
-    Cow::Owned(leads_to),
+    Cow::Borrowed(&leads_to),
     OpenAccessKind::ReadWrite,
-    display,
+    &from.display().to_string(),
     Some(api_name),
   )?;
+  if crate::verified::is_folder(&leads_to) {
+    return Err(ende_permissions::labelled_move_denial(
+      label,
+      from,
+      to,
+      &format!("it is a link to a folder (\"{}\")", target.display()),
+    ));
+  }
   Ok(())
+}
+
+/// Checks a rename of `from` to `to` on the thread of `label`, an
+/// extension's or a sandbox's, as a move of all it carries: nothing that
+/// configures or holds the app (`ende_permissions::check_labelled_rename`),
+/// a symlink at `from` where it will lead from `to`'s folder (see
+/// [`check_link_target`]), and every symlink in a folder at `from`, at any
+/// depth, where it will lead from its new place (see [`check_held_links`]).
+/// `link_target` reads what is at `from` as the act will find it. Returns
+/// what the act must find there (see [`SourceLink`]): a folder only while
+/// no labelled move that can carry a link into it has been made since it
+/// was walked. (Ende only.)
+#[cfg(unix)]
+pub(crate) fn check_moved_source(
+  permissions: &ende_permissions::PermissionsContainer,
+  label: &ende_permissions::ThreadLabel,
+  from: &Path,
+  to: &Path,
+  api_name: &str,
+  link_target: impl FnOnce() -> FsResult<Option<PathBuf>>,
+) -> FsResult<SourceLink> {
+  let seen = crate::verified::labelled_moves();
+  if let Some(links) =
+    ende_permissions::check_labelled_rename(Some(label), from, to)?
+  {
+    check_held_links(permissions, label, &links, from, to, api_name)?;
+    return Ok(SourceLink::Folder(seen));
+  }
+  let Some(target) = link_target()? else {
+    return Ok(SourceLink::File);
+  };
+  check_link_target(permissions, label, &target, from, to, api_name)?;
+  Ok(SourceLink::To(target))
+}
+
+/// Checks each symlink in the folder `from` (`links`, see
+/// `ende_permissions::check_labelled_rename`), which a rename on the thread
+/// of `label` moves to `to`, as a read and write of where it will lead
+/// from its new place (see [`held_link_leads_to`]), as
+/// [`check_link_target`] checks a moved link: the folder may land on a
+/// path a grant follows, and the grant would then reach there. And, as
+/// there, none may lead to a folder from there (the walk refused links to
+/// folders from where they are now). A denial names the link and its
+/// target. (Ende only.)
+#[cfg(unix)]
+fn check_held_links(
+  permissions: &ende_permissions::PermissionsContainer,
+  label: &ende_permissions::ThreadLabel,
+  links: &[ende_permissions::HeldLink],
+  from: &Path,
+  to: &Path,
+  api_name: &str,
+) -> Result<(), PermissionCheckError> {
+  for link in links {
+    let held = from.join(&link.within);
+    let leads_to = crate::verified::resolve_now(&held_link_leads_to(to, link));
+    let denial = |why: &str| {
+      ende_permissions::labelled_move_denial(
+        label,
+        from,
+        to,
+        &format!(
+          "it holds \"{}\", a link to \"{}\", which from there would lead {why}",
+          held.display(),
+          link.target.display()
+        ),
+      )
+    };
+    permissions
+      .check_open_blind(
+        Cow::Borrowed(&leads_to),
+        OpenAccessKind::ReadWrite,
+        &held.display().to_string(),
+        Some(api_name),
+      )
+      .map_err(|err| match err {
+        PermissionCheckError::PermissionDenied(_) => {
+          denial("where it may not read and write")
+        }
+        err => err,
+      })?;
+    if crate::verified::is_folder(&leads_to) {
+      return Err(denial("to a folder"));
+    }
+  }
+  Ok(())
+}
+
+/// Where `link`, in a folder a rename moves to `to`, will lead from its new
+/// place, before resolving: a relative target climbs the folder's own
+/// folders by name (they move with it, and none is a symlink: see
+/// `ende_permissions::check_labelled_rename`), then goes on from `to`'s
+/// folder. (Ende only.)
+#[cfg(unix)]
+fn held_link_leads_to(to: &Path, link: &ende_permissions::HeldLink) -> PathBuf {
+  use std::path::Component;
+
+  if link.target.is_absolute() {
+    return link.target.clone();
+  }
+  let mut inside = link.within.parent().map(PathBuf::from).unwrap_or_default();
+  let mut parts = link.target.components();
+  while let Some(part) = parts.next() {
+    match part {
+      Component::ParentDir => {
+        if inside.pop() {
+          continue;
+        }
+        return to.parent().unwrap_or(to).join(parts.as_path());
+      }
+      Component::Normal(name) => inside.push(name),
+      _ => {}
+    }
+  }
+  to.join(inside)
 }
 
 /// Windows: links aren't verified there yet (see `verified`).
@@ -1397,6 +1518,37 @@ fn source_link(
   _to: &CheckedPath,
   _api_name: &str,
 ) -> FsResult<SourceLink> {
+  Ok(SourceLink::Any)
+}
+
+/// What a rename of `from` to `to` must find at `from` (see
+/// [`SourceLink`]). (Ende only.) On an extension's or a sandbox's thread
+/// it is checked as a move of everything `from` holds first: `to`
+/// strictly too (a denied path inside it denies it, as for `from`; see
+/// [`check_rename_newpath`]), and see [`check_moved_source`]. The app's
+/// own rename keeps upstream's check of `to` alone: it may move what it
+/// may write anyway, and Deno does the same. Run on the thread asking,
+/// whose grants these are.
+fn rename_source(
+  permissions: &ende_permissions::PermissionsContainer,
+  from: &CheckedPath,
+  to: &CheckedPath,
+  api_name: &str,
+) -> FsResult<SourceLink> {
+  let Some(label) = ende_permissions::current_thread_label() else {
+    return Ok(SourceLink::Any);
+  };
+  #[cfg(unix)]
+  if crate::verified::applies_by_name(from)
+    && crate::verified::applies_by_name(to)
+  {
+    return check_moved_source(permissions, &label, from, to, api_name, || {
+      crate::verified::source_link_target(from)
+    });
+  }
+  #[cfg(not(unix))]
+  let _ = (permissions, api_name);
+  ende_permissions::check_labelled_rename(Some(&label), from, to)?;
   Ok(SourceLink::Any)
 }
 
@@ -1417,27 +1569,8 @@ fn source_link_async(
   )
 }
 
-/// On an extension's or a sandbox's thread a rename is checked as a move of
-/// everything `oldpath` holds: `newpath` strictly too (a denied path inside
-/// it denies it, as for `oldpath`; see [`check_rename_newpath`]), and
-/// nothing that configures or holds the app moves in or out
-/// (`ende_permissions::check_labelled_rename`). The app's own rename keeps
-/// upstream's check of `newpath` alone: it may move what it may write
-/// anyway, and Deno does the same. (Ende only.)
-fn check_labelled_rename(
-  oldpath: &Path,
-  newpath: &Path,
-) -> Result<(), FsOpsError> {
-  let label = ende_permissions::current_thread_label();
-  if label.is_none() {
-    return Ok(());
-  }
-  ende_permissions::check_labelled_rename(label.as_ref(), oldpath, newpath)?;
-  Ok(())
-}
-
 /// The check of a rename's `newpath`: strict on an extension's or a
-/// sandbox's thread (see [`check_labelled_rename`]). (Ende only.)
+/// sandbox's thread (see [`rename_source`]). (Ende only.)
 fn check_rename_newpath<'a>(
   permissions: &ende_permissions::PermissionsContainer,
   newpath: Cow<'a, Path>,
@@ -1490,7 +1623,6 @@ pub async fn op_fs_rename_async(
       Cow::Owned(PathBuf::from(newpath)),
       "Ende.rename()",
     )?;
-    check_labelled_rename(&oldpath, &newpath)?;
     (state.borrow::<FileSystemRc>().clone(), oldpath, newpath)
   };
 
@@ -1500,10 +1632,16 @@ pub async fn op_fs_rename_async(
     (&oldpath, RENAME_OLDPATH_RECHECK),
     (&newpath, rename_newpath_recheck()),
     "Ende.rename()",
-    check_labelled_rename,
+    |_, _| Ok(()),
     |oldpath, newpath| {
-      let source =
-        source_link_async(&state, &oldpath, &newpath, "Ende.rename()");
+      let source = rename_source(
+        state
+          .borrow()
+          .borrow::<ende_permissions::PermissionsContainer>(),
+        &oldpath.as_checked_path(),
+        &newpath.as_checked_path(),
+        "Ende.rename()",
+      );
       let fs = fs.clone();
       async move { fs.rename_async(oldpath, newpath, source?).await }
     },
@@ -3245,8 +3383,8 @@ mod tests {
   }
 
   /// Held by every test that sets the labelled write guard, which the
-  /// tests running alongside share.
-  static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+  /// tests running alongside share, or makes labelled moves.
+  use crate::verified::TEST_TURN as GUARD;
 
   /// Writes allowed under a fresh folder, denied in its `secret/inner`.
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
@@ -3493,7 +3631,7 @@ mod tests {
       (&oldpath, RENAME_OLDPATH_RECHECK),
       (&newpath, rename_newpath_recheck()),
       "t",
-      check_labelled_rename,
+      |_, _| Ok(()),
       |oldpath, newpath| {
         attempts += 1;
         RealFs.rename_sync(oldpath, newpath, &SourceLink::Any)
@@ -3575,9 +3713,9 @@ mod tests {
         (&from, RENAME_OLDPATH_RECHECK),
         (&to, rename_newpath_recheck()),
         "t",
-        check_labelled_rename,
+        |_, _| Ok(()),
         |from, to| {
-          let source = source_link(&permissions, from, to, "t")?;
+          let source = rename_source(&permissions, from, to, "t")?;
           RealFs.rename_sync(from, to, &source)
         },
       )
@@ -3604,5 +3742,265 @@ mod tests {
     assert!(std::fs::symlink_metadata(real.join("out").join("l2")).is_ok());
     assert!(std::fs::symlink_metadata(real.join("linked")).is_err());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
+  }
+
+  /// A temp folder (resolved) holding `folders`, and permissions granting
+  /// read and write to each of `grants` in it.
+  #[cfg(unix)]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn labelled_fixture(
+    folders: &[&str],
+    grants: &[&str],
+  ) -> (tempfile::TempDir, PathBuf, PermissionsContainer) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    for folder in folders {
+      std::fs::create_dir_all(real.join(folder)).unwrap();
+    }
+    let grants = grants
+      .iter()
+      .map(|name| real.join(name).to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(grants.clone()),
+        allow_write: Some(grants),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    (
+      tmp,
+      real,
+      PermissionsContainer::new(Arc::new(parser), perms),
+    )
+  }
+
+  /// Renames `from` to `to` (in `real`) as `Ende.renameSync()` does, on
+  /// the current thread; `between` runs between its first look at the
+  /// source and its first act.
+  #[cfg(unix)]
+  fn rename_between(
+    permissions: &PermissionsContainer,
+    real: &Path,
+    (from, to): (&str, &str),
+    between: impl FnOnce(),
+  ) -> Result<(), String> {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let check = |name: &str, kind| {
+      permissions
+        .check_open_strict(Cow::Owned(real.join(name)), kind, None)
+        .map_err(|err| err.to_string())
+    };
+    let from = check(from, READ_WRITE_LEAF_RESOLVED)?;
+    let to = check(to, WRITE_LEAF_RESOLVED)?;
+    let mut between = Some(between);
+    let result = retry_moved_pair(
+      permissions,
+      (&from, RENAME_OLDPATH_RECHECK),
+      (&to, rename_newpath_recheck()),
+      "t",
+      |_, _| Ok(()),
+      |from, to| {
+        let source = rename_source(permissions, from, to, "t")?;
+        if let Some(between) = between.take() {
+          between();
+        }
+        RealFs.rename_sync(from, to, &source)
+      },
+    )
+    .map_err(|err| err.to_string())?;
+    raise_denial(result)
+      .map_err(|err| err.to_string())?
+      .map_err(|err| err.to_string())
+  }
+
+  /// A sandbox can't move or hard-link a link to a folder, even one inside
+  /// its grants: what the folder holds isn't checked, and a grant's path
+  /// may go on from it with `..`. A link to a file there moves.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_sandbox_cant_move_or_link_a_link_to_a_folder() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(&["out/dir"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    std::os::unix::fs::symlink("dir", out.join("dl")).unwrap();
+    std::os::unix::fs::symlink("f", out.join("fl")).unwrap();
+    let label = ThreadLabel::Sandbox("ops-folder-link".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let renamed =
+      rename_between(&permissions, &real, ("out/dl", "out/dl2"), || {});
+    let linked = (|| {
+      let check = |name: &str, kind| {
+        permissions
+          .check_open(Cow::Owned(real.join(name)), kind, None)
+          .unwrap()
+      };
+      let from = check("out/dl", READ_WRITE_LEAF_RESOLVED);
+      let to = check("out/dl3", WRITE_LEAF_RESOLVED);
+      let source = source_link(&permissions, &from, &to, "t")?;
+      RealFs.link_sync(&from, &to, &source)
+    })();
+    let file_link =
+      rename_between(&permissions, &real, ("out/fl", "out/fl2"), || {});
+    ende_permissions::set_thread_label(None);
+    let err = renamed.expect_err("moved a link to a folder");
+    assert!(err.contains("a link to a folder (\"dir\")"), "{err}");
+    let err = linked.expect_err("linked a link to a folder").to_string();
+    assert!(err.contains("a link to a folder (\"dir\")"), "{err}");
+    file_link.unwrap();
+    assert!(std::fs::symlink_metadata(out.join("dl")).is_ok());
+    assert!(std::fs::symlink_metadata(out.join("dl2")).is_err());
+    assert!(std::fs::symlink_metadata(out.join("dl3")).is_err());
+  }
+
+  /// A folder a sandbox moves carries its links along: each is checked
+  /// where it will lead from its new place, a relative one climbing from
+  /// its own depth in the folder. `box/a/l` -> `../../../f` leads to
+  /// `out/f` from `out/x/box` and from `out/y/box`, but out of the grants
+  /// from `out/box`; `box/a/in` -> `../b/g` stays in the folder.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_moved_folders_links_are_checked_from_their_new_depth() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) =
+      labelled_fixture(&["out/x/box/a", "out/x/box/b", "out/y"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    std::fs::write(real.join("f"), "outside").unwrap();
+    std::fs::write(out.join("x/box/b/g"), "in").unwrap();
+    std::os::unix::fs::symlink("../../../f", out.join("x/box/a/l")).unwrap();
+    std::os::unix::fs::symlink("../b/g", out.join("x/box/a/in")).unwrap();
+    let label = ThreadLabel::Sandbox("ops-folder-depth".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let same_depth =
+      rename_between(&permissions, &real, ("out/x/box", "out/y/box"), || {});
+    let shallower =
+      rename_between(&permissions, &real, ("out/y/box", "out/box"), || {});
+    ende_permissions::set_thread_label(None);
+    same_depth.unwrap();
+    let err = shallower.expect_err("moved a link out of the grants");
+    assert!(err.contains("box/a/l\", a link to \"../../../f\""), "{err}");
+    assert!(out.join("y/box/a/l").exists());
+    assert!(!out.join("box").exists());
+  }
+
+  /// A labelled move that can carry a link (here one into the folder being
+  /// moved) landing between a folder rename's walk and its act makes the
+  /// rename look again (`Moved`), and the link it carries in is checked:
+  /// fine from `out/x/box`, out of the grants from `out/box`.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_link_moved_in_after_a_folder_walk_is_checked() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(&["out/x/box"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    std::fs::write(real.join("f"), "outside").unwrap();
+    std::os::unix::fs::symlink("../../f", out.join("l")).unwrap();
+    let label = ThreadLabel::Sandbox("ops-folder-race".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let mut moved_in = None;
+    let result =
+      rename_between(&permissions, &real, ("out/x/box", "out/box"), || {
+        let check = |name: &str, kind| {
+          permissions
+            .check_open_strict(Cow::Owned(real.join(name)), kind, None)
+            .unwrap()
+        };
+        let from = check("out/l", READ_WRITE_LEAF_RESOLVED);
+        let to = check("out/x/box/l", WRITE_LEAF_RESOLVED);
+        let source = rename_source(&permissions, &from, &to, "t");
+        moved_in = Some(
+          source.and_then(|source| RealFs.rename_sync(&from, &to, &source)),
+        );
+      });
+    ende_permissions::set_thread_label(None);
+    moved_in.unwrap().unwrap();
+    let err = result.expect_err("moved the folder unchecked");
+    assert!(err.contains("box/l\", a link to \"../../f\""), "{err}");
+    assert!(std::fs::symlink_metadata(out.join("x/box/l")).is_ok());
+    assert!(!out.join("box").exists());
+  }
+
+  /// A link in a folder a sandbox moves that leads to a file from where it
+  /// is, but to a folder from its new place, is refused as a moved link to
+  /// a folder is: `b2/dl` -> `../../../out` is the file `out/out` from
+  /// `out/s/t/b2`, and the folder `out` from `out/a/b`.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_moved_folders_link_leading_to_a_folder_from_there_is_refused() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) =
+      labelled_fixture(&["out/s/t/b2", "out/a"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("out"), "a file").unwrap();
+    std::os::unix::fs::symlink("../../../out", out.join("s/t/b2/dl")).unwrap();
+    let label = ThreadLabel::Sandbox("ops-folder-link-later".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let result =
+      rename_between(&permissions, &real, ("out/s/t/b2", "out/a/b"), || {});
+    ende_permissions::set_thread_label(None);
+    let err = result.expect_err("moved a link that leads to a folder there");
+    assert!(
+      err.contains("b2/dl\", a link to \"../../../out\", which from there would lead to a folder"),
+      "{err}"
+    );
+    assert!(!out.join("a/b").exists());
+  }
+
+  /// A sandbox's grant that follows a symlink whose target climbs with
+  /// `..`, itself or further along its chain, gives it nothing, and the
+  /// denial says why; one without `..` works. The app's own thread isn't
+  /// held to this.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_grant_following_a_link_that_climbs_gives_a_sandbox_nothing() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) =
+      labelled_fixture(&["out/a"], &["out", "linked", "chained", "plain"]);
+    std::fs::write(real.join("out/f"), "in").unwrap();
+    let link = |to: &Path, at: &str| {
+      std::os::unix::fs::symlink(to, real.join(at)).unwrap();
+    };
+    link(&real.join("out/a/../f"), "linked");
+    link(Path::new("mid"), "chained");
+    link(Path::new("out/a/../f"), "mid");
+    link(&real.join("out/f"), "plain");
+    let write = |name: &str| {
+      permissions
+        .check_open(Cow::Owned(real.join(name)), OpenAccessKind::Write, None)
+        .map(drop)
+        .map_err(|err| err.to_string())
+    };
+    let label = ThreadLabel::Sandbox("ops-climbing-grant".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let results = [write("linked"), write("chained"), write("plain")];
+    ende_permissions::set_thread_label(None);
+    let [linked, chained, plain] = results;
+    let err = linked.expect_err("followed a link that climbs");
+    assert!(err.contains("linked\", a symlink whose target"), "{err}");
+    assert!(err.contains("climbs with \"..\""), "{err}");
+    let err = chained.expect_err("followed a chain through a link that climbs");
+    assert!(err.contains("mid\", a symlink whose target"), "{err}");
+    plain.unwrap();
+    write("linked").unwrap();
   }
 }

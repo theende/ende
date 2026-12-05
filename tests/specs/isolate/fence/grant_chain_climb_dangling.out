@@ -1,0 +1,8 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+remove out/a/b/dl: ok
+rename out/l out/a/b/dl: ok
+mkdir out2: ok
+write linked: NotCapable
+chmod linked: NotCapable
+utime linked: NotCapable
+outside file unchanged: true

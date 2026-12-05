@@ -121,6 +121,13 @@
     "crafted_error_names": {
       "args": "run --quiet errors.ts",
       "output": "crafted_error_names.out"
+    },
+    // An extension can't move a folder holding a link the app made to a
+    // file outside its grants onto the path its inner grant follows.
+    "folder_holding_a_link_out_moved_onto_a_grant": {
+      "if": "unix",
+      "args": "run --quiet -A --config mover.json mover.ts",
+      "output": "mover.out"
     }
   }
 }

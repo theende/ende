@@ -1,0 +1,24 @@
+{
+  "isolate": {
+    "./sandboxed/": {
+      "permissions": {
+        "read": [
+          "./out",
+          "./out2",
+          "./out3",
+          "./linked",
+          "./nest",
+          "./nest/sub/linked"
+        ],
+        "write": [
+          "./out",
+          "./out2",
+          "./out3",
+          "./linked",
+          "./nest",
+          "./nest/sub/linked"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+Recorded isolate["./sandboxed/"] in ende.lock; it will run with: [WILDLINE]
+rename out/sub out/old: ok
+rename out/staging out/sub: NotCapable
+app re-points linked to out/sub/data
+write linked: NotFound
+chmod linked: NotFound
+utime linked: NotFound
+outside file unchanged: true

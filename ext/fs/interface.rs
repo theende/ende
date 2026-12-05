@@ -191,17 +191,24 @@ pub enum FsFileType {
 }
 
 /// (Ende only.) What a rename or link must find at its source when it
-/// acts. On an extension's or a sandbox's thread a symlink there is
-/// checked where it will lead from its new place before the op (it may be
-/// moved onto a name a grant follows), so the op must then move or link
-/// that same link, or something that isn't a link; else it reports
-/// `FsError::Moved` to its source, for the op to look again.
+/// acts. On an extension's or a sandbox's thread a symlink there, or one
+/// in a folder a rename moves, is checked where it will lead from its new
+/// place before the op (it may be moved onto a path a grant follows), so
+/// the op must then move or link that same link, or what the check saw;
+/// else it reports `FsError::Moved` to its source, for the op to look
+/// again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceLink {
   /// Anything (an app's own op: its grants don't follow its links).
   Any,
   /// Something that isn't a symlink.
   NotALink,
+  /// Something that is neither a symlink nor a folder: it carries no link.
+  File,
+  /// A folder whose links were checked when this many labelled moves that
+  /// can carry a link had been made (see `verified::labelled_moves`):
+  /// another one since may have put a link in it.
+  Folder(u64),
   /// A symlink to this target, as stored in the link.
   To(PathBuf),
 }
