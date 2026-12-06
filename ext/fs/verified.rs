@@ -27,16 +27,32 @@
 //! and it must be where it was checked) and then the file by its name in
 //! that folder, not following a symlink there: nothing is created in a
 //! folder the check didn't see, and a `createNew` that finds a move hasn't
-//! created the file it would then find in its way. Writes and creates are
-//! verified on macOS and Linux only for now.
+//! created the file it would then find in its way.
 //!
 //! Ops that read a path's metadata or list it by its name (stat, lstat,
 //! readLink, readDir, chdir, realPath) refuse symlinks on the way too,
 //! without opening the file itself: a stat resolves the path in the one
 //! call that reads the metadata, readDir and chdir open the folder and ask
 //! it where it is, and readLink reads the link by its name in its folder,
-//! opened as a `createNew` opens it. These are verified on macOS and Linux
-//! only for now.
+//! opened as a `createNew` opens it.
+//!
+//! Windows has no flag to refuse symlinks or junctions on the way: they
+//! are followed, and the handle is asked where it is
+//! (`GetFinalPathNameByHandleW`, the call that resolved the checked path,
+//! so the two have the same long names, case and prefix). A read, a write
+//! that creates nothing, a stat and a realPath are checked that way; an
+//! lstat and a readLink open the last component itself (a symlink or
+//! junction there isn't followed) and check that handle, which also gives
+//! the long name a short name or case variant asked for stands for; a
+//! readDir lists the folder through the handle it checked, and a chdir
+//! checks the folder the working directory became (by the path as asked
+//! for). A create opens the folder first, checked the same way, and
+//! creates the last component by its path while holding the folder open
+//! without `FILE_SHARE_DELETE`: the folder can't be renamed or removed
+//! meanwhile, nor can the folders above it while a handle under them is
+//! open (cap-std acts by path under the same hold). It doesn't follow a
+//! symlink or junction as the last component, and the created file is
+//! checked where it landed too.
 //!
 //! Ops that change a path (mkdir, remove, rename, link, symlink, truncate)
 //! act on its last component by its name in its folder, opened as a
@@ -54,7 +70,7 @@
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
 use std::borrow::Cow;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -63,7 +79,7 @@ use std::path::PathBuf;
 
 use ende_io::fs::FsError;
 use ende_io::fs::FsResult;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ende_io::fs::FsStat;
 use ende_permissions::CheckedPath;
 use ende_permissions::CheckedPathBuf;
@@ -92,35 +108,36 @@ pub fn landed(file: &fs::File, checked: &Path) -> io::Result<Landed> {
 
 fn landed_at(checked: &Path, real: io::Result<PathBuf>) -> io::Result<Landed> {
   let real = real?;
-  Ok(if real == checked {
+  // Windows: compared without a `\\?\` prefix on either side. The real
+  // path never has one, the checked path keeps it where the permission
+  // check's file system doesn't strip it (`sys_traits/strip_unc` off).
+  #[cfg(windows)]
+  let (real, checked) = (
+    deno_path_util::strip_unc_prefix(real),
+    &deno_path_util::strip_unc_prefix(checked.to_path_buf()),
+  );
+  Ok(if real == *checked {
     Landed::Same
   } else {
     Landed::Moved(real)
   })
 }
 
-/// Whether an open of `path` with `options` is verified. Only for a path
-/// `check_open` resolved (never under `-A`, which skips resolving), and on
-/// Windows for now only read-only opens (writes and creates there come in
-/// a later stage). `/dev` stays unverified, as before: its pipes
-/// (`/dev/fd/N`, `/dev/stdin`) have no path to ask the file for. That
-/// leaves the writable folders there (`/dev/shm`, `/dev/mqueue` on Linux)
-/// unverified too; on Linux `check_open` doesn't resolve `/dev` paths
-/// anyway.
-pub(crate) fn applies(path: &CheckedPath, options: &OpenOptions) -> bool {
-  let read_only = options.read
-    && !options.write
-    && !options.append
-    && !options.create
-    && !options.create_new
-    && !options.truncate;
-  (cfg!(any(
+/// Whether an open of `path` is verified: only for a path `check_open`
+/// resolved (never under `-A`, which skips resolving, nor a Windows device
+/// path, which it doesn't resolve). `/dev` stays unverified, as before:
+/// its pipes (`/dev/fd/N`, `/dev/stdin`) have no path to ask the file for.
+/// That leaves the writable folders there (`/dev/shm`, `/dev/mqueue` on
+/// Linux) unverified too; on Linux `check_open` doesn't resolve `/dev`
+/// paths anyway.
+pub(crate) fn applies(path: &CheckedPath) -> bool {
+  cfg!(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "android"
-  )) || (cfg!(windows) && read_only))
-    && path.canonicalized()
+    target_os = "android",
+    windows
+  )) && path.canonicalized()
     && !(cfg!(unix) && path.starts_with("/dev"))
 }
 
@@ -149,26 +166,74 @@ pub(crate) fn open_verified(
     verified(open_no_symlinks(path, options)?, path)?
   };
   // Windows has no flag to refuse symlinks on the way: they're followed,
-  // and `landed` catches where they lead.
-  #[cfg(not(unix))]
+  // and `landed` catches where they lead. A create goes through the
+  // folder, so nothing is created where they lead.
+  #[cfg(windows)]
+  let file = if options.create || options.create_new {
+    create_verified(options, path)?
+  } else {
+    verified(crate::std_fs::open_path_with_options(options, path)?, path)?
+  };
+  #[cfg(not(any(unix, windows)))]
   let file =
     verified(crate::std_fs::open_path_with_options(options, path)?, path)?;
   // O_TRUNC leaves what isn't a regular file (a FIFO, a terminal) as it
   // is; so does this.
-  if truncate
-    && let Err(err) = file.set_len(0)
-    && file.metadata()?.is_file()
-  {
-    return Err(err.into());
+  if truncate && let Err(err) = file.set_len(0) {
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+      return Err(err.into());
+    }
+    // Windows opens a folder to write where Unix refuses it (`EISDIR`);
+    // truncating one failed as `CREATE_ALWAYS` fails for it.
+    #[cfg(windows)]
+    if metadata.is_dir() {
+      return Err(
+        io::Error::from_raw_os_error(
+          windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+        )
+        .into(),
+      );
+    }
   }
   Ok(file)
 }
 
 /// Opens the checked path `path` for reading, as `Ende.readFile` opens it:
 /// for a module loader reading a local import where
-/// `PermissionsContainer::check_file_import` resolved it.
+/// `PermissionsContainer::check_file_import` resolved it. On Windows it
+/// must be a file on a disk: not a pipe (`\\localhost\pipe\x` isn't a
+/// device path, so the special-file guard doesn't see it) nor a device.
 pub fn open_read(path: &CheckedPath) -> FsResult<fs::File> {
-  crate::std_fs::open_with_checked_path(OpenOptions::read(), path)
+  let file = crate::std_fs::open_with_checked_path(OpenOptions::read(), path)?;
+  #[cfg(windows)]
+  if !is_disk_file(&file) {
+    return Err(
+      io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+          "{} is not a file on a disk (a pipe or a device)",
+          path.display()
+        ),
+      )
+      .into(),
+    );
+  }
+  Ok(file)
+}
+
+/// Whether `file` is a file (or folder) on a disk, not a pipe, a console
+/// or another device.
+#[cfg(windows)]
+fn is_disk_file(file: &fs::File) -> bool {
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+  use windows_sys::Win32::Storage::FileSystem::GetFileType;
+
+  // SAFETY: `file` is open, and its handle borrowed, for the duration of
+  // the call.
+  unsafe { GetFileType(file.as_raw_handle() as _) == FILE_TYPE_DISK }
 }
 
 /// `file`, opened by the checked path `path`, if that is where it is.
@@ -224,17 +289,19 @@ fn read_options(flags: libc::c_int) -> OpenOptions {
 }
 
 /// Whether an op acting on the checked path `path` by its name (stat,
-/// lstat, readLink, readDir, chdir, realPath) is verified: as [`applies`]
-/// for a read, on macOS and Linux only for now.
-#[cfg(unix)]
+/// lstat, readLink, readDir, chdir, realPath, and on Unix the ops that
+/// change a path) is verified: as [`applies`], on macOS, Linux and (only
+/// those reading metadata or listing, for now) Windows.
+#[cfg(any(unix, windows))]
 pub(crate) fn applies_by_name(path: &CheckedPath) -> bool {
   cfg!(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    windows
   )) && path.canonicalized()
-    && !path.starts_with("/dev")
+    && !(cfg!(unix) && path.starts_with("/dev"))
 }
 
 /// The metadata of the checked path `path` itself, not following a symlink
@@ -459,6 +526,519 @@ pub(crate) fn chdir(path: &Path) -> FsResult<()> {
   let dir = verified(dir, path)?;
   nix::unistd::fchdir(&dir).map_err(io::Error::from)?;
   Ok(())
+}
+
+/// Opens the folder holding the checked path `path` (see
+/// [`open_pinned_dir`]), for acting on `path`'s last component by its path
+/// while the folder is held. The folder must be where it was checked:
+/// [`FsError::Moved`] to the last component's name where the folder is
+/// now, otherwise. `None` for a path without a last component (`C:\`).
+#[cfg(windows)]
+fn open_parent_verified(path: &Path) -> FsResult<Option<(fs::File, &OsStr)>> {
+  let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+    return Ok(None);
+  };
+  match verified(open_pinned_dir(parent)?, parent) {
+    Err(FsError::Moved(real)) => Err(FsError::Moved(real.join(leaf))),
+    result => Ok(Some((result?, leaf))),
+  }
+}
+
+/// Opens the folder at `path`, following symlinks and junctions (where it
+/// landed is for the caller to check), and holds it: without
+/// `FILE_SHARE_DELETE`, and with `FILE_TRAVERSE` access (which takes part
+/// in share checks, as no access at all wouldn't), nothing can rename or
+/// remove it while it is open, and NTFS renames none of the folders above
+/// it either. `FILE_TRAVERSE` is what `SetCurrentDirectoryW` asks for; no
+/// right to list the folder is needed, as none is to create a file in it.
+#[cfg(windows)]
+fn open_pinned_dir(path: &Path) -> io::Result<fs::File> {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+  use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+  use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+
+  fs::OpenOptions::new()
+    .access_mode(FILE_TRAVERSE)
+    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+    .open(path)
+}
+
+/// Creates or opens the checked path `path` while its folder is held where
+/// it was checked (see [`open_parent_verified`]), not following a symlink
+/// or junction as its last component (`NotFound`, as on Unix), and checks
+/// where the file landed (see [`verified`]).
+#[cfg(windows)]
+fn create_verified(
+  options: OpenOptions,
+  path: &CheckedPath,
+) -> FsResult<fs::File> {
+  use std::os::windows::fs::MetadataExt;
+
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+  let Some((_parent, _)) = open_parent_verified(path)? else {
+    return verified(
+      crate::std_fs::open_path_with_options(options, path)?,
+      path,
+    );
+  };
+  let file = open_reparse_point(options, path)?;
+  let metadata = file.metadata()?;
+  // A symlink or a junction (std's `is_symlink` on Windows: a name
+  // surrogate).
+  if metadata.file_type().is_symlink() {
+    return Err(
+      io::Error::from_raw_os_error(
+        windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32,
+      )
+      .into(),
+    );
+  }
+  let file = if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    // Another kind of reparse point (a cloud file's placeholder, a
+    // deduplicated file), which its file system filter serves only when
+    // opened as usual. It existed already: opened again, not created.
+    drop(file);
+    let options = OpenOptions {
+      create: false,
+      create_new: false,
+      ..options
+    };
+    crate::std_fs::open_path_with_options(options, path)?
+  } else {
+    file
+  };
+  verified(file, path)
+}
+
+/// Opens the checked path `path` with `options`, as
+/// `std_fs::open_path_with_options` does, but a reparse point (a symlink,
+/// a junction) as its last component is opened itself, not followed.
+#[cfg(windows)]
+fn open_reparse_point(
+  options: OpenOptions,
+  path: &CheckedPath,
+) -> io::Result<fs::File> {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+  use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+  let open = |flags: u32| {
+    let mut std_options = crate::std_fs::open_options(options);
+    std_options.custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT);
+    std_options.open(path)
+  };
+  match open(FILE_FLAG_BACKUP_SEMANTICS) {
+    // As `open_path_with_options`: drivers that refuse the flag for a file.
+    Err(err)
+      if err.raw_os_error() == Some(crate::std_fs::ERROR_INVALID_FUNCTION) =>
+    {
+      open(0).map_err(|_| err)
+    }
+    result => result,
+  }
+}
+
+/// Windows: the metadata of the checked path `path`, read from a handle
+/// opened by it (following symlinks and junctions on the way and as its
+/// last component, as before) once that handle is where `path` is.
+#[cfg(windows)]
+pub(crate) fn stat(path: &Path) -> FsResult<FsStat> {
+  let file = crate::std_fs::open_for_stat_windows(path, false)?;
+  crate::std_fs::fs_stat_of(&verified(file, path)?)
+}
+
+/// Windows: the metadata of the checked path `path` itself (its folder
+/// resolved, its last component as asked for), read from a handle of the
+/// last component itself (a symlink or junction there isn't followed),
+/// once that handle is where `path` is. Its long on-disk name must be the
+/// one asked for: a short (8.3) name or a case variant of it is
+/// [`FsError::Moved`], so the recheck matches deny rules on the name the
+/// file has.
+#[cfg(windows)]
+pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
+  let link = crate::std_fs::open_for_stat_windows(path, true)?;
+  crate::std_fs::fs_stat_of(&verified(link, path)?)
+}
+
+/// Windows: the real path of the checked path `path`: `path` itself, once a
+/// handle opened by it (as [`stat`] opens one) is there.
+#[cfg(windows)]
+pub(crate) fn realpath(path: &Path) -> FsResult<PathBuf> {
+  verified(crate::std_fs::open_for_stat_windows(path, false)?, path)?;
+  Ok(deno_path_util::strip_unc_prefix(path.to_path_buf()))
+}
+
+/// Windows: the target of the symlink or junction at the checked path
+/// `path`, read from a handle of the link itself, opened and checked as
+/// [`lstat`] opens and checks one.
+#[cfg(windows)]
+pub(crate) fn read_link(path: &Path) -> FsResult<PathBuf> {
+  let link = crate::std_fs::open_for_stat_windows(path, true)?;
+  Ok(reparse_target(&verified(link, path)?)?)
+}
+
+/// The target stored in the symlink or junction `link` (opened itself), as
+/// `std::fs::read_link` gives it: the substitute name, with its `\??\`
+/// prefix (an absolute target) made `\\?\`, then a plain path where std
+/// makes one (see [`user_path`]).
+#[cfg(windows)]
+fn reparse_target(link: &fs::File) -> io::Result<PathBuf> {
+  use std::os::windows::ffi::OsStringExt;
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+  use windows_sys::Win32::System::IO::DeviceIoControl;
+
+  // From winioctl.h and winnt.h; not in the windows-sys features used.
+  const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+  const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+  const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+  const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+  const SYMLINK_FLAG_RELATIVE: u32 = 1;
+  const LEGACY_MAX_PATH: usize = 260;
+
+  let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  let mut len = 0u32;
+  // SAFETY: `link` is open for the duration of the call, `buf` is
+  // writable for its length, and the call is synchronous.
+  let ok = unsafe {
+    DeviceIoControl(
+      link.as_raw_handle() as _,
+      FSCTL_GET_REPARSE_POINT,
+      std::ptr::null(),
+      0,
+      buf.as_mut_ptr().cast(),
+      buf.len() as u32,
+      &mut len,
+      std::ptr::null_mut(),
+    )
+  };
+  if ok == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  // REPARSE_DATA_BUFFER: tag (u32), data length (u16), reserved (u16),
+  // then the substitute name's offset and length (u16 each, in bytes,
+  // into the path buffer), the print name's, and for a symlink its flags
+  // (u32), then the path buffer.
+  let buf = &buf[..(len as usize).min(buf.len())];
+  let malformed =
+    || io::Error::new(io::ErrorKind::InvalidData, "malformed reparse data");
+  let u16_at = |at: usize| {
+    buf
+      .get(at..at + 2)
+      .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+      .ok_or_else(malformed)
+  };
+  let u32_at = |at: usize| {
+    buf
+      .get(at..at + 4)
+      .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+      .ok_or_else(malformed)
+  };
+  let (path_buffer, relative) = match u32_at(0)? {
+    IO_REPARSE_TAG_SYMLINK => (20, u32_at(16)? & SYMLINK_FLAG_RELATIVE != 0),
+    IO_REPARSE_TAG_MOUNT_POINT => (16, false),
+    _ => {
+      return Err(io::Error::other("Unsupported reparse point type"));
+    }
+  };
+  let start = path_buffer + u16_at(8)?;
+  let name = buf.get(start..start + u16_at(10)?).ok_or_else(malformed)?;
+  let mut wide = name
+    .chunks_exact(2)
+    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    .collect::<Vec<_>>();
+  let nt_prefix = [b'\\', b'?', b'?', b'\\'].map(u16::from);
+  if relative || !wide.starts_with(&nt_prefix) {
+    return Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)));
+  }
+  // `\??\` to `\\?\` (a verbatim path).
+  wide[1] = u16::from(b'\\');
+  let user = user_path(wide, |path| {
+    let path = path.iter().copied().chain([0]).collect::<Vec<_>>();
+    let mut buf = vec![0u16; LEGACY_MAX_PATH + 1];
+    // SAFETY: `path` is NUL-terminated and `buf` writable for its length.
+    let len = unsafe {
+      GetFullPathNameW(
+        path.as_ptr(),
+        buf.len() as u32,
+        buf.as_mut_ptr(),
+        std::ptr::null_mut(),
+      )
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| buf[..len].to_vec())
+  });
+  Ok(PathBuf::from(std::ffi::OsString::from_wide(&user)))
+}
+
+/// A verbatim (`\\?\`) path as `std::fs::read_link` gives it: a drive
+/// path (`\\?\C:\...`) or a UNC path (`\\?\UNC\server\...`) without
+/// the prefix where `full_path` (`GetFullPathNameW`) gives that form back
+/// unchanged and it fits in `MAX_PATH`; otherwise as it is (a volume
+/// GUID path, a name Win32 would rewrite, such as one with a trailing dot).
+#[cfg(any(windows, test))]
+fn user_path(
+  verbatim: Vec<u16>,
+  full_path: impl FnOnce(&[u16]) -> Option<Vec<u16>>,
+) -> Vec<u16> {
+  const LEGACY_MAX_PATH: usize = 260;
+  let [sep, query, colon] = [b'\\', b'?', b':'].map(u16::from);
+  let unc = [b'U', b'N', b'C'].map(u16::from);
+  // As std, which counts the terminating NUL.
+  if verbatim.len() + 1 > LEGACY_MAX_PATH {
+    return verbatim;
+  }
+  let plain = match &verbatim[..] {
+    [a, b, q, c, _, d, e, ..]
+      if [*a, *b, *q, *c, *d, *e] == [sep, sep, query, sep, colon, sep] =>
+    {
+      verbatim[4..].to_vec()
+    }
+    [a, b, q, c, u, n, k, d, ..]
+      if [*a, *b, *q, *c, *d] == [sep, sep, query, sep, sep]
+        && [*u, *n, *k] == unc =>
+    {
+      [sep].iter().chain(&verbatim[7..]).copied().collect()
+    }
+    _ => return verbatim,
+  };
+  if full_path(&plain).as_deref() == Some(&plain[..]) {
+    plain
+  } else {
+    verbatim
+  }
+}
+
+/// Windows: the entries of the folder at the checked path `path` (see
+/// [`open_dir`]). Entries that can't be read are left out, as `RealFs`
+/// lists a folder by name.
+#[cfg(windows)]
+pub(crate) fn read_dir(path: &Path) -> FsResult<Vec<crate::FsDirEntry>> {
+  Ok(open_dir(path)?.filter_map(Result::ok).collect())
+}
+
+/// Windows: opens the folder at the checked path `path` to list it, once
+/// it is where it was checked, and lists it through that handle
+/// (`GetFileInformationByHandleEx`), not by its path: the listing is of the
+/// folder checked, whatever its path leads to since.
+#[cfg(windows)]
+pub(crate) fn open_dir(path: &Path) -> FsResult<DirEntries> {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  use windows_sys::Win32::Foundation::ERROR_DIRECTORY;
+  use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+  use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+  use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+
+  let dir = fs::OpenOptions::new()
+    .access_mode(FILE_LIST_DIRECTORY | SYNCHRONIZE)
+    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+    .open(path)?;
+  let dir = verified(dir, path)?;
+  if !dir.metadata()?.is_dir() {
+    // As `std::fs::read_dir` fails for what isn't a folder.
+    return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY as i32).into());
+  }
+  Ok(DirEntries {
+    dir,
+    buf: vec![0; DIR_BUFFER_BYTES],
+    at: None,
+    started: false,
+    done: false,
+  })
+}
+
+/// The size of a [`DirEntries`] batch.
+#[cfg(windows)]
+const DIR_BUFFER_BYTES: usize = 64 * 1024;
+
+/// The entries of a folder [`open_dir`] opened, as `RealFs` lists them:
+/// `.` and `..` left out, names decoded lossily, and a symlink or a
+/// junction (a name surrogate) neither a file nor a folder, as std's
+/// `FileType` has them.
+#[cfg(windows)]
+pub(crate) struct DirEntries {
+  dir: fs::File,
+  /// A batch of `FILE_FULL_DIR_INFO` records.
+  buf: Vec<u8>,
+  /// The byte offset of the next record in `buf`, while there is one.
+  at: Option<usize>,
+  /// Set once a batch has been read.
+  started: bool,
+  /// Set at the end of the listing or its first error, where it ends.
+  done: bool,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for DirEntries {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("DirEntries")
+      .field("dir", &self.dir)
+      .finish_non_exhaustive()
+  }
+}
+
+#[cfg(windows)]
+impl Iterator for DirEntries {
+  type Item = io::Result<crate::FsDirEntry>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FULL_DIR_INFO;
+    use windows_sys::Win32::Storage::FileSystem::FileFullDirectoryInfo;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+    // A reparse tag that stands for another name (a symlink, a junction).
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+
+    loop {
+      if let Some(at) = self.at {
+        // The record's fields are read from its bytes, so a record a
+        // driver didn't align is read as well as one it did.
+        let field = |offset: usize| {
+          self
+            .buf
+            .get(at + offset..at + offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let record = (|| {
+          let name_at = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+          let name_len =
+            field(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength))?
+              as usize;
+          let name = self
+            .buf
+            .get(at + name_at..at + name_at + name_len)?
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect::<Vec<_>>();
+          Some((
+            name,
+            field(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes))?,
+            field(std::mem::offset_of!(FILE_FULL_DIR_INFO, EaSize))?,
+            field(std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset))?
+              as usize,
+          ))
+        })();
+        let Some((name, attributes, tag, next)) = record else {
+          self.done = true;
+          self.at = None;
+          return Some(Err(io::Error::from(io::ErrorKind::InvalidData)));
+        };
+        let name = std::ffi::OsString::from_wide(&name)
+          .to_string_lossy()
+          .into_owned();
+        self.at = (next != 0).then_some(at + next);
+        if name == "." || name == ".." {
+          continue;
+        }
+        // For a reparse point, `EaSize` holds its tag.
+        let is_symlink = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+          && tag & NAME_SURROGATE != 0;
+        let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        return Some(Ok(crate::FsDirEntry {
+          name,
+          is_file: !is_symlink && !is_folder,
+          is_directory: !is_symlink && is_folder,
+          is_symlink,
+        }));
+      }
+      if self.done {
+        return None;
+      }
+      // SAFETY: `dir` is open for the duration of the call and `buf` is
+      // writable for its length in bytes.
+      let ok = unsafe {
+        GetFileInformationByHandleEx(
+          self.dir.as_raw_handle() as _,
+          FileFullDirectoryInfo,
+          self.buf.as_mut_ptr().cast(),
+          self.buf.len() as u32,
+        )
+      };
+      let first = !std::mem::replace(&mut self.started, true);
+      if ok == 0 {
+        self.done = true;
+        let err = io::Error::last_os_error();
+        let end = match err.raw_os_error().map(|code| code as u32) {
+          Some(ERROR_NO_MORE_FILES) => true,
+          // A folder with no `.` and `..` (an empty FAT or exFAT root, some
+          // redirectors) has nothing to give the first time; std's listing
+          // takes it as empty too.
+          Some(ERROR_FILE_NOT_FOUND) => first,
+          _ => false,
+        };
+        return (!end).then_some(Err(err));
+      }
+      self.at = Some(0);
+    }
+  }
+}
+
+/// Windows: makes the folder at the checked path `path` the working
+/// directory by the path as asked for (a mapped or `subst` drive, a short
+/// name or a junction stays in it, as before), then checks the folder the
+/// working directory now is: if it isn't where `path` is, the working
+/// directory goes back to what it was and the op gets [`FsError::Moved`].
+/// A path checked again after a move (whose asked-for form is the
+/// original one, in `<>`) is used as checked.
+#[cfg(windows)]
+pub(crate) fn chdir(path: &CheckedPath) -> FsResult<()> {
+  let asked =
+    <CheckedPath as AsRef<ende_permissions::PathWithRequested>>::as_ref(path)
+      .requested
+      .as_deref()
+      .map(Path::new)
+      // `<` can't be in a Windows path: a blind check's display name.
+      .filter(|asked| !asked.as_os_str().as_encoded_bytes().starts_with(b"<"))
+      .unwrap_or(path);
+  let before = std::env::current_dir()?;
+  std::env::set_current_dir(asked)?;
+  // "." resolves by the working directory's path as set (ntdll uses its
+  // handle only for longer relative names), so this checks where that
+  // path leads now; a link flipped there and back between the two calls
+  // isn't seen (see the plan's known limits).
+  let here = crate::std_fs::open_for_stat_windows(Path::new("."), false)
+    .and_then(|here| landed(&here, path));
+  if matches!(here, Ok(Landed::Same)) {
+    return Ok(());
+  }
+  if let Err(err) = std::env::set_current_dir(&before) {
+    // Not left in a folder no check approved: the checked path itself, if
+    // that can be set.
+    let fallback = match std::env::set_current_dir(path) {
+      Ok(()) => format!("it is now {}", path.display()),
+      Err(err) => format!("neither could {} be set: {err}", path.display()),
+    };
+    let what = match &here {
+      Ok(_) => "the path changed while it was being opened".to_string(),
+      Err(err) => format!("the working directory couldn't be checked: {err}"),
+    };
+    return Err(
+      io::Error::other(format!(
+        "{what}, and the working directory couldn't be set back to {} \
+         ({err}); {fallback}",
+        before.display()
+      ))
+      .into(),
+    );
+  }
+  match here? {
+    Landed::Same => Ok(()),
+    Landed::Moved(real) => Err(FsError::Moved(real)),
+  }
 }
 
 /// From <sys/fcntl.h> (macOS 11+); not in libc. For the `*at` calls: no
@@ -1382,7 +1962,37 @@ mod tests {
     d: PathBuf,
   }
 
+  /// What `d/hold_link/a` is: a symlink; on Windows a junction, or a
+  /// directory symlink.
+  #[derive(Clone, Copy, Debug)]
+  enum LinkKind {
+    Link,
+    #[cfg(windows)]
+    DirSymlink,
+  }
+
+  /// The kinds of link to swap in: on Windows a directory symlink only
+  /// where this process may make one (an administrator, or developer
+  /// mode).
+  fn link_kinds() -> Vec<LinkKind> {
+    #[cfg(windows)]
+    {
+      let tmp = tempfile::TempDir::new().unwrap();
+      let made =
+        std::os::windows::fs::symlink_dir(tmp.path(), tmp.path().join("link"))
+          .is_ok();
+      if made {
+        return vec![LinkKind::Link, LinkKind::DirSymlink];
+      }
+    }
+    vec![LinkKind::Link]
+  }
+
   fn tree() -> Tree {
+    tree_linked(LinkKind::Link)
+  }
+
+  fn tree_linked(kind: LinkKind) -> Tree {
     let tmp = tempfile::TempDir::new().unwrap();
     let d =
       deno_path_util::strip_unc_prefix(fs::canonicalize(tmp.path()).unwrap())
@@ -1392,18 +2002,25 @@ mod tests {
     fs::create_dir_all(d.join("hold_link")).unwrap();
     fs::write(d.join("secret/f"), "SECRET").unwrap();
     fs::write(d.join("x/a/f"), "public").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("../secret", d.join("hold_link/a")).unwrap();
-    #[cfg(windows)]
-    junction::create(d.join("secret"), d.join("hold_link/a")).unwrap();
+    let link = d.join("hold_link").join("a");
+    match kind {
+      #[cfg(unix)]
+      LinkKind::Link => std::os::unix::fs::symlink("../secret", link).unwrap(),
+      #[cfg(windows)]
+      LinkKind::Link => junction::create(d.join("secret"), &link).unwrap(),
+      #[cfg(windows)]
+      LinkKind::DirSymlink => {
+        std::os::windows::fs::symlink_dir(d.join("secret"), link).unwrap()
+      }
+    }
     Tree { _tmp: tmp, d }
   }
 
   impl Tree {
     /// Swaps `d/x` for the folder whose `a` links into `d/secret`.
     fn swap_in_link(&self) {
-      fs::rename(self.d.join("x"), self.d.join("hold_real")).unwrap();
-      fs::rename(self.d.join("hold_link"), self.d.join("x")).unwrap();
+      rename_retrying(&self.d.join("x"), &self.d.join("hold_real"));
+      rename_retrying(&self.d.join("hold_link"), &self.d.join("x"));
     }
 
     fn permissions(&self) -> PermissionsContainer {
@@ -1422,6 +2039,24 @@ mod tests {
       .unwrap();
       PermissionsContainer::new(Arc::new(parser), perms)
     }
+  }
+
+  /// Renames `from` to `to`, retrying a while on Windows where something
+  /// else (an antivirus scanner, the indexer) has a file under `from` open.
+  fn rename_retrying(from: &Path, to: &Path) {
+    for _ in 0..50 {
+      match fs::rename(from, to) {
+        Ok(()) => return,
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+        Err(err)
+          if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32)) =>
+        {
+          std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(err) => panic!("rename {}: {err}", from.display()),
+      }
+    }
+    fs::rename(from, to).unwrap();
   }
 
   fn read_to_string(mut file: fs::File) -> String {
@@ -1547,34 +2182,36 @@ mod tests {
   /// where it landed denies it; it never yields the denied contents.
   #[test]
   fn a_folder_swapped_for_a_symlink_after_the_check_is_refused() {
-    let t = tree();
-    let permissions = t.permissions();
-    let path = t.d.join("x/a/f");
-    let checked = check(&permissions, &path).unwrap();
-    assert!(checked.canonicalized());
-    t.swap_in_link();
-    assert!(applies(&checked, &OpenOptions::read()));
-    match open_verified(OpenOptions::read(), &checked) {
-      Ok(file) => panic!("opened {:?}", read_to_string(file)),
-      Err(FsError::Moved(real)) => {
-        assert_eq!(real, t.d.join("secret/f"));
-        check(&permissions, &real).unwrap_err();
+    for kind in link_kinds() {
+      let t = tree_linked(kind);
+      let permissions = t.permissions();
+      let path = t.d.join("x/a/f");
+      let checked = check(&permissions, &path).unwrap();
+      assert!(checked.canonicalized());
+      t.swap_in_link();
+      assert!(applies(&checked));
+      match open_verified(OpenOptions::read(), &checked) {
+        Ok(file) => panic!("{kind:?}: opened {:?}", read_to_string(file)),
+        Err(FsError::Moved(real)) => {
+          assert_eq!(real, t.d.join("secret/f"), "{kind:?}");
+          check(&permissions, &real).unwrap_err();
+        }
+        Err(FsError::Io(err)) => {
+          assert_eq!(err.kind(), io::ErrorKind::NotFound, "{kind:?}")
+        }
+        Err(err) => panic!("{kind:?}: unexpected {err:?}"),
       }
-      Err(FsError::Io(err)) => {
-        assert_eq!(err.kind(), io::ErrorKind::NotFound)
-      }
-      Err(err) => panic!("unexpected {err:?}"),
+      // Before the fix, the plain open followed the link.
+      #[cfg(unix)]
+      let custom_flags = Some(libc::O_NOFOLLOW);
+      #[cfg(not(unix))]
+      let custom_flags = None;
+      let plain = crate::std_fs::open_options(OpenOptions {
+        custom_flags,
+        ..OpenOptions::read()
+      });
+      assert_eq!(read_to_string(plain.open(&*checked).unwrap()), "SECRET");
     }
-    // Before the fix, the plain open followed the link.
-    #[cfg(unix)]
-    let custom_flags = Some(libc::O_NOFOLLOW);
-    #[cfg(not(unix))]
-    let custom_flags = None;
-    let plain = crate::std_fs::open_options(OpenOptions {
-      custom_flags,
-      ..OpenOptions::read()
-    });
-    assert_eq!(read_to_string(plain.open(&*checked).unwrap()), "SECRET");
   }
 
   /// A rename (no symlink) between check and open: the file is reported
@@ -1675,32 +2312,22 @@ mod tests {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
   }
 
-  /// Unresolved paths (`-A`, or `unsafe_new`) aren't verified; writes are,
-  /// except on Windows (for now).
+  /// Unresolved paths (`-A`, or `unsafe_new`) aren't verified.
   #[test]
   fn applies_only_to_resolved_paths() {
     let t = tree();
     let permissions = t.permissions();
     let path = t.d.join("x/a/f");
     let checked = check(&permissions, &path).unwrap();
-    let write = OpenOptions {
-      write: true,
-      ..OpenOptions::read()
-    };
-    assert_eq!(applies(&checked, &write), cfg!(unix));
-    assert!(!applies(
-      &CheckedPath::unsafe_new(Cow::Borrowed(&path)),
-      &OpenOptions::read()
-    ));
-    assert!(!applies(
-      &CheckedPath::unsafe_new(Cow::Borrowed(&path)),
-      &write
-    ));
+    assert!(applies(&checked));
+    assert!(applies_by_name(&checked));
+    let unresolved = CheckedPath::unsafe_new(Cow::Borrowed(&path));
+    assert!(!applies(&unresolved));
+    assert!(!applies_by_name(&unresolved));
   }
 
   impl Tree {
     /// `d` joined with `parts`, one component at a time.
-    #[cfg(unix)]
     fn at(&self, parts: &[&str]) -> PathBuf {
       parts
         .iter()
@@ -1708,7 +2335,6 @@ mod tests {
     }
 
     /// Writes allowed in `d`, denied in `d/secret`.
-    #[cfg(unix)]
     fn write_permissions(&self) -> PermissionsContainer {
       let parser =
         RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
@@ -1727,13 +2353,11 @@ mod tests {
       PermissionsContainer::new(Arc::new(parser), perms)
     }
 
-    #[cfg(unix)]
     fn secret(&self) -> String {
       fs::read_to_string(self.at(&["secret", "f"])).unwrap()
     }
 
     /// What `d/secret` holds besides `f`.
-    #[cfg(unix)]
     fn created_in_secret(&self) -> Vec<String> {
       fs::read_dir(self.at(&["secret"]))
         .unwrap()
@@ -1743,7 +2367,6 @@ mod tests {
     }
   }
 
-  #[cfg(unix)]
   fn check_write<'a>(
     permissions: &PermissionsContainer,
     path: &'a Path,
@@ -1756,14 +2379,12 @@ mod tests {
   }
 
   /// What `Ende.writeFile` opens with: create, truncate.
-  #[cfg(unix)]
   fn write_file_options() -> OpenOptions {
     OpenOptions::write(true, false, false, None)
   }
 
   /// The open was refused, or it landed in `d/secret` and the check there
   /// denies it.
-  #[cfg(unix)]
   fn assert_refused(
     result: FsResult<fs::File>,
     permissions: &PermissionsContainer,
@@ -1792,53 +2413,59 @@ mod tests {
   /// folder on the path for a symlink into `d/secret`, where writes are
   /// denied, then open what was checked to write it. The denied file is
   /// neither opened nor truncated.
-  #[cfg(unix)]
   #[test]
   fn a_write_after_a_swap_leaves_the_denied_file_as_it_was() {
-    for options in [
-      OpenOptions::write(false, false, false, None),
-      OpenOptions::write(false, true, false, None),
-      write_file_options(),
-    ] {
-      let t = tree();
-      let permissions = t.write_permissions();
-      let path = t.at(&["x", "a", "f"]);
-      let checked = check_write(&permissions, &path);
-      t.swap_in_link();
-      assert_refused(
-        crate::std_fs::open_with_checked_path(options, &checked),
-        &permissions,
-      );
-      assert_eq!(t.secret(), "SECRET", "{options:?}");
+    for kind in link_kinds() {
+      for options in [
+        OpenOptions::write(false, false, false, None),
+        OpenOptions::write(false, true, false, None),
+        write_file_options(),
+      ] {
+        let t = tree_linked(kind);
+        let permissions = t.write_permissions();
+        let path = t.at(&["x", "a", "f"]);
+        let checked = check_write(&permissions, &path);
+        t.swap_in_link();
+        assert_refused(
+          crate::std_fs::open_with_checked_path(options, &checked),
+          &permissions,
+        );
+        assert_eq!(t.secret(), "SECRET", "{kind:?} {options:?}");
+      }
     }
   }
 
   /// The race for a create: check `d/x/a/new`, swap `d/x` so that `a`
   /// links into `d/secret`, then create what was checked. Nothing appears
   /// in `d/secret`.
-  #[cfg(unix)]
   #[test]
   fn nothing_is_created_under_a_swapped_folder() {
-    for options in [
-      write_file_options(),
-      OpenOptions::write(true, false, true, None),
-      OpenOptions::write(true, true, false, None),
-      OpenOptions {
-        read: true,
-        create: true,
-        ..Default::default()
-      },
-    ] {
-      let t = tree();
-      let permissions = t.write_permissions();
-      let path = t.at(&["x", "a", "new"]);
-      let checked = check_write(&permissions, &path);
-      t.swap_in_link();
-      assert_refused(
-        crate::std_fs::open_with_checked_path(options, &checked),
-        &permissions,
-      );
-      assert_eq!(t.created_in_secret(), Vec::<String>::new(), "{options:?}");
+    for kind in link_kinds() {
+      for options in [
+        write_file_options(),
+        OpenOptions::write(true, false, true, None),
+        OpenOptions::write(true, true, false, None),
+        OpenOptions {
+          read: true,
+          create: true,
+          ..Default::default()
+        },
+      ] {
+        let t = tree_linked(kind);
+        let permissions = t.write_permissions();
+        let path = t.at(&["x", "a", "new"]);
+        let checked = check_write(&permissions, &path);
+        t.swap_in_link();
+        assert_refused(
+          crate::std_fs::open_with_checked_path(options, &checked),
+          &permissions,
+        );
+        assert_eq!(
+          t.created_in_secret(),
+          Vec::<String>::new(),
+          "{kind:?} {options:?}"
+        );
+      }
     }
   }
 
@@ -1913,11 +2540,9 @@ mod tests {
 
   /// Unchanged paths: truncating, appending, the mode of a new file and
   /// `createNew` on an existing one behave as before.
-  #[cfg(unix)]
   #[test]
   fn writes_to_an_unchanged_path_behave_as_before() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     let t = tree();
     let permissions = t.write_permissions();
@@ -1940,8 +2565,14 @@ mod tests {
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     let created = t.at(&["x", "a", "created"]);
     open(OpenOptions::write(true, false, true, Some(0o600)), &created).unwrap();
-    let mode = fs::metadata(&created).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode = fs::metadata(&created).unwrap().permissions().mode();
+      assert_eq!(mode & 0o777, 0o600);
+    }
+    #[cfg(not(unix))]
+    assert!(created.is_file());
     let read_created = t.at(&["x", "a", "read_created"]);
     let options = OpenOptions {
       read: true,
@@ -1960,20 +2591,72 @@ mod tests {
     assert_eq!(fs::read_to_string(&f).unwrap(), "newer");
   }
 
+  /// A link put at a checked name since its check (moved there, say) isn't
+  /// followed by a create or a write there: nothing changes, and nothing
+  /// is created, where it leads. On Windows a junction, and file symlinks
+  /// where this process may make them.
+  #[test]
+  fn a_create_doesnt_follow_a_link_put_at_its_name() {
+    #[cfg(unix)]
+    let plant = |target: &Path, link: &Path| {
+      std::os::unix::fs::symlink(target, link).unwrap()
+    };
+    #[cfg(windows)]
+    let plant = |target: &Path, link: &Path| {
+      if target.is_dir() {
+        junction::create(target, link).unwrap();
+      } else {
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+      }
+    };
+    let file_links = link_kinds().len() > 1 || cfg!(unix);
+    let mut targets = vec![&["secret"][..]];
+    if file_links {
+      targets.extend([&["secret", "f"][..], &["secret", "planted"]]);
+    }
+    for target in targets {
+      for options in [
+        write_file_options(),
+        OpenOptions::write(true, true, false, None),
+        OpenOptions::write(true, false, true, None),
+      ] {
+        let t = tree();
+        let permissions = t.write_permissions();
+        let path = t.at(&["x", "a", "new"]);
+        let checked = check_write(&permissions, &path);
+        plant(&t.at(target), &path);
+        let result = crate::std_fs::open_with_checked_path(options, &checked);
+        assert!(result.is_err(), "{target:?} {options:?}: opened");
+        assert_eq!(t.secret(), "SECRET", "{target:?} {options:?}");
+        assert_eq!(
+          t.created_in_secret(),
+          Vec::<String>::new(),
+          "{target:?} {options:?}"
+        );
+      }
+    }
+  }
+
   impl Tree {
     /// Adds what only `d/secret` holds: the file `only` (4321 bytes) and
-    /// the symlink `link` to `target`.
-    #[cfg(unix)]
+    /// the symlink `link` to `target` (on Windows a junction to the folder
+    /// `target`).
     fn with_markers(self) -> Self {
       fs::write(self.at(&["secret", "only"]), "x".repeat(4321)).unwrap();
+      #[cfg(unix)]
       std::os::unix::fs::symlink("target", self.at(&["secret", "link"]))
         .unwrap();
+      #[cfg(windows)]
+      junction::create(
+        self.at(&["secret", "target"]),
+        self.at(&["secret", "link"]),
+      )
+      .unwrap();
       self
     }
   }
 
   /// The checks the metadata ops make (see `READ_RESOLVED` in `ops.rs`).
-  #[cfg(unix)]
   fn check_kind<'a>(
     permissions: &PermissionsContainer,
     path: &'a Path,
@@ -1988,7 +2671,6 @@ mod tests {
 
   /// A metadata op was refused, or it landed in `d/secret` and the check
   /// there denies it; it never describes what is there.
-  #[cfg(unix)]
   fn assert_metadata_refused<T: std::fmt::Debug>(
     result: FsResult<T>,
     permissions: &PermissionsContainer,
@@ -2019,7 +2701,6 @@ mod tests {
   /// a path under `d/x/a`, swap `d/x` so that `a` links into `d/secret`,
   /// where reads are denied, then act on what was checked. Nothing that is
   /// only in `d/secret` is described, listed or resolved.
-  #[cfg(unix)]
   #[test]
   fn metadata_after_a_swap_never_describes_the_denied_folder() {
     use crate::FileSystem;
@@ -2063,24 +2744,25 @@ mod tests {
         names.map(|names| names.join(","))
       }),
     ];
-    for (op, parts, kind, act) in ops {
-      let t = tree().with_markers();
-      let permissions = t.permissions();
-      let path = t.at(parts);
-      let checked = check_kind(&permissions, &path, kind);
-      t.swap_in_link();
-      assert_metadata_refused(act(&checked), &permissions, kind, op);
+    for link in link_kinds() {
+      for (op, parts, kind, act) in ops {
+        let t = tree_linked(link).with_markers();
+        let permissions = t.permissions();
+        let path = t.at(parts);
+        let checked = check_kind(&permissions, &path, kind);
+        t.swap_in_link();
+        let op = format!("{link:?} {op}");
+        assert_metadata_refused(act(&checked), &permissions, kind, &op);
+      }
     }
   }
 
   /// Held by every test that changes the working directory, which the
   /// tests running alongside share.
-  #[cfg(unix)]
   static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
   /// `RealFs::chdir` to `checked`, then back: its result, and the working
   /// directory before and after it.
-  #[cfg(unix)]
   fn chdir_and_back(checked: &CheckedPath) -> (FsResult<()>, PathBuf, PathBuf) {
     use crate::FileSystem;
 
@@ -2093,22 +2775,23 @@ mod tests {
   }
 
   /// `chdir` after the swap: refused, and the working directory stays.
-  #[cfg(unix)]
   #[test]
   fn chdir_after_a_swap_stays_put() {
-    let t = tree();
-    let permissions = t.permissions();
-    let path = t.at(&["x", "a"]);
-    let checked = check_kind(&permissions, &path, OpenAccessKind::Read);
-    t.swap_in_link();
-    let (result, cwd, now) = chdir_and_back(&checked);
-    assert_eq!(now, cwd);
-    assert_metadata_refused(
-      result,
-      &permissions,
-      OpenAccessKind::Read,
-      "chdir",
-    );
+    for kind in link_kinds() {
+      let t = tree_linked(kind);
+      let permissions = t.permissions();
+      let path = t.at(&["x", "a"]);
+      let checked = check_kind(&permissions, &path, OpenAccessKind::Read);
+      t.swap_in_link();
+      let (result, cwd, now) = chdir_and_back(&checked);
+      assert_eq!(now, cwd, "{kind:?}");
+      assert_metadata_refused(
+        result,
+        &permissions,
+        OpenAccessKind::Read,
+        &format!("{kind:?} chdir"),
+      );
+    }
   }
 
   /// A folder that opens, but at another name (macOS's Data-volume form of
@@ -2170,7 +2853,6 @@ mod tests {
   }
 
   /// What a stat gives, but the access time, to compare.
-  #[cfg(unix)]
   fn fields(stat: &FsStat) -> String {
     format!(
       "{:?}",
@@ -2282,6 +2964,354 @@ mod tests {
     assert_eq!(now, dir);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))
       .unwrap();
+  }
+
+  /// Windows: unchanged paths give what they gave before; a junction is
+  /// followed by stat and realPath and described itself by lstat and
+  /// readLink.
+  #[cfg(windows)]
+  #[test]
+  fn windows_metadata_of_an_unchanged_path_behaves_as_before() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.permissions();
+    let follow = OpenAccessKind::Read;
+    let leaf = OpenAccessKind::ReadNoFollowLeaf;
+    let f = t.at(&["x", "a", "f"]);
+    let dir = t.at(&["x", "a"]);
+    let b = t.at(&["x", "b"]);
+    fs::create_dir(&b).unwrap();
+    let j = t.at(&["x", "a", "j"]);
+    junction::create(&b, &j).unwrap();
+
+    for path in [&f, &dir] {
+      let checked = check_kind(&permissions, path, follow);
+      let stat = RealFs.stat_sync(&checked).unwrap();
+      let file = crate::std_fs::open_for_stat_windows(path, false).unwrap();
+      let expected = crate::std_fs::fs_stat_of(&file).unwrap();
+      assert_eq!(fields(&stat), fields(&expected), "{}", path.display());
+      assert_eq!(RealFs.realpath_sync(&checked).unwrap(), *path);
+      let stat = RealFs.lstat_sync(&check_kind(&permissions, path, leaf));
+      assert_eq!(stat.unwrap().is_file, path == &f);
+    }
+    let checked = check_kind(&permissions, &j, follow);
+    assert!(RealFs.stat_sync(&checked).unwrap().is_directory);
+    assert_eq!(RealFs.realpath_sync(&checked).unwrap(), b);
+    let missing = t.at(&["x", "a", "missing"]);
+    let checked = check_kind(&permissions, &missing, follow);
+    let err = RealFs.stat_sync(&checked).map(|s| s.size).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    let checked = check_kind(&permissions, &j, leaf);
+    assert!(RealFs.lstat_sync(&checked).unwrap().is_symlink);
+    let target = RealFs.read_link_sync(&checked).unwrap();
+    assert_eq!(deno_path_util::strip_unc_prefix(target), b);
+    let checked = check_kind(&permissions, &f, leaf);
+    assert!(RealFs.read_link_sync(&checked).is_err());
+
+    let checked = check_kind(&permissions, &dir, follow);
+    let mut entries = RealFs
+      .read_dir_sync(&checked)
+      .unwrap()
+      .into_iter()
+      .map(|e| (e.name, e.is_file, e.is_directory, e.is_symlink))
+      .collect::<Vec<_>>();
+    entries.sort();
+    let s = |name: &str| name.to_string();
+    assert_eq!(
+      entries,
+      vec![(s("f"), true, false, false), (s("j"), false, false, true)]
+    );
+
+    let (result, _, now) = chdir_and_back(&checked);
+    result.unwrap();
+    assert_eq!(now, dir);
+  }
+
+  /// Windows: what the verified ops rely on. A folder held as they hold it
+  /// can't be renamed or removed, nor can the folders above it be renamed,
+  /// so acting by its path reaches it.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_held_folder_and_those_above_it_stay_put() {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let move_file_ex = |from: &Path, to: &Path| {
+      let wide = |path: &Path| {
+        path
+          .as_os_str()
+          .encode_wide()
+          .chain([0])
+          .collect::<Vec<u16>>()
+      };
+      let (from, to) = (wide(from), wide(to));
+      // SAFETY: both are NUL-terminated and live for the call.
+      unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+    };
+    let t = tree();
+    let deep = t.at(&["x", "a", "deep"]);
+    fs::create_dir(&deep).unwrap();
+    let held = open_pinned_dir(&deep).unwrap();
+    assert_eq!(landed(&held, &deep).unwrap(), Landed::Same);
+    // The folder itself, its parent, its grandparent and the one above.
+    let moves = [
+      (deep.clone(), t.at(&["x", "a", "moved"])),
+      (t.at(&["x", "a"]), t.at(&["x", "moved"])),
+      (t.at(&["x"]), t.at(&["moved"])),
+      (t.d.clone(), t.d.with_file_name("moved")),
+    ];
+    for (from, to) in &moves {
+      let renamed = fs::rename(from, to);
+      assert!(renamed.is_err(), "rename {}", from.display());
+      assert!(!move_file_ex(from, to), "MoveFileExW {}", from.display());
+    }
+    // `deep` is empty: removing it is refused only by the hold.
+    fs::remove_dir(&deep).unwrap_err();
+    assert!(deep.is_dir());
+    drop(held);
+    fs::remove_dir(&deep).unwrap();
+    rename_retrying(&t.at(&["x"]), &t.at(&["moved"]));
+  }
+
+  /// Windows: a deny rule naming a junction covers it reached through
+  /// another junction to its folder, for lstat and readLink, which judge
+  /// a link where it lives.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_deny_rule_naming_a_junction_covers_it_through_an_alias() {
+    let t = tree();
+    let j = t.at(&["x", "a", "j"]);
+    junction::create(t.at(&["hold_link"]), &j).unwrap();
+    let alias = t.at(&["alias"]);
+    junction::create(t.at(&["x"]), &alias).unwrap();
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![t.d.to_string_lossy().into_owned()]),
+        deny_read: Some(vec![j.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let leaf = OpenAccessKind::ReadNoFollowLeaf;
+    let through_alias = t.at(&["alias", "a", "j"]);
+    permissions
+      .check_open(Cow::Borrowed(&through_alias), leaf, None)
+      .unwrap_err();
+    permissions
+      .check_open(Cow::Borrowed(&j), leaf, None)
+      .unwrap_err();
+    let f = t.at(&["alias", "a", "f"]);
+    let checked = check_kind(&permissions, &f, leaf);
+    let checked = deno_path_util::strip_unc_prefix(checked.to_path_buf());
+    assert_eq!(checked, t.at(&["x", "a", "f"]));
+  }
+
+  /// Windows: an import is read only from a file on a disk, not from a
+  /// device or a pipe.
+  #[cfg(windows)]
+  #[test]
+  fn windows_imports_are_files_on_a_disk() {
+    let t = tree();
+    let permissions = t.permissions();
+    let f = t.at(&["x", "a", "f"]);
+    let checked = check(&permissions, &f).unwrap();
+    assert_eq!(read_to_string(open_read(&checked).unwrap()), "public");
+    assert!(is_disk_file(&fs::File::open(&f).unwrap()));
+    let nul = Path::new(r"\\.\NUL");
+    assert!(!is_disk_file(&fs::File::open(nul).unwrap()));
+    let err = open_read(&CheckedPath::unsafe_new(Cow::Borrowed(nul)))
+      .map(drop)
+      .unwrap_err();
+    assert!(err.to_string().contains("not a file on a disk"), "{err}");
+  }
+
+  /// Windows: a path checked with a `\\?\` prefix (where the permission
+  /// check's file system doesn't strip it) is where a handle reports it.
+  #[cfg(windows)]
+  #[test]
+  fn landed_ignores_a_verbatim_prefix() {
+    let same = |checked: &str, real: &str| {
+      landed_at(Path::new(checked), Ok(PathBuf::from(real))).unwrap()
+    };
+    assert_eq!(same(r"\\?\C:\a\b", r"C:\a\b"), Landed::Same);
+    assert_eq!(same(r"C:\a\b", r"\\?\C:\a\b"), Landed::Same);
+    assert_eq!(
+      same(r"\\?\UNC\server\share\b", r"\\server\share\b"),
+      Landed::Same
+    );
+    assert_eq!(
+      same(r"\\?\C:\a\b", r"C:\a\c"),
+      Landed::Moved(PathBuf::from(r"C:\a\c"))
+    );
+  }
+
+  /// A verbatim path is made a plain one as std's `read_link` makes it:
+  /// a drive or UNC path whose plain form Win32 gives back unchanged; not
+  /// a volume GUID path, nor a name Win32 would rewrite, nor a long one.
+  #[test]
+  fn user_path_strips_only_what_std_strips() {
+    let wide = |path: &str| path.encode_utf16().collect::<Vec<u16>>();
+    // As `GetFullPathNameW`: trailing dots and spaces dropped.
+    let full_path = |path: &[u16]| {
+      let path = String::from_utf16(path).unwrap();
+      Some(wide(path.trim_end_matches(['.', ' '])))
+    };
+    let user = |path: &str| {
+      String::from_utf16(&user_path(wide(path), full_path)).unwrap()
+    };
+    assert_eq!(user(r"\\?\C:\foo"), r"C:\foo");
+    assert_eq!(user(r"\\?\UNC\server\share\x"), r"\\server\share\x");
+    assert_eq!(user(r"\\?\C:\foo."), r"\\?\C:\foo.");
+    assert_eq!(user(r"\\?\UNC\server\share\x "), r"\\?\UNC\server\share\x ");
+    let volume = r"\\?\Volume{0b4c1e3e-0000-0000-0000-100000000000}\";
+    assert_eq!(user(volume), volume);
+    let long = format!(r"\\?\C:\{}", "a".repeat(300));
+    assert_eq!(user(&long), long);
+  }
+
+  /// Windows: as `user_path_strips_only_what_std_strips`, with
+  /// `GetFullPathNameW` itself (through a junction's stored target).
+  #[cfg(windows)]
+  #[test]
+  fn windows_read_link_gives_what_std_gives() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.permissions();
+    let j = t.at(&["x", "a", "j"]);
+    junction::create(t.at(&["hold_link"]), &j).unwrap();
+    let checked =
+      check_kind(&permissions, &j, OpenAccessKind::ReadNoFollowLeaf);
+    assert_eq!(
+      RealFs.read_link_sync(&checked).unwrap(),
+      fs::read_link(&j).unwrap()
+    );
+  }
+
+  /// Windows: the short (8.3) name of `path`, in its folder as `path` has
+  /// it; `None` where the volume makes no short names.
+  #[cfg(windows)]
+  fn short_name(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide = path
+      .as_os_str()
+      .encode_wide()
+      .chain([0])
+      .collect::<Vec<_>>();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buf` writable for its length.
+    let len = unsafe {
+      GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    if len == 0 || len >= buf.len() {
+      return None;
+    }
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    let leaf = short.file_name()?;
+    (Some(leaf) != path.file_name()).then(|| path.with_file_name(leaf))
+  }
+
+  /// Windows: lstat and readLink of another name of a denied file or
+  /// junction (its short name, a non-ASCII case variant), which the check
+  /// matches as asked for, see the name it has (`Moved`) and are denied.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_deny_rule_covers_another_name_of_what_it_names() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let file = t.at(&["x", "a", "secret_file.txt"]);
+    fs::write(&file, "s").unwrap();
+    let link = t.at(&["x", "a", "secret_junction"]);
+    junction::create(t.at(&["hold_link"]), &link).unwrap();
+    let upper = t.at(&["x", "a", "\u{c4}_secret.txt"]);
+    fs::write(&upper, "s").unwrap();
+    let denied = [&file, &link, &upper];
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![t.d.to_string_lossy().into_owned()]),
+        deny_read: Some(
+          denied
+            .map(|path| path.to_string_lossy().into_owned())
+            .to_vec(),
+        ),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let leaf = OpenAccessKind::ReadNoFollowLeaf;
+    let mut names = vec![t.at(&["x", "a", "\u{e4}_secret.txt"])];
+    let short = [short_name(&file), short_name(&link)];
+    if short.iter().any(Option::is_none) {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the short-name cases: no 8.3 names on this volume");
+      }
+    }
+    names.extend(short.into_iter().flatten());
+    for asked in names {
+      let op = asked.display().to_string();
+      let checked = check_kind(&permissions, &asked, leaf);
+      let stat = RealFs.lstat_sync(&checked);
+      assert_metadata_refused(stat.map(|s| s.size), &permissions, leaf, &op);
+      let target = RealFs.read_link_sync(&checked);
+      assert_metadata_refused(target, &permissions, leaf, &op);
+    }
+  }
+
+  /// Windows: chdir keeps the path as asked for (here through a junction),
+  /// as before, once the folder it reaches is the one checked.
+  #[cfg(windows)]
+  #[test]
+  fn windows_chdir_keeps_the_path_as_asked_for() {
+    let t = tree();
+    let permissions = t.permissions();
+    let alias = t.at(&["alias"]);
+    junction::create(t.at(&["x"]), &alias).unwrap();
+    let asked = alias.join("a");
+    let checked = check_kind(&permissions, &asked, OpenAccessKind::Read);
+    let resolved = deno_path_util::strip_unc_prefix(checked.to_path_buf());
+    assert_eq!(resolved, t.at(&["x", "a"]));
+    let (result, _, now) = chdir_and_back(&checked);
+    result.unwrap();
+    assert_eq!(now, asked);
+  }
+
+  /// Truncating a folder fails, as before: `EISDIR` on Unix, access denied
+  /// on Windows (as `CREATE_ALWAYS` gives), and nothing in it changes.
+  #[test]
+  fn truncating_a_folder_fails() {
+    let t = tree();
+    let permissions = t.write_permissions();
+    let dir = t.at(&["x", "a"]);
+    let checked = check_write(&permissions, &dir);
+    let err =
+      crate::std_fs::open_with_checked_path(write_file_options(), &checked)
+        .map(drop)
+        .unwrap_err();
+    #[cfg(unix)]
+    assert_eq!(err.kind(), io::ErrorKind::IsADirectory, "{err:?}");
+    #[cfg(windows)]
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+    assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "public");
   }
 
   impl Tree {

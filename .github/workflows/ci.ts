@@ -1359,10 +1359,14 @@ const windowsTestLibCrates = [
 // whole, in a step of its own, so every file reports.
 const windowsUnitTests = [
   "command_test", // .bat/.cmd argument escaping, raw arguments, env key case
+  "dir_test", // chdir keeps the path as asked for (ende_fs verified chdir)
   "fs_root_test", // Ende.openRoot: device names, drive-letter escapes
   "os_test", // case-insensitive env vars in child processes
   "path_from_url_test", // drive-letter file URLs
   "process_test", // kill() pid and signal validation
+  "read_dir_test", // readDir listed through a checked handle (ende_fs)
+  "read_link_test", // readLink of a checked link handle (ende_fs)
+  "real_path_test", // realPath of a checked path (ende_fs)
   "rename_test", // Windows rename errors
   "serve_test", // unix socket listen rejected
   "signal_test", // unsupported signals, kill() pid validation

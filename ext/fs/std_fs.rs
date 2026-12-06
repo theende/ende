@@ -3,7 +3,7 @@
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
 use std::borrow::Cow;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
@@ -80,7 +80,7 @@ impl FileSystem for RealFs {
   fn chdir(&self, path: &CheckedPath) -> FsResult<()> {
     // (Ende only.) Ops by name on a resolved path act on the path the check
     // matched rules against; see `verified`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::chdir(path);
     }
@@ -305,7 +305,7 @@ impl FileSystem for RealFs {
 
   fn stat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::stat(path);
     }
@@ -317,7 +317,7 @@ impl FileSystem for RealFs {
 
   fn lstat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::lstat(path);
     }
@@ -353,7 +353,7 @@ impl FileSystem for RealFs {
 
   fn realpath_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::realpath(path);
     }
@@ -366,7 +366,7 @@ impl FileSystem for RealFs {
 
   fn read_dir_sync(&self, path: &CheckedPath) -> FsResult<Vec<FsDirEntry>> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::read_dir(path);
     }
@@ -377,7 +377,7 @@ impl FileSystem for RealFs {
     path: CheckedPathBuf,
   ) -> FsResult<FsReadDirRc> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(&path.as_checked_path()) {
       let entries =
         spawn_blocking(move || crate::verified::open_dir(&path)).await??;
@@ -495,7 +495,7 @@ impl FileSystem for RealFs {
 
   fn read_link_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
     // (Ende only.) See chdir.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::read_link(path);
     }
@@ -1213,11 +1213,7 @@ fn stat(path: &Path) -> FsResult<FsStat> {
 
 #[cfg(windows)]
 fn stat(path: &Path) -> FsResult<FsStat> {
-  let file = open_for_stat_windows(path, false)?;
-  let metadata = file.metadata()?;
-  let mut fsstat = FsStat::from_std(metadata);
-  ende_io::stat_extra(&file, &mut fsstat)?;
-  Ok(fsstat)
+  fs_stat_of(&open_for_stat_windows(path, false)?)
 }
 
 #[cfg(not(windows))]
@@ -1228,10 +1224,15 @@ fn lstat(path: &Path) -> FsResult<FsStat> {
 
 #[cfg(windows)]
 fn lstat(path: &Path) -> FsResult<FsStat> {
-  let file = open_for_stat_windows(path, true)?;
+  fs_stat_of(&open_for_stat_windows(path, true)?)
+}
+
+/// The metadata of what `file`, opened by [`open_for_stat_windows`], is.
+#[cfg(windows)]
+pub(crate) fn fs_stat_of(file: &fs::File) -> FsResult<FsStat> {
   let metadata = file.metadata()?;
   let mut fsstat = FsStat::from_std(metadata);
-  ende_io::stat_extra(&file, &mut fsstat)?;
+  ende_io::stat_extra(file, &mut fsstat)?;
   Ok(fsstat)
 }
 
@@ -1241,7 +1242,7 @@ fn lstat(path: &Path) -> FsResult<FsStat> {
 // open directories; on those drivers we transparently retry without it.
 // See https://github.com/denoland/deno/issues/26257.
 #[cfg(windows)]
-fn open_for_stat_windows(
+pub(crate) fn open_for_stat_windows(
   path: &Path,
   do_not_follow_symlink: bool,
 ) -> io::Result<fs::File> {
@@ -1272,7 +1273,7 @@ fn open_for_stat_windows(
 }
 
 #[cfg(windows)]
-const ERROR_INVALID_FUNCTION: i32 = 1;
+pub(crate) const ERROR_INVALID_FUNCTION: i32 = 1;
 
 fn statfs(path: &Path, bigint: bool) -> FsResult<FsStatFs> {
   #[cfg(unix)]
@@ -1450,13 +1451,13 @@ struct RealFsReadDir(Mutex<tokio::fs::ReadDir>);
 /// (Ende only.) The entries of a verified folder (see `read_dir_async`),
 /// read on the blocking pool a batch at a time, as `tokio::fs::ReadDir`
 /// reads them. `U` is the folder's listing (another one in tests).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 struct VerifiedReadDir<U = crate::verified::DirEntries>(
   Mutex<VerifiedEntries<U>>,
 );
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 struct VerifiedEntries<U> {
   /// Read, not given out yet.
@@ -1467,7 +1468,7 @@ struct VerifiedEntries<U> {
   lost: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<U> VerifiedReadDir<U> {
   fn new(unread: U) -> Self {
     Self(Mutex::new(VerifiedEntries {
@@ -1478,7 +1479,7 @@ impl<U> VerifiedReadDir<U> {
   }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[async_trait::async_trait(?Send)]
 impl<U> FsReadDir for VerifiedReadDir<U>
 where
@@ -1680,7 +1681,7 @@ pub fn open_with_checked_path(
     // (Ende only.) Both opens reach the file the check matched rules
     // against, as below.
     let open = |opts: OpenOptions| {
-      if crate::verified::applies(path, &opts) {
+      if crate::verified::applies(path) {
         crate::verified::open_verified(opts, path)
       } else {
         Ok(open_path_with_options(opts, path)?)
@@ -1713,7 +1714,7 @@ pub fn open_with_checked_path(
     return open(read_opts);
   }
   // (Ende only.) An open reaches the file the check matched rules against.
-  if crate::verified::applies(path, &opts) {
+  if crate::verified::applies(path) {
     return crate::verified::open_verified(opts, path);
   }
   Ok(open_path_with_options(opts, path)?)
@@ -1832,7 +1833,7 @@ mod tests {
 
   /// A verified listing whose blocking read is lost (the task failed)
   /// keeps failing, rather than ending as if the folder held no more.
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   #[test]
   fn a_verified_listing_fails_after_a_lost_read() {
     #[derive(Debug)]

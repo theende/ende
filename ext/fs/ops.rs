@@ -133,21 +133,12 @@ pub fn op_fs_cwd(state: &mut OpState) -> Result<String, FsOpsError> {
 /// it by its name, following symlinks (stat, readDir, chdir, realPath): it
 /// resolves the path, so the op can act on the path the check matched
 /// rules against (see `verified`), and checks again where it led if that
-/// changed in between. Windows keeps the unresolved check until its ops
-/// are verified there.
-const READ_RESOLVED: OpenAccessKind = if cfg!(windows) {
-  OpenAccessKind::ReadNoFollow
-} else {
-  OpenAccessKind::Read
-};
+/// changed in between.
+const READ_RESOLVED: OpenAccessKind = OpenAccessKind::Read;
 
 /// (Ende only.) As [`READ_RESOLVED`], for an op on a path's last component
 /// itself (lstat, readLink): the folder holding it is resolved.
-const READ_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
-  OpenAccessKind::ReadNoFollow
-} else {
-  OpenAccessKind::ReadNoFollowLeaf
-};
+const READ_LEAF_RESOLVED: OpenAccessKind = OpenAccessKind::ReadNoFollowLeaf;
 
 /// (Ende only.) As [`READ_LEAF_RESOLVED`], for an op that changes a path's
 /// last component itself (mkdir, remove, truncate, and the new name of a
