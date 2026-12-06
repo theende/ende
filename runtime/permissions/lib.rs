@@ -3367,6 +3367,33 @@ impl<'a> PathQueryDescriptor<'a> {
     })
   }
 
+  /// (Ende only.) As [`Self::new`], for the path an op was asked for: on
+  /// Windows an absolute path whose normalised form reads differently
+  /// (`/` made `\`, `.` and `..` resolved) keeps the form it was written
+  /// in for display, as a relative path does, so op errors name the path
+  /// as the program passed it. Rules still match the normalised path. A
+  /// verbatim (`\\?\`) path or a device path is displayed (and, for
+  /// chdir, asked for) as before. Unix is unchanged.
+  pub fn new_as_written(
+    sys: &impl sys_traits::EnvCurrentDir,
+    path: Cow<'a, Path>,
+  ) -> Result<Self, PathResolveError> {
+    #[cfg(windows)]
+    let written = (path.is_absolute()
+      && !path.as_os_str().as_encoded_bytes().starts_with(br"\\?\"))
+    .then(|| path.to_string_lossy().into_owned());
+    let query = Self::new(sys, path)?;
+    #[cfg(windows)]
+    if let Some(written) = written
+      && query.requested.is_none()
+      && !query.is_windows_device_path
+      && query.path.as_os_str() != OsStr::new(&written)
+    {
+      return Ok(query.with_requested(written));
+    }
+    Ok(query)
+  }
+
   pub fn new_known_absolute(path: Cow<'a, Path>) -> Self {
     let path = strip_verbatim_prefix(path);
     let path_bytes = path.as_os_str().as_encoded_bytes();

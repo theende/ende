@@ -5735,4 +5735,43 @@ mod tests {
       assert_eq!(fs::read_to_string(t.at(&["pub"])).unwrap(), "pub");
     }
   }
+
+  /// Windows: an op's error names an absolute path as the program wrote it
+  /// (here with `/`), as the op's `context_path` shows the checked path,
+  /// while the op acts on, and deny rules match, its normalised form.
+  #[cfg(windows)]
+  #[test]
+  fn windows_an_op_error_names_the_path_as_written() {
+    use windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let written = format!("{}/x/a", t.d.display());
+    let checked = permissions
+      .check_open(Cow::Borrowed(Path::new(&written)), leaf, None)
+      .unwrap();
+    assert!(checked.canonicalized());
+    let shown =
+      <CheckedPath as AsRef<ende_permissions::PathWithRequested>>::as_ref(
+        &checked,
+      )
+      .display()
+      .to_string();
+    assert_eq!(shown, written);
+    let err = RealFs
+      .remove_sync(&checked, false)
+      .map_err(|err| match err {
+        FsError::Io(err) => err.raw_os_error(),
+        other => panic!("unexpected {other:?}"),
+      });
+    assert_eq!(err, Err(Some(ERROR_DIR_NOT_EMPTY as i32)));
+    let denied = format!("{}/secret/f", t.d.display());
+    permissions
+      .check_open(Cow::Borrowed(Path::new(&denied)), leaf, None)
+      .unwrap_err();
+  }
 }

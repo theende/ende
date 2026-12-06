@@ -148,7 +148,8 @@ impl<TSys: RuntimePermissionDescriptorParserSys + std::fmt::Debug>
     &self,
     path: Cow<'a, Path>,
   ) -> Result<PathQueryDescriptor<'a>, PathResolveError> {
-    PathQueryDescriptor::new(&self.sys, path)
+    // (Ende only.) Errors name the path as it was written, on Windows too.
+    PathQueryDescriptor::new_as_written(&self.sys, path)
   }
 
   fn parse_special_file_descriptor<'a>(
