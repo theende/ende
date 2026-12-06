@@ -1555,7 +1555,7 @@ fn labelled_rename_source(
   (from_parent, to_parent): &(Parent, Parent),
   api: &str,
 ) -> Result<SourceLink, FsOpsError> {
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   {
     crate::ops::check_moved_source(
       permissions,
@@ -1570,7 +1570,7 @@ fn labelled_rename_source(
       err => FsOpsError::from(err),
     })
   }
-  #[cfg(not(unix))]
+  #[cfg(not(any(unix, windows)))]
   {
     let _ = (permissions, api);
     ende_permissions::check_labelled_rename(
@@ -1591,9 +1591,9 @@ fn rename_leaves(
   from: &Path,
   source: &SourceLink,
 ) -> Result<bool, FsOpsError> {
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   let _turn = crate::verified::move_turn(source);
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   match from_parent.dir.check_source(
     &from_parent.leaf,
     &from_parent.checked,
@@ -1602,7 +1602,7 @@ fn rename_leaves(
     Err(FsError::Moved(_)) => return Ok(false),
     result => result?,
   }
-  #[cfg(not(unix))]
+  #[cfg(not(any(unix, windows)))]
   let _ = source;
   from_parent
     .dir
@@ -1687,7 +1687,7 @@ pub async fn op_fs_root_rename_async(
   Err(FsError::Moved(parents.0.checked.clone()).into())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[allow(
   clippy::disallowed_types,
   reason = "PermissionsContainer takes a std Arc"
@@ -1706,6 +1706,7 @@ mod tests {
   /// into the folder it moves, fine from `out/x/box`, out of the grants
   /// from `out/box`), and refuses then; with no move in between it renames
   /// with one look.
+  #[cfg(unix)]
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn a_root_rename_looks_again_when_a_move_lands_in_between() {
@@ -1780,5 +1781,62 @@ mod tests {
     assert_eq!(looks, 2);
     assert!(std::fs::symlink_metadata(out.join("x/box/l")).is_ok());
     assert!(!out.join("box").exists());
+  }
+
+  /// Windows: a sandbox's rename through a root of a junction (a link to a
+  /// folder) is refused, as `Ende.rename()` refuses it, and so is one of a
+  /// folder holding a junction; a file moves.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_root_rename_of_a_junction_is_refused() {
+    let _turn = crate::verified::TEST_TURN
+      .lock()
+      .unwrap_or_else(|err| err.into_inner());
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = deno_path_util::strip_unc_prefix(
+      std::fs::canonicalize(tmp.path()).unwrap(),
+    );
+    let out = real.join("out");
+    std::fs::create_dir_all(out.join("dir")).unwrap();
+    std::fs::create_dir_all(out.join("box")).unwrap();
+    std::fs::write(out.join("f"), "in").unwrap();
+    junction::create(out.join("dir"), out.join("j")).unwrap();
+    junction::create(out.join("dir"), out.join("box").join("j")).unwrap();
+    let grant = vec![out.to_string_lossy().into_owned()];
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(grant.clone()),
+        allow_write: Some(grant),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let label = ThreadLabel::Sandbox("root-windows-junction".to_string());
+    let root = FsRoot::open_ambient(&out).unwrap();
+    let rename = |from: &str, to: &str| {
+      let (from, to) = (Path::new(from), Path::new(to));
+      let (parents, _) = resolve_rename(&root, from, to).unwrap();
+      rename_looking_again(&parents, from, |parents| {
+        labelled_rename_source(&permissions, &label, parents, "t")
+      })
+      .map_err(|err| err.to_string())
+    };
+    ende_permissions::set_thread_label(Some(label.clone()));
+    let results = [rename("j", "j2"), rename("box", "box2"), rename("f", "f2")];
+    ende_permissions::set_thread_label(None);
+    let [junction, folder, file] = results;
+    let err = junction.expect_err("moved a junction");
+    assert!(err.contains("a link to a folder"), "{err}");
+    let err = folder.expect_err("moved a folder holding a junction");
+    assert!(err.contains("box"), "{err}");
+    file.unwrap();
+    assert!(std::fs::symlink_metadata(out.join("j")).is_ok());
+    assert!(std::fs::symlink_metadata(out.join("j2")).is_err());
+    assert!(out.join("box").is_dir());
   }
 }

@@ -1319,8 +1319,9 @@ fn raise_denial(result: FsResult<()>) -> Result<FsResult<()>, FsOpsError> {
 /// grant naming a link holds where that link leads now), and the grant
 /// would then reach there. Its path is judged where it lives, so this is
 /// what keeps a link to a file outside the grants from moving in. Run on
-/// the thread asking, whose grants these are.
-#[cfg(unix)]
+/// the thread asking, whose grants these are. On Windows a junction is
+/// such a link too (to a folder).
+#[cfg(any(unix, windows))]
 fn source_link(
   permissions: &ende_permissions::PermissionsContainer,
   from: &CheckedPath,
@@ -1349,8 +1350,9 @@ fn source_link(
 /// following the link may be used for either, so a thread whose grants
 /// are write-only (or read-only) can't move or link any symlink. Not to a
 /// folder: what that folder holds isn't checked, and a grant's path may
-/// go on from it with `..`.
-#[cfg(unix)]
+/// go on from it with `..`. Nor one whose target doesn't say where it
+/// leads (see [`target_is_placed`]).
+#[cfg(any(unix, windows))]
 pub(crate) fn check_link_target(
   permissions: &ende_permissions::PermissionsContainer,
   label: &ende_permissions::ThreadLabel,
@@ -1359,6 +1361,17 @@ pub(crate) fn check_link_target(
   to: &Path,
   api_name: &str,
 ) -> Result<(), PermissionCheckError> {
+  if !target_is_placed(target) {
+    return Err(ende_permissions::labelled_move_denial(
+      label,
+      from,
+      to,
+      &format!(
+        "its target (\"{}\") doesn't say where it leads on a drive (only a relative one, or one from a drive's root, is moved)",
+        target.display()
+      ),
+    ));
+  }
   let leads_to =
     crate::verified::resolve_now(&to.parent().unwrap_or(to).join(target));
   permissions.check_open_blind(
@@ -1388,7 +1401,7 @@ pub(crate) fn check_link_target(
 /// what the act must find there (see [`SourceLink`]): a folder only while
 /// no labelled move that can carry a link into it has been made since it
 /// was walked. (Ende only.)
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn check_moved_source(
   permissions: &ende_permissions::PermissionsContainer,
   label: &ende_permissions::ThreadLabel,
@@ -1420,7 +1433,7 @@ pub(crate) fn check_moved_source(
 /// there, none may lead to a folder from there (the walk refused links to
 /// folders from where they are now). A denial names the link and its
 /// target. (Ende only.)
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn check_held_links(
   permissions: &ende_permissions::PermissionsContainer,
   label: &ende_permissions::ThreadLabel,
@@ -1431,7 +1444,6 @@ fn check_held_links(
 ) -> Result<(), PermissionCheckError> {
   for link in links {
     let held = from.join(&link.within);
-    let leads_to = crate::verified::resolve_now(&held_link_leads_to(to, link));
     let denial = |why: &str| {
       ende_permissions::labelled_move_denial(
         label,
@@ -1444,6 +1456,12 @@ fn check_held_links(
         ),
       )
     };
+    if !target_is_placed(&link.target) {
+      return Err(denial(
+        "where Ende can't tell (only a relative target, or one from a drive's root, is moved)",
+      ));
+    }
+    let leads_to = crate::verified::resolve_now(&held_link_leads_to(to, link));
     permissions
       .check_open_blind(
         Cow::Borrowed(&leads_to),
@@ -1464,17 +1482,52 @@ fn check_held_links(
   Ok(())
 }
 
+/// Whether a link's stored `target` says where it leads: from the link's
+/// folder (relative), or from the root (absolute; on Windows a drive's,
+/// `C:\` or `\\?\C:\`). (Ende only.) Windows: a target with a root but no
+/// drive (`\x`, or a system path read as stored, such as `\Device\...` or
+/// `\GLOBAL??\...`) or a drive but no root (`C:x`, from that drive's
+/// current folder) leads where [`check_link_target`] and
+/// [`held_link_leads_to`] can't place it; a share (`\\server\share`,
+/// `\\?\UNC\...`) or a device (`\\.\pipe\...`, `\\?\GLOBALROOT\...`, a
+/// volume GUID) would be opened to place it, contacting a server or a
+/// pipe just to judge a link. A sandbox or extension doesn't move such a
+/// link.
+#[cfg(any(unix, windows))]
+fn target_is_placed(target: &Path) -> bool {
+  use std::path::Component;
+  #[cfg(windows)]
+  use std::path::Prefix;
+
+  let mut parts = target.components();
+  match parts.next() {
+    #[cfg(windows)]
+    Some(Component::Prefix(prefix)) => {
+      matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        && parts.next() == Some(Component::RootDir)
+    }
+    #[cfg(not(windows))]
+    Some(Component::Prefix(_)) => false,
+    Some(Component::RootDir) => cfg!(unix),
+    _ => true,
+  }
+}
+
 /// Where `link`, in a folder a rename moves to `to`, will lead from its new
 /// place, before resolving: a relative target climbs the folder's own
 /// folders by name (they move with it, and none is a symlink: see
 /// `ende_permissions::check_labelled_rename`), then goes on from `to`'s
-/// folder. (Ende only.)
-#[cfg(unix)]
+/// folder. An absolute target (as a junction's always is) leads where it
+/// says; see [`target_is_placed`] for the others. (Ende only.)
+#[cfg(any(unix, windows))]
 fn held_link_leads_to(to: &Path, link: &ende_permissions::HeldLink) -> PathBuf {
   use std::path::Component;
 
-  if link.target.is_absolute() {
-    return link.target.clone();
+  if matches!(
+    link.target.components().next(),
+    Some(Component::Prefix(_) | Component::RootDir)
+  ) {
+    return to.join(&link.target);
   }
   let mut inside = link.within.parent().map(PathBuf::from).unwrap_or_default();
   let mut parts = link.target.components();
@@ -1493,8 +1546,8 @@ fn held_link_leads_to(to: &Path, link: &ende_permissions::HeldLink) -> PathBuf {
   to.join(inside)
 }
 
-/// Windows: links aren't verified there yet (see `verified`).
-#[cfg(not(unix))]
+/// Elsewhere: links aren't verified there (see `verified`).
+#[cfg(not(any(unix, windows)))]
 fn source_link(
   _permissions: &ende_permissions::PermissionsContainer,
   _from: &CheckedPath,
@@ -1521,7 +1574,7 @@ fn rename_source(
   let Some(label) = ende_permissions::current_thread_label() else {
     return Ok(SourceLink::Any);
   };
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   if crate::verified::applies_by_name(from)
     && crate::verified::applies_by_name(to)
   {
@@ -1529,7 +1582,7 @@ fn rename_source(
       crate::verified::source_link_target(from)
     });
   }
-  #[cfg(not(unix))]
+  #[cfg(not(any(unix, windows)))]
   let _ = (permissions, api_name);
   ende_permissions::check_labelled_rename(Some(&label), from, to)?;
   Ok(SourceLink::Any)
@@ -3282,7 +3335,7 @@ impl From<FsStat> for SerializableStat {
   }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[allow(
   clippy::disallowed_types,
   reason = "PermissionsContainer takes a std Arc"
@@ -3290,6 +3343,7 @@ impl From<FsStat> for SerializableStat {
 mod tests {
   use std::sync::Arc;
 
+  #[cfg(unix)]
   use ende_permissions::LabelledWriteGuard;
   use ende_permissions::Permissions;
   use ende_permissions::PermissionsContainer;
@@ -3303,6 +3357,7 @@ mod tests {
   /// fine, but one a move sends elsewhere (a folder renamed between the
   /// check and the open) is refused before the second attempt, as it
   /// would have been if asked for there.
+  #[cfg(unix)]
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn a_moved_executable_create_is_checked_where_it_led() {
@@ -3364,6 +3419,7 @@ mod tests {
   use crate::verified::TEST_TURN as GUARD;
 
   /// Writes allowed under a fresh folder, denied in its `secret/inner`.
+  #[cfg(unix)]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn deny_inner() -> (tempfile::TempDir, PathBuf, PermissionsContainer) {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -3391,6 +3447,7 @@ mod tests {
   /// there once, the first by `Moved`, the second by `DestinationMoved`;
   /// a move into a denied folder is refused before the next attempt, and
   /// a second move of the same path is returned.
+  #[cfg(unix)]
   #[test]
   fn each_moved_path_of_two_is_checked_where_it_led() {
     let (_tmp, real, permissions) = deny_inner();
@@ -3450,6 +3507,7 @@ mod tests {
 
   /// A rename moves everything in its `oldpath`: where it led is checked
   /// strictly too, so a folder holding a denied path is refused there.
+  #[cfg(unix)]
   #[test]
   fn a_moved_rename_is_checked_strictly_where_it_led() {
     let (_tmp, real, permissions) = deny_inner();
@@ -3471,6 +3529,7 @@ mod tests {
 
   /// A path that changed twice while being opened says so, the second path
   /// of an op on two as the first.
+  #[cfg(unix)]
   #[test]
   fn a_second_move_is_named_in_the_error() {
     for err in [
@@ -3495,6 +3554,7 @@ mod tests {
   /// file it opens is judged, not what the path held when it was checked
   /// (here an executable renamed over the source in between). Nothing is
   /// created.
+  #[cfg(unix)]
   #[test]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn a_copy_judges_the_mode_of_the_file_it_opened() {
@@ -3627,6 +3687,7 @@ mod tests {
   /// place: one to a file outside the grants can't be put at the grant's
   /// name, onto the grant's link or once that is removed; one into the
   /// grants moves as before.
+  #[cfg(unix)]
   #[test]
   fn a_sandbox_cant_move_a_link_out_of_its_grants_onto_a_grant() {
     let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
@@ -3640,6 +3701,7 @@ mod tests {
 
   /// [`a_sandbox_cant_move_a_link_out_of_its_grants_onto_a_grant`] on the
   /// thread of `label`, an extension's or a sandbox's.
+  #[cfg(unix)]
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn cant_move_a_link_out_of_the_grants_onto_a_grant(label: ThreadLabel) {
     use crate::FileSystem;
@@ -3647,7 +3709,7 @@ mod tests {
 
     let tmp = tempfile::TempDir::new().unwrap();
     let real = std::fs::canonicalize(tmp.path()).unwrap();
-    for folder in ["store", "out", "elsewhere"] {
+    for folder in ["store", "out", "out/sub", "elsewhere"] {
       std::fs::create_dir(real.join(folder)).unwrap();
     }
     let target = real.join("elsewhere").join("target.txt");
@@ -3661,9 +3723,9 @@ mod tests {
     link(&target, &["out", "l"]);
     link(&target, &["out", "l2"]);
     link(Path::new("data"), &["out", "in"]);
-    // Relative, into the grants from `out`, but out of them from `linked`'s
-    // folder.
-    link(Path::new("../store/y"), &["out", "rel"]);
+    // Relative: `out/data` from `out/sub`, inside the grants; from
+    // `linked`'s folder it leads out of them.
+    link(Path::new("../data"), &["out", "sub", "rel"]);
     let grant = |name: &str| real.join(name).to_string_lossy().into_owned();
     let parser =
       RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
@@ -3705,7 +3767,7 @@ mod tests {
     let results = [
       rename("out/in", "out/in2"),
       rename("out/l", "linked"),
-      rename("out/rel", "linked"),
+      rename("out/sub/rel", "linked"),
     ];
     std::fs::remove_file(real.join("linked")).unwrap();
     let after_removal = rename("out/l2", "linked");
@@ -3721,16 +3783,18 @@ mod tests {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
   }
 
-  /// A temp folder (resolved) holding `folders`, and permissions granting
-  /// read and write to each of `grants` in it.
-  #[cfg(unix)]
+  /// A temp folder (resolved; on Windows without `\\?\`) holding
+  /// `folders`, and permissions granting read and write to each of
+  /// `grants` in it.
   #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
   fn labelled_fixture(
     folders: &[&str],
     grants: &[&str],
   ) -> (tempfile::TempDir, PathBuf, PermissionsContainer) {
     let tmp = tempfile::TempDir::new().unwrap();
-    let real = std::fs::canonicalize(tmp.path()).unwrap();
+    let real = deno_path_util::strip_unc_prefix(
+      std::fs::canonicalize(tmp.path()).unwrap(),
+    );
     for folder in folders {
       std::fs::create_dir_all(real.join(folder)).unwrap();
     }
@@ -3759,7 +3823,6 @@ mod tests {
   /// Renames `from` to `to` (in `real`) as `Ende.renameSync()` does, on
   /// the current thread; `between` runs between its first look at the
   /// source and its first act.
-  #[cfg(unix)]
   fn rename_between(
     permissions: &PermissionsContainer,
     real: &Path,
@@ -3979,5 +4042,502 @@ mod tests {
     assert!(err.contains("mid\", a symlink whose target"), "{err}");
     plain.unwrap();
     write("linked").unwrap();
+  }
+
+  /// A link target says where it leads when it is relative to the link's
+  /// folder or absolute; on Windows only on a drive (`C:\`, `\\?\C:\`): a
+  /// root without a drive (`\x`, or a system path read as stored), a drive
+  /// without a root (`C:x`), a share or a device doesn't.
+  #[test]
+  fn a_link_target_says_where_it_leads_when_relative_or_absolute() {
+    for placed in ["x", "../x", "./x", "a/b"] {
+      assert!(target_is_placed(Path::new(placed)), "{placed}");
+    }
+    #[cfg(unix)]
+    assert!(target_is_placed(Path::new("/x")));
+    #[cfg(windows)]
+    {
+      for placed in [r"C:\x", r"\\?\C:\x", r"..\x"] {
+        assert!(target_is_placed(Path::new(placed)), "{placed}");
+      }
+      for unplaced in [
+        r"\x",
+        r"\Device\HarddiskVolume1\x",
+        r"C:x",
+        "C:",
+        r"\\server\share\x",
+        r"\\?\UNC\server\share\x",
+        r"\??\UNC\server\share\x",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\x",
+        r"\\?\PIPE\x",
+        r"\??\PIPE\x",
+        r"\\.\pipe\x",
+        r"\\.\C:\x",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x",
+        // Never read so (std and `reparse_target` give `C:\`); placed
+        // raw it would land under `to`'s drive root.
+        r"\??\C:\x",
+      ] {
+        assert!(!target_is_placed(Path::new(unplaced)), "{unplaced}");
+      }
+    }
+  }
+
+  /// Windows: makes `link` (a new folder with `folder`, else a new file) a
+  /// symlink whose reparse data holds `target` exactly as given, with
+  /// `relative` as its relative flag: what `CreateSymbolicLinkW` would
+  /// rewrite (a system path without `\??\`, a drive without a root).
+  /// `false` where this process may not (it needs the symlink right, as
+  /// an administrator has, which it enables; asserted on CI, with the OS
+  /// error).
+  #[cfg(windows)]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn raw_symlink(
+    link: &Path,
+    target: &str,
+    relative: bool,
+    folder: bool,
+  ) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // From winioctl.h and winnt.h.
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    if folder {
+      std::fs::create_dir(link).unwrap();
+    } else {
+      std::fs::write(link, "").unwrap();
+    }
+    let name = target
+      .encode_utf16()
+      .flat_map(u16::to_le_bytes)
+      .collect::<Vec<u8>>();
+    let len = name.len() as u16;
+    // REPARSE_DATA_BUFFER for a symlink: tag, length of what follows the
+    // header, reserved; the substitute and print names' offsets and lengths
+    // (the same name twice), the flags, then the names.
+    let mut data = Vec::new();
+    data.extend(IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+    data.extend((12 + 2 * len).to_le_bytes());
+    data.extend(0u16.to_le_bytes());
+    for field in [0, len, len, len] {
+      data.extend(field.to_le_bytes());
+    }
+    data.extend(u32::from(relative).to_le_bytes());
+    data.extend(&name);
+    data.extend(&name);
+    let file = std::fs::OpenOptions::new()
+      .write(true)
+      .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+      .open(link)
+      .unwrap();
+    let set = || {
+      enable_symlink_privilege()?;
+      let mut returned = 0u32;
+      // SAFETY: `file` is open, and `data` readable for its length, for
+      // the duration of the call, which is synchronous and returns
+      // nothing.
+      let ok = unsafe {
+        DeviceIoControl(
+          file.as_raw_handle() as _,
+          FSCTL_SET_REPARSE_POINT,
+          data.as_ptr().cast(),
+          data.len() as u32,
+          std::ptr::null_mut(),
+          0,
+          &mut returned,
+          std::ptr::null_mut(),
+        )
+      };
+      if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    };
+    let result = set();
+    assert!(
+      result.is_ok() || std::env::var_os("CI").is_none(),
+      "this CI runner may not make symlinks: {result:?}"
+    );
+    if let Err(err) = &result {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the raw symlink cases: {err}");
+      }
+    }
+    result.is_ok()
+  }
+
+  /// Windows: enables the right to make symlinks in this process's token.
+  /// An administrator holds it disabled: `CreateSymbolicLinkW` enables it
+  /// itself, but setting a symlink's reparse data directly needs it
+  /// enabled (else `ERROR_PRIVILEGE_NOT_HELD`).
+  #[cfg(windows)]
+  fn enable_symlink_privilege() -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::ERROR_NOT_ALL_ASSIGNED;
+    use windows_sys::Win32::Foundation::LUID;
+    use windows_sys::Win32::Security::AdjustTokenPrivileges;
+    use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
+    use windows_sys::Win32::Security::LookupPrivilegeValueW;
+    use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
+    use windows_sys::Win32::Security::TOKEN_ADJUST_PRIVILEGES;
+    use windows_sys::Win32::Security::TOKEN_PRIVILEGES;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    let name = "SeCreateSymbolicLinkPrivilege"
+      .encode_utf16()
+      .chain([0])
+      .collect::<Vec<u16>>();
+    let mut luid = LUID {
+      LowPart: 0,
+      HighPart: 0,
+    };
+    // SAFETY: `name` is NUL-terminated and `luid` writable for the call.
+    if unsafe {
+      LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid)
+    } == 0
+    {
+      return Err(std::io::Error::last_os_error());
+    }
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the current process's pseudo handle needs no closing, and
+    // `token` is writable for the call.
+    if unsafe {
+      OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token)
+    } == 0
+    {
+      return Err(std::io::Error::last_os_error());
+    }
+    let privileges = TOKEN_PRIVILEGES {
+      PrivilegeCount: 1,
+      Privileges: [LUID_AND_ATTRIBUTES {
+        Luid: luid,
+        Attributes: SE_PRIVILEGE_ENABLED,
+      }],
+    };
+    // SAFETY: `token` is open and `privileges` readable for the call; no
+    // previous state is asked for.
+    let ok = unsafe {
+      AdjustTokenPrivileges(
+        token,
+        0,
+        &privileges,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+      )
+    };
+    // Read before CloseHandle: it succeeds with ERROR_NOT_ALL_ASSIGNED
+    // where the token doesn't hold the right at all.
+    let err = std::io::Error::last_os_error();
+    // SAFETY: `token` is open and owned here.
+    unsafe { CloseHandle(token) };
+    if ok == 0 || err.raw_os_error() == Some(ERROR_NOT_ALL_ASSIGNED as i32) {
+      return Err(err);
+    }
+    Ok(())
+  }
+
+  /// Windows: a sandbox's grant naming a link whose target the walk can't
+  /// follow (a system path read as stored, `\GLOBAL??\C:\...`, which
+  /// Windows follows) gives nothing: what the walk couldn't follow is
+  /// never resolved again to meet the grant's resolution.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_grant_through_a_link_the_walk_cant_follow_gives_nothing() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(&["out"], &["nt"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    let target = format!(r"\GLOBAL??\{}", out.display());
+    if !raw_symlink(&real.join("nt"), &target, false, true) {
+      return;
+    }
+    // Windows follows it; std reads it as stored.
+    assert_eq!(
+      std::fs::canonicalize(real.join("nt")).unwrap(),
+      std::fs::canonicalize(&out).unwrap()
+    );
+    assert_eq!(
+      std::fs::read_link(real.join("nt")).unwrap(),
+      Path::new(&target)
+    );
+    let label = ThreadLabel::Sandbox("ops-windows-unfollowed".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let result = permissions.check_open(
+      Cow::Owned(real.join("nt").join("f")),
+      OpenAccessKind::Write,
+      None,
+    );
+    ende_permissions::set_thread_label(None);
+    assert!(result.is_err(), "the grant held through a link not walked");
+  }
+
+  /// Windows: a sandbox can't move or carry a link whose target doesn't
+  /// say where it leads (see `target_is_placed`): a system path read as
+  /// stored, a root without a drive, a drive without a root.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_sandbox_cant_move_a_link_whose_target_says_no_place() {
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(&["out/box"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    let drive = out.components().next().unwrap().as_os_str().to_owned();
+    let links = [
+      (
+        "nt",
+        format!(r"\GLOBAL??\{}", out.join("f").display()),
+        false,
+      ),
+      ("rooted", r"\f".to_string(), true),
+      ("drive", format!("{}f", drive.to_string_lossy()), true),
+    ];
+    for (name, target, relative) in &links {
+      if !raw_symlink(&out.join(name), target, *relative, false) {
+        return;
+      }
+    }
+    let held = format!(r"\GLOBAL??\{}", out.join("f").display());
+    assert!(raw_symlink(
+      &out.join("box").join("nt"),
+      &held,
+      false,
+      false
+    ));
+    let label = ThreadLabel::Sandbox("ops-windows-unplaced".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let moved = links
+      .iter()
+      .map(|(name, ..)| {
+        let (from, to) = (format!("out/{name}"), format!("out/{name}2"));
+        rename_between(&permissions, &real, (from.as_str(), to.as_str()), || {})
+      })
+      .collect::<Vec<_>>();
+    let carried =
+      rename_between(&permissions, &real, ("out/box", "out/box2"), || {});
+    ende_permissions::set_thread_label(None);
+    for ((name, ..), result) in links.iter().zip(moved) {
+      let err = result.expect_err("moved a link that says no place");
+      assert!(err.contains("doesn't say where it leads"), "{name}: {err}");
+      assert!(std::fs::symlink_metadata(out.join(name)).is_ok());
+    }
+    let err = carried.expect_err("moved a folder holding such a link");
+    assert!(err.contains("where Ende can't tell"), "{err}");
+    assert!(out.join("box").is_dir());
+  }
+
+  /// Windows: whether this process may make symlinks (an administrator, or
+  /// developer mode); junctions need no right. On CI (`CI` set) it must.
+  #[cfg(windows)]
+  fn may_symlink() -> bool {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let made =
+      std::os::windows::fs::symlink_file("t", tmp.path().join("l")).is_ok();
+    // A CI runner that can't would drop these cases unseen.
+    assert!(
+      made || std::env::var_os("CI").is_none(),
+      "this CI runner may not make symlinks"
+    );
+    if !made {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the symlink cases: this process may not make them");
+      }
+    }
+    made
+  }
+
+  /// Windows: a junction is a link to a folder, so a sandbox can't move or
+  /// hard-link one, even one inside its grants, as
+  /// `a_sandbox_cant_move_or_link_a_link_to_a_folder` checks on Unix; nor a
+  /// directory symlink, where this process may make one. A file moves.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_sandbox_cant_move_or_link_a_junction() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(&["out/dir"], &["out"]);
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    junction::create(out.join("dir"), out.join("jl")).unwrap();
+    let mut links = vec!["jl"];
+    if std::os::windows::fs::symlink_dir("dir", out.join("sl")).is_ok() {
+      links.push("sl");
+    }
+    let label = ThreadLabel::Sandbox("ops-windows-junction".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let results = links
+      .iter()
+      .map(|link| {
+        let (from, to) = (format!("out/{link}"), format!("out/{link}2"));
+        let renamed = rename_between(
+          &permissions,
+          &real,
+          (from.as_str(), to.as_str()),
+          || {},
+        );
+        let check = |name: String, kind| {
+          permissions
+            .check_open(Cow::Owned(real.join(name)), kind, None)
+            .unwrap()
+        };
+        let from = check(from, READ_WRITE_LEAF_RESOLVED);
+        let to = check(format!("out/{link}3"), WRITE_LEAF_RESOLVED);
+        let linked = source_link(&permissions, &from, &to, "t")
+          .and_then(|source| RealFs.link_sync(&from, &to, &source))
+          .map_err(|err| err.to_string());
+        (renamed, linked)
+      })
+      .collect::<Vec<_>>();
+    let file = rename_between(&permissions, &real, ("out/f", "out/f2"), || {});
+    ende_permissions::set_thread_label(None);
+    for (link, (renamed, linked)) in links.iter().zip(results) {
+      let err = renamed.expect_err("moved a link to a folder");
+      assert!(err.contains("a link to a folder"), "{link}: {err}");
+      let err = linked.expect_err("linked a link to a folder");
+      assert!(err.contains("a link to a folder"), "{link}: {err}");
+      assert!(std::fs::symlink_metadata(out.join(link)).is_ok());
+      for moved in [format!("{link}2"), format!("{link}3")] {
+        assert!(std::fs::symlink_metadata(out.join(moved)).is_err());
+      }
+    }
+    file.unwrap();
+  }
+
+  /// Windows: as `a_sandbox_cant_move_a_link_out_of_its_grants_onto_a_grant`
+  /// on Unix: a symlink a sandbox moves is checked where it will lead from
+  /// its new place, here onto a grant that is a junction (`linked` ->
+  /// `store`). Needs a process that may make symlinks.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_sandbox_cant_move_a_link_out_of_its_grants() {
+    if !may_symlink() {
+      return;
+    }
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) =
+      labelled_fixture(&["store", "out/sub", "elsewhere"], &["out", "linked"]);
+    let out = real.join("out");
+    let target = real.join("elsewhere").join("target.txt");
+    std::fs::write(&target, "outside").unwrap();
+    std::fs::write(out.join("data"), "in").unwrap();
+    junction::create(real.join("store"), real.join("linked")).unwrap();
+    let link = |to: &Path, at: &str| {
+      std::os::windows::fs::symlink_file(to, out.join(at)).unwrap();
+    };
+    link(&target, "l");
+    link(Path::new("data"), "in");
+    // Relative: `out\data` from `out\sub`, inside the grants; from
+    // `linked`'s folder (`store`) it leads out of them.
+    link(Path::new(r"..\data"), r"sub\rel");
+    let label = ThreadLabel::Sandbox("ops-windows-moved-link".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let rename = |from: &str, to: &str| {
+      rename_between(&permissions, &real, (from, to), || {})
+    };
+    let results = [
+      rename("out/in", "out/in2"),
+      rename("out/l", "out/l2"),
+      rename("out/sub/rel", "linked/rel"),
+    ];
+    ende_permissions::set_thread_label(None);
+    let [moved_in, out_of_the_grants, relative] = results;
+    moved_in.unwrap();
+    for err in [out_of_the_grants, relative] {
+      let err = err.expect_err("moved a link out of the grants");
+      assert!(err.contains("Requires read access"), "{err}");
+    }
+    assert!(std::fs::symlink_metadata(out.join("l")).is_ok());
+    assert!(std::fs::symlink_metadata(out.join("sub").join("rel")).is_ok());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
+  }
+
+  /// Windows: as `a_moved_folders_links_are_checked_from_their_new_depth`
+  /// and `a_link_moved_in_after_a_folder_walk_is_checked` on Unix: a folder
+  /// a sandbox moves carries its symlinks along, each checked where it
+  /// will lead from its new place, one moved in after the walk too. A
+  /// folder holding a junction can't be moved (a link to a folder). The
+  /// symlink cases need a process that may make symlinks.
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_moved_folder_carries_its_links() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _guard = GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let (_tmp, real, permissions) = labelled_fixture(
+      &["out/x/box/a", "out/y", "out/z/jbox", "out/r/box"],
+      &["out"],
+    );
+    let out = real.join("out");
+    std::fs::write(out.join("f"), "in").unwrap();
+    std::fs::write(real.join("f"), "outside").unwrap();
+    junction::create(out.join("y"), out.join("z/jbox/j")).unwrap();
+    let symlinks = may_symlink();
+    if symlinks {
+      let link = |to: &str, at: &str| {
+        std::os::windows::fs::symlink_file(to, out.join(at)).unwrap();
+      };
+      link(r"..\..\..\f", "x/box/a/l");
+      link(r"..\..\f", "l");
+    }
+    let label = ThreadLabel::Sandbox("ops-windows-folder".to_string());
+    ende_permissions::set_thread_label(Some(label));
+    let junction =
+      rename_between(&permissions, &real, ("out/z/jbox", "out/jbox"), || {});
+    let moves = symlinks.then(|| {
+      let same_depth =
+        rename_between(&permissions, &real, ("out/x/box", "out/y/box"), || {});
+      let shallower =
+        rename_between(&permissions, &real, ("out/y/box", "out/box"), || {});
+      let mut moved_in = None;
+      let raced =
+        rename_between(&permissions, &real, ("out/r/box", "out/box"), || {
+          let check = |name: &str, kind| {
+            permissions
+              .check_open_strict(Cow::Owned(real.join(name)), kind, None)
+              .unwrap()
+          };
+          let from = check("out/l", READ_WRITE_LEAF_RESOLVED);
+          let to = check("out/r/box/l", WRITE_LEAF_RESOLVED);
+          let source = rename_source(&permissions, &from, &to, "t");
+          moved_in = Some(
+            source.and_then(|source| RealFs.rename_sync(&from, &to, &source)),
+          );
+        });
+      (same_depth, shallower, moved_in, raced)
+    });
+    ende_permissions::set_thread_label(None);
+    let err = junction.expect_err("moved a folder holding a junction");
+    assert!(err.contains("jbox"), "{err}");
+    assert!(std::fs::symlink_metadata(out.join("z/jbox/j")).is_ok());
+    let Some((same_depth, shallower, moved_in, raced)) = moves else {
+      return;
+    };
+    same_depth.unwrap();
+    let err = shallower.expect_err("moved a link out of the grants");
+    assert!(err.contains(r#"a link to "..\..\..\f""#), "{err}");
+    assert!(out.join("y/box/a/l").exists());
+    moved_in.unwrap().unwrap();
+    let err = raced.expect_err("moved the folder unchecked");
+    assert!(err.contains(r#"a link to "..\..\f""#), "{err}");
+    assert!(std::fs::symlink_metadata(out.join("r/box/l")).is_ok());
+    assert!(!out.join("box").exists());
   }
 }

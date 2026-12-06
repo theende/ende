@@ -77,11 +77,14 @@
 //! variant of a name is `Moved` to the name it has), then delete, rename,
 //! link, truncate or set attributes and times through it. A rename's
 //! replaced name is checked the same way, and none of them makes a name
-//! Win32 takes for a device (`NUL`). A recursive remove walks the tree
-//! from the folder's handle, each entry relative to its folder's, without
-//! following a link. A copy reads and writes by handle, the named streams
-//! too. Win32 makes symlinks by path only: symlink acts by path under the
-//! held folder and checks where the link landed, as a create does.
+//! Win32 takes for a device (`NUL`). An extension's or a sandbox's rename
+//! or link checks that its source is what it was told (see `SourceLink`;
+//! a junction is a symlink there) through the handle it acts on. A
+//! recursive remove walks the tree from the folder's handle, each entry
+//! relative to its folder's, without following a link. A copy reads and
+//! writes by handle, the named streams too. Win32 makes symlinks by path
+//! only: symlink acts by path under the held folder and checks where the
+//! link landed, as a create does.
 
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
@@ -1433,12 +1436,12 @@ pub(crate) fn check_source(
 /// folder: see [`MoveTurn`]) have been made, for a rename of a folder to
 /// tell whether one landed since it walked the folder (see
 /// [`SourceLink::Folder`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static LABELLED_MOVES: std::sync::atomic::AtomicU64 =
   std::sync::atomic::AtomicU64::new(0);
 
 /// See [`LABELLED_MOVES`]: read before a rename walks the folder it moves.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn labelled_moves() -> u64 {
   LABELLED_MOVES.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -1447,7 +1450,7 @@ pub(crate) fn labelled_moves() -> u64 {
 /// holds: `source` isn't [`SourceLink::Any`]) holds this from its look at
 /// its source (see [`check_source`]) until it has acted, so none lands
 /// between another's look and act. App threads (`Any`) don't take it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn move_turn(source: &SourceLink) -> Option<MoveTurn> {
   static MOVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
   (*source != SourceLink::Any).then(|| MoveTurn {
@@ -1460,13 +1463,13 @@ pub(crate) fn move_turn(source: &SourceLink) -> Option<MoveTurn> {
 /// folder, which may put a link into a folder another rename has walked,
 /// counts in [`labelled_moves`] as its turn ends, still holding it, moved
 /// or not.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct MoveTurn {
   carries_links: bool,
   _turn: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for MoveTurn {
   fn drop(&mut self) {
     if self.carries_links {
@@ -1478,26 +1481,26 @@ impl Drop for MoveTurn {
 /// Tests: held by each test that sets the labelled write guard or makes
 /// labelled moves: the tests running alongside would see them (a folder
 /// rename looks again when one lands in between; see [`labelled_moves`]).
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Tests: what runs between a move's look at its source and its act, for
 /// the move of the source given (see [`set_before_act`]).
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 type BeforeAct = Vec<(PathBuf, Box<dyn FnOnce() + Send>)>;
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 static BEFORE_ACT: std::sync::Mutex<BeforeAct> =
   std::sync::Mutex::new(Vec::new());
 
 /// Tests: runs `hook` between the look and the act of the next rename or
 /// link of `from`.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) fn set_before_act(from: PathBuf, hook: Box<dyn FnOnce() + Send>) {
   BEFORE_ACT.lock().unwrap().push((from, hook));
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn before_act(from: &Path) {
   let hook = {
     let mut hooks = BEFORE_ACT.lock().unwrap();
@@ -1512,9 +1515,9 @@ fn before_act(from: &Path) {
 /// The target of the symlink at the checked path `path` (its folder
 /// resolved, its last component as asked for), as stored in the link, read
 /// by its name in its folder (see [`open_parent_verified`]); `None` for
-/// what isn't a symlink. For an extension's or a sandbox's rename or link
-/// (see [`SourceLink`]).
-#[cfg(unix)]
+/// what isn't a symlink (on Windows: neither a symlink nor a junction). For
+/// an extension's or a sandbox's rename or link (see [`SourceLink`]).
+#[cfg(any(unix, windows))]
 pub(crate) fn source_link_target(path: &Path) -> FsResult<Option<PathBuf>> {
   let Some((dir, leaf)) = open_parent_verified(path)? else {
     return Ok(None);
@@ -1522,20 +1525,23 @@ pub(crate) fn source_link_target(path: &Path) -> FsResult<Option<PathBuf>> {
   Ok(link_at(&dir, leaf)?)
 }
 
-/// Whether `path` leads to a folder now (following symlinks).
-#[cfg(unix)]
+/// Whether `path` leads to a folder now (following symlinks and junctions).
+#[cfg(any(unix, windows))]
 pub(crate) fn is_folder(path: &Path) -> bool {
   fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Where `path` leads now: its longest existing part resolved, the rest
-/// joined as written (as a permission check resolves a path).
-#[cfg(unix)]
+/// joined as written (as a permission check resolves a path). Windows:
+/// without the `\\?\` `canonicalize` gives, where the path can do without.
+#[cfg(any(unix, windows))]
 pub(crate) fn resolve_now(path: &Path) -> PathBuf {
   let mut rest = Vec::new();
   let mut base = path;
   loop {
     if let Ok(real) = fs::canonicalize(base) {
+      #[cfg(windows)]
+      let real = deno_path_util::strip_unc_prefix(real);
       return rest.iter().rev().fold(real, |path, name| path.join(name));
     }
     match (base.parent(), base.file_name()) {
@@ -2479,9 +2485,9 @@ fn named_streams(file: &fs::File) -> io::Result<Vec<std::ffi::OsString>> {
 /// relative to `to`'s folder (see [`set_name_info`]), both folders held
 /// where they were checked. What is at `to` is replaced, so its long name
 /// must be the one asked for ([`FsError::DestinationMoved`] otherwise),
-/// unless it is the file renamed (a change of case). `source` isn't
-/// looked at: the sandbox checks of a moved link are Unix-only for now
-/// (`SourceLink::Any` on Windows).
+/// unless it is the file renamed (a change of case). The file renamed
+/// must be what `source` says (see [`check_source_of`]): it is looked at
+/// through the handle the rename acts on, holding [`move_turn`].
 #[cfg(windows)]
 pub(crate) fn rename(
   from: &Path,
@@ -2491,15 +2497,18 @@ pub(crate) fn rename(
   use windows_sys::Win32::Storage::FileSystem::DELETE;
   use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
-  let _ = source;
   let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
     open_parents_verified(from, to)?
   else {
     return Ok(fs::rename(from, to)?);
   };
   refuse_device_name(to)?;
+  let _turn = move_turn(source);
   let file =
     open_leaf_at(&from_dir, from_leaf, from, DELETE | FILE_READ_ATTRIBUTES)?;
+  check_source_of(&file, from, source)?;
+  #[cfg(test)]
+  before_act(from);
   match open_leaf_at(&to_dir, to_leaf, to, FILE_READ_ATTRIBUTES) {
     Ok(_) => {}
     Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2507,6 +2516,78 @@ pub(crate) fn rename(
     Err(err) => return Err(as_destination(err)),
   }
   Ok(rename_at(&file, &to_dir, to_leaf)?)
+}
+
+/// Windows: the target of the symlink or junction at `leaf` in the folder
+/// `dir`, as stored in it (as `std::fs::read_link` gives it: see
+/// [`reparse_target`]), read from `leaf` opened itself relative to that
+/// handle (see [`open_at`]); `None` for what is neither.
+#[cfg(windows)]
+pub(crate) fn link_at(
+  dir: &fs::File,
+  leaf: &OsStr,
+) -> io::Result<Option<PathBuf>> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  let file = open_at(dir, leaf, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN, 0)?;
+  if !file.metadata()?.file_type().is_symlink() {
+    return Ok(None);
+  }
+  reparse_target(&file).map(Some)
+}
+
+/// Windows: as on Unix, whether what is at `leaf` in `dir`, the folder of
+/// the checked path `from`, is what `source` says, opened itself relative
+/// to that handle (see [`check_source_of`]). For a rename through an
+/// `Ende.Root`, which acts by the name.
+#[cfg(windows)]
+pub(crate) fn check_source(
+  dir: &fs::File,
+  leaf: &OsStr,
+  from: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  if *source == SourceLink::Any {
+    return Ok(());
+  }
+  let file = open_at(dir, leaf, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN, 0)?;
+  check_source_of(&file, from, source)
+}
+
+/// Windows: whether `file`, opened itself (a symlink or junction isn't
+/// followed), the source of a rename or link of the checked path `from`,
+/// is what `source` says, as the Unix `check_source` asks it of an entry;
+/// [`FsError::Moved`] to `from` otherwise. A junction is a symlink here,
+/// as std's `is_symlink` counts one (a name surrogate), and not a folder.
+/// Run holding [`move_turn`] until the op has acted.
+#[cfg(windows)]
+fn check_source_of(
+  file: &fs::File,
+  from: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  if *source == SourceLink::Any {
+    return Ok(());
+  }
+  let kind = file.metadata()?.file_type();
+  let same = match source {
+    SourceLink::Any => true,
+    SourceLink::NotALink => !kind.is_symlink(),
+    SourceLink::File => !kind.is_symlink() && !kind.is_dir(),
+    SourceLink::Folder(seen) => kind.is_dir() && labelled_moves() == *seen,
+    SourceLink::To(target) => {
+      kind.is_symlink() && reparse_target(file)? == *target
+    }
+  };
+  if same {
+    Ok(())
+  } else {
+    Err(FsError::Moved(from.to_path_buf()))
+  }
 }
 
 /// Windows: whether `path` (opened itself) is `file`.
@@ -2634,7 +2715,8 @@ fn set_name_info(
 /// at `to` is never replaced. A symlink at `from` is linked itself
 /// (`FILE_OPEN_REPARSE_POINT`), as on Unix: the check judged it where it
 /// lives, not where it leads. (`CreateHardLinkW` is documented to link a
-/// symlink itself too, so this is likely no change; unconfirmed.)
+/// symlink itself too, so this is likely no change; unconfirmed.) The
+/// file linked must be what `source` says, as for [`rename`].
 #[cfg(windows)]
 pub(crate) fn link(
   from: &Path,
@@ -2645,16 +2727,19 @@ pub(crate) fn link(
   use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
   use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
-  let _ = source;
   let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
     open_parents_verified(from, to)?
   else {
     return Ok(fs::hard_link(from, to)?);
   };
   refuse_device_name(to)?;
+  let _turn = move_turn(source);
   // `FILE_WRITE_ATTRIBUTES`: what NTFS asks of a file to link it.
   let access = FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES;
   let file = open_leaf_at(&from_dir, from_leaf, from, access)?;
+  check_source_of(&file, from, source)?;
+  #[cfg(test)]
+  before_act(from);
   Ok(set_name_info(
     &file,
     FileLinkInformation,
@@ -5029,6 +5114,135 @@ mod tests {
     let thread = other.lock().unwrap().take().unwrap();
     thread.join().unwrap().unwrap();
     assert_eq!(fs::read_link(a("linked")).unwrap(), Path::new("f"));
+  }
+
+  /// Windows: as `a_rename_or_link_moves_only_the_source_it_was_told_of`
+  /// on Unix, with a junction as the link (a junction is a symlink here,
+  /// to a folder): another link there, a link where none was, a folder
+  /// where a link or file was, or a folder once a labelled move that can
+  /// carry a link has been made, is reported `Moved` to the source;
+  /// nothing is moved or linked.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_rename_or_link_moves_only_the_source_it_was_told_of() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _turn = TEST_TURN.lock().unwrap_or_else(|err| err.into_inner());
+    let t = tree();
+    let permissions = t.write_permissions();
+    let (sub, j) = (t.at(&["x", "a", "sub"]), t.at(&["x", "a", "j"]));
+    fs::create_dir(&sub).unwrap();
+    junction::create(&sub, &j).unwrap();
+    let (f, m) = (t.at(&["x", "a", "f"]), t.at(&["x", "a", "m"]));
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let from = check_kind(&permissions, &j, moved);
+    let file = check_kind(&permissions, &f, moved);
+    let folder = check_kind(&permissions, &sub, moved);
+    let to = check_kind(&permissions, &m, OpenAccessKind::WriteNoFollowLeaf);
+    let told = SourceLink::To(fs::read_link(&j).unwrap());
+    let other = SourceLink::To(t.at(&["secret"]));
+    let walked = SourceLink::Folder(labelled_moves());
+    let walked_before = SourceLink::Folder(labelled_moves().wrapping_sub(1));
+    type Op = fn(&CheckedPath, &CheckedPath, &SourceLink) -> FsResult<()>;
+    let ops: [Op; 2] = [
+      |from, to, source| RealFs.rename_sync(from, to, source),
+      |from, to, source| RealFs.link_sync(from, to, source),
+    ];
+    for op in ops {
+      for (from, source) in [
+        (&from, &SourceLink::NotALink),
+        (&from, &SourceLink::File),
+        (&from, &walked),
+        (&from, &other),
+        (&file, &told),
+        (&folder, &SourceLink::File),
+        (&folder, &walked_before),
+      ] {
+        match op(from, &to, source) {
+          Err(FsError::Moved(real)) => assert_eq!(real, **from),
+          result => panic!("{} {source:?}: {result:?}", from.display()),
+        }
+        assert!(fs::symlink_metadata(&*to).is_err());
+      }
+    }
+    RealFs.rename_sync(&from, &to, &told).unwrap();
+    assert_eq!(SourceLink::To(fs::read_link(&*to).unwrap()), told);
+    let l = t.at(&["x", "a", "l"]);
+    let l = check_kind(&permissions, &l, OpenAccessKind::WriteNoFollowLeaf);
+    RealFs.link_sync(&file, &l, &SourceLink::File).unwrap();
+    assert_eq!(fs::read_to_string(&*l).unwrap(), "public");
+    let n = t.at(&["x", "a", "n"]);
+    let n = check_kind(&permissions, &n, OpenAccessKind::WriteNoFollowLeaf);
+    RealFs
+      .rename_sync(&folder, &n, &SourceLink::Folder(labelled_moves()))
+      .unwrap();
+    assert!(n.is_dir());
+  }
+
+  /// Windows: as `a_move_cant_land_between_another_moves_look_and_its_act`
+  /// on Unix, with junctions: a labelled move started between another's
+  /// look at its source and its act waits until that one has acted.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_move_cant_land_between_another_moves_look_and_its_act() {
+    use std::sync::mpsc;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let _turn = TEST_TURN.lock().unwrap_or_else(|err| err.into_inner());
+    let t = tree();
+    let permissions = t.write_permissions();
+    let a = |name: &str| t.at(&["x", "a", name]);
+    fs::create_dir(a("sub")).unwrap();
+    junction::create(a("sub"), a("in")).unwrap();
+    junction::create(t.at(&["secret"]), a("rel")).unwrap();
+    let check =
+      |path: PathBuf, kind| check_kind(&permissions, &path, kind).into_owned();
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let (from, to) = (check(a("in"), moved), check(a("linked"), leaf));
+    let (rel, onto_in) = (check(a("rel"), moved), check(a("in"), leaf));
+    let in_target = fs::read_link(a("in")).unwrap();
+    let rel_target = fs::read_link(a("rel")).unwrap();
+    let (done, waited) = mpsc::channel();
+    let (early, finished_early) = mpsc::channel();
+    let other = std::sync::Mutex::new(None);
+    let other = std::sync::Arc::new(other);
+    let started = other.clone();
+    set_before_act(
+      a("in"),
+      Box::new(move || {
+        let thread = std::thread::spawn(move || {
+          let result = RealFs.rename_sync(
+            &rel.as_checked_path(),
+            &onto_in.as_checked_path(),
+            &SourceLink::To(rel_target),
+          );
+          let _ = done.send(());
+          result
+        });
+        let in_time =
+          waited.recv_timeout(std::time::Duration::from_millis(300));
+        early.send(in_time.is_ok()).unwrap();
+        *started.lock().unwrap() = Some(thread);
+      }),
+    );
+    RealFs
+      .rename_sync(
+        &from.as_checked_path(),
+        &to.as_checked_path(),
+        &SourceLink::To(in_target.clone()),
+      )
+      .unwrap();
+    assert!(
+      !finished_early.recv().unwrap(),
+      "the other move didn't wait"
+    );
+    let thread = other.lock().unwrap().take().unwrap();
+    thread.join().unwrap().unwrap();
+    assert_eq!(fs::read_link(a("linked")).unwrap(), in_target);
   }
 
   /// Windows: runs `future` to its end on a runtime of its own.

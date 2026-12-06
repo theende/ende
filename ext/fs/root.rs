@@ -270,6 +270,15 @@ impl FsRoot {
     crate::verified::link_at(&self.dir, leaf)
   }
 
+  /// As the Unix `link_target`, through a copy of this directory's handle.
+  #[cfg(windows)]
+  pub(crate) fn link_target(
+    &self,
+    leaf: &OsStr,
+  ) -> io::Result<Option<PathBuf>> {
+    crate::verified::link_at(&self.dir.try_clone()?.into_std_file(), leaf)
+  }
+
   /// Whether what is at `leaf` here, the folder of `checked`, is what
   /// `source` says. (Ende only; see `verified::check_source`.)
   #[cfg(unix)]
@@ -280,6 +289,22 @@ impl FsRoot {
     source: &crate::SourceLink,
   ) -> ende_io::fs::FsResult<()> {
     crate::verified::check_source(&self.dir, leaf, checked, source)
+  }
+
+  /// As the Unix `check_source`, through a copy of this directory's
+  /// handle.
+  #[cfg(windows)]
+  pub(crate) fn check_source(
+    &self,
+    leaf: &OsStr,
+    checked: &Path,
+    source: &crate::SourceLink,
+  ) -> ende_io::fs::FsResult<()> {
+    if *source == crate::SourceLink::Any {
+      return Ok(());
+    }
+    let dir = self.dir.try_clone()?.into_std_file();
+    crate::verified::check_source(&dir, leaf, checked, source)
   }
 
   /// Opens a directory under the root as a root of its own: names under it

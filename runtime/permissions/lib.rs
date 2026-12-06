@@ -142,17 +142,20 @@ fn climbing_link_note(path: &str) -> Option<String> {
       if !path.starts_with(grant) {
         return None;
       }
-      let GrantWalk::Climbs(found) = walk_grant(grant) else {
-        return None;
-      };
-      Some(match found {
-        Some((link, target)) => format!(
+      Some(match walk_grant(grant) {
+        GrantWalk::Leads { .. } => return None,
+        GrantWalk::Unreadable(link) => format!(
+          "Its grant \"{}\" leads through \"{}\", a link whose target can't be read, so no sandbox or extension may use it",
+          grant.display(),
+          link.display()
+        ),
+        GrantWalk::Climbs(Some((link, target))) => format!(
           "Its grant \"{}\" leads through \"{}\", a symlink whose target \"{}\" climbs with \"..\", and no sandbox or extension may use a grant that follows such a link",
           grant.display(),
           link.display(),
           target.display()
         ),
-        None => format!(
+        GrantWalk::Climbs(None) => format!(
           "Its grant \"{}\" follows more than 40 symlinks, so no sandbox or extension may use it",
           grant.display()
         ),
@@ -2811,12 +2814,17 @@ impl<'a> ResolvedImport<'a> {
 #[derive(Debug, PartialEq, Eq)]
 enum GrantWalk {
   /// Where the grant leads, as [`real_comparison_path`] resolves a path
-  /// (before its comparison form): the longest part of it that resolves,
-  /// the rest as written. No link on the way climbs.
-  Leads(PathBuf),
+  /// (before its comparison form): `resolved`, the longest part of it that
+  /// resolves, holding no link as walked, then `rest`, the part it couldn't
+  /// follow, as written (empty if it followed all; else it starts with the
+  /// name not found, or the link whose target wasn't). No link on the way
+  /// climbs.
+  Leads { resolved: PathBuf, rest: PathBuf },
   /// The first link on the way whose target as stored has a `..`
   /// component, with that target; `None` past 40 links (fails closed).
   Climbs(Option<(PathBuf, PathBuf)>),
+  /// A link on the way whose target can't be read (fails closed).
+  Unreadable(PathBuf),
 }
 
 /// Follows `path` (absolute, normalized) link by link as the OS follows
@@ -2832,7 +2840,12 @@ enum GrantWalk {
 /// A link that doesn't resolve (dangling, or through a file) isn't
 /// followed: the rest of the path is joined as written from the folder
 /// holding it, as `canonicalize` of the longest resolving part does. Its
-/// target is still read, so one that climbs counts.
+/// target is still read, so one that climbs counts. A link whose target
+/// can't be read gives nothing: the OS may follow it all the same.
+///
+/// Windows: a junction is such a link (std's `is_symlink` counts one), its
+/// target an absolute path. A drive or share prefix and a root aren't
+/// looked at as links: `C:` alone names the drive's current folder.
 #[allow(clippy::disallowed_methods, reason = "where a grant leads")]
 fn walk_grant(path: &Path) -> GrantWalk {
   let parts = |path: &Path| {
@@ -2863,6 +2876,12 @@ fn walk_grant(path: &Path) -> GrantWalk {
         continue;
       }
       current.push(&part);
+      if !matches!(
+        Path::new(&part).components().next(),
+        Some(std::path::Component::Normal(_))
+      ) {
+        continue;
+      }
       let Ok(metadata) = std::fs::symlink_metadata(&current) else {
         found = false;
         break;
@@ -2871,8 +2890,7 @@ fn walk_grant(path: &Path) -> GrantWalk {
         continue;
       }
       let Ok(target) = std::fs::read_link(&current) else {
-        found = false;
-        break;
+        return GrantWalk::Unreadable(current);
       };
       if target
         .components()
@@ -2888,15 +2906,39 @@ fn walk_grant(path: &Path) -> GrantWalk {
       pending.extend(parts(&target));
     }
     if !found {
-      return GrantWalk::Leads(
-        written[index..]
-          .iter()
-          .fold(resolved, |path, part| path.join(part)),
-      );
+      let rest = written[index..]
+        .iter()
+        .fold(PathBuf::new(), |path, part| path.join(part));
+      return GrantWalk::Leads { resolved, rest };
     }
     resolved = current;
   }
-  GrantWalk::Leads(resolved)
+  GrantWalk::Leads {
+    resolved,
+    rest: PathBuf::new(),
+  }
+}
+
+/// Where a grant walked to (see [`GrantWalk::Leads`]: `resolved`, then
+/// `rest` as written), in the form its resolution in `real_path_also` has.
+/// (Ende only.) Windows: `canonicalize` spells a path its own way (long
+/// names for short 8.3 ones, the share or folder behind a mapped or subst
+/// drive, letter case), so `resolved`, which holds no link as walked, is
+/// resolved too; `rest` never is: it may start with a link the walk
+/// couldn't follow, which Windows may follow all the same. That is a
+/// second resolution of `resolved`: a folder on it made a link in between
+/// would be followed, but a sandbox or extension can't put a link to a
+/// folder anywhere (it can't make links, nor move one to a folder), and a
+/// link to a file it may move there leads inside its grants.
+fn walked_form(resolved: &Path, rest: &Path) -> Option<PathBuf> {
+  let base = if cfg!(windows) {
+    real_comparison_path(resolved, false)?
+  } else {
+    comparison_path(resolved)
+  };
+  Some(rest.components().fold(base, |path, part| {
+    path.join(comparison_path(Path::new(part.as_os_str())))
+  }))
 }
 
 /// Tests: what runs between a grant's resolution and its walk in
@@ -2910,7 +2952,7 @@ static BETWEEN_GRANT_RESOLUTIONS: std::sync::Mutex<
 
 /// Tests: runs `hook` between the next resolution of the grant `grant`
 /// and its walk.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn set_between_grant_resolutions(
   grant: PathBuf,
   hook: Box<dyn FnOnce() + Send>,
@@ -3203,11 +3245,15 @@ impl PathQueryDescriptor<'_> {
     if current_thread_label().is_none() {
       return true;
     }
+    // A Windows device path has no real path, so it never holds one here;
+    // nor is it walked (opening a pipe connects to it).
+    if base.is_windows_device_path {
+      return false;
+    }
     let Some(path) = self.real_path() else {
       return false;
     };
-    let real_base =
-      real_comparison_path(&base.path, base.is_windows_device_path);
+    let real_base = real_comparison_path(&base.path, false);
     // (Ende only.) A grant that follows a symlink whose target climbs with
     // `..` gives nothing here (see [`walk_grant`]). Only a grant that
     // resolves elsewhere than as written, or names a link, is walked.
@@ -3218,7 +3264,7 @@ impl PathQueryDescriptor<'_> {
       #[cfg(test)]
       between_grant_resolutions(&base.path);
       match walk_grant(&base.path) {
-        GrantWalk::Climbs(_) => {
+        GrantWalk::Climbs(_) | GrantWalk::Unreadable(_) => {
           CLIMBING_GRANTS.with(|grants| {
             let mut grants = grants.borrow_mut();
             if !grants.contains(&base.path) {
@@ -3229,14 +3275,12 @@ impl PathQueryDescriptor<'_> {
         }
         // Only the walk saw whether the links climb, so the grant must
         // lead where the walk led: it may have changed since it resolved.
-        // (Off Unix `canonicalize` gives forms the walk doesn't.)
-        GrantWalk::Leads(walked)
-          if cfg!(unix)
-            && real_base.as_ref() != Some(&comparison_path(&walked)) =>
+        GrantWalk::Leads { resolved, rest }
+          if real_base != walked_form(&resolved, &rest) =>
         {
           return false;
         }
-        GrantWalk::Leads(_) => {}
+        GrantWalk::Leads { .. } => {}
       }
     }
     real_base.is_some_and(|base| matches(&path, &base))
@@ -17530,8 +17574,175 @@ mod tests {
     assert_eq!(walk_grant(&dir.join("long")), GrantWalk::Climbs(None));
     assert_eq!(
       walk_grant(&dir.join("l2")),
-      GrantWalk::Leads(dir.join("out/f"))
+      GrantWalk::Leads {
+        resolved: dir.join("out/f"),
+        rest: PathBuf::new(),
+      }
     );
+  }
+
+  /// A grant's walk keeps the part it followed (holding no link) apart
+  /// from the rest it couldn't follow, as written: past a dangling link
+  /// the rest starts with that link, which nothing may resolve again (on
+  /// Windows the followed part is resolved once more; see `walked_form`).
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn a_grant_walk_keeps_what_it_couldnt_follow_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::os::unix::fs::symlink("missing", dir.join("out/dl")).unwrap();
+    std::os::unix::fs::symlink("../out", dir.join("up")).unwrap();
+    assert_eq!(
+      walk_grant(&dir.join("out/dl/x")),
+      GrantWalk::Leads {
+        resolved: dir.join("out"),
+        rest: PathBuf::from("dl/x"),
+      }
+    );
+    assert_eq!(
+      walked_form(&dir.join("out"), Path::new("dl/x")),
+      Some(comparison_path(&dir.join("out/dl/x")))
+    );
+    assert_eq!(
+      walked_form(&dir.join("out"), Path::new("")),
+      Some(comparison_path(&dir.join("out")))
+    );
+    assert!(matches!(
+      walk_grant(&dir.join("up/x")),
+      GrantWalk::Climbs(Some(_))
+    ));
+  }
+
+  /// Windows: makes `link` a junction to the folder `target` (`mklink /J`:
+  /// std has no call for one).
+  #[cfg(windows)]
+  fn make_junction(target: &Path, link: &Path) {
+    let status = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(link)
+      .arg(target)
+      .stdout(std::process::Stdio::null())
+      .status()
+      .unwrap();
+    assert!(status.success(), "mklink /J {}", link.display());
+  }
+
+  /// Windows: a sandbox's grant through a junction is judged by one walk,
+  /// as on Unix: a junction is a symlink to a folder there. The walk's end
+  /// is compared with the grant's resolution as `canonicalize` spells it,
+  /// so the grant holds however it is written (letter case; a short 8.3
+  /// name, where the volume makes them), but one re-pointed between its
+  /// resolution and its walk gives nothing. A folder holding a junction
+  /// can't be moved (a link to a folder).
+  #[cfg(windows)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn windows_a_grant_through_a_junction_is_judged_by_its_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = dunce::simplified(&std::fs::canonicalize(temp.path()).unwrap())
+      .to_path_buf();
+    for folder in ["out", "elsewhere", "box"] {
+      std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::fs::write(dir.join("out").join("f"), "in").unwrap();
+    std::fs::write(dir.join("elsewhere").join("f"), "outside").unwrap();
+    make_junction(&dir.join("out"), &dir.join("linked"));
+    make_junction(&dir.join("elsewhere"), &dir.join("flip"));
+    make_junction(&dir.join("out"), &dir.join("box").join("j"));
+    let short = short_name(&dir);
+    let upper = PathBuf::from(dir.to_string_lossy().to_ascii_uppercase());
+    let mut grants = vec![dir.join("linked"), dir.join("flip")];
+    if let Some(short) = &short {
+      grants.extend([short.join("linked"), short.join("out")]);
+    }
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let permissions = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_write: Some(
+          grants
+            .iter()
+            .map(|grant| grant.to_string_lossy().into_owned())
+            .collect(),
+        ),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let perms = PermissionsContainer::new(Arc::new(parser), permissions);
+    let write = |path: PathBuf| {
+      perms
+        .check_open(Cow::Owned(path), OpenAccessKind::Write, None)
+        .is_ok()
+    };
+    let flipped = dir.join("flip");
+    let clean = dir.join("out");
+    set_between_grant_resolutions(
+      flipped.clone(),
+      Box::new(move || {
+        std::fs::remove_dir(&flipped).unwrap();
+        make_junction(&clean, &flipped);
+      }),
+    );
+    let label = ThreadLabel::Sandbox("grant-walk-windows".to_string());
+    set_thread_label(Some(label.clone()));
+    let results = [
+      write(dir.join("flip").join("f")),
+      write(dir.join("flip").join("f")),
+      write(dir.join("linked").join("f")),
+      write(upper.join("LINKED").join("F")),
+      short.as_ref().is_none_or(|short| {
+        write(short.join("linked").join("f"))
+          && write(short.join("out").join("f"))
+      }),
+    ];
+    let moved =
+      check_labelled_rename(Some(&label), &dir.join("box"), &dir.join("box2"));
+    set_thread_label(None);
+    assert_eq!(results, [false, true, true, true, true]);
+    let err = moved.expect_err("moved a folder holding a junction");
+    assert!(err.to_string().contains("box"), "{err}");
+    let GrantWalk::Leads { resolved, rest } =
+      walk_grant(&dir.join("linked").join("f"))
+    else {
+      panic!("the walk refused a junction");
+    };
+    assert_eq!(dunce::simplified(&resolved), dir.join("out").join("f"));
+    assert_eq!(rest, PathBuf::new());
+  }
+
+  /// Windows: `path` spelt with short (8.3) names, where that differs from
+  /// how it is written (the volume makes them).
+  #[cfg(windows)]
+  fn short_name(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide = path
+      .as_os_str()
+      .encode_wide()
+      .chain([0])
+      .collect::<Vec<u16>>();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buf` writable for its length.
+    let len = unsafe {
+      GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    let short = (len > 0 && len < buf.len())
+      .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+      .filter(|short| short != path);
+    if short.is_none() {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the short-name cases: no 8.3 names on this volume");
+      }
+    }
+    short
   }
 
   #[test]

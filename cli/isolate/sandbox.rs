@@ -2026,6 +2026,25 @@ mod test {
         Some(CodeFound::Opaque(_))
       ));
     }
+    #[cfg(windows)]
+    {
+      // A junction is a link to a folder, refused as a symlink to one is
+      // (`mklink /J`: std has no call for one). This pins what std already
+      // does: its `is_symlink` counts a junction, and not as a folder.
+      std::fs::create_dir_all(root.join("plain")).unwrap();
+      let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(root.join("plain").join("j"))
+        .arg(root.join("data"))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+      assert!(status.success());
+      assert!(matches!(
+        code_in_folder(&root.join("plain"), None),
+        Some(CodeFound::Opaque(path)) if path.ends_with("j")
+      ));
+    }
   }
 
   #[test]
