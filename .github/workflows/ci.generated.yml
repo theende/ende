@@ -1458,15 +1458,27 @@ jobs:
           key: '133-cargo-target-windows-x86_64-debug-windows-tests-${{ github.sha }}-${{ github.run_id }}'
       - name: Test libs
         run: cargo test --locked --lib -p ende -p endert_desktop -p ende_os -p ende_fs -p ende_io -p ende_ffi -p ende_runtime -p ende_permissions -p ende_config -p ende_resolver -p eszip --no-fail-fast
+      - name: Test unit (chmod_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit chmod_test
       - name: Test unit (command_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit command_test
+      - name: Test unit (copy_file_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit copy_file_test
       - name: Test unit (dir_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit dir_test
       - name: Test unit (fs_root_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit fs_root_test
+      - name: Test unit (link_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit link_test
+      - name: Test unit (mkdir_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit mkdir_test
       - name: Test unit (os_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit os_test
@@ -1485,6 +1497,9 @@ jobs:
       - name: Test unit (real_path_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit real_path_test
+      - name: Test unit (remove_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit remove_test
       - name: Test unit (rename_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit rename_test
@@ -1500,6 +1515,9 @@ jobs:
       - name: Test unit (symlink_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit symlink_test
+      - name: Test unit (truncate_test)
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: cargo test --locked -p unit_tests --test unit truncate_test
       - name: Test unit (utime_test)
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: cargo test --locked -p unit_tests --test unit utime_test

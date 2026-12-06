@@ -67,7 +67,21 @@
 //! where `/proc` isn't mounted). copyFile reads the file a read opens and
 //! writes the one a write opens or creates. For a rename, link or copy,
 //! [`FsError::DestinationMoved`] tells a move of the second path from one
-//! of the first. These are verified on macOS and Linux only for now.
+//! of the first.
+//!
+//! On Windows these hold the checked path's folder as a create does and act
+//! relative to its handle (`NtCreateFile` and `NtSetInformationFile` with a
+//! `RootDirectory`), not by a path: mkdir creates the name in it; remove,
+//! rename, link, truncate, chmod and utime open the last component itself
+//! there and check that handle as lstat checks one (a short name or a case
+//! variant of a name is `Moved` to the name it has), then delete, rename,
+//! link, truncate or set attributes and times through it. A rename's
+//! replaced name is checked the same way, and none of them makes a name
+//! Win32 takes for a device (`NUL`). A recursive remove walks the tree
+//! from the folder's handle, each entry relative to its folder's, without
+//! following a link. A copy reads and writes by handle, the named streams
+//! too. Win32 makes symlinks by path only: symlink acts by path under the
+//! held folder and checks where the link landed, as a create does.
 
 #![allow(clippy::disallowed_methods, reason = "file system implementation")]
 
@@ -90,7 +104,7 @@ use ende_permissions::PermissionCheckError;
 use ende_permissions::PermissionsContainer;
 
 use crate::OpenOptions;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::interface::SourceLink;
 
 /// Where an opened file turned out to be, against the path checked for it.
@@ -291,9 +305,8 @@ fn read_options(flags: libc::c_int) -> OpenOptions {
 }
 
 /// Whether an op acting on the checked path `path` by its name (stat,
-/// lstat, readLink, readDir, chdir, realPath, and on Unix the ops that
-/// change a path) is verified: as [`applies`], on macOS, Linux and (only
-/// those reading metadata or listing, for now) Windows.
+/// lstat, readLink, readDir, chdir, realPath, and the ops that change a
+/// path) is verified: as [`applies`], on macOS, Linux and Windows.
 #[cfg(any(unix, windows))]
 pub(crate) fn applies_by_name(path: &CheckedPath) -> bool {
   cfg!(any(
@@ -883,13 +896,7 @@ pub(crate) fn open_dir(path: &Path) -> FsResult<DirEntries> {
     // As `std::fs::read_dir` fails for what isn't a folder.
     return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY as i32).into());
   }
-  Ok(DirEntries {
-    dir,
-    buf: vec![0; DIR_BUFFER_BYTES],
-    at: None,
-    started: false,
-    done: false,
-  })
+  Ok(DirEntries::of(dir))
 }
 
 /// The size of a [`DirEntries`] batch.
@@ -922,12 +929,56 @@ impl std::fmt::Debug for DirEntries {
   }
 }
 
+/// An entry of a folder [`DirEntries`] lists: its name as stored, and
+/// whether it is a symlink or junction (a name surrogate) or a folder.
+#[cfg(windows)]
+struct RawEntry {
+  name: Vec<u16>,
+  is_symlink: bool,
+  is_folder: bool,
+}
+
 #[cfg(windows)]
 impl Iterator for DirEntries {
   type Item = io::Result<crate::FsDirEntry>;
 
   fn next(&mut self) -> Option<Self::Item> {
     use std::os::windows::ffi::OsStringExt;
+
+    self.next_raw().map(|entry| {
+      let RawEntry {
+        name,
+        is_symlink,
+        is_folder,
+      } = entry?;
+      Ok(crate::FsDirEntry {
+        name: std::ffi::OsString::from_wide(&name)
+          .to_string_lossy()
+          .into_owned(),
+        is_file: !is_symlink && !is_folder,
+        is_directory: !is_symlink && is_folder,
+        is_symlink,
+      })
+    })
+  }
+}
+
+#[cfg(windows)]
+impl DirEntries {
+  /// The listing of the folder `dir`, from its first entry (a handle a
+  /// listing has read from goes on where it stopped).
+  fn of(dir: fs::File) -> Self {
+    DirEntries {
+      dir,
+      buf: vec![0; DIR_BUFFER_BYTES],
+      at: None,
+      started: false,
+      done: false,
+    }
+  }
+
+  /// The next entry but `.` and `..`, its name as stored (not decoded).
+  fn next_raw(&mut self) -> Option<io::Result<RawEntry>> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
@@ -975,22 +1026,17 @@ impl Iterator for DirEntries {
           self.at = None;
           return Some(Err(io::Error::from(io::ErrorKind::InvalidData)));
         };
-        let name = std::ffi::OsString::from_wide(&name)
-          .to_string_lossy()
-          .into_owned();
         self.at = (next != 0).then_some(at + next);
-        if name == "." || name == ".." {
+        let dot = u16::from(b'.');
+        if name == [dot] || name == [dot, dot] {
           continue;
         }
         // For a reparse point, `EaSize` holds its tag.
-        let is_symlink = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-          && tag & NAME_SURROGATE != 0;
-        let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        return Some(Ok(crate::FsDirEntry {
+        return Some(Ok(RawEntry {
           name,
-          is_file: !is_symlink && !is_folder,
-          is_directory: !is_symlink && is_folder,
-          is_symlink,
+          is_symlink: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && tag & NAME_SURROGATE != 0,
+          is_folder: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
         }));
       }
       if self.done {
@@ -1179,7 +1225,7 @@ fn open_parent_making(
 }
 
 /// [`FsError::Moved`] of a folder as the move of `leaf` in it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn moved_with(leaf: &OsStr) -> impl FnOnce(FsError) -> FsError + '_ {
   move |err| match err {
     FsError::Moved(real) => FsError::Moved(real.join(leaf)),
@@ -1200,6 +1246,12 @@ pub fn create_parent_dirs(path: &CheckedPath) -> FsResult<()> {
     && let Some(leaf) = path.file_name()
   {
     return mkdir_all(parent, 0o777).map(drop).map_err(moved_with(leaf));
+  }
+  #[cfg(windows)]
+  if applies_by_name(path)
+    && let Some(leaf) = path.file_name()
+  {
+    return mkdir_all(parent).map(drop).map_err(moved_with(leaf));
   }
   Ok(fs::create_dir_all(parent)?)
 }
@@ -1244,17 +1296,22 @@ pub(crate) fn remove(path: &Path, recursive: bool) -> FsResult<()> {
 }
 
 /// The folders holding the checked paths `from` and `to`, each opened as
-/// [`open_parent_verified`] opens one, with their last components; a move
-/// of `to` is [`FsError::DestinationMoved`]. `None` if either has no last
+/// [`open_parent_verified`] opens one (on Windows, as
+/// [`open_parent_folder`] does), with their last components; a move of
+/// `to` is [`FsError::DestinationMoved`]. `None` if either has no last
 /// component (`/`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::type_complexity, reason = "a pair of folders and names")]
 fn open_parents_verified<'a>(
   from: &'a Path,
   to: &'a Path,
 ) -> FsResult<Option<((fs::File, &'a OsStr), (fs::File, &'a OsStr))>> {
-  let from = open_parent_verified(from)?;
-  let to = open_parent_verified(to).map_err(as_destination)?;
+  #[cfg(unix)]
+  let open = open_parent_verified;
+  #[cfg(windows)]
+  let open = open_parent_folder;
+  let from = open(from)?;
+  let to = open(to).map_err(as_destination)?;
   Ok(from.zip(to))
 }
 
@@ -1730,6 +1787,985 @@ pub(crate) fn clone_file(
     }
   }
   Ok(true)
+}
+
+/// Windows: how [`open_at`] shares what it opens, as std shares a file.
+#[cfg(windows)]
+const SHARE_ALL: u32 = windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+  | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+  | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+
+/// Windows: opens or creates (`disposition`, an `NtCreateFile` one) `leaf`,
+/// a name in the folder `dir`, relative to that handle (`RootDirectory`),
+/// not by a path: nothing on the way to it is resolved again, and it is in
+/// that folder whatever the folder's path leads to since. A symlink or
+/// junction as `leaf` is opened itself (`FILE_OPEN_REPARSE_POINT`). The
+/// handle is synchronous, as std's are. Unlike a Win32 path, `leaf` is
+/// taken as it is: a device name (`NUL`) is a name in the folder.
+#[cfg(windows)]
+fn open_at(
+  dir: &fs::File,
+  leaf: &OsStr,
+  access: u32,
+  share: u32,
+  disposition: u32,
+  options: u32,
+) -> io::Result<fs::File> {
+  use std::os::windows::ffi::OsStrExt;
+  use std::os::windows::io::AsRawHandle;
+  use std::os::windows::io::FromRawHandle;
+
+  use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_SYNCHRONOUS_IO_NONALERT;
+  use windows_sys::Wdk::Storage::FileSystem::NtCreateFile;
+  use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
+  use windows_sys::Win32::Foundation::UNICODE_STRING;
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+  use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+  use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+  use windows_sys::Win32::System::Kernel::OBJ_CASE_INSENSITIVE;
+
+  let mut name = leaf.encode_wide().collect::<Vec<u16>>();
+  let bytes = u16::try_from(name.len() * 2).map_err(|_| {
+    io::Error::from_raw_os_error(ERROR_FILENAME_EXCED_RANGE as i32)
+  })?;
+  let name = UNICODE_STRING {
+    Length: bytes,
+    MaximumLength: bytes,
+    Buffer: name.as_mut_ptr(),
+  };
+  // Case-insensitive, as Win32 opens a path.
+  let attributes = OBJECT_ATTRIBUTES {
+    Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+    RootDirectory: dir.as_raw_handle() as _,
+    ObjectName: &name,
+    Attributes: OBJ_CASE_INSENSITIVE as u32,
+    SecurityDescriptor: std::ptr::null(),
+    SecurityQualityOfService: std::ptr::null(),
+  };
+  let mut handle = std::ptr::null_mut();
+  // SAFETY: all zeroes is a valid IO_STATUS_BLOCK.
+  let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+  // SAFETY: `attributes` and the name it points to, `dir`, `handle` and
+  // `status_block` live for the duration of the call; no extended
+  // attributes are passed.
+  let status = unsafe {
+    NtCreateFile(
+      &mut handle,
+      access | SYNCHRONIZE,
+      &attributes,
+      &mut status_block,
+      std::ptr::null(),
+      FILE_ATTRIBUTE_NORMAL,
+      share,
+      disposition,
+      options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+      std::ptr::null(),
+      0,
+    )
+  };
+  nt_result(status)?;
+  // SAFETY: the call succeeded, so `handle` is an open handle owned here.
+  Ok(unsafe { fs::File::from_raw_handle(handle as _) })
+}
+
+/// Windows: an `NTSTATUS` as the Win32 error it stands for.
+#[cfg(windows)]
+fn nt_result(
+  status: windows_sys::Win32::Foundation::NTSTATUS,
+) -> io::Result<()> {
+  use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+
+  if status >= 0 {
+    return Ok(());
+  }
+  // SAFETY: a pure conversion.
+  let code = unsafe { RtlNtStatusToDosError(status) };
+  Err(io::Error::from_raw_os_error(code as i32))
+}
+
+/// Windows: the folder holding the checked path `path`, held where it was
+/// checked (see [`open_parent_verified`]), with `path`'s last component,
+/// for acting on that name relative to the folder (see [`open_at`]). A
+/// missing folder, or a file where it should be, is
+/// `ERROR_PATH_NOT_FOUND`, as Win32 reports a path through either.
+#[cfg(windows)]
+fn open_parent_folder(path: &Path) -> FsResult<Option<(fs::File, &OsStr)>> {
+  use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+
+  let not_found =
+    || FsError::Io(io::Error::from_raw_os_error(ERROR_PATH_NOT_FOUND as i32));
+  let found = match open_parent_verified(path) {
+    Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+      return Err(not_found());
+    }
+    found => found?,
+  };
+  if let Some((dir, _)) = &found
+    && !dir.metadata()?.is_dir()
+  {
+    return Err(not_found());
+  }
+  Ok(found)
+}
+
+/// Windows: `leaf` in the folder `dir` (see [`open_parent_folder`]) itself,
+/// opened with `access` (see [`open_at`]), once it is at the checked path
+/// `path`: its long on-disk name must be the one asked for, so a short
+/// (8.3) name or a case variant of a name is [`FsError::Moved`] to the
+/// name it has, and the recheck matches deny rules there (as for lstat).
+#[cfg(windows)]
+fn open_leaf_at(
+  dir: &fs::File,
+  leaf: &OsStr,
+  path: &Path,
+  access: u32,
+) -> FsResult<fs::File> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+
+  verified(open_at(dir, leaf, access, SHARE_ALL, FILE_OPEN, 0)?, path)
+}
+
+/// Windows: as [`open_leaf_at`], for chmod and utime, which follow a
+/// symlink: the check resolved `path` whole, so a symlink or junction there
+/// (dangling, or swapped in) isn't found, as on Unix.
+#[cfg(windows)]
+fn open_resolved_at(
+  dir: &fs::File,
+  leaf: &OsStr,
+  path: &Path,
+  access: u32,
+) -> FsResult<fs::File> {
+  use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+  let file = open_leaf_at(dir, leaf, path, access)?;
+  if file.metadata()?.file_type().is_symlink() {
+    return Err(
+      io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32).into(),
+    );
+  }
+  Ok(file)
+}
+
+/// Windows: refuses (`ERROR_INVALID_NAME`) to make the checked path
+/// `path` where Win32 takes its last component for a device (see
+/// [`is_device_name`]): a create relative to a handle (see [`open_at`])
+/// would make an entry named so, which Win32 tools can't remove. Existing
+/// entries named so can still be opened (and removed).
+#[cfg(windows)]
+fn refuse_device_name(path: &Path) -> io::Result<()> {
+  use windows_sys::Win32::Foundation::ERROR_INVALID_NAME;
+
+  if is_device_name(path) {
+    return Err(io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32));
+  }
+  Ok(())
+}
+
+/// Windows: whether Win32 takes `path`'s last component for a device
+/// (`NUL`, `CON`, `COM1`; before Windows 11 also `NUL.txt`): its full path
+/// (`GetFullPathNameW`, by the running system's rules) is `\\.\` and the
+/// device name.
+#[cfg(windows)]
+fn is_device_name(path: &Path) -> bool {
+  use std::os::windows::ffi::OsStrExt;
+
+  use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+
+  // A verbatim path is never rewritten: ask for its plain form.
+  let path = deno_path_util::strip_unc_prefix(path.to_path_buf());
+  let wide = path
+    .as_os_str()
+    .encode_wide()
+    .chain([0])
+    .collect::<Vec<u16>>();
+  let mut buf = vec![0u16; wide.len() + 16];
+  loop {
+    // SAFETY: `wide` is NUL-terminated and `buf` writable for its length.
+    let len = unsafe {
+      GetFullPathNameW(
+        wide.as_ptr(),
+        buf.len() as u32,
+        buf.as_mut_ptr(),
+        std::ptr::null_mut(),
+      )
+    } as usize;
+    if len == 0 {
+      return false;
+    }
+    if len < buf.len() {
+      let device = [b'\\', b'\\', b'.', b'\\'].map(u16::from);
+      return buf[..len].starts_with(&device);
+    }
+    // Too small: `len` is the size needed, with the NUL.
+    buf.resize(len, 0);
+  }
+}
+
+/// Windows: makes the folder at the checked path `path` (its folder
+/// resolved, its last component as asked for) relative to its folder (see
+/// [`open_parent_folder`] and [`open_at`]); with `recursive`, the missing
+/// folders on the way too, each relative to the one before it (see
+/// [`mkdir_all`]), and an existing folder at `path` is fine.
+#[cfg(windows)]
+pub(crate) fn mkdir(path: &Path, recursive: bool) -> FsResult<()> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  let found = if recursive {
+    open_parent_making(path)?
+  } else {
+    open_parent_folder(path)?
+  };
+  let Some((dir, leaf)) = found else {
+    return crate::std_fs::mkdir(path, recursive, None);
+  };
+  refuse_device_name(path)?;
+  let made = open_at(
+    &dir,
+    leaf,
+    FILE_READ_ATTRIBUTES,
+    SHARE_ALL,
+    FILE_CREATE,
+    FILE_DIRECTORY_FILE,
+  );
+  match made {
+    // As `create_dir_all`, a folder there already is fine, a link to one
+    // too (nothing is made there).
+    Err(err)
+      if recursive
+        && err.kind() == io::ErrorKind::AlreadyExists
+        && fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) =>
+    {
+      Ok(())
+    }
+    result => Ok(result.map(drop)?),
+  }
+}
+
+/// Windows: the folder at `path` (where it was checked), held as
+/// [`open_pinned_dir`] holds one, made where it and its parents are
+/// missing: each is made or opened relative to the one before it (see
+/// [`open_at`]), itself, so a symlink, a junction or a file there fails
+/// (with `AlreadyExists`, as `create_dir_all` fails for what isn't a
+/// folder). Unix opens a folder made this way without following a
+/// symlink there; Windows opens the link itself and refuses it.
+#[cfg(windows)]
+fn mkdir_all(path: &Path) -> FsResult<fs::File> {
+  use std::os::windows::fs::MetadataExt;
+
+  use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_IF;
+  use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+  use windows_sys::Win32::Foundation::ERROR_DIRECTORY;
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+  use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+
+  let Some((dir, leaf)) = open_parent_making(path)? else {
+    return verified(open_pinned_dir(path)?, path);
+  };
+  refuse_device_name(path)?;
+  let exists = || io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32);
+  let held = open_at(
+    &dir,
+    leaf,
+    FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ | FILE_SHARE_WRITE,
+    FILE_OPEN_IF,
+    FILE_DIRECTORY_FILE,
+  )
+  .map_err(|err| match err.raw_os_error() {
+    Some(code) if code == ERROR_DIRECTORY as i32 => exists(),
+    _ => err,
+  })?;
+  if held.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    return Err(exists().into());
+  }
+  Ok(held)
+}
+
+/// Windows: [`open_parent_folder`], making the folder where it is missing,
+/// with its missing parents, as [`mkdir_all`] makes them.
+#[cfg(windows)]
+fn open_parent_making(path: &Path) -> FsResult<Option<(fs::File, &OsStr)>> {
+  match open_parent_folder(path) {
+    Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+      // Has a parent: its folder is missing.
+      let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(err.into());
+      };
+      Ok(Some((mkdir_all(parent).map_err(moved_with(leaf))?, leaf)))
+    }
+    found => found,
+  }
+}
+
+/// Windows: removes what is at the checked path `path` (its folder
+/// resolved, its last component as asked for), opened itself relative to
+/// its folder (see [`open_leaf_at`]): a folder (with `recursive`, and all
+/// it holds, never following a symlink or junction in it), or anything
+/// else, a symlink or junction itself, through that handle.
+#[cfg(windows)]
+pub(crate) fn remove(path: &Path, recursive: bool) -> FsResult<()> {
+  use windows_sys::Win32::Storage::FileSystem::DELETE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  let Some((dir, leaf)) = open_parent_folder(path)? else {
+    return crate::std_fs::remove(path, recursive);
+  };
+  let file = open_leaf_at(&dir, leaf, path, DELETE | FILE_READ_ATTRIBUTES)?;
+  // A junction or a directory symlink isn't a folder here (std's
+  // `is_dir`), so it is removed itself.
+  if recursive && file.metadata()?.is_dir() {
+    return Ok(remove_tree(&file)?);
+  }
+  Ok(delete_by_handle(&file, false)?)
+}
+
+/// Windows: removes the folder `dir` (opened itself, see [`open_leaf_at`])
+/// and all it holds, walking from its handle, as std's `remove_dir_all`
+/// walks from the handle it opens by path (and cap-std's Windows backend
+/// by path too): each entry is opened relative to its folder's handle,
+/// itself (a symlink or junction is removed, never followed), and deleted
+/// through that handle, read-only or not, as std deletes it. The folders
+/// on the way are a stack of handles, not a recursion; a folder is listed
+/// again from its start once a folder in it is gone.
+#[cfg(windows)]
+fn remove_tree(dir: &fs::File) -> io::Result<()> {
+  use std::os::windows::ffi::OsStringExt;
+
+  use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+  use windows_sys::Win32::Storage::FileSystem::DELETE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  let open_folder = |parent: &fs::File, name: &OsStr| {
+    let access = DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    open_at(
+      parent,
+      name,
+      access,
+      SHARE_ALL,
+      FILE_OPEN,
+      FILE_DIRECTORY_FILE,
+    )
+  };
+  let skip_gone = |result: io::Result<fs::File>| match result {
+    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+    result => result.map(Some),
+  };
+  // `dir` itself again (an empty name), with the right to list it.
+  let mut folders = vec![open_folder(dir, OsStr::new(""))?];
+  while let Some(folder) = folders.pop() {
+    let mut inner = None;
+    // A new handle for each listing, so it starts from the first entry.
+    let mut entries = DirEntries::of(open_folder(&folder, OsStr::new(""))?);
+    while let Some(entry) = entries.next_raw() {
+      let entry = entry?;
+      let name = std::ffi::OsString::from_wide(&entry.name);
+      if entry.is_folder && !entry.is_symlink {
+        if let Some(found) = skip_gone(open_folder(&folder, &name))? {
+          inner = Some(found);
+          break;
+        }
+        continue;
+      }
+      let access = DELETE | FILE_READ_ATTRIBUTES;
+      let opened = open_at(&folder, &name, access, SHARE_ALL, FILE_OPEN, 0);
+      if let Some(file) = skip_gone(opened)? {
+        delete_by_handle(&file, true)?;
+      }
+    }
+    drop(entries);
+    if let Some(inner) = inner {
+      folders.push(folder);
+      folders.push(inner);
+      continue;
+    }
+    delete_by_handle(&folder, true)?;
+  }
+  Ok(())
+}
+
+/// Windows: deletes `file`, opened with `DELETE`, as `DeleteFileW` and
+/// `RemoveDirectoryW` do: with POSIX semantics (the name goes at once)
+/// where the file system has them, else when the last handle closes. A
+/// read-only file is refused, as before, unless `ignore_read_only` (as
+/// std's `remove_dir_all` deletes, where POSIX semantics allow); a folder
+/// only empty.
+#[cfg(windows)]
+fn delete_by_handle(file: &fs::File, ignore_read_only: bool) -> io::Result<()> {
+  use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+  use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+  use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
+  use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_FLAG_DELETE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+  use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
+  use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX;
+  use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
+  use windows_sys::Win32::Storage::FileSystem::FileDispositionInfoEx;
+
+  let read_only = if ignore_read_only {
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+  } else {
+    0
+  };
+  let posix = FILE_DISPOSITION_INFO_EX {
+    Flags: FILE_DISPOSITION_FLAG_DELETE
+      | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+      | read_only,
+  };
+  match set_file_info(file, FileDispositionInfoEx, &posix) {
+    // As std's `remove_dir_all`: file systems without POSIX semantics
+    // (FAT) and Windows before 10 1607.
+    Err(err)
+      if matches!(
+        err.raw_os_error().map(|code| code as u32),
+        Some(
+          ERROR_INVALID_PARAMETER
+            | ERROR_NOT_SUPPORTED
+            | ERROR_INVALID_FUNCTION
+        )
+      ) =>
+    {
+      set_file_info(
+        file,
+        FileDispositionInfo,
+        &FILE_DISPOSITION_INFO { DeleteFile: 1 },
+      )
+    }
+    result => result,
+  }
+}
+
+/// Windows: `SetFileInformationByHandle` of `file` with `info`, of `class`.
+#[cfg(windows)]
+fn set_file_info<T>(
+  file: &fs::File,
+  class: windows_sys::Win32::Storage::FileSystem::FILE_INFO_BY_HANDLE_CLASS,
+  info: &T,
+) -> io::Result<()> {
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+
+  // SAFETY: `file` is open and `info` readable for its size, for the
+  // duration of the call.
+  let ok = unsafe {
+    SetFileInformationByHandle(
+      file.as_raw_handle() as _,
+      class,
+      (info as *const T).cast(),
+      std::mem::size_of::<T>() as u32,
+    )
+  };
+  if ok == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(())
+}
+
+/// Windows: gives `file` the attributes `attributes` (those that can be
+/// set, as `SetFileAttributesW` sets them) and, where given, the
+/// modification time `modified` (a `FILETIME`), leaving its other times.
+#[cfg(windows)]
+pub(crate) fn set_basic_info(
+  file: &fs::File,
+  attributes: u32,
+  modified: Option<u64>,
+) -> io::Result<()> {
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+  use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
+  use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
+
+  // From winnt.h; FILE_BASIC_INFO takes 0 as "leave as is".
+  const FILE_ATTRIBUTE_VALID_SET_FLAGS: u32 = 0x31a7;
+  let attributes = match attributes & FILE_ATTRIBUTE_VALID_SET_FLAGS {
+    0 => FILE_ATTRIBUTE_NORMAL,
+    attributes => attributes,
+  };
+  let info = FILE_BASIC_INFO {
+    CreationTime: 0,
+    LastAccessTime: 0,
+    LastWriteTime: modified.map_or(0, |time| time as i64),
+    ChangeTime: 0,
+    FileAttributes: attributes,
+  };
+  set_file_info(file, FileBasicInfo, &info)
+}
+
+/// Windows: refuses to copy a file encrypted with EFS (`attributes`, the
+/// source's): a copy by handle would write it decrypted, where CopyFileExW
+/// encrypts the copy (or fails).
+#[cfg(windows)]
+pub(crate) fn refuse_encrypted(attributes: u32) -> io::Result<()> {
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
+
+  if attributes & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+    return Err(io::Error::new(
+      io::ErrorKind::Unsupported,
+      "the source is encrypted (EFS): copying it would write it unencrypted",
+    ));
+  }
+  Ok(())
+}
+
+/// Windows: refuses a copy's destination `to`, opened without truncating,
+/// that is the source `from` itself (a hard link, or a path changed since
+/// the paths were compared), which truncating would empty, or a folder,
+/// which a write opens on Windows (access denied, as before).
+#[cfg(windows)]
+pub(crate) fn check_copy_target(
+  from: &fs::File,
+  to: &fs::File,
+) -> io::Result<()> {
+  use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+  if file_id(from).is_some_and(|id| file_id(to) == Some(id)) {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidInput,
+      "Source and destination paths refer to the same file",
+    ));
+  }
+  if to.metadata()?.is_dir() {
+    return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+  }
+  Ok(())
+}
+
+/// Windows: copies the named data streams of the file `from` (such as
+/// `Zone.Identifier`, the Mark of the Web) to the file `to`, each opened
+/// and made relative to those handles (see [`open_at`]), as CopyFileExW
+/// copies them. A stream `to` already has and `from` hasn't is kept. A
+/// file system without named streams (FAT) has none to copy, and takes
+/// none: the copy goes on without them, as CopyFileExW's does.
+#[cfg(windows)]
+pub(crate) fn copy_streams(from: &fs::File, to: &fs::File) -> io::Result<()> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_NON_DIRECTORY_FILE;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_OVERWRITE_IF;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+
+  for name in named_streams(from)? {
+    let mut stream = open_at(
+      from,
+      &name,
+      FILE_READ_DATA,
+      SHARE_ALL,
+      FILE_OPEN,
+      FILE_NON_DIRECTORY_FILE,
+    )?;
+    let copy = open_at(
+      to,
+      &name,
+      FILE_WRITE_DATA,
+      SHARE_ALL,
+      FILE_OVERWRITE_IF,
+      FILE_NON_DIRECTORY_FILE,
+    );
+    let mut copy = match copy {
+      Err(err) if no_streams(&err) => return Ok(()),
+      copy => copy?,
+    };
+    io::copy(&mut stream, &mut copy)?;
+  }
+  Ok(())
+}
+
+/// Windows: whether `err` says the file system has no named streams.
+#[cfg(windows)]
+fn no_streams(err: &io::Error) -> bool {
+  use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+  use windows_sys::Win32::Foundation::ERROR_INVALID_NAME;
+  use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+  use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
+
+  matches!(
+    err.raw_os_error().map(|code| code as u32),
+    Some(
+      ERROR_INVALID_FUNCTION
+        | ERROR_INVALID_NAME
+        | ERROR_INVALID_PARAMETER
+        | ERROR_NOT_SUPPORTED
+    )
+  )
+}
+
+/// Windows: the names (`:name:$DATA`) of the named data streams of `file`,
+/// read through its handle (`FileStreamInfo`), without the file's own
+/// (`::$DATA`).
+#[cfg(windows)]
+fn named_streams(file: &fs::File) -> io::Result<Vec<std::ffi::OsString>> {
+  use std::os::windows::ffi::OsStringExt;
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+  use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+  use windows_sys::Win32::Storage::FileSystem::FILE_STREAM_INFO;
+  use windows_sys::Win32::Storage::FileSystem::FileStreamInfo;
+  use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+  // u64s: aligned for the records.
+  let mut buf = vec![0u64; 8 * 1024];
+  loop {
+    // SAFETY: `file` is open and `buf` writable for its length in bytes,
+    // for the duration of the call.
+    let ok = unsafe {
+      GetFileInformationByHandleEx(
+        file.as_raw_handle() as _,
+        FileStreamInfo,
+        buf.as_mut_ptr().cast(),
+        (buf.len() * 8) as u32,
+      )
+    };
+    if ok != 0 {
+      break;
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error().map(|code| code as u32) {
+      Some(ERROR_MORE_DATA) if buf.len() < 8 * 1024 * 1024 => {
+        buf.resize(buf.len() * 2, 0);
+      }
+      // No streams at all.
+      Some(ERROR_HANDLE_EOF) => return Ok(Vec::new()),
+      _ if no_streams(&err) => return Ok(Vec::new()),
+      _ => return Err(err),
+    }
+  }
+  let bytes = buf
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect::<Vec<u8>>();
+  let field = |at: usize| {
+    bytes
+      .get(at..at + 4)
+      .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+      .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+  };
+  let name_at = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+  let own = "::$DATA".encode_utf16().collect::<Vec<u16>>();
+  let mut names = Vec::new();
+  let mut at = 0;
+  loop {
+    let len =
+      field(at + std::mem::offset_of!(FILE_STREAM_INFO, StreamNameLength))?;
+    let name = bytes
+      .get(at + name_at..at + name_at + len)
+      .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+      .chunks_exact(2)
+      .map(|b| u16::from_le_bytes([b[0], b[1]]))
+      .collect::<Vec<u16>>();
+    if !name.is_empty() && name != own {
+      names.push(std::ffi::OsString::from_wide(&name));
+    }
+    match field(at + std::mem::offset_of!(FILE_STREAM_INFO, NextEntryOffset))? {
+      0 => return Ok(names),
+      next => at += next,
+    }
+  }
+}
+
+/// Windows: renames the checked path `from` to the checked path `to`: the
+/// file at `from`, opened itself relative to its folder (see
+/// [`open_leaf_at`]), is renamed through its handle to `to`'s name
+/// relative to `to`'s folder (see [`set_name_info`]), both folders held
+/// where they were checked. What is at `to` is replaced, so its long name
+/// must be the one asked for ([`FsError::DestinationMoved`] otherwise),
+/// unless it is the file renamed (a change of case). `source` isn't
+/// looked at: the sandbox checks of a moved link are Unix-only for now
+/// (`SourceLink::Any` on Windows).
+#[cfg(windows)]
+pub(crate) fn rename(
+  from: &Path,
+  to: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  use windows_sys::Win32::Storage::FileSystem::DELETE;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+  let _ = source;
+  let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
+    open_parents_verified(from, to)?
+  else {
+    return Ok(fs::rename(from, to)?);
+  };
+  refuse_device_name(to)?;
+  let file =
+    open_leaf_at(&from_dir, from_leaf, from, DELETE | FILE_READ_ATTRIBUTES)?;
+  match open_leaf_at(&to_dir, to_leaf, to, FILE_READ_ATTRIBUTES) {
+    Ok(_) => {}
+    Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+    Err(FsError::Moved(real)) if same_file(&file, &real) => {}
+    Err(err) => return Err(as_destination(err)),
+  }
+  Ok(rename_at(&file, &to_dir, to_leaf)?)
+}
+
+/// Windows: whether `path` (opened itself) is `file`.
+#[cfg(windows)]
+fn same_file(file: &fs::File, path: &Path) -> bool {
+  let Ok(other) = crate::std_fs::open_for_stat_windows(path, true) else {
+    return false;
+  };
+  file_id(file).is_some_and(|file| file_id(&other) == Some(file))
+}
+
+/// Windows: what tells `file` from every other file on this computer: its
+/// volume's serial number and its index on that volume.
+#[cfg(windows)]
+pub(crate) fn file_id(file: &fs::File) -> Option<(u32, u32, u32)> {
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+  use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+
+  // SAFETY: all zeroes is a valid BY_HANDLE_FILE_INFORMATION.
+  let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+  // SAFETY: `file` is open and `info` writable, for the call.
+  let ok =
+    unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+  (ok != 0).then_some((
+    info.dwVolumeSerialNumber,
+    info.nFileIndexHigh,
+    info.nFileIndexLow,
+  ))
+}
+
+/// Windows: renames `file` (opened with `DELETE`) to `leaf` in the folder
+/// `dir`, replacing what is there, as `std::fs::rename` does: with
+/// `MoveFileExW`'s semantics, then, where those are refused, with POSIX
+/// ones (which replace an empty folder, or a file open elsewhere), keeping
+/// the first error unless the second says a folder isn't empty.
+#[cfg(windows)]
+fn rename_at(file: &fs::File, dir: &fs::File, leaf: &OsStr) -> io::Result<()> {
+  use windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_POSIX_SEMANTICS;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_REPLACE_IF_EXISTS;
+  use windows_sys::Wdk::Storage::FileSystem::FileRenameInformation;
+  use windows_sys::Wdk::Storage::FileSystem::FileRenameInformationEx;
+  use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+  use windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
+
+  let replace = FILE_RENAME_REPLACE_IF_EXISTS;
+  let Err(err) = set_name_info(file, FileRenameInformation, replace, dir, leaf)
+  else {
+    return Ok(());
+  };
+  if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+    return Err(err);
+  }
+  let posix = replace | FILE_RENAME_POSIX_SEMANTICS;
+  match set_name_info(file, FileRenameInformationEx, posix, dir, leaf) {
+    Ok(()) => Ok(()),
+    Err(second)
+      if second.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY as i32) =>
+    {
+      Err(second)
+    }
+    Err(_) => Err(err),
+  }
+}
+
+/// Windows: gives `file` the name `leaf` in the folder `dir`, relative to
+/// that handle (`RootDirectory`): a rename or a hard link (`class`,
+/// `FileRenameInformation(Ex)` or `FileLinkInformation`, whose structures
+/// are laid out alike), with `flags`.
+#[cfg(windows)]
+fn set_name_info(
+  file: &fs::File,
+  class: windows_sys::Wdk::Storage::FileSystem::FILE_INFORMATION_CLASS,
+  flags: u32,
+  dir: &fs::File,
+  leaf: &OsStr,
+) -> io::Result<()> {
+  use std::os::windows::ffi::OsStrExt;
+  use std::os::windows::io::AsRawHandle;
+
+  use windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION;
+  use windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION_0;
+  use windows_sys::Wdk::Storage::FileSystem::NtSetInformationFile;
+  use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+  let name = leaf.encode_wide().collect::<Vec<u16>>();
+  let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+  // The name, then a NUL, in a buffer aligned for the structure.
+  let size = offset + (name.len() + 1) * 2;
+  let mut buf = vec![0u64; size.div_ceil(8)];
+  let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+  // SAFETY: `buf` is zeroed, aligned for the structure and `size` bytes
+  // long, which holds the structure's fields up to `FileName` and the name
+  // after them.
+  unsafe {
+    (&raw mut (*info).Anonymous)
+      .write(FILE_RENAME_INFORMATION_0 { Flags: flags });
+    (&raw mut (*info).RootDirectory).write(dir.as_raw_handle() as _);
+    (&raw mut (*info).FileNameLength).write((name.len() * 2) as u32);
+    (&raw mut (*info).FileName)
+      .cast::<u16>()
+      .copy_from_nonoverlapping(name.as_ptr(), name.len());
+  }
+  // SAFETY: all zeroes is a valid IO_STATUS_BLOCK.
+  let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+  // SAFETY: `file` and `dir` are open, and `info` readable for `size`
+  // bytes, for the duration of the call.
+  let status = unsafe {
+    NtSetInformationFile(
+      file.as_raw_handle() as _,
+      &mut status_block,
+      info.cast(),
+      size as u32,
+      class,
+    )
+  };
+  nt_result(status)
+}
+
+/// Windows: makes the checked path `to` a hard link to the checked path
+/// `from`: the file at `from`, opened itself relative to its folder (see
+/// [`open_leaf_at`]), gets `to`'s name relative to `to`'s folder (see
+/// [`set_name_info`]), both folders held where they were checked; what is
+/// at `to` is never replaced. A symlink at `from` is linked itself
+/// (`FILE_OPEN_REPARSE_POINT`), as on Unix: the check judged it where it
+/// lives, not where it leads. (`CreateHardLinkW` is documented to link a
+/// symlink itself too, so this is likely no change; unconfirmed.)
+#[cfg(windows)]
+pub(crate) fn link(
+  from: &Path,
+  to: &Path,
+  source: &SourceLink,
+) -> FsResult<()> {
+  use windows_sys::Wdk::Storage::FileSystem::FileLinkInformation;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+
+  let _ = source;
+  let Some(((from_dir, from_leaf), (to_dir, to_leaf))) =
+    open_parents_verified(from, to)?
+  else {
+    return Ok(fs::hard_link(from, to)?);
+  };
+  refuse_device_name(to)?;
+  // `FILE_WRITE_ATTRIBUTES`: what NTFS asks of a file to link it.
+  let access = FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES;
+  let file = open_leaf_at(&from_dir, from_leaf, from, access)?;
+  Ok(set_name_info(
+    &file,
+    FileLinkInformation,
+    0,
+    &to_dir,
+    to_leaf,
+  )?)
+}
+
+/// Windows: makes the checked path `path` a symlink (or junction, per
+/// `file_type`) to `target` (data, not resolved here) by its path while
+/// its folder is held where it was checked (see [`open_parent_folder`]):
+/// Win32 makes links by path only. The link is then checked where it
+/// landed, as a create is (see [`create_verified`]).
+#[cfg(windows)]
+pub(crate) fn symlink(
+  target: &Path,
+  path: &Path,
+  file_type: Option<crate::FsFileType>,
+) -> FsResult<()> {
+  let Some((_dir, _)) = open_parent_folder(path)? else {
+    return crate::std_fs::symlink(target, path, file_type);
+  };
+  crate::std_fs::symlink(target, path, file_type)?;
+  verified(crate::std_fs::open_for_stat_windows(path, true)?, path)?;
+  Ok(())
+}
+
+/// Windows: truncates the file at the checked path `path` to `len`,
+/// opened itself relative to its folder (see [`open_leaf_at`]) to write. A
+/// symlink there isn't followed (`ERROR_CANT_RESOLVE_FILENAME`, as Unix
+/// gives `ELOOP`): the check judged it where it lives.
+#[cfg(windows)]
+pub(crate) fn truncate(path: &Path, len: u64) -> FsResult<()> {
+  use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+  use windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+
+  let Some((dir, leaf)) = open_parent_folder(path)? else {
+    return crate::std_fs::truncate(path, len);
+  };
+  let file =
+    open_leaf_at(&dir, leaf, path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES)?;
+  let metadata = file.metadata()?;
+  let refused = if metadata.file_type().is_symlink() {
+    Some(ERROR_CANT_RESOLVE_FILENAME)
+  } else if metadata.is_dir() {
+    // As opening a folder to write fails.
+    Some(ERROR_ACCESS_DENIED)
+  } else {
+    None
+  };
+  if let Some(code) = refused {
+    return Err(io::Error::from_raw_os_error(code as i32).into());
+  }
+  file.set_len(len)?;
+  Ok(())
+}
+
+/// Windows: sets or clears the read-only attribute of the file at the
+/// checked path `path` (resolved whole), as `_wchmod` does by `mode`'s
+/// write bit, through a handle opened relative to its folder (see
+/// [`open_resolved_at`]).
+#[cfg(windows)]
+pub(crate) fn chmod(path: &Path, mode: i32) -> FsResult<()> {
+  use std::os::windows::fs::MetadataExt;
+
+  use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+
+  // _S_IWRITE.
+  const WRITE_BIT: i32 = 0o200;
+  let Some((dir, leaf)) = open_parent_folder(path)? else {
+    return crate::std_fs::chmod(path, mode);
+  };
+  let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+  let file = open_resolved_at(&dir, leaf, path, access)?;
+  let attributes = file.metadata()?.file_attributes();
+  let attributes = if mode & WRITE_BIT != 0 {
+    attributes & !FILE_ATTRIBUTE_READONLY
+  } else {
+    attributes | FILE_ATTRIBUTE_READONLY
+  };
+  Ok(set_basic_info(&file, attributes, None)?)
+}
+
+/// Windows: sets the access and modification times of the file at the
+/// checked path `path` (resolved whole), through a handle opened relative
+/// to its folder (see [`open_resolved_at`]) to read and write attributes
+/// only, so a read-only file's times can be set (as before).
+#[cfg(windows)]
+pub(crate) fn utime(
+  path: &Path,
+  atime: filetime::FileTime,
+  mtime: filetime::FileTime,
+) -> FsResult<()> {
+  use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+
+  let Some((dir, leaf)) = open_parent_folder(path)? else {
+    return Ok(crate::std_fs::set_path_file_times(path, atime, mtime)?);
+  };
+  let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+  let file = open_resolved_at(&dir, leaf, path, access)?;
+  Ok(filetime::set_file_handle_times(
+    &file,
+    Some(atime),
+    Some(mtime),
+  )?)
 }
 
 /// Whether [`open_no_symlinks`] refuses a symlink anywhere on the path,
@@ -3389,8 +4425,8 @@ mod tests {
   impl Tree {
     /// Adds what `d/x/a` and `d/secret` both hold: the folder `dir` with
     /// the file `g` in it (and in `d/x/a/dir`, the link `inner` to
-    /// `d/secret`), and `d/pub`, a file outside both.
-    #[cfg(unix)]
+    /// `d/secret`; on Windows a junction), and `d/pub`, a file outside
+    /// both.
     fn with_dirs(self) -> Self {
       for folder in [&["x", "a"][..], &["secret"]] {
         let dir = self.at(folder).join("dir");
@@ -3398,13 +4434,15 @@ mod tests {
         fs::write(dir.join("g"), folder.join("/")).unwrap();
       }
       let inner = self.at(&["x", "a", "dir", "inner"]);
+      #[cfg(unix)]
       std::os::unix::fs::symlink(self.at(&["secret"]), inner).unwrap();
+      #[cfg(windows)]
+      junction::create(self.at(&["secret"]), inner).unwrap();
       fs::write(self.at(&["pub"]), "pub").unwrap();
       self
     }
 
     /// Writes allowed in `d`; reads and writes denied in `d/secret`.
-    #[cfg(unix)]
     fn deny_both_permissions(&self) -> PermissionsContainer {
       let parser =
         RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
@@ -3457,12 +4495,43 @@ mod tests {
       state.sort();
       state
     }
+
+    /// Windows: as the Unix `secret_state`, with each entry's attributes,
+    /// size, modification time and contents (a link's target).
+    #[cfg(windows)]
+    fn secret_state(&self) -> Vec<String> {
+      use std::os::windows::fs::MetadataExt;
+
+      let mut state = Vec::new();
+      let mut pending = vec![self.at(&["secret"])];
+      while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let contents = if meta.is_symlink() {
+          fs::read_link(&path).unwrap().display().to_string()
+        } else if meta.is_file() {
+          fs::read_to_string(&path).unwrap()
+        } else {
+          for entry in fs::read_dir(&path).unwrap() {
+            pending.push(entry.unwrap().path());
+          }
+          String::new()
+        };
+        state.push(format!(
+          "{} {:x} {} {} {contents:?}",
+          path.strip_prefix(&self.d).unwrap().display(),
+          meta.file_attributes(),
+          meta.len(),
+          meta.last_write_time(),
+        ));
+      }
+      state.sort();
+      state
+    }
   }
 
   /// Whether a mutation was refused, or landed in `d/secret` where the
   /// check denies it (`kinds`: the checks of its first and second path);
   /// what went wrong otherwise.
-  #[cfg(unix)]
   fn mutation_refused(
     result: FsResult<()>,
     permissions: &PermissionsContainer,
@@ -3960,5 +5029,710 @@ mod tests {
     let thread = other.lock().unwrap().take().unwrap();
     thread.join().unwrap().unwrap();
     assert_eq!(fs::read_link(a("linked")).unwrap(), Path::new("f"));
+  }
+
+  /// Windows: runs `future` to its end on a runtime of its own.
+  #[cfg(windows)]
+  fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(future)
+  }
+
+  /// Windows: the race for the ops that change a path, as
+  /// `mutations_after_a_swap_leave_the_denied_folder_as_it_was` runs it on
+  /// Unix: check the paths under `d/x/a`, swap `d/x` so that `a` is a
+  /// junction (and, where this process may make one, a directory symlink)
+  /// into `d/secret`, where reads and writes are denied, then act on what
+  /// was checked. Nothing in `d/secret` is created, removed, renamed,
+  /// linked or changed (names, bytes, attributes, modification time), and
+  /// nothing of it is copied or moved out.
+  #[cfg(windows)]
+  #[test]
+  fn windows_mutations_after_a_swap_leave_the_denied_folder_as_it_was() {
+    use crate::FileSystem;
+    use crate::FsFileType;
+    use crate::std_fs::RealFs;
+
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let write = OpenAccessKind::Write;
+    let read = OpenAccessKind::Read;
+    type Act = fn(&[CheckedPath]) -> FsResult<()>;
+    type Paths<'a> = &'a [(&'a [&'a str], OpenAccessKind)];
+    let ops: [(&str, Paths<'_>, Act); 19] = [
+      ("mkdir", &[(&["x", "a", "new"], leaf)], |p| {
+        RealFs.mkdir_sync(&p[0], false, None)
+      }),
+      ("mkdir recursive", &[(&["x", "a", "n1", "n2"], leaf)], |p| {
+        RealFs.mkdir_sync(&p[0], true, None)
+      }),
+      ("remove", &[(&["x", "a", "f"], leaf)], |p| {
+        RealFs.remove_sync(&p[0], false)
+      }),
+      ("remove recursive", &[(&["x", "a", "dir"], leaf)], |p| {
+        RealFs.remove_sync(&p[0], true)
+      }),
+      (
+        "rename out",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "rename in",
+        &[(&["pub"], moved), (&["x", "a", "f"], leaf)],
+        |p| RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "link out",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| RealFs.link_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      (
+        "link in",
+        &[(&["pub"], moved), (&["x", "a", "new"], leaf)],
+        |p| RealFs.link_sync(&p[0], &p[1], &SourceLink::Any),
+      ),
+      ("symlink", &[(&["x", "a", "new"], leaf)], |p| {
+        let target = CheckedPath::unsafe_new(Cow::Borrowed(Path::new("t")));
+        RealFs.symlink_sync(&target, &p[0], Some(FsFileType::File))
+      }),
+      ("junction", &[(&["x", "a", "new"], leaf)], |p| {
+        let target = p[0].parent().unwrap().to_path_buf();
+        let target = CheckedPath::unsafe_new(Cow::Owned(target));
+        RealFs.symlink_sync(&target, &p[0], Some(FsFileType::Junction))
+      }),
+      ("truncate", &[(&["x", "a", "f"], leaf)], |p| {
+        RealFs.truncate_sync(&p[0], 0)
+      }),
+      ("chmod", &[(&["x", "a", "f"], write)], |p| {
+        RealFs.chmod_sync(&p[0], 0o444)
+      }),
+      ("utime", &[(&["x", "a", "f"], write)], |p| {
+        RealFs.utime_sync(&p[0], 1, 0, 1, 0)
+      }),
+      (
+        "copyFile over",
+        &[(&["pub"], read), (&["x", "a", "f"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "copyFile new",
+        &[(&["pub"], read), (&["x", "a", "new"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "copyFile out",
+        &[(&["x", "a", "f"], read), (&["out"], write)],
+        |p| RealFs.copy_file_sync(&p[0], &p[1]),
+      ),
+      (
+        "rename async",
+        &[(&["x", "a", "f"], moved), (&["out"], leaf)],
+        |p| {
+          block_on(RealFs.rename_async(
+            p[0].as_owned(),
+            p[1].as_owned(),
+            SourceLink::Any,
+          ))
+        },
+      ),
+      ("remove async", &[(&["x", "a", "dir"], leaf)], |p| {
+        block_on(RealFs.remove_async(p[0].as_owned(), true))
+      }),
+      ("mkdir async", &[(&["x", "a", "n1", "n2"], leaf)], |p| {
+        block_on(RealFs.mkdir_async(p[0].as_owned(), true, None))
+      }),
+    ];
+    let mut failed = Vec::new();
+    for kind in link_kinds() {
+      for (op, paths, act) in ops {
+        let t = tree_linked(kind).with_dirs();
+        let permissions = t.deny_both_permissions();
+        let asked = paths
+          .iter()
+          .map(|(parts, _)| t.at(parts))
+          .collect::<Vec<_>>();
+        let kinds = paths.iter().map(|(_, kind)| *kind).collect::<Vec<_>>();
+        let checked = asked
+          .iter()
+          .zip(&kinds)
+          .map(|(path, kind)| check_kind(&permissions, path, *kind))
+          .collect::<Vec<_>>();
+        let before = t.secret_state();
+        t.swap_in_link();
+        if let Err(problem) =
+          mutation_refused(act(&checked), &permissions, &kinds)
+        {
+          failed.push(format!("{kind:?} {op}: {problem}"));
+        }
+        if t.secret_state() != before {
+          failed.push(format!("{kind:?} {op}: changed d/secret"));
+        }
+        if fs::symlink_metadata(t.at(&["out"])).is_ok() {
+          failed.push(format!("{kind:?} {op}: created d/out"));
+        }
+      }
+    }
+    assert_eq!(failed, Vec::<String>::new());
+  }
+
+  /// Windows: a recursive remove takes a junction (or a directory symlink)
+  /// inside the tree away, at any depth, never what it points to; it walks
+  /// a deep tree, and removes read-only files in it (as std's
+  /// `remove_dir_all` did).
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_recursive_remove_leaves_what_a_link_inside_points_to() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    for kind in link_kinds() {
+      let t = tree().with_dirs();
+      let dir = t.at(&["x", "a", "dir"]);
+      let deep = dir.join("sub").join("deeper");
+      fs::create_dir_all(&deep).unwrap();
+      let secret_dir = t.at(&["secret", "dir"]);
+      match kind {
+        LinkKind::Link => junction::create(&secret_dir, deep.join("in")),
+        LinkKind::DirSymlink => {
+          std::os::windows::fs::symlink_dir(&secret_dir, deep.join("in"))
+        }
+      }
+      .unwrap();
+      let read_only = deep.join("read_only");
+      fs::write(&read_only, "r").unwrap();
+      let mut perms = fs::metadata(&read_only).unwrap().permissions();
+      perms.set_readonly(true);
+      fs::set_permissions(&read_only, perms).unwrap();
+      let nested =
+        (0..60).fold(dir.join("sub"), |path, i| path.join(format!("{i}")));
+      fs::create_dir_all(&nested).unwrap();
+      fs::write(nested.join("f"), "f").unwrap();
+      let permissions = t.deny_both_permissions();
+      let before = t.secret_state();
+      let checked = permissions
+        .check_open_strict(
+          Cow::Borrowed(&dir),
+          OpenAccessKind::WriteNoFollowLeaf,
+          None,
+        )
+        .unwrap();
+      assert!(checked.canonicalized());
+      RealFs.remove_sync(&checked, true).unwrap();
+      assert!(!dir.exists(), "{kind:?}");
+      assert_eq!(t.secret_state(), before, "{kind:?}");
+    }
+  }
+
+  /// Windows: unchanged paths, as
+  /// `mutations_of_an_unchanged_path_behave_as_before` checks them on
+  /// Unix: the ops that change a path do what they did before, but where
+  /// Windows now does what Unix does (truncate refuses a link as its last
+  /// component; a hard link of a symlink links the link).
+  #[cfg(windows)]
+  #[test]
+  fn windows_mutations_of_an_unchanged_path_behave_as_before() {
+    use std::os::windows::fs::MetadataExt;
+
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME;
+    use windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    use crate::FileSystem;
+    use crate::FsFileType;
+    use crate::std_fs::RealFs;
+
+    let t = tree().with_dirs();
+    let permissions = t.deny_both_permissions();
+    let check = |parts: &[&str], kind| {
+      let checked = permissions
+        .check_open(Cow::Owned(t.at(parts)), kind, None)
+        .unwrap();
+      assert!(checked.canonicalized());
+      checked
+    };
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let write = OpenAccessKind::Write;
+    let os_error = |result: FsResult<()>| match result {
+      Err(FsError::Io(err)) => err.raw_os_error(),
+      other => panic!("unexpected {other:?}"),
+    };
+    let code = |code: u32| Some(code as i32);
+    let a = |name: &str| t.at(&["x", "a", name]);
+    let read_only =
+      |name: &str| fs::metadata(a(name)).unwrap().permissions().readonly();
+    // Whether this process may make symlinks (an administrator, or
+    // developer mode).
+    let symlinks = link_kinds().len() > 1;
+    junction::create(a("dir"), a("to_dir")).unwrap();
+
+    // mkdir: an existing name fails, but recursively a folder (or a
+    // junction to one) is fine; recursively, the missing folders on the
+    // way are made too, and a file on the way fails as `create_dir_all`
+    // fails; without, a missing folder is not found.
+    let mkdir = |parts: &[&str], recursive| {
+      RealFs.mkdir_sync(&check(parts, leaf), recursive, None)
+    };
+    mkdir(&["x", "a", "m"], false).unwrap();
+    assert!(a("m").is_dir());
+    let err = mkdir(&["x", "a", "m"], false);
+    assert_eq!(os_error(err), code(ERROR_ALREADY_EXISTS));
+    for name in ["m", "to_dir"] {
+      mkdir(&["x", "a", name], true).unwrap();
+    }
+    let err = mkdir(&["x", "a", "f"], true);
+    assert_eq!(os_error(err), code(ERROR_ALREADY_EXISTS));
+    mkdir(&["x", "a", "m", "n", "o"], true).unwrap();
+    assert!(a("m").join("n").join("o").is_dir());
+    let err = mkdir(&["x", "a", "f", "n"], true);
+    assert_eq!(os_error(err), code(ERROR_ALREADY_EXISTS));
+    let err = mkdir(&["x", "a", "gone", "n"], false);
+    assert_eq!(os_error(err), code(ERROR_PATH_NOT_FOUND));
+    // A junction put since where the check found a missing folder is
+    // `Moved` to where it leads, for the op to check that place.
+    let checked = check(&["x", "a", "later", "p"], leaf);
+    junction::create(a("dir"), a("later")).unwrap();
+    match RealFs.mkdir_sync(&checked, true, None) {
+      Err(FsError::Moved(real)) => assert_eq!(real, a("dir").join("p")),
+      other => panic!("unexpected {other:?}"),
+    }
+    assert!(!a("dir").join("p").exists());
+    junction::create(a("m"), a("to_m")).unwrap();
+
+    // remove: a junction itself, not what it points to; a folder only
+    // empty, or recursively; a read-only file is refused, as
+    // `DeleteFileW` refuses it.
+    let remove = |parts: &[&str], recursive| {
+      RealFs.remove_sync(&check(parts, leaf), recursive)
+    };
+    remove(&["x", "a", "to_dir"], false).unwrap();
+    assert!(a("dir").join("g").exists());
+    assert!(fs::symlink_metadata(a("to_dir")).is_err());
+    let err = remove(&["x", "a", "dir"], false);
+    assert_eq!(os_error(err), code(ERROR_DIR_NOT_EMPTY));
+    remove(&["x", "a", "to_m"], true).unwrap();
+    assert!(a("m").join("n").is_dir());
+    remove(&["x", "a", "m"], true).unwrap();
+    assert!(!a("m").exists());
+    let err = remove(&["x", "a", "gone"], false);
+    assert_eq!(os_error(err), code(ERROR_FILE_NOT_FOUND));
+    fs::write(a("ro"), "ro").unwrap();
+    let mut perms = fs::metadata(a("ro")).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(a("ro"), perms).unwrap();
+    let err = remove(&["x", "a", "ro"], false).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+    assert!(a("ro").exists());
+
+    // rename replaces what is at its new name, and a change of case
+    // renames; link links, never replacing.
+    let rename = |from: &[&str], to: &[&str]| {
+      RealFs.rename_sync(
+        &check(from, moved),
+        &check(to, leaf),
+        &SourceLink::Any,
+      )
+    };
+    let link = |from: &[&str], to: &[&str]| {
+      RealFs.link_sync(&check(from, moved), &check(to, leaf), &SourceLink::Any)
+    };
+    rename(&["pub"], &["x", "a", "p"]).unwrap();
+    assert_eq!(fs::read_to_string(a("p")).unwrap(), "pub");
+    fs::write(a("q"), "q").unwrap();
+    rename(&["x", "a", "p"], &["x", "a", "q"]).unwrap();
+    assert_eq!(fs::read_to_string(a("q")).unwrap(), "pub");
+    assert!(!a("p").exists());
+    rename(&["x", "a", "q"], &["x", "a", "Q"]).unwrap();
+    let names = fs::read_dir(t.at(&["x", "a"]))
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    assert!(names.contains(&"Q".to_string()), "{names:?}");
+    link(&["x", "a", "Q"], &["hard"]).unwrap();
+    assert_eq!(fs::read_to_string(t.at(&["hard"])).unwrap(), "pub");
+    let err = link(&["x", "a", "Q"], &["hard"]);
+    assert_eq!(os_error(err), code(ERROR_ALREADY_EXISTS));
+    if symlinks {
+      std::os::windows::fs::symlink_file("Q", a("to_q")).unwrap();
+      link(&["x", "a", "to_q"], &["hl"]).unwrap();
+      assert!(fs::symlink_metadata(t.at(&["hl"])).unwrap().is_symlink());
+    }
+
+    // symlink stores its target as given; a junction its folder.
+    let symlink = |target: &Path, parts: &[&str], file_type| {
+      let target = CheckedPath::unsafe_new(Cow::Borrowed(target));
+      RealFs.symlink_sync(&target, &check(parts, leaf), Some(file_type))
+    };
+    if symlinks {
+      symlink(Path::new(r"..\t"), &["x", "a", "s"], FsFileType::File).unwrap();
+      assert_eq!(fs::read_link(a("s")).unwrap(), Path::new(r"..\t"));
+    }
+    symlink(&a("dir"), &["x", "a", "j"], FsFileType::Junction).unwrap();
+    let target = fs::read_link(a("j")).unwrap();
+    assert_eq!(deno_path_util::strip_unc_prefix(target), a("dir"));
+
+    // truncate refuses a link as its last component.
+    RealFs
+      .truncate_sync(&check(&["x", "a", "f"], leaf), 2)
+      .unwrap();
+    assert_eq!(fs::read_to_string(a("f")).unwrap(), "pu");
+    let err = RealFs.truncate_sync(&check(&["x", "a", "j"], leaf), 0);
+    assert_eq!(os_error(err), code(ERROR_CANT_RESOLVE_FILENAME));
+
+    // chmod sets and clears the read-only attribute, and utime sets the
+    // times, of a read-only file too, and of what a symlink leads to (the
+    // check resolves it); a dangling one isn't found.
+    RealFs
+      .chmod_sync(&check(&["x", "a", "f"], write), 0o444)
+      .unwrap();
+    assert!(read_only("f"));
+    RealFs
+      .utime_sync(&check(&["x", "a", "f"], write), 7, 0, 9, 500)
+      .unwrap();
+    let modified = fs::metadata(a("f")).unwrap().modified().unwrap();
+    let expected = std::time::UNIX_EPOCH + std::time::Duration::new(9, 500);
+    assert_eq!(modified, expected);
+    RealFs
+      .chmod_sync(&check(&["x", "a", "f"], write), 0o666)
+      .unwrap();
+    assert!(!read_only("f"));
+    if symlinks {
+      std::os::windows::fs::symlink_file("f", a("to_f")).unwrap();
+      RealFs
+        .chmod_sync(&check(&["x", "a", "to_f"], write), 0o444)
+        .unwrap();
+      assert!(read_only("f"));
+      RealFs
+        .chmod_sync(&check(&["x", "a", "to_f"], write), 0o666)
+        .unwrap();
+      assert!(!read_only("f"));
+      std::os::windows::fs::symlink_file("gone", a("dangling")).unwrap();
+      let checked = check(&["x", "a", "dangling"], write);
+      let err = RealFs.chmod_sync(&checked, 0o444);
+      assert_eq!(os_error(err), code(ERROR_FILE_NOT_FOUND));
+    }
+
+    // copyFile, small and large, over a file and anew, keeping the
+    // source's attributes and modification time, as CopyFileExW does; a
+    // folder is refused.
+    let source_time = 132_000_000_000_000_000u64;
+    for size in [5, 300 * 1024] {
+      let data = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+      // A hidden file can't be written anew (`CREATE_ALWAYS`).
+      let _ = fs::remove_file(a("src"));
+      fs::write(a("src"), &data).unwrap();
+      let src = fs::OpenOptions::new().write(true).open(a("src")).unwrap();
+      let attributes = src.metadata().unwrap().file_attributes();
+      set_basic_info(
+        &src,
+        attributes | FILE_ATTRIBUTE_HIDDEN,
+        Some(source_time),
+      )
+      .unwrap();
+      drop(src);
+      for name in ["f", &format!("new{size}")] {
+        RealFs
+          .copy_file_sync(
+            &check(&["x", "a", "src"], OpenAccessKind::Read),
+            &check(&["x", "a", name], write),
+          )
+          .unwrap();
+        assert_eq!(fs::read(a(name)).unwrap(), data, "{name}");
+        let meta = fs::metadata(a(name)).unwrap();
+        assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN, 0, "{name}");
+        assert_eq!(meta.last_write_time(), source_time, "{name}");
+      }
+    }
+    let err = RealFs.copy_file_sync(
+      &check(&["x", "a", "dir"], OpenAccessKind::Read),
+      &check(&["x", "a", "copy"], write),
+    );
+    assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(fs::symlink_metadata(a("copy")).is_err());
+  }
+
+  /// Windows: the ops that change a path's last component itself, given
+  /// another name of a denied file or folder (its short name, a non-ASCII
+  /// case variant), which the check matches as asked for, see the name it
+  /// has (`Moved`) and are denied; and a deny rule naming a file covers it
+  /// through a junction to its folder (the leaf checks resolve the
+  /// folder). Nothing denied changes.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_deny_rule_covers_another_name_of_what_a_mutation_names() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let file = t.at(&["x", "a", "secret_file.txt"]);
+    fs::write(&file, "s").unwrap();
+    let upper = t.at(&["x", "a", "\u{c4}_secret.txt"]);
+    fs::write(&upper, "s").unwrap();
+    let folder = t.at(&["x", "a", "secret_folder"]);
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("g"), "g").unwrap();
+    let denied = [&file, &upper, &folder];
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    let rules = denied
+      .map(|path| path.to_string_lossy().into_owned())
+      .to_vec();
+    let perms = Permissions::from_options(
+      &parser,
+      &PermissionsOptions {
+        allow_read: Some(vec![t.d.to_string_lossy().into_owned()]),
+        allow_write: Some(vec![t.d.to_string_lossy().into_owned()]),
+        deny_read: Some(rules.clone()),
+        deny_write: Some(rules),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let permissions = PermissionsContainer::new(Arc::new(parser), perms);
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let pub_file = t.at(&["pub"]);
+    let out = t.at(&["out"]);
+    let mut names = vec![t.at(&["x", "a", "\u{e4}_secret.txt"])];
+    let short = [short_name(&file), short_name(&folder)];
+    if short.iter().any(Option::is_none) {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the short-name cases: no 8.3 names on this volume");
+      }
+    }
+    names.extend(short.into_iter().flatten());
+    type Act = fn(&[CheckedPath]) -> FsResult<()>;
+    let ops: [(&str, bool, [OpenAccessKind; 2], Act); 6] = [
+      ("remove", false, [leaf, leaf], |p| {
+        RealFs.remove_sync(&p[0], false)
+      }),
+      ("remove recursive", false, [leaf, leaf], |p| {
+        RealFs.remove_sync(&p[0], true)
+      }),
+      ("rename out", false, [moved, leaf], |p| {
+        RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any)
+      }),
+      ("rename onto", true, [moved, leaf], |p| {
+        RealFs.rename_sync(&p[0], &p[1], &SourceLink::Any)
+      }),
+      ("link out", false, [moved, leaf], |p| {
+        RealFs.link_sync(&p[0], &p[1], &SourceLink::Any)
+      }),
+      ("truncate", false, [leaf, leaf], |p| {
+        RealFs.truncate_sync(&p[0], 0)
+      }),
+    ];
+    let mut failed = Vec::new();
+    for asked in &names {
+      for (op, onto, kinds, act) in ops {
+        fs::write(&pub_file, "pub").unwrap();
+        // `rename onto` moves `d/pub` onto the other name; the others act
+        // on that name (into `d/out`).
+        let paths = if onto {
+          [&pub_file, asked]
+        } else {
+          [asked, &out]
+        };
+        let checked = paths
+          .iter()
+          .zip(kinds)
+          .map(|(path, kind)| {
+            let checked = permissions
+              .check_open_strict(Cow::Borrowed(path.as_path()), kind, None)
+              .unwrap();
+            assert!(checked.canonicalized());
+            checked
+          })
+          .collect::<Vec<_>>();
+        let what = format!("{op} {}", asked.display());
+        let result = act(&checked);
+        // Refused for the name the file has, not for another reason.
+        let moved = matches!(
+          result,
+          Err(FsError::Moved(_) | FsError::DestinationMoved(_))
+        );
+        if let Err(problem) = mutation_refused(result, &permissions, &kinds) {
+          failed.push(format!("{what}: {problem}"));
+        } else if !moved {
+          failed.push(format!("{what}: refused, but not as moved"));
+        }
+        if fs::symlink_metadata(&out).is_ok() {
+          failed.push(format!("{what}: created d/out"));
+          let _ = fs::remove_file(&out);
+        }
+      }
+    }
+    assert_eq!(failed, Vec::<String>::new());
+    for path in [&file, &upper] {
+      assert_eq!(fs::read_to_string(path).unwrap(), "s");
+    }
+    assert_eq!(fs::read_to_string(folder.join("g")).unwrap(), "g");
+
+    let alias = t.at(&["alias"]);
+    junction::create(t.at(&["x"]), &alias).unwrap();
+    let through_alias = t.at(&["alias", "a", "secret_file.txt"]);
+    permissions
+      .check_open(Cow::Borrowed(&through_alias), leaf, None)
+      .unwrap_err();
+  }
+
+  /// Windows: a verified copyFile keeps the source's named streams (the
+  /// Mark of the Web, `Zone.Identifier`, and any other), copied by handle,
+  /// anew and over an existing file.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_copy_keeps_named_streams() {
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let src = t.at(&["x", "a", "setup.exe"]);
+    fs::write(&src, "MZ").unwrap();
+    let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    let stream = |path: &Path, name: &str| {
+      let mut path = path.as_os_str().to_owned();
+      path.push(format!(":{name}"));
+      PathBuf::from(path)
+    };
+    fs::write(stream(&src, "Zone.Identifier"), zone).unwrap();
+    fs::write(stream(&src, "second"), vec![7u8; 70 * 1024]).unwrap();
+    let existing = t.at(&["x", "a", "existing.exe"]);
+    fs::write(&existing, "old").unwrap();
+    for to in [t.at(&["x", "a", "copy.exe"]), existing] {
+      RealFs
+        .copy_file_sync(
+          &check_kind(&permissions, &src, OpenAccessKind::Read),
+          &check_kind(&permissions, &to, OpenAccessKind::Write),
+        )
+        .unwrap();
+      assert_eq!(fs::read_to_string(&to).unwrap(), "MZ");
+      let copied = fs::read_to_string(stream(&to, "Zone.Identifier"));
+      assert_eq!(copied.unwrap(), zone, "{}", to.display());
+      let copied = fs::read(stream(&to, "second")).unwrap();
+      assert_eq!(copied, vec![7u8; 70 * 1024], "{}", to.display());
+    }
+  }
+
+  /// Windows: a verified copyFile refuses a source encrypted with EFS (a
+  /// copy by handle would write it decrypted) and creates nothing; where
+  /// this runner can't encrypt a file, only the attribute check runs.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_copy_refuses_an_encrypted_source() {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::EncryptFileW;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let err = refuse_encrypted(FILE_ATTRIBUTE_ENCRYPTED | 0x20).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    refuse_encrypted(0x20).unwrap();
+
+    let t = tree();
+    let permissions = t.write_permissions();
+    let src = t.at(&["x", "a", "efs"]);
+    fs::write(&src, "plain").unwrap();
+    let wide = src.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // SAFETY: `wide` is NUL-terminated and lives for the call.
+    if unsafe { EncryptFileW(wide.as_ptr()) } == 0 {
+      #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+      {
+        eprintln!("skipping the EFS copy: {}", io::Error::last_os_error());
+      }
+      return;
+    }
+    let to = t.at(&["x", "a", "efs_copy"]);
+    let err = RealFs
+      .copy_file_sync(
+        &check_kind(&permissions, &src, OpenAccessKind::Read),
+        &check_kind(&permissions, &to, OpenAccessKind::Write),
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err:?}");
+    assert!(fs::symlink_metadata(&to).is_err());
+  }
+
+  /// Windows: a copy's destination that turns out to be its source (here
+  /// a second handle to it) is refused before it is truncated.
+  #[cfg(windows)]
+  #[test]
+  fn windows_a_copy_onto_its_own_source_is_refused() {
+    let t = tree();
+    let f = t.at(&["x", "a", "f"]);
+    let from = fs::File::open(&f).unwrap();
+    let to = fs::OpenOptions::new().write(true).open(&f).unwrap();
+    let err = check_copy_target(&from, &to).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let other = fs::File::open(t.at(&["secret", "f"])).unwrap();
+    check_copy_target(&from, &other).unwrap();
+    assert_eq!(fs::read_to_string(&f).unwrap(), "public");
+  }
+
+  /// Windows: mkdir, rename and link don't make an entry whose name Win32
+  /// takes for a device (`NUL`, `COM1`), which Win32 tools couldn't
+  /// remove: `ERROR_INVALID_NAME`, and nothing is made. Where this system
+  /// doesn't take a name for a device, it isn't checked.
+  #[cfg(windows)]
+  #[test]
+  fn windows_no_entry_is_made_with_a_device_name() {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_NAME;
+
+    use crate::FileSystem;
+    use crate::std_fs::RealFs;
+
+    let t = tree().with_dirs();
+    let permissions = t.deny_both_permissions();
+    let leaf = OpenAccessKind::WriteNoFollowLeaf;
+    let moved = OpenAccessKind::ReadWriteNoFollowLeaf;
+    let a = t.at(&["x", "a"]);
+    let invalid = |result: FsResult<()>, what: &str| match result {
+      Err(FsError::Io(err)) => {
+        assert_eq!(
+          err.raw_os_error(),
+          Some(ERROR_INVALID_NAME as i32),
+          "{what}"
+        )
+      }
+      other => panic!("{what}: unexpected {other:?}"),
+    };
+    for name in ["NUL", "COM1"] {
+      let path = a.join(name);
+      if !is_device_name(&path) {
+        #[allow(clippy::print_stderr, reason = "shows in CI whether it ran")]
+        {
+          eprintln!("skipping {name}: not a device name here");
+        }
+        continue;
+      }
+      let checked = check_kind(&permissions, &path, leaf);
+      for recursive in [false, true] {
+        invalid(RealFs.mkdir_sync(&checked, recursive, None), name);
+      }
+      let pub_file = t.at(&["pub"]);
+      let from = check_kind(&permissions, &pub_file, moved);
+      invalid(RealFs.rename_sync(&from, &checked, &SourceLink::Any), name);
+      invalid(RealFs.link_sync(&from, &checked, &SourceLink::Any), name);
+      let made = fs::read_dir(&a)
+        .unwrap()
+        .map(|entry| {
+          entry.unwrap().file_name().to_string_lossy().to_lowercase()
+        })
+        .filter(|entry| *entry == name.to_lowercase())
+        .collect::<Vec<_>>();
+      assert_eq!(made, Vec::<String>::new());
+      assert_eq!(fs::read_to_string(t.at(&["pub"])).unwrap(), "pub");
+    }
   }
 }

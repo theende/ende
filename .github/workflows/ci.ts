@@ -1346,7 +1346,7 @@ const windowsTestLibCrates = [
   "ende", // job_object, path, transpile, net flags (+ desktop's Windows code)
   "endert_desktop", // WebView2 user data folder, dev-run console attach
   "ende_os", // env vars kept from child processes (case-insensitive keys)
-  "ende_fs", // compiles the Windows file code; its test is the unit one below
+  "ende_fs", // Windows file ops, and their race tests (verified.rs)
   "ende_io", // winpipe
   "ende_ffi", // dlopen error formatting
   "ende_runtime", // tty raw mode, fs_events missing-path message
@@ -1358,20 +1358,26 @@ const windowsTestLibCrates = [
 // tests/unit files whose Windows-only tests have no other home. Each file runs
 // whole, in a step of its own, so every file reports.
 const windowsUnitTests = [
+  "chmod_test", // read-only attribute set through a checked handle (ende_fs)
   "command_test", // .bat/.cmd argument escaping, raw arguments, env key case
+  "copy_file_test", // copy from a checked handle to a checked one (ende_fs)
   "dir_test", // chdir keeps the path as asked for (ende_fs verified chdir)
   "fs_root_test", // Ende.openRoot: device names, drive-letter escapes
+  "link_test", // hard links made relative to a checked folder (ende_fs)
+  "mkdir_test", // folders made relative to a checked folder (ende_fs)
   "os_test", // case-insensitive env vars in child processes
   "path_from_url_test", // drive-letter file URLs
   "process_test", // kill() pid and signal validation
   "read_dir_test", // readDir listed through a checked handle (ende_fs)
   "read_link_test", // readLink of a checked link handle (ende_fs)
   "real_path_test", // realPath of a checked path (ende_fs)
+  "remove_test", // file and folder symlinks removed through a checked handle
   "rename_test", // Windows rename errors
   "serve_test", // unix socket listen rejected
   "signal_test", // unsupported signals, kill() pid validation
   "stat_test", // stat fields that are null on Windows
   "symlink_test", // junctions
+  "truncate_test", // truncate through a checked handle (ende_fs)
   "utime_test", // read-only files (ende_fs, denoland/deno#37078)
 ];
 const windowsTestProfile = defineExprObj({

@@ -143,28 +143,17 @@ const READ_LEAF_RESOLVED: OpenAccessKind = OpenAccessKind::ReadNoFollowLeaf;
 /// (Ende only.) As [`READ_LEAF_RESOLVED`], for an op that changes a path's
 /// last component itself (mkdir, remove, truncate, and the new name of a
 /// rename, link or symlink).
-const WRITE_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
-  OpenAccessKind::WriteNoFollow
-} else {
-  OpenAccessKind::WriteNoFollowLeaf
-};
+const WRITE_LEAF_RESOLVED: OpenAccessKind = OpenAccessKind::WriteNoFollowLeaf;
 
 /// (Ende only.) As [`READ_LEAF_RESOLVED`], for what a rename moves and a
 /// link links.
-const READ_WRITE_LEAF_RESOLVED: OpenAccessKind = if cfg!(windows) {
-  OpenAccessKind::ReadWriteNoFollow
-} else {
-  OpenAccessKind::ReadWriteNoFollowLeaf
-};
+const READ_WRITE_LEAF_RESOLVED: OpenAccessKind =
+  OpenAccessKind::ReadWriteNoFollowLeaf;
 
 /// (Ende only.) As [`READ_RESOLVED`], for an op that changes what a path
 /// leads to, following symlinks (chmod, chown, utime, and where copyFile
 /// copies to).
-const WRITE_RESOLVED: OpenAccessKind = if cfg!(windows) {
-  OpenAccessKind::WriteNoFollow
-} else {
-  OpenAccessKind::Write
-};
+const WRITE_RESOLVED: OpenAccessKind = OpenAccessKind::Write;
 
 #[op2(fast, stack_trace)]
 pub fn op_fs_chdir(
@@ -454,11 +443,20 @@ pub fn op_fs_chmod_sync(
     .borrow_mut::<ende_permissions::PermissionsContainer>()
     .check_open(
       Cow::Borrowed(Path::new(path)),
-      OpenAccessKind::WriteNoFollow,
+      WRITE_RESOLVED,
       Some("Ende.chmodSync()"),
     )?;
   let fs = state.borrow::<FileSystemRc>();
-  fs.chmod_sync(&path, mode).context_path("chmod", &path)?;
+  // (Ende only.) See op_fs_open_sync. No labelled mode check: Windows has
+  // no executable bit (see `check_labelled_chmod`).
+  retry_moved(
+    state.borrow::<ende_permissions::PermissionsContainer>(),
+    &path,
+    WRITE_RESOLVED,
+    "Ende.chmodSync()",
+    |path| fs.chmod_sync(path, mode),
+  )?
+  .context_path("chmod", &path)?;
   Ok(())
 }
 
@@ -508,14 +506,17 @@ pub async fn op_fs_chmod_async(
       .borrow_mut::<ende_permissions::PermissionsContainer>()
       .check_open(
         Cow::Owned(PathBuf::from(path)),
-        OpenAccessKind::WriteNoFollow,
+        WRITE_RESOLVED,
         Some("Ende.chmod()"),
       )?;
     (state.borrow::<FileSystemRc>().clone(), path)
   };
-  fs.chmod_async(path.as_owned(), mode)
-    .await
-    .context_path("chmod", &path)?;
+  // (Ende only.) See op_fs_chmod_sync.
+  retry_moved_async(&state, &path, WRITE_RESOLVED, "Ende.chmod()", |path| {
+    fs.chmod_async(path, mode)
+  })
+  .await?
+  .context_path("chmod", &path)?;
   Ok(())
 }
 
@@ -666,27 +667,18 @@ pub fn op_fs_remove_sync(
 /// so it must use the strict write check: a deny scope *inside* the
 /// requested path has to block the operation. `check_open` uses
 /// partial-deny semantics and would let a recursive delete bypass a denied
-/// descendant. (Ende only.) Off Windows, the folder holding the path is
-/// resolved (see [`WRITE_LEAF_RESOLVED`]), and rules match the path the op
-/// gets; Windows keeps the unresolved check until its ops are verified
-/// there.
+/// descendant. (Ende only.) The folder holding the path is resolved (see
+/// [`WRITE_LEAF_RESOLVED`]), and rules match the path the op gets.
 fn check_remove<'a>(
   permissions: &ende_permissions::PermissionsContainer,
   path: Cow<'a, Path>,
   recursive: bool,
   api_name: &str,
 ) -> Result<CheckedPath<'a>, FsOpsError> {
-  Ok(match (cfg!(windows), recursive) {
-    (true, true) => permissions.check_write(path, api_name)?,
-    (true, false) => permissions.check_write_partial(path, api_name)?,
-    (false, true) => permissions.check_open_strict(
-      path,
-      WRITE_LEAF_RESOLVED,
-      Some(api_name),
-    )?,
-    (false, false) => {
-      permissions.check_open(path, WRITE_LEAF_RESOLVED, Some(api_name))?
-    }
+  Ok(if recursive {
+    permissions.check_open_strict(path, WRITE_LEAF_RESOLVED, Some(api_name))?
+  } else {
+    permissions.check_open(path, WRITE_LEAF_RESOLVED, Some(api_name))?
   })
 }
 
@@ -1767,20 +1759,14 @@ fn check_symlink_permissions(
     })
 }
 
-/// The new link's own path, checked off Windows as any path made in a
-/// folder is (see [`WRITE_LEAF_RESOLVED`]): so a deny rule there applies,
-/// and the link is made in the folder the check matched rules against.
-/// Windows keeps the link unchecked (the unscoped access is all it needs)
-/// until its ops are verified there. (Ende only.)
+/// The new link's own path, checked as any path made in a folder is (see
+/// [`WRITE_LEAF_RESOLVED`]): so a deny rule there applies, and the link is
+/// made in the folder the check matched rules against. (Ende only.)
 fn check_symlink_newpath<'a>(
   permissions: &ende_permissions::PermissionsContainer,
   newpath: &'a Path,
   api_name: &str,
 ) -> Result<CheckedPath<'a>, FsOpsError> {
-  if cfg!(windows) {
-    // PERMISSIONS: ok because we verified --allow-write and --allow-read
-    return Ok(CheckedPath::unsafe_new(Cow::Borrowed(newpath)));
-  }
   Ok(permissions.check_open(
     Cow::Borrowed(newpath),
     WRITE_LEAF_RESOLVED,

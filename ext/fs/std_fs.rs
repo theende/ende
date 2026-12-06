@@ -38,7 +38,7 @@ use crate::interface::SourceLink;
 // filetime::set_file_times opens the path with GENERIC_WRITE, which fails
 // for files with the read-only attribute (such as Git objects).
 #[cfg(windows)]
-fn set_path_file_times(
+pub(crate) fn set_path_file_times(
   path: &Path,
   atime: filetime::FileTime,
   mtime: filetime::FileTime,
@@ -177,6 +177,10 @@ impl FileSystem for RealFs {
     if crate::verified::applies_by_name(path) {
       return crate::verified::mkdir(path, recursive, mode.unwrap_or(0o777));
     }
+    #[cfg(windows)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::mkdir(path, recursive);
+    }
     mkdir(path, recursive, mode)
   }
   async fn mkdir_async(
@@ -207,6 +211,11 @@ impl FileSystem for RealFs {
   }
   #[cfg(not(unix))]
   fn chmod_sync(&self, path: &CheckedPath, mode: i32) -> FsResult<()> {
+    // (Ende only.) See mkdir_sync.
+    #[cfg(windows)]
+    if crate::verified::applies_by_name(path) {
+      return crate::verified::chmod(path, mode);
+    }
     chmod(path, mode)
   }
 
@@ -217,7 +226,8 @@ impl FileSystem for RealFs {
   }
   #[cfg(not(unix))]
   async fn chmod_async(&self, path: CheckedPathBuf, mode: i32) -> FsResult<()> {
-    spawn_blocking(move || chmod(&path, mode)).await?
+    spawn_blocking(move || RealFs.chmod_sync(&path.as_checked_path(), mode))
+      .await?
   }
 
   fn chown_sync(
@@ -250,7 +260,7 @@ impl FileSystem for RealFs {
 
   fn remove_sync(&self, path: &CheckedPath, recursive: bool) -> FsResult<()> {
     // (Ende only.) See mkdir_sync.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::remove(path, recursive);
     }
@@ -395,7 +405,7 @@ impl FileSystem for RealFs {
     source: &SourceLink,
   ) -> FsResult<()> {
     // (Ende only.) See mkdir_sync.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(oldpath)
       && crate::verified::applies_by_name(newpath)
     {
@@ -439,7 +449,7 @@ impl FileSystem for RealFs {
     source: &SourceLink,
   ) -> FsResult<()> {
     // (Ende only.) See mkdir_sync.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(oldpath)
       && crate::verified::applies_by_name(newpath)
     {
@@ -474,6 +484,10 @@ impl FileSystem for RealFs {
     #[cfg(unix)]
     if crate::verified::applies_by_name(newpath) {
       return crate::verified::symlink(oldpath, newpath);
+    }
+    #[cfg(windows)]
+    if crate::verified::applies_by_name(newpath) {
+      return crate::verified::symlink(oldpath, newpath, file_type);
     }
     symlink(oldpath, newpath, file_type)
   }
@@ -517,7 +531,7 @@ impl FileSystem for RealFs {
 
   fn truncate_sync(&self, path: &CheckedPath, len: u64) -> FsResult<()> {
     // (Ende only.) See mkdir_sync.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::truncate(path, len);
     }
@@ -547,7 +561,8 @@ impl FileSystem for RealFs {
       target_os = "macos",
       target_os = "ios",
       target_os = "linux",
-      target_os = "android"
+      target_os = "android",
+      windows
     ))]
     if crate::verified::applies_by_name(path) {
       return crate::verified::utime(path, atime, mtime);
@@ -713,7 +728,7 @@ fn chmod(path: &Path, mode: u32) -> FsResult<()> {
 }
 
 #[cfg(not(unix))]
-fn chmod(path: &Path, mode: i32) -> FsResult<()> {
+pub(crate) fn chmod(path: &Path, mode: i32) -> FsResult<()> {
   use std::os::windows::ffi::OsStrExt;
 
   // Windows chmod doesn't follow symlinks unlike the UNIX counterpart,
@@ -959,15 +974,55 @@ fn copy_file(
     Ok(())
   }
 
-  // (Ende only.) CopyFileExW refuses a folder too; refuse it first so the
-  // error is the one Linux and macOS give.
+  // (Ende only.) As on Unix, a verified copy reads the file a read opens
+  // and writes the one a write opens or creates, handle to handle, then
+  // gives the copy the source's named streams (the Mark of the Web among
+  // them), attributes and modification time, as CopyFileExW does (not its
+  // extended attributes; an EFS-encrypted source is refused): CopyFileExW
+  // takes paths only, and would follow a link swapped in at either. Paths
+  // not verified (under -A, and `cp`) are copied by CopyFileExW as
+  // before, which refuses a folder too; refuse it first so the error is
+  // the one Linux and macOS give.
   #[cfg(not(unix))]
   {
+    use std::os::windows::fs::MetadataExt;
+
     let _ = label;
-    if fs::metadata(from)?.is_dir() {
+    if !crate::verified::applies(from) && !crate::verified::applies(to) {
+      if fs::metadata(from)?.is_dir() {
+        return Err(not_a_file_error().into());
+      }
+      fs::copy(from, to)?;
+      return Ok(());
+    }
+    let mut from_file = open_with_checked_path(OpenOptions::read(), from)?;
+    let from_metadata = from_file.metadata()?;
+    if !from_metadata.is_file() {
       return Err(not_a_file_error().into());
     }
-    fs::copy(from, to)?;
+    crate::verified::refuse_encrypted(from_metadata.file_attributes())?;
+    // Truncated once it is known not to be the source.
+    let options = OpenOptions {
+      write: true,
+      create: true,
+      ..Default::default()
+    };
+    let to_file = open_with_checked_path(options, to)
+      .map_err(crate::verified::as_destination)?;
+    crate::verified::check_copy_target(&from_file, &to_file)?;
+    to_file.set_len(0)?;
+    // Fewer, larger writes than io::copy's 8 KiB.
+    let mut writer = io::BufWriter::with_capacity(1024 * 1024, to_file);
+    io::copy(&mut from_file, &mut writer)?;
+    let to_file = writer
+      .into_inner()
+      .map_err(io::IntoInnerError::into_error)?;
+    crate::verified::copy_streams(&from_file, &to_file)?;
+    crate::verified::set_basic_info(
+      &to_file,
+      from_metadata.file_attributes(),
+      Some(from_metadata.last_write_time()),
+    )?;
     Ok(())
   }
 }
@@ -1567,7 +1622,7 @@ fn symlink(
 }
 
 #[cfg(windows)]
-fn symlink(
+pub(crate) fn symlink(
   oldpath: &Path,
   newpath: &Path,
   file_type: Option<FsFileType>,
