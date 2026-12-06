@@ -32,9 +32,11 @@
 //! Ops that read a path's metadata or list it by its name (stat, lstat,
 //! readLink, readDir, chdir, realPath) refuse symlinks on the way too,
 //! without opening the file itself: a stat resolves the path in the one
-//! call that reads the metadata, readDir and chdir open the folder and ask
-//! it where it is, and readLink reads the link by its name in its folder,
-//! opened as a `createNew` opens it.
+//! call that reads the metadata (on macOS before 13, which lacks
+//! `AT_SYMLINK_NOFOLLOW_ANY` there, it reads it by its name in its folder,
+//! opened as a `createNew` opens it), readDir and chdir open the folder
+//! and ask it where it is, and readLink reads the link by its name in its
+//! folder, opened as a `createNew` opens it.
 //!
 //! Windows has no flag to refuse symlinks or junctions on the way: they
 //! are followed, and the handle is asked where it is
@@ -310,16 +312,52 @@ pub(crate) fn applies_by_name(path: &CheckedPath) -> bool {
 /// path of an lstat has its folder resolved and its last component as
 /// asked for (`OpenAccessKind::ReadNoFollowLeaf`).
 ///
-/// macOS: `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` (macOS 11+) resolves
+/// macOS: `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` (macOS 13+) resolves
 /// the path once, in the call that reads the metadata, so there is nothing
 /// to verify after; no file is opened, so no read access is needed and a
-/// FIFO doesn't wait.
+/// FIFO doesn't wait. Before macOS 13, by its name in its verified folder
+/// (see [`open_parent_verified`]).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn lstat(path: &Path) -> FsResult<FsStat> {
-  let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
+  use nix::fcntl::AtFlags;
+
+  if !at_symlink_nofollow_any_available() {
+    let stat = match open_parent_verified(path)? {
+      Some((dir, leaf)) => {
+        nix::sys::stat::fstatat(&dir, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)
+      }
+      // `/`: no symlink on it.
+      None => nix::sys::stat::fstatat(
+        nix::fcntl::AT_FDCWD,
+        path,
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+      ),
+    }
+    .map_err(io::Error::from)?;
+    return Ok(fs_stat_of(&stat));
+  }
+  let flags = AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
   let stat = nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, path, flags)
     .map_err(|err| symlink_as_not_found(err.into()))?;
   Ok(fs_stat_of(&stat))
+}
+
+/// Whether `fstatat` takes `AT_SYMLINK_NOFOLLOW_ANY` here: not before
+/// macOS 13, which refuses it (`EINVAL`). Asked once.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn at_symlink_nofollow_any_available() -> bool {
+  #[cfg(test)]
+  if tests::NO_AT_SYMLINK_NOFOLLOW_ANY.get() {
+    return false;
+  }
+  static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *AVAILABLE.get_or_init(|| {
+    let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
+    !matches!(
+      nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, "/", flags),
+      Err(nix::errno::Errno::EINVAL)
+    )
+  })
 }
 
 /// Linux: the path is opened with `O_PATH` (no access needed, a FIFO
@@ -1041,9 +1079,8 @@ pub(crate) fn chdir(path: &CheckedPath) -> FsResult<()> {
   }
 }
 
-/// From <sys/fcntl.h> (macOS 11+); not in libc. For the `*at` calls: no
-/// symlink anywhere on the path, a symlink as its last component acted on
-/// itself.
+/// From <sys/fcntl.h> (macOS 13+); not in libc. For `fstatat`: no symlink
+/// anywhere on the path, a symlink as its last component described itself.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
 
@@ -1247,8 +1284,8 @@ pub(crate) fn rename(
 /// Makes the checked path `to` a hard link to the checked path `from`, each
 /// by its name in its folder (see [`open_parents_verified`]). A symlink at
 /// `from` is linked itself, not followed, as `std::fs::hard_link` links
-/// it (`linkat` with no flags; on macOS `AT_SYMLINK_NOFOLLOW_ANY`, which
-/// it needs to be sure of that).
+/// it (`linkat` with no flags: `from_leaf` is a name in a verified folder,
+/// with nothing on the way to follow).
 #[cfg(unix)]
 pub(crate) fn link(
   from: &Path,
@@ -1264,9 +1301,6 @@ pub(crate) fn link(
   check_source(&from_dir, from_leaf, from, source)?;
   #[cfg(test)]
   before_act(from);
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
-  let flags = nix::fcntl::AtFlags::from_bits_retain(AT_SYMLINK_NOFOLLOW_ANY);
-  #[cfg(not(any(target_os = "macos", target_os = "ios")))]
   let flags = nix::fcntl::AtFlags::empty();
   nix::unistd::linkat(&from_dir, from_leaf, &to_dir, to_leaf, flags)
     .map_err(io::Error::from)?;
@@ -1486,22 +1520,44 @@ pub(crate) fn truncate(path: &Path, len: u64) -> FsResult<()> {
   Ok(())
 }
 
-/// Runs `call` with the checked path `path` (resolved whole) and
-/// `AT_SYMLINK_NOFOLLOW_ANY`, once [`stat`] finds it: no symlink on it,
-/// none as its last component (one there would be dangling, which isn't
-/// found, as before). For chmod, chown and utime, which follow a symlink.
+/// Runs `call` with the folder of the checked path `path` (resolved
+/// whole), opened as [`open_parent_verified`] opens it, its last component
+/// and `AT_SYMLINK_NOFOLLOW`. A symlink there (dangling, as the check
+/// resolved `path`, or swapped in) isn't found, as before; one swapped in
+/// after that look is acted on itself, not followed. For chmod, chown and
+/// utime, which follow a symlink. (Not `AT_SYMLINK_NOFOLLOW_ANY`, which
+/// `fchmodat` and `utimensat` take from macOS 13 and `fchownat` from
+/// macOS 26.)
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn at_resolved(
   path: &Path,
-  call: impl FnOnce(&std::ffi::CStr, libc::c_int) -> libc::c_int,
+  call: impl FnOnce(libc::c_int, &std::ffi::CStr, libc::c_int) -> libc::c_int,
 ) -> FsResult<()> {
+  use std::os::fd::AsRawFd;
   use std::os::unix::ffi::OsStrExt;
 
-  stat(path)?;
-  let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-  if call(&path, AT_SYMLINK_NOFOLLOW_ANY) != 0 {
-    return Err(symlink_as_not_found(io::Error::last_os_error()).into());
+  let c_string = |name: &OsStr| {
+    std::ffi::CString::new(name.as_bytes())
+      .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+  };
+  let result = match open_parent_verified(path)? {
+    Some((dir, leaf)) => {
+      let stat = nix::sys::stat::fstatat(
+        &dir,
+        leaf,
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+      )
+      .map_err(io::Error::from)?;
+      if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
+      }
+      call(dir.as_raw_fd(), &c_string(leaf)?, libc::AT_SYMLINK_NOFOLLOW)
+    }
+    // `/`: no symlink on it.
+    None => call(libc::AT_FDCWD, &c_string(path.as_os_str())?, 0),
+  };
+  if result != 0 {
+    return Err(io::Error::last_os_error().into());
   }
   Ok(())
 }
@@ -1536,11 +1592,9 @@ fn fd_path(file: &fs::File, path: &Path) -> PathBuf {
 /// with no symlink on its path.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn chmod(path: &Path, mode: u32) -> FsResult<()> {
-  at_resolved(path, |path, flags| {
-    // SAFETY: `path` is a valid C string for the duration of the call.
-    unsafe {
-      libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), mode as libc::mode_t, flags)
-    }
+  at_resolved(path, |dir, name, flags| {
+    // SAFETY: `name` is a valid C string for the duration of the call.
+    unsafe { libc::fchmodat(dir, name.as_ptr(), mode as libc::mode_t, flags) }
   })
 }
 
@@ -1564,9 +1618,9 @@ pub(crate) fn chown(
   // -1 leaves it as it is.
   let uid = uid.unwrap_or(libc::uid_t::MAX);
   let gid = gid.unwrap_or(libc::gid_t::MAX);
-  at_resolved(path, |path, flags| {
-    // SAFETY: `path` is a valid C string for the duration of the call.
-    unsafe { libc::fchownat(libc::AT_FDCWD, path.as_ptr(), uid, gid, flags) }
+  at_resolved(path, |dir, name, flags| {
+    // SAFETY: `name` is a valid C string for the duration of the call.
+    unsafe { libc::fchownat(dir, name.as_ptr(), uid, gid, flags) }
   })
 }
 
@@ -1601,12 +1655,10 @@ pub(crate) fn utime(
     tv_nsec: time.nanoseconds() as libc::c_long,
   };
   let times = [timespec(atime), timespec(mtime)];
-  at_resolved(path, |path, flags| {
-    // SAFETY: `path` is a valid C string and `times` two timespecs, both
+  at_resolved(path, |dir, name, flags| {
+    // SAFETY: `name` is a valid C string and `times` two timespecs, both
     // for the duration of the call.
-    unsafe {
-      libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags)
-    }
+    unsafe { libc::utimensat(dir, name.as_ptr(), times.as_ptr(), flags) }
   })
 }
 
@@ -2873,6 +2925,26 @@ mod tests {
         [stat.mode, stat.uid, stat.gid],
       )
     )
+  }
+
+  thread_local! {
+    /// Set for [`super::lstat`] on this thread to take its way for where
+    /// `fstatat` refuses `AT_SYMLINK_NOFOLLOW_ANY` (before macOS 13).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) static NO_AT_SYMLINK_NOFOLLOW_ANY: std::cell::Cell<bool> =
+      const { std::cell::Cell::new(false) };
+  }
+
+  /// Where `fstatat` refuses `AT_SYMLINK_NOFOLLOW_ANY` (before macOS 13),
+  /// the metadata ops behave as they do elsewhere, and after a swap they
+  /// still describe nothing in the denied folder.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn metadata_without_at_symlink_nofollow_any_behaves_the_same() {
+    NO_AT_SYMLINK_NOFOLLOW_ANY.set(true);
+    metadata_of_an_unchanged_path_behaves_as_before();
+    metadata_after_a_swap_never_describes_the_denied_folder();
+    NO_AT_SYMLINK_NOFOLLOW_ANY.set(false);
   }
 
   /// Unchanged paths: the metadata ops give what they gave before. A FIFO
