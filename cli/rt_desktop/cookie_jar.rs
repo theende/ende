@@ -1130,7 +1130,20 @@ mod tests {
     jar.store("/", [b"a=1; Max-Age=60".as_slice()], same_origin());
     jar.store("/", [b"b=1; Max-Age=60".as_slice()], same_origin());
     assert!(!file.exists(), "written at once");
-    tokio::time::sleep(WRITE_DELAY + Duration::from_millis(500)).await;
+    // Written after WRITE_DELAY; a slow disk may take a while longer.
+    let deadline =
+      std::time::Instant::now() + WRITE_DELAY + Duration::from_secs(10);
+    tokio::time::sleep(WRITE_DELAY).await;
+    while !file.exists() && std::time::Instant::now() < deadline {
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+      file.exists(),
+      "not written: write_failed={}, still dirty={}, write_scheduled={}",
+      jar.write_failed.load(Ordering::Relaxed),
+      jar.state.lock().unwrap().dirty,
+      jar.write_scheduled.load(Ordering::Acquire),
+    );
     let reopened = CookieJar::open(HOST, Some(file));
     assert_eq!(cookies(&reopened).len(), 2, "both in one write");
     assert!(!jar.write_scheduled.load(Ordering::Acquire));
