@@ -6176,21 +6176,9 @@ fn run_with_check() {
     }
   );
 
+  // (Ende only.) An unknown value is an error; clap ignored it.
   let r = flags_from_vec(svec!["ende", "--check=foo", "script.ts",]);
-  assert_eq!(
-    r.unwrap(),
-    Flags {
-      subcommand: EndeSubcommand::Run(RunFlags {
-        script: "script.ts".to_string(),
-        bare: true,
-        coverage_dir: None,
-        print_task_list: false,
-      }),
-      type_check_mode: TypeCheckMode::None,
-      code_cache_enabled: true,
-      ..Flags::default()
-    }
-  );
+  assert_eq!(r.unwrap_err().kind, CliErrorKind::InvalidValue);
 
   let r =
     flags_from_vec(svec!["ende", "run", "--no-check", "--check", "script.ts",]);

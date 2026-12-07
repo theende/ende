@@ -14,7 +14,7 @@ Options:
       --check[=<VALUE>]   Enable type-checking. This subcommand does not
                           type-check by default; pass --check=all to also
                           type-check remote modules. Alternatively, use the
-                          'ende check' subcommand.
+                          'ende check' subcommand. [possible values: all]
       --watch[=VALUE...]  Watch for file changes and restart process
                           automatically.
                             Local files from entry point module graph are
@@ -53,7 +53,7 @@ Options:
       --no-check[=<VALUE>]
                           Skip type-checking. If the value of "remote" is
                           supplied, diagnostic errors from remote modules will
-                          be ignored
+                          be ignored [possible values: remote]
       --import-map <VALUE>
                           Load import map file from local file or remote URL
                             Docs: https://docs.ende.sh/runtime/manual/basics/import_maps

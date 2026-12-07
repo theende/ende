@@ -1275,6 +1275,66 @@ fn missing_value_error() {
   assert_eq!(err.kind, CliErrorKind::MissingValue);
 }
 
+// A flag that takes no value rejects one given with `=`, as clap did, rather
+// than dropping it and setting the flag.
+#[test]
+fn a_bool_flag_rejects_an_inline_value() {
+  for args in [
+    svec!["ende", "run", "--allow-all=false", "x.ts"],
+    svec!["ende", "run", "--allow-all=true", "x.ts"],
+    svec!["ende", "run", "--allow-all=", "x.ts"],
+    svec!["ende", "run", "--quiet=false", "x.ts"],
+    svec!["ende", "--quiet=false", "run", "x.ts"],
+  ] {
+    let err = parse(&TEST_ROOT, &args).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::TooManyValues, "{args:?}");
+    let (flag, value) = args.iter().find_map(|a| a.split_once('=')).unwrap();
+    assert_eq!(
+      err.message,
+      format!(
+        "unexpected value '{value}' for '{flag}' found; no more were expected"
+      )
+    );
+  }
+}
+
+#[test]
+fn count_and_valueless_flags_reject_an_inline_value() {
+  static ARGS: &[ArgDef] = &[
+    ArgDef::new("verbose")
+      .short('v')
+      .long("verbose")
+      .action(ArgAction::Count),
+    ArgDef::new("dry-run")
+      .long("dry-run")
+      .action(ArgAction::Set)
+      .num_args(NumArgs::Exact(0)),
+  ];
+  static ROOT: CommandDef = CommandDef {
+    args: ARGS,
+    ..CommandDef::new("ende")
+  };
+
+  let r = parse(&ROOT, &svec!["ende", "--verbose", "-v", "--dry-run"]).unwrap();
+  assert_eq!(r.get_count("verbose"), 2);
+  assert!(r.get_bool("dry-run"));
+
+  for (arg, flag) in [
+    ("--verbose=2", "--verbose"),
+    ("--dry-run=false", "--dry-run"),
+  ] {
+    let err = parse(&ROOT, &svec!["ende", arg]).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::TooManyValues, "{arg}");
+    let value = arg.split_once('=').unwrap().1;
+    assert_eq!(
+      err.message,
+      format!(
+        "unexpected value '{value}' for '{flag}' found; no more were expected"
+      )
+    );
+  }
+}
+
 #[test]
 fn default_subcommand_run() {
   // `ende script.ts` parses with default subcommand args but subcommand is None
@@ -1826,4 +1886,209 @@ fn output_formats_and_token_file() {
     ])
     .is_err()
   );
+}
+
+// A permission or prompt flag given `=false` is an error, not a grant.
+#[test]
+fn ende_flags_that_take_no_value_reject_an_inline_value() {
+  use crate::flags::*;
+  for (args, message) in [
+    (
+      svec!["ende", "run", "--allow-all=false", "main.ts"],
+      "unexpected value 'false' for '--allow-all' found; no more were expected",
+    ),
+    (
+      svec!["ende", "run", "--allow-all=true", "main.ts"],
+      "unexpected value 'true' for '--allow-all' found; no more were expected",
+    ),
+    (
+      svec!["ende", "run", "--no-prompt=false", "main.ts"],
+      "unexpected value 'false' for '--no-prompt' found; no more were expected",
+    ),
+    (
+      svec!["ende", "run", "--quiet=false", "main.ts"],
+      "unexpected value 'false' for '--quiet' found; no more were expected",
+    ),
+    (
+      svec!["ende", "--quiet=false", "run", "main.ts"],
+      "unexpected value 'false' for '--quiet' found; no more were expected",
+    ),
+    (
+      svec!["ende", "run", "-A=false", "main.ts"],
+      "unexpected argument '-=' found",
+    ),
+  ] {
+    let err = flags_from_vec(args.clone()).unwrap_err();
+    assert_eq!(err.message, message, "{args:?}");
+  }
+  // A flag with an optional value still takes one.
+  let flags = flags_from_vec(svec!["ende", "run", "--help=full"]).unwrap();
+  assert!(matches!(flags.subcommand, EndeSubcommand::Help(_)));
+  let flags =
+    flags_from_vec(svec!["ende", "run", "--frozen=false", "main.ts"]).unwrap();
+  assert_eq!(flags.frozen_lockfile, Some(false));
+}
+
+#[test]
+fn an_invalid_min_dep_age_is_an_error() {
+  use crate::flags::*;
+  for flag in ["--min-dep-age=2days", "--minimum-dependency-age=2days"] {
+    let err =
+      flags_from_vec(svec!["ende", "run", flag, "main.ts"]).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::InvalidValue);
+    assert_eq!(
+      err.message,
+      "invalid value '2days' for '--min-dep-age': expected minutes, RFC3339 datetime, or ISO-8601 duration"
+    );
+  }
+  let flags =
+    flags_from_vec(svec!["ende", "add", "--min-dep-age=P2D", "jsr:@std/path"])
+      .unwrap();
+  assert!(matches!(
+    flags.minimum_dependency_age,
+    Some(NewestDependencyDate::Enabled(_))
+  ));
+}
+
+#[test]
+fn upgrade_pr_flag_takes_a_number() {
+  use crate::flags::*;
+  for (pr, expected) in [("123", 123), ("#123", 123)] {
+    let flags = flags_from_vec(svec!["ende", "upgrade", "--pr", pr]).unwrap();
+    let EndeSubcommand::Upgrade(upgrade) = flags.subcommand else {
+      panic!()
+    };
+    assert_eq!(upgrade.pr, Some(expected));
+  }
+  for pr in ["abc", "#x", "-1", "+5", "0", "#0", "##1"] {
+    let err = flags_from_vec(svec!["ende", "upgrade", format!("--pr={pr}")])
+      .unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::InvalidValue);
+    assert_eq!(err.message, format!("invalid PR number: '{pr}'"));
+  }
+  // `ende upgrade pr <number>` takes the same numbers.
+  let err = flags_from_vec(svec!["ende", "upgrade", "pr", "+5"]).unwrap_err();
+  assert_eq!(err.message, "invalid PR number: '+5'");
+}
+
+#[test]
+fn an_invalid_renderer_inspector_address_is_an_error() {
+  use crate::flags::*;
+  let err = flags_from_vec(svec![
+    "ende",
+    "desktop",
+    "--inspect-renderer=127.0.0.1:99999",
+    "main.ts"
+  ])
+  .unwrap_err();
+  assert_eq!(err.kind, CliErrorKind::InvalidValue);
+  assert_eq!(err.message, "Invalid inspector port '99999'");
+  let flags = flags_from_vec(svec![
+    "ende",
+    "desktop",
+    "--inspect-renderer=127.0.0.1:9333",
+    "main.ts"
+  ])
+  .unwrap();
+  let EndeSubcommand::Desktop(desktop) = flags.subcommand else {
+    panic!()
+  };
+  assert_eq!(
+    desktop.inspect_renderer,
+    Some("127.0.0.1:9333".parse().unwrap())
+  );
+}
+
+#[test]
+fn task_frozen_takes_a_bool() {
+  let err =
+    flags_from_vec(svec!["ende", "task", "--frozen=yes", "build"]).unwrap_err();
+  assert_eq!(err.kind, CliErrorKind::InvalidValue);
+  let flags =
+    flags_from_vec(svec!["ende", "task", "--frozen=false", "build"]).unwrap();
+  assert_eq!(flags.frozen_lockfile, Some(false));
+}
+
+// (Ende only.) clap took any `--check=<value>` and `--no-check=<value>` and
+// ignored the ones it didn't know, so `--check=true` checked nothing.
+#[test]
+fn check_and_vendor_values_are_validated_everywhere() {
+  use crate::flags::*;
+  for sub in defs::ENDE_ROOT.subcommands {
+    for arg in sub.all_args() {
+      let expected = match arg.name {
+        "check" if arg.action != ArgAction::SetTrue => {
+          ValueParser::Choices(&["all"])
+        }
+        "no-check" => ValueParser::Choices(&["remote"]),
+        "vendor" => ValueParser::Bool,
+        _ => continue,
+      };
+      assert_eq!(
+        arg.value_parser,
+        Some(expected),
+        "`ende {} --{}`",
+        sub.name,
+        arg.name
+      );
+    }
+  }
+
+  for (args, message) in [
+    (
+      svec!["ende", "run", "--check=true", "main.ts"],
+      "invalid value 'true' for '--check': possible values: all",
+    ),
+    (
+      svec!["ende", "test", "--check=remote"],
+      "invalid value 'remote' for '--check': possible values: all",
+    ),
+    (
+      svec!["ende", "run", "--no-check=all", "main.ts"],
+      "invalid value 'all' for '--no-check': possible values: remote",
+    ),
+    (
+      svec!["ende", "clean", "--vendor=maybe"],
+      "invalid value 'maybe' for '--vendor'",
+    ),
+  ] {
+    let err = flags_from_vec(args.clone()).unwrap_err();
+    assert_eq!(err.kind, CliErrorKind::InvalidValue, "{args:?}");
+    assert_eq!(err.message, message, "{args:?}");
+  }
+
+  let flags =
+    flags_from_vec(svec!["ende", "run", "--check=all", "main.ts"]).unwrap();
+  assert_eq!(flags.type_check_mode, TypeCheckMode::All);
+  let flags =
+    flags_from_vec(svec!["ende", "run", "--no-check=remote", "main.ts"])
+      .unwrap();
+  assert_eq!(flags.type_check_mode, TypeCheckMode::Local);
+  let flags = flags_from_vec(svec![
+    "ende",
+    "clean",
+    "--except",
+    "--vendor=false",
+    "main.ts"
+  ])
+  .unwrap();
+  assert_eq!(flags.vendor, Some(false));
+}
+
+// After the script, `--allow-all=false` is the script's own argument.
+#[test]
+fn flags_after_the_script_go_to_the_script() {
+  for args in [
+    svec!["ende", "run", "main.ts", "--allow-all=false"],
+    svec!["ende", "run", "main.ts", "--", "--allow-all=false"],
+    svec!["ende", "main.ts", "--allow-all=false"],
+  ] {
+    let flags = flags_from_vec(args.clone()).unwrap();
+    assert!(!flags.permissions.allow_all, "{args:?}");
+    assert_eq!(
+      flags.argv.last().map(String::as_str),
+      Some("--allow-all=false"),
+      "{args:?}"
+    );
+  }
 }

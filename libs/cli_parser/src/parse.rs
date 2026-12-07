@@ -496,6 +496,20 @@ fn parse_long_flag(
     })
     .ok_or_else(|| CliError::unknown_flag(arg, cmd_def))?;
 
+  // A flag that takes no value rejects one given with `=` (mirrors clap),
+  // so `--allow-all=false` is an error rather than a grant.
+  if let Some(val) = inline_value
+    && takes_no_value(arg_def)
+  {
+    return Err(CliError::new(
+      CliErrorKind::TooManyValues,
+      format!(
+        "unexpected value '{val}' for '--{}' found; no more were expected",
+        arg_def.long.unwrap_or(flag_name)
+      ),
+    ));
+  }
+
   match arg_def.action {
     ArgAction::SetTrue => {
       set_arg_bool(result, arg_def);
@@ -563,6 +577,18 @@ fn parse_long_flag(
         }
       }
     }
+  }
+}
+
+/// Whether a flag never takes a value: a bool flag without an optional
+/// value (`--help=full` has one), a counter, or a flag of zero values.
+fn takes_no_value(arg_def: &ArgDef) -> bool {
+  match arg_def.action {
+    ArgAction::SetTrue => {
+      !matches!(arg_def.num_args, NumArgs::Optional | NumArgs::ZeroOrMore)
+    }
+    ArgAction::Count => true,
+    ArgAction::Set | ArgAction::Append => arg_def.num_args == NumArgs::Exact(0),
   }
 }
 

@@ -186,6 +186,7 @@ pub static COMPILE_ARGS: &[ArgDef] = &[
     .action(ArgAction::Set)
     .num_args(NumArgs::Optional)
     .require_equals()
+    .value_parser(ValueParser::Choices(&["remote"]))
     .conflicts_with(&["check"])
 .help("Skip type-checking. If the value of \"remote\" is supplied, diagnostic errors from remote modules will be ignored"),
   ArgDef::new("import-map")
@@ -258,6 +259,7 @@ pub static COMPILE_ARGS: &[ArgDef] = &[
     .long_aliases(&["minimum-dependency-age"])
     .action(ArgAction::Set)
     .num_args(NumArgs::Exact(1))
+    .value_parser(ValueParser::MinutesDurationOrDate)
 .help("(Unstable) The age in minutes, ISO-8601 duration or RFC3339 absolute timestamp (e.g. '120' for two hours, 'P2D' for two days, '2025-09-16' for cutoff date, '2025-09-16T12:00:00+00:00' for cutoff time, '0' to disable)"),
 ];
 
@@ -551,6 +553,7 @@ static RUN_ARGS: &[ArgDef] = &[
     .action(ArgAction::Set)
     .num_args(NumArgs::Optional)
     .require_equals()
+    .value_parser(ValueParser::Choices(&["all"]))
 .help("Enable type-checking. This subcommand does not type-check by default; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
   ArgDef::new("watch")
     .long("watch")
@@ -705,6 +708,7 @@ pub static SERVE_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Enable type-checking. This subcommand does not type-check by default; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("watch")
       .long("watch")
@@ -810,6 +814,7 @@ pub static EVAL_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Enable type-checking. This subcommand does not type-check by default; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
   ],
   arg_groups: &[
@@ -1304,6 +1309,7 @@ pub static TEST_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
   ],
   arg_groups: &[
@@ -1440,6 +1446,7 @@ pub static CACHE_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Enable type-checking. This subcommand does not type-check by default; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("ext")
       .long("ext")
@@ -1774,6 +1781,7 @@ pub static TASK_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Bool)
 .help("Error out if lockfile is out of date"),
   ],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
@@ -1854,6 +1862,7 @@ pub static BENCH_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("ext")
       .long("ext")
@@ -1971,6 +1980,7 @@ pub static COMPILE_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("watch")
       .long("watch")
@@ -2225,6 +2235,7 @@ pub static INSTALL_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
   ],
   arg_groups: &[
@@ -2521,6 +2532,7 @@ pub static PUBLISH_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("env-file")
       .long("env-file")
@@ -2819,6 +2831,7 @@ pub static CLEAN_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Bool)
       .help("Toggles local vendor folder usage for remote modules"),
   ],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS],
@@ -2987,6 +3000,7 @@ pub static X_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Enable type-checking. This subcommand does not type-check by default; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("env-file")
       .long("env-file")
@@ -3141,6 +3155,7 @@ pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Set type-checking behavior. This subcommand type-checks local modules by default, so passing --check is redundant; pass --check=all to also type-check remote modules. Alternatively, use the 'ende check' subcommand."),
     ArgDef::new("inspect-renderer")
       .long("inspect-renderer")
@@ -3383,6 +3398,7 @@ pub static TRANSPILE_SUBCOMMAND: CommandDef = CommandDef {
       .action(ArgAction::Set)
       .num_args(NumArgs::Optional)
       .require_equals()
+      .value_parser(ValueParser::Choices(&["all"]))
 .help("Type-check before writing any output. This subcommand does not type-check by default (--declaration does); pass --check=all to also type-check remote modules."),
   ],
   arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS, COMPILE_ARGS],

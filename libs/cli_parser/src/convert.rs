@@ -944,6 +944,8 @@ fn unsafely_ignore_certificate_errors_parse(
 }
 
 fn min_dep_age_arg_parse(result: &ParseResult, flags: &mut Flags) {
+  // The parser has already rejected a value that doesn't parse (its
+  // `value_parser`), so `.ok()` drops nothing the user typed.
   if let Some(age) = result.get_one("min-dep-age") {
     flags.minimum_dependency_age = ende_config::parse_minutes_duration_or_date(
       &sys_traits::impls::RealSys,
@@ -1100,7 +1102,7 @@ fn no_check_arg_parse(result: &ParseResult, flags: &mut Flags) {
       match value {
         "remote" => flags.type_check_mode = TypeCheckMode::Local,
         _ => {
-          // Invalid value for --no-check - keep default
+          // The parser rejects any other value.
         }
       }
     } else {
@@ -1115,7 +1117,7 @@ fn check_arg_parse(result: &ParseResult, flags: &mut Flags) {
       match value {
         "all" => flags.type_check_mode = TypeCheckMode::All,
         _ => {
-          // Invalid value for --check - keep default (no change)
+          // The parser rejects any other value.
         }
       }
     } else {
@@ -1873,23 +1875,12 @@ fn upgrade_parse(
           "missing PR number for 'ende upgrade pr'",
         ));
       }
-      Some(s) => {
-        let s = s.strip_prefix('#').unwrap_or(s);
-        match s.parse::<u64>() {
-          Ok(n) => (None, Some(n), None),
-          Err(_) => {
-            return Err(CliError::new(
-              CliErrorKind::InvalidValue,
-              format!("invalid PR number: '{s}'"),
-            ));
-          }
-        }
-      }
+      Some(s) => (None, Some(parse_pr_number(s)?), None),
     }
   } else if positional.as_deref() == Some("compass") {
     (None, None, Some("compass".to_string()))
   } else {
-    let pr_flag = result.get_one("pr").and_then(|s| s.parse::<u64>().ok());
+    let pr_flag = result.get_one("pr").map(parse_pr_number).transpose()?;
     let branch_flag = result.get_one("branch").map(|s| s.to_string());
     if pr_flag.is_some() {
       (None, pr_flag, None)
@@ -1917,6 +1908,21 @@ fn upgrade_parse(
     no_delta: result.get_bool("no-delta"),
   });
   Ok(())
+}
+
+/// A pull request number, with or without a leading `#`.
+fn parse_pr_number(s: &str) -> Result<u64, CliError> {
+  let digits = s.strip_prefix('#').unwrap_or(s);
+  digits
+    .parse::<u64>()
+    .ok()
+    .filter(|n| *n > 0 && digits.starts_with(|c: char| c.is_ascii_digit()))
+    .ok_or_else(|| {
+      CliError::new(
+        CliErrorKind::InvalidValue,
+        format!("invalid PR number: '{s}'"),
+      )
+    })
 }
 
 /// Ende has a single release channel, so the channel names and commit hashes
@@ -2658,11 +2664,10 @@ fn desktop_parse(
     None
   };
   let inspect_renderer = if result.contains("inspect-renderer") {
-    // Unlike the `--inspect*` flags, an unparseable renderer address is
-    // ignored rather than rejected (pre-existing behavior).
     result
       .get_one("inspect-renderer")
-      .and_then(|s| parse_socket_addr(s).ok())
+      .map(parse_socket_addr)
+      .transpose()?
   } else {
     None
   };

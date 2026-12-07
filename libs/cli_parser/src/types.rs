@@ -346,6 +346,9 @@ pub enum ValueParser {
   NonZeroUsize,
   /// A u32 within an inclusive range (e.g. a percentage 0..=100).
   U32Range(u32, u32),
+  /// (Ende only.) Minutes, an ISO-8601 duration or an RFC3339 date, as
+  /// `--min-dep-age` takes.
+  MinutesDurationOrDate,
 }
 
 impl ValueParser {
@@ -367,6 +370,19 @@ impl ValueParser {
       }
       ValueParser::U32Range(lo, hi) => {
         value.parse::<u32>().is_ok_and(|n| n >= *lo && n <= *hi)
+      }
+      ValueParser::MinutesDurationOrDate => {
+        return ende_config::parse_minutes_duration_or_date(
+          &sys_traits::impls::RealSys,
+          value,
+        )
+        .map(|_| ())
+        .map_err(|err| {
+          CliError::new(
+            CliErrorKind::InvalidValue,
+            format!("invalid value '{value}' for '{flag}': {err}"),
+          )
+        });
       }
     };
     if ok {

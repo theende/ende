@@ -1,0 +1,47 @@
+// Copyright 2026 the Ende authors. MIT license.
+// A flag value the parser can't use is an error, not ignored: a flag that
+// takes no value rejects `=value`, so `--allow-all=false` grants nothing.
+{
+  "tests": {
+    "allow_all_false": {
+      // (Ende only.) A usage error exits 2.
+      "args": "run --allow-all=false main.ts",
+      "output": "allow_all_false.out",
+      "exitCode": 2
+    },
+    "no_prompt_false": {
+      "args": "run --no-prompt=false main.ts",
+      "output": "no_prompt_false.out",
+      "exitCode": 2
+    },
+    "after_the_script": {
+      // The script's own arguments are not Ende's flags.
+      "args": "run main.ts --allow-all=false",
+      "output": "after_the_script.out"
+    },
+    "after_double_dash": {
+      "args": "run main.ts -- --allow-all=false",
+      "output": "after_double_dash.out"
+    },
+    "invalid_min_dep_age": {
+      "args": "run --min-dep-age=2days main.ts",
+      "output": "invalid_min_dep_age.out",
+      "exitCode": 2
+    },
+    "invalid_min_dep_age_alias": {
+      "args": "run --minimum-dependency-age=bad main.ts",
+      "output": "invalid_min_dep_age_alias.out",
+      "exitCode": 2
+    },
+    "invalid_check": {
+      "args": "run --check=true main.ts",
+      "output": "invalid_check.out",
+      "exitCode": 2
+    },
+    "invalid_pr_number": {
+      "args": "upgrade --pr abc",
+      "output": "invalid_pr_number.out",
+      "exitCode": 2
+    }
+  }
+}
