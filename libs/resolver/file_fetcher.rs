@@ -31,6 +31,7 @@ use ende_permissions::CheckSpecifierKind;
 use ende_permissions::CheckedPath;
 use ende_permissions::CheckedPathBuf;
 use ende_permissions::PermissionCheckError;
+use ende_permissions::PermissionState;
 use ende_permissions::PermissionsContainer;
 use ende_permissions::ProjectFolder;
 use futures::FutureExt;
@@ -373,6 +374,35 @@ impl<
     permissions: FetchPermissionsOptionRef<'_>,
     options: FetchNoFollowOptions<'_>,
   ) -> Result<CachedOrRedirect, FetchNoFollowError> {
+    // (Ende only.) A local file is found where its check resolved it.
+    if let FetchPermissionsOptionRef::Restricted(permissions, kind) =
+      permissions
+      && specifier.scheme() == "file"
+      && let Some(opener) = &self.checked_opener
+      && ende_cache_dir::file_fetcher::MemoryFiles::get(
+        &*self.memory_files,
+        specifier,
+      )
+      .is_none()
+    {
+      let checked = permissions.check_file_import(specifier, kind, None)?;
+      open_checked_local(
+        &**opener,
+        specifier,
+        checked,
+        permissions,
+        kind,
+        |checked| {
+          check_resolved_outside(
+            specifier,
+            permissions,
+            options.project_boundary,
+            checked,
+          )
+        },
+      )?;
+      return Ok(CachedOrRedirect::Cached);
+    }
     let specifier = self.validate_fetch(specifier, permissions)?;
     self
       .file_fetcher
@@ -443,9 +473,10 @@ impl<
   /// before.
   ///
   /// With `boundary`, a file outside its folder also needs read access.
-  /// That is checked on the file opened, before it is read (so a missing
-  /// file is reported as missing, as before), and only for a regular file,
-  /// as `check_outside_project` checks it.
+  /// That is checked where the path resolved before it is opened there,
+  /// whatever it is (see [`check_resolved_outside`]), and again on the file
+  /// opened, before it is read, whatever it is but a folder (which isn't
+  /// read: a missing file, or a folder, is reported as before).
   pub fn fetch_checked_local(
     &self,
     specifier: &Url,
@@ -482,41 +513,21 @@ impl<
         }
       };
     };
-    let (opened, checked) =
-      match opener.open_checked(&checked.as_checked_path()) {
-        Ok(CheckedOpen::Moved(real)) => {
-          let checked =
-            permissions.check_file_import(specifier, kind, Some(real))?;
-          let opened = opener.open_checked(&checked.as_checked_path());
-          (opened, checked)
-        }
-        opened => (opened, checked),
-      };
-    let file = match opened {
-      Ok(CheckedOpen::Opened(file)) => file,
-      Ok(CheckedOpen::Moved(_)) => {
-        return Err(reading(std::io::Error::new(
-          std::io::ErrorKind::PermissionDenied,
-          "the path changed while it was being opened",
-        )));
-      }
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-        return Err(error(Kind::NotFound(specifier.clone())));
-      }
-      Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => {
-        return Err(error(Kind::UnsupportedDirImport(
-          ende_cache_dir::file_fetcher::UnsupportedDirImportError {
-            url: specifier.clone(),
-          },
-        )));
-      }
-      Err(source) => return Err(reading(source)),
-    };
+    let (file, checked) = open_checked_local(
+      &**opener,
+      specifier,
+      checked,
+      permissions,
+      kind,
+      |checked| {
+        check_resolved_outside(specifier, permissions, boundary, checked)
+      },
+    )?;
     // What the boundary and the read go by: refused if it can't be told.
     let metadata = file.fs_file_metadata().map_err(reading)?;
     // Where reads are allowed everywhere, the boundary can't refuse.
     if let Some(boundary) = boundary
-      && metadata.file_type().is_file()
+      && !metadata.file_type().is_dir()
       && !permissions.reads_unrestricted()
       && !if checked.as_checked_path().canonicalized() {
         boundary.folder.contains_resolved(&checked)
@@ -532,6 +543,70 @@ impl<
       .map_err(|err| {
         FetchNoFollowErrorKind::FetchNoFollow(err.into()).into_box()
       })
+  }
+
+  /// (Ende only.) Reads the local file `specifier` for the error printer
+  /// (an external source map, or a file a map names), only if the program
+  /// could read it itself: with read access, or, with `project` (the app's
+  /// own code), from inside that folder, which it may import without any.
+  /// Judged as written, then where the path really is
+  /// ([`PermissionsContainer::query_file_import`]: queries only, so nothing
+  /// prompts), and read there as [`Self::fetch_checked_local`] reads an
+  /// import: if the path changed since, where it led is judged and opened
+  /// once more; a second change is refused. Without an opener, it is read
+  /// by its path. `None` if it may not be read, or can't be.
+  pub fn fetch_local_for_source_map(
+    &self,
+    specifier: &Url,
+    permissions: &PermissionsContainer,
+    project: Option<&ProjectFolder>,
+  ) -> Option<File> {
+    let path = deno_path_util::url_to_file_path(specifier).ok()?;
+    match permissions.query_read(Some(path.to_str()?)) {
+      Ok(PermissionState::Granted) => {}
+      Ok(PermissionState::Prompt)
+        if project.is_some_and(|folder| folder.contains(&path)) => {}
+      _ => return None,
+    }
+    let may_read = |moved_to: Option<PathBuf>| {
+      let (checked, state) =
+        permissions.query_file_import(specifier, moved_to)?;
+      let readable = match state {
+        PermissionState::Granted | PermissionState::GrantedPartial => true,
+        PermissionState::Prompt => project.is_some_and(|folder| {
+          if checked.resolved() {
+            folder.contains_resolved(&checked)
+          } else {
+            folder.contains(&checked)
+          }
+        }),
+        _ => false,
+      };
+      readable.then_some(checked)
+    };
+    let Some(opener) = &self.checked_opener else {
+      may_read(None)?;
+      return self
+        .file_fetcher
+        .fetch_local(specifier, &Default::default())
+        .ok()
+        .flatten();
+    };
+    let file = match opener.open_checked(&may_read(None)?.as_checked_path()) {
+      Ok(CheckedOpen::Moved(real)) => {
+        match opener.open_checked(&may_read(Some(real))?.as_checked_path()) {
+          Ok(CheckedOpen::Opened(file)) => file,
+          _ => return None,
+        }
+      }
+      Ok(CheckedOpen::Opened(file)) => file,
+      Err(_) => return None,
+    };
+    let metadata = file.fs_file_metadata().ok()?;
+    self
+      .file_fetcher
+      .fetch_local_opened(specifier, file, &metadata, &Default::default())
+      .ok()
   }
 
   fn validate_fetch<'a>(
@@ -1077,6 +1152,10 @@ impl<TBlobStore: BlobStore, TSys: DenoGraphLoaderSys, THttpClient: HttpClient>
 {
   type Response = deno_graph::source::CacheResponse;
 
+  fn checks_boundary_on_read(&self) -> bool {
+    self.file_fetcher.reads_where_checked()
+  }
+
   async fn handle_fetch_or_cache_no_follow(
     &self,
     specifier: &Url,
@@ -1108,6 +1187,88 @@ fn check_outside(
       .unwrap_or_else(|_| PathBuf::from(specifier.path()));
     boundary.folder.outside_message(&path, boundary.how)
   })
+}
+
+/// (Ende only.) With `boundary`, checks `specifier`, resolved to `checked`
+/// (by `check_file_import`), as an import from outside the folder if that
+/// is where it is: before anything is opened there, whatever it is, so a
+/// FIFO or a device outside the folder isn't opened without read access. A
+/// path that didn't resolve (a missing file) is left to the open, to be
+/// reported as missing (and checked on the file opened, if one appears).
+fn check_resolved_outside(
+  specifier: &Url,
+  permissions: &PermissionsContainer,
+  boundary: Option<ProjectBoundary<'_>>,
+  checked: &CheckedPathBuf,
+) -> Result<(), FetchNoFollowError> {
+  if let Some(boundary) = boundary
+    && checked.resolved()
+    && !permissions.reads_unrestricted()
+    && !boundary.folder.contains_resolved(checked)
+  {
+    check_outside(specifier, permissions, boundary)?;
+  }
+  Ok(())
+}
+
+/// (Ende only.) Opens the local file `specifier` with `opener` where
+/// `checked`, its `check_file_import(specifier, kind, None)`, resolved it,
+/// once `before_open` accepts that path. If the path changed since, where it
+/// led is checked (and accepted) and opened once more; a second change is
+/// refused. The file, and where it was opened.
+fn open_checked_local<TFile>(
+  opener: &dyn CheckedFileOpener<TFile>,
+  specifier: &Url,
+  checked: CheckedPathBuf,
+  permissions: &PermissionsContainer,
+  kind: CheckSpecifierKind,
+  before_open: impl Fn(&CheckedPathBuf) -> Result<(), FetchNoFollowError>,
+) -> Result<(TFile, CheckedPathBuf), FetchNoFollowError> {
+  use ende_cache_dir::file_fetcher::FetchNoFollowErrorKind as Kind;
+  let error = |kind: Kind| {
+    FetchNoFollowErrorKind::FetchNoFollow(kind.into_box()).into_box()
+  };
+  let reading = |source: std::io::Error| {
+    error(Kind::ReadingFile(
+      ende_cache_dir::file_fetcher::FailedReadingLocalFileError {
+        url: specifier.clone(),
+        source,
+      },
+    ))
+  };
+  before_open(&checked)?;
+  let (opened, checked) = match opener.open_checked(&checked.as_checked_path())
+  {
+    Ok(CheckedOpen::Moved(real)) => {
+      let checked =
+        permissions.check_file_import(specifier, kind, Some(real))?;
+      before_open(&checked)?;
+      let opened = opener.open_checked(&checked.as_checked_path());
+      (opened, checked)
+    }
+    opened => (opened, checked),
+  };
+  let file = match opened {
+    Ok(CheckedOpen::Opened(file)) => file,
+    Ok(CheckedOpen::Moved(_)) => {
+      return Err(reading(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "the path changed while it was being opened",
+      )));
+    }
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+      return Err(error(Kind::NotFound(specifier.clone())));
+    }
+    Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => {
+      return Err(error(Kind::UnsupportedDirImport(
+        ende_cache_dir::file_fetcher::UnsupportedDirImportError {
+          url: specifier.clone(),
+        },
+      )));
+    }
+    Err(source) => return Err(reading(source)),
+  };
+  Ok((file, checked))
 }
 
 /// (Ende only.) See `DenoGraphLoader::set_project_folder`.
@@ -1151,6 +1312,7 @@ fn validate_scheme(specifier: &Url) -> Result<(), UnsupportedSchemeError> {
 #[cfg(test)]
 mod test {
   use std::collections::HashMap;
+  use std::path::Path;
   use std::path::PathBuf;
 
   use deno_graph::source::CacheSetting as LoaderCacheSetting;
@@ -1336,11 +1498,13 @@ mod test {
   }
 
   /// (Ende only.) Its first `moves` opens report the file is at `to`
-  /// instead; the others open the path given.
+  /// instead; the others open the path given, or `instead` (a file that
+  /// appeared there after the check).
   #[derive(Debug)]
   struct MovingOpener {
     to: PathBuf,
     moves: usize,
+    instead: Option<PathBuf>,
     opened: parking_lot::Mutex<Vec<PathBuf>>,
   }
 
@@ -1355,7 +1519,7 @@ mod test {
         return Ok(CheckedOpen::Moved(self.to.clone()));
       }
       #[allow(clippy::disallowed_methods, reason = "test")]
-      let file = std::fs::File::open(path)?;
+      let file = std::fs::File::open(self.instead.as_deref().unwrap_or(path))?;
       Ok(CheckedOpen::Opened(
         sys_traits::impls::RealFsFile::from_raw(file),
       ))
@@ -1368,15 +1532,151 @@ mod test {
   ///
   /// With `project`, it is a static import with no read access anywhere
   /// instead, `d` being the project folder, and `to` is a path next to `d`.
-  #[allow(
-    clippy::disallowed_types,
-    reason = "PermissionsContainer takes a std Arc"
-  )]
   fn read_moving(
     to: &str,
     moves: usize,
     project: bool,
   ) -> (Result<File, FetchNoFollowError>, Vec<PathBuf>) {
+    with_moving(
+      to,
+      moves,
+      project,
+      false,
+      None,
+      |fetcher, specifier, read| {
+        let result = futures::executor::LocalPool::new().run_until(
+          fetcher.fetch_no_follow(
+            specifier,
+            FetchPermissionsOptionRef::Restricted(read.permissions, read.kind),
+            FetchNoFollowOptions {
+              local: Default::default(),
+              maybe_auth: None,
+              maybe_accept: None,
+              maybe_cache_setting: None,
+              maybe_checksum: None,
+              project_boundary: read.boundary,
+            },
+          ),
+        );
+        result.map(|file| match file {
+          FileOrRedirect::File(file) => {
+            assert_eq!(&file.url, specifier);
+            file
+          }
+          FileOrRedirect::Redirect(url) => panic!("redirected to {url}"),
+        })
+      },
+    )
+  }
+
+  /// As [`read_moving`], reading for the error printer, with prompts on:
+  /// none may be shown (see [`CountingPrompter`]).
+  fn read_moving_for_source_map(
+    to: &str,
+    moves: usize,
+    project: bool,
+  ) -> (Option<File>, Vec<PathBuf>) {
+    ende_permissions::prompter::set_prompter(Box::new(CountingPrompter));
+    let result = with_moving(
+      to,
+      moves,
+      project,
+      true,
+      None,
+      |fetcher, specifier, read| {
+        fetcher.fetch_local_for_source_map(
+          specifier,
+          read.permissions,
+          read.boundary.map(|boundary| boundary.folder),
+        )
+      },
+    );
+    assert_eq!(PROMPTS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    result
+  }
+
+  /// As [`read_moving`], finding the file as deno_graph does a text or
+  /// bytes import (`ensure_cached`).
+  fn ensure_moving(
+    to: &str,
+    moves: usize,
+    project: bool,
+  ) -> (Result<CachedOrRedirect, FetchNoFollowError>, Vec<PathBuf>) {
+    with_moving(
+      to,
+      moves,
+      project,
+      false,
+      None,
+      |fetcher, specifier, read| {
+        futures::executor::LocalPool::new().run_until(
+          fetcher.ensure_cached_no_follow(
+            specifier,
+            FetchPermissionsOptionRef::Restricted(read.permissions, read.kind),
+            FetchNoFollowOptions {
+              local: Default::default(),
+              maybe_auth: None,
+              maybe_accept: None,
+              maybe_cache_setting: None,
+              maybe_checksum: None,
+              project_boundary: read.boundary,
+            },
+          ),
+        )
+      },
+    )
+  }
+
+  /// Prompts shown by [`CountingPrompter`], in any test.
+  static PROMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+  /// Counts its prompts and refuses them.
+  struct CountingPrompter;
+
+  impl ende_permissions::prompter::PermissionPrompter for CountingPrompter {
+    fn prompt(
+      &mut self,
+      _message: &str,
+      _name: &str,
+      _api_name: Option<&str>,
+      _is_unary: bool,
+      _get_stack: Option<ende_permissions::prompter::GetFormattedStackFn>,
+    ) -> ende_permissions::prompter::PromptResponse {
+      PROMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      ende_permissions::prompter::PromptResponse::Deny
+    }
+  }
+
+  /// How [`with_moving`] has `d/x/f.json` read.
+  struct MovingRead<'a> {
+    permissions: &'a PermissionsContainer,
+    kind: CheckSpecifierKind,
+    boundary: Option<ProjectBoundary<'a>>,
+  }
+
+  /// Sets up [`read_moving`]'s files, fetcher and permissions, and runs
+  /// `read` on them. What it returned, and the paths opened.
+  #[allow(
+    clippy::disallowed_types,
+    reason = "PermissionsContainer takes a std Arc"
+  )]
+  fn with_moving<T>(
+    to: &str,
+    moves: usize,
+    project: bool,
+    prompt: bool,
+    instead: Option<&Path>,
+    read: impl FnOnce(
+      &PermissionedFileFetcher<
+        NullBlobStore,
+        sys_traits::impls::RealSys,
+        TestHttpClient,
+      >,
+      &Url,
+      MovingRead<'_>,
+    ) -> T,
+  ) -> (T, Vec<PathBuf>) {
     use ende_permissions::Permissions;
     use ende_permissions::PermissionsOptions;
     use ende_permissions::RuntimePermissionDescriptorParser;
@@ -1395,6 +1695,7 @@ mod test {
     let opener = ende_maybe_sync::new_rc(MovingOpener {
       to: if project { root.join(to) } else { d.join(to) }.to_path_buf(),
       moves,
+      instead: instead.map(Path::to_path_buf),
       opened: Default::default(),
     });
     let fetcher = PermissionedFileFetcher::new(
@@ -1422,11 +1723,15 @@ mod test {
       Permissions::from_options(
         parser.as_ref(),
         &if project {
-          PermissionsOptions::default()
+          PermissionsOptions {
+            prompt,
+            ..Default::default()
+          }
         } else {
           PermissionsOptions {
             allow_read: Some(vec![d.to_string()]),
             deny_read: Some(vec![d.join("secret").to_string()]),
+            prompt,
             ..Default::default()
           }
         },
@@ -1435,36 +1740,22 @@ mod test {
     );
     let folder = ProjectFolder::new(d.as_path(), None);
     let specifier = d.join("x").join("f.json").url_file();
-    let result =
-      futures::executor::LocalPool::new().run_until(fetcher.fetch_no_follow(
-        &specifier,
-        FetchPermissionsOptionRef::Restricted(
-          &permissions,
-          if project {
-            CheckSpecifierKind::Static
-          } else {
-            CheckSpecifierKind::Dynamic
-          },
-        ),
-        FetchNoFollowOptions {
-          local: Default::default(),
-          maybe_auth: None,
-          maybe_accept: None,
-          maybe_cache_setting: None,
-          maybe_checksum: None,
-          project_boundary: project.then_some(ProjectBoundary {
-            folder: &folder,
-            how: "is imported",
-          }),
+    let result = read(
+      &fetcher,
+      &specifier,
+      MovingRead {
+        permissions: &permissions,
+        kind: if project {
+          CheckSpecifierKind::Static
+        } else {
+          CheckSpecifierKind::Dynamic
         },
-      ));
-    let result = result.map(|file| match file {
-      FileOrRedirect::File(file) => {
-        assert_eq!(file.url, specifier);
-        file
-      }
-      FileOrRedirect::Redirect(url) => panic!("redirected to {url}"),
-    });
+        boundary: project.then_some(ProjectBoundary {
+          folder: &folder,
+          how: "is imported",
+        }),
+      },
+    );
     let opened = opener.opened.lock().clone();
     (result, opened)
   }
@@ -1519,9 +1810,45 @@ mod test {
       "{err:?}"
     );
     assert!(err.to_string().contains("outside the project"), "{err}");
-    // Checked where it was opened, before reading it.
-    assert_eq!(opened.len(), 2);
-    assert!(opened[1].ends_with("outside/f.json"), "{opened:?}");
+    // Checked where it led before it is opened there.
+    assert_eq!(opened.len(), 1);
+  }
+
+  /// A missing file outside the project isn't judged before the open (it
+  /// is reported as missing); what appears there before the open (here a
+  /// device, as a FIFO would be) is judged on the file opened.
+  #[cfg(unix)]
+  #[test]
+  fn checked_local_read_of_what_appeared_outside_the_project_is_refused() {
+    let ((result, specifier), opened) = with_moving(
+      "x/g.json",
+      0,
+      true,
+      false,
+      Some(Path::new("/dev/null")),
+      |fetcher, specifier, read| {
+        let specifier = specifier.join("../../outside/missing.json").unwrap();
+        let result = futures::executor::LocalPool::new().run_until(
+          fetcher.fetch_no_follow(
+            &specifier,
+            FetchPermissionsOptionRef::Restricted(read.permissions, read.kind),
+            FetchNoFollowOptions {
+              local: Default::default(),
+              maybe_auth: None,
+              maybe_accept: None,
+              maybe_cache_setting: None,
+              maybe_checksum: None,
+              project_boundary: read.boundary,
+            },
+          ),
+        );
+        (result, specifier)
+      },
+    );
+    assert!(specifier.path().ends_with("/outside/missing.json"));
+    assert_eq!(opened.len(), 1);
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("outside the project"), "{err}");
   }
 
   #[test]
@@ -1533,6 +1860,98 @@ mod test {
         && format!("{err:?}").contains("changed while it was being opened"),
       "{err:?}"
     );
+    assert_eq!(opened.len(), 2);
+  }
+
+  #[test]
+  fn source_map_read_opens_where_the_check_resolved() {
+    let (file, opened) = read_moving_for_source_map("x/g.json", 0, false);
+    assert_eq!(&*file.unwrap().source, br#""public""#);
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].ends_with("d/x/f.json"), "{opened:?}");
+  }
+
+  #[test]
+  fn source_map_read_moved_into_a_denied_folder_is_refused() {
+    let (file, opened) = read_moving_for_source_map("secret/f.json", 1, false);
+    assert!(file.is_none());
+    // Not opened again there.
+    assert_eq!(opened.len(), 1);
+  }
+
+  #[test]
+  fn source_map_read_moved_to_an_allowed_place_is_read_there() {
+    let (file, opened) = read_moving_for_source_map("x/g.json", 1, false);
+    assert_eq!(&*file.unwrap().source, br#""moved""#);
+    assert_eq!(opened.len(), 2);
+    assert!(opened[1].ends_with("d/x/g.json"), "{opened:?}");
+  }
+
+  #[test]
+  fn source_map_read_inside_the_project_needs_no_read_access() {
+    let (file, opened) = read_moving_for_source_map("d/x/g.json", 1, true);
+    assert_eq!(&*file.unwrap().source, br#""moved""#);
+    assert_eq!(opened.len(), 2);
+  }
+
+  #[test]
+  fn source_map_read_moved_out_of_the_project_is_refused() {
+    let (file, opened) = read_moving_for_source_map("outside/f.json", 1, true);
+    assert!(file.is_none());
+    // Judged before it is opened there.
+    assert_eq!(opened.len(), 1);
+  }
+
+  #[test]
+  fn source_map_read_moved_within_the_project_is_read_there() {
+    let (file, opened) = read_moving_for_source_map("d/x/g.json", 1, true);
+    assert_eq!(&*file.unwrap().source, br#""moved""#);
+    assert_eq!(opened.len(), 2);
+    assert!(opened[1].ends_with("d/x/g.json"), "{opened:?}");
+  }
+
+  #[test]
+  fn ensure_cached_opens_where_the_check_resolved() {
+    let (result, opened) = ensure_moving("x/g.json", 0, false);
+    assert!(matches!(result, Ok(CachedOrRedirect::Cached)), "{result:?}");
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].ends_with("d/x/f.json"), "{opened:?}");
+  }
+
+  #[test]
+  fn ensure_cached_moved_into_a_denied_folder_is_refused() {
+    let (result, opened) = ensure_moving("secret/f.json", 1, false);
+    let err = result.unwrap_err();
+    assert!(
+      matches!(err.as_kind(), FetchNoFollowErrorKind::PermissionCheck(_)),
+      "{err:?}"
+    );
+    assert_eq!(opened.len(), 1);
+  }
+
+  #[test]
+  fn ensure_cached_moved_out_of_the_project_is_refused_unopened() {
+    let (result, opened) = ensure_moving("outside/f.json", 1, true);
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("outside the project"), "{err}");
+    // Checked before it is opened there.
+    assert_eq!(opened.len(), 1);
+  }
+
+  #[test]
+  fn ensure_cached_moved_twice_is_refused() {
+    let (result, opened) = ensure_moving("x/g.json", 2, false);
+    assert!(
+      format!("{result:?}").contains("changed while it was being opened"),
+      "{result:?}"
+    );
+    assert_eq!(opened.len(), 2);
+  }
+
+  #[test]
+  fn source_map_read_moved_twice_is_refused() {
+    let (file, opened) = read_moving_for_source_map("x/g.json", 2, false);
+    assert!(file.is_none());
     assert_eq!(opened.len(), 2);
   }
 }

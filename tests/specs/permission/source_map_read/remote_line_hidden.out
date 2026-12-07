@@ -1,0 +1,2 @@
+error: Uncaught (in promise) Error: boom
+    at http://localhost:4545/subdir/print_hello.ts:2:1

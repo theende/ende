@@ -62,7 +62,6 @@ use ende_resolver::loader::LoadedModuleOrAsset;
 use ende_runtime::code_cache;
 use ende_runtime::ende_permissions::CheckSpecifierKind;
 use ende_runtime::ende_permissions::PermissionCheckError;
-use ende_runtime::ende_permissions::PermissionState;
 use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_permissions::ProjectFolder;
 use ende_runtime::ende_web::Blob;
@@ -1641,32 +1640,37 @@ impl<TGraphContainer: ModuleGraphContainer>
       && !self.entry_points.borrow().contains(specifier)
   }
 
-  /// (Ende only.) Whether the error printer may read `specifier`, a local
-  /// file no module of the graph holds: an external source map, or a file a
-  /// map names, whose line an error would show. Only if the program could
-  /// read it itself: with read access, or, for the app's own code, from
-  /// inside the project folder, which it may import without any. Otherwise a
-  /// map could show a line of any file on stderr. Never prompts.
-  fn may_read_for_source_map(&self, specifier: &ModuleSpecifier) -> bool {
+  /// (Ende only.) Reads `specifier` for the error printer, a file no module
+  /// of the graph holds the code of: an external source map, or a file a map
+  /// names, whose line an error would show. A local file only if the
+  /// program could read it itself: with read access, or, for the app's own
+  /// code, from inside the project folder, which it may import without any
+  /// (see `fetch_local_for_source_map`: judged and read where the file
+  /// really is, never prompting). Otherwise a map could show a line of any
+  /// file on stderr. Anything else only if the graph holds it (a map is
+  /// loaded with the module naming it, under its import checks): the HTTP
+  /// cache is shared, and may hold what other programs fetched.
+  fn read_for_source_map(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> Option<ende_cache_dir::file_fetcher::File> {
     if specifier.scheme() != "file" {
-      return true;
+      self.graph_container.graph().get(specifier)?;
+      return self
+        .shared
+        .file_fetcher
+        .get_cached_source_or_local(specifier)
+        .ok()
+        .flatten();
     }
-    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
-      return false;
-    };
-    let Some(path_str) = path.to_str() else {
-      return false;
-    };
-    match self.permissions.query_read(Some(path_str)) {
-      Ok(PermissionState::Granted) => true,
-      Ok(PermissionState::Prompt) => {
-        self.extension_name.is_none()
-          && self.sandbox.is_none()
-          && !self.shared.is_lint
-          && self.shared.project_folder.contains(&path)
-      }
-      _ => false,
-    }
+    let app_code = self.extension_name.is_none()
+      && self.sandbox.is_none()
+      && !self.shared.is_lint;
+    self.shared.file_fetcher.fetch_local_for_source_map(
+      specifier,
+      &self.permissions,
+      app_code.then_some(&self.shared.project_folder),
+    )
   }
 
   /// For a sandbox's worker, whether `specifier` is one of its sandbox's
@@ -2357,20 +2361,8 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
     source_map_url: &str,
   ) -> Option<Cow<'_, [u8]>> {
     let specifier = resolve_url(source_map_url).ok()?;
-    if !self.0.may_read_for_source_map(&specifier) {
-      return None;
-    }
-
-    if let Ok(Some(file)) = self
-      .0
-      .shared
-      .file_fetcher
-      .get_cached_source_or_local(&specifier)
-    {
-      return Some(Cow::Owned(file.source.to_vec()));
-    }
-
-    None
+    let file = self.0.read_for_source_map(&specifier)?;
+    Some(Cow::Owned(file.source.to_vec()))
   }
 
   // todo(dsherret): this method is actually only to determine whether
@@ -2402,22 +2394,11 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
       }
       None => {
         // Not in graph, try to read from file system (for source-mapped original files)
-        if !self.0.may_read_for_source_map(&specifier) {
-          return None;
-        }
-        if let Ok(Some(file)) = self
-          .0
-          .shared
-          .file_fetcher
-          .get_cached_source_or_local(&specifier)
-        {
-          return extract_source_line(
-            &String::from_utf8_lossy(&file.source),
-            line_number,
-          );
-        } else {
-          return None;
-        }
+        let file = self.0.read_for_source_map(&specifier)?;
+        return extract_source_line(
+          &String::from_utf8_lossy(&file.source),
+          line_number,
+        );
       }
     };
 

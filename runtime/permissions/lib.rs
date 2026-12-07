@@ -1692,6 +1692,7 @@ impl<'a> CheckedPath<'a> {
     CheckedPathBuf {
       path: self.path.as_owned(),
       canonicalized: self.canonicalized,
+      resolved: false,
     }
   }
 
@@ -1699,6 +1700,7 @@ impl<'a> CheckedPath<'a> {
     CheckedPathBuf {
       path: self.path.into_owned(),
       canonicalized: self.canonicalized,
+      resolved: false,
     }
   }
 
@@ -1735,6 +1737,9 @@ impl AsRef<Path> for CheckedPath<'_> {
 pub struct CheckedPathBuf {
   path: PathBufWithRequested,
   canonicalized: bool,
+  /// (Ende only.) Whether the check found where the file is (it resolved,
+  /// so the file was there then). See [`Self::resolved`].
+  resolved: bool,
 }
 
 impl CheckedPathBuf {
@@ -1742,7 +1747,16 @@ impl CheckedPathBuf {
     Self {
       path: PathBufWithRequested::only_path(path),
       canonicalized: false,
+      resolved: false,
     }
+  }
+
+  /// (Ende only.) Whether the check found where the file is:
+  /// [`PermissionsContainer::check_file_import`] resolved the path (or was
+  /// given where an open landed). `false` for a path returned as written: a
+  /// missing file, one that couldn't be resolved, any path under `-A`.
+  pub fn resolved(&self) -> bool {
+    self.resolved
   }
 
   pub fn as_checked_path(&self) -> CheckedPath<'_> {
@@ -5009,6 +5023,9 @@ pub struct SpecialFilePathQueryDescriptor<'a> {
   path: Cow<'a, Path>,
   requested: Option<String>,
   canonicalized: bool,
+  /// (Ende only.) Whether the whole path resolved (the file was there),
+  /// not only the folders on it that exist.
+  fully_resolved: bool,
 }
 
 impl<'a> SpecialFilePathQueryDescriptor<'a> {
@@ -5028,6 +5045,7 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
       path,
       requested,
       canonicalized: false,
+      fully_resolved: false,
     }
   }
 
@@ -5050,22 +5068,33 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
       !is_windows_device_path && !is_linux_special_path;
     if needs_canonicalization {
       let original_path = path;
-      let new_path = deno_path_util::fs::canonicalize_path_maybe_not_exists(
-        sys,
-        &original_path,
-      )
-      .map_err(PathResolveError::Canonicalize)?;
+      // (Ende only.) The whole path first, to tell whether the file is there.
+      let (new_path, fully_resolved) = match sys.fs_canonicalize(&original_path)
+      {
+        Ok(new_path) => (new_path, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+          deno_path_util::fs::canonicalize_path_maybe_not_exists(
+            sys,
+            &original_path,
+          )
+          .map_err(PathResolveError::Canonicalize)?,
+          false,
+        ),
+        Err(err) => return Err(PathResolveError::Canonicalize(err)),
+      };
       Ok(Self {
         requested: requested
           .or_else(|| Some(original_path.to_string_lossy().into_owned())),
         path: Cow::Owned(new_path),
         canonicalized: true,
+        fully_resolved,
       })
     } else {
       Ok(Self {
         path,
         requested,
         canonicalized: false,
+        fully_resolved: false,
       })
     }
   }
@@ -5079,6 +5108,7 @@ impl<'a> SpecialFilePathQueryDescriptor<'a> {
         .or_else(|| Some(path.path.to_string_lossy().into_owned())),
       path: Cow::Owned(real.to_path_buf()),
       canonicalized: true,
+      fully_resolved: true,
     }
   }
 
@@ -7603,6 +7633,7 @@ impl PermissionsContainer {
       },
       path: Cow::Owned(folder.path.join(leaf)),
       canonicalized: folder.canonicalized,
+      fully_resolved: false,
     })
   }
 
@@ -8736,18 +8767,26 @@ impl PermissionsContainer {
       PathQueryDescriptor::new_known_absolute(Cow::Borrowed(&path));
     // (path, whether it was resolved, whether it is to be verified,
     // whether it is a path the parser leaves as written on purpose: a
-    // Windows device path, a Linux `/proc` or `/dev` path)
-    let (real, resolved, verified, special) = match moved_to {
-      Some(real) => (real, true, true, false),
+    // Windows device path, a Linux `/proc` or `/dev` path, whether the
+    // whole path resolved: the file was there)
+    let (real, resolved, verified, special, whole) = match moved_to {
+      Some(real) => (real, true, true, false, true),
       None => match self
         .descriptor_parser
         .parse_special_file_descriptor(as_imported.clone())
       {
         Ok(special) => {
           let resolved = special.canonicalized;
-          (special.path.into_owned(), resolved, resolved, !resolved)
+          let whole = special.fully_resolved;
+          (
+            special.path.into_owned(),
+            resolved,
+            resolved,
+            !resolved,
+            whole,
+          )
         }
-        Err(_) => (as_imported.path.to_path_buf(), false, true, false),
+        Err(_) => (as_imported.path.to_path_buf(), false, true, false, false),
       },
     };
     if resolved {
@@ -8772,6 +8811,7 @@ impl PermissionsContainer {
           path: Cow::Borrowed(&real),
           requested: Some(path.to_string_lossy().into_owned()),
           canonicalized: resolved,
+          fully_resolved: whole,
         },
         OpenAccessKind::Read,
         Some("import()"),
@@ -8783,7 +8823,113 @@ impl PermissionsContainer {
         path: real,
       },
       canonicalized: verified,
+      resolved: whole,
     })
+  }
+
+  /// (Ende only.) For a read the program didn't ask for (the error
+  /// printer's: an external source map, or a line of a file a map names):
+  /// `specifier`'s path resolved once, as [`Self::check_file_import`]
+  /// resolves it, and the read state a dynamic import of it would have
+  /// there (`moved_to`: where an open of the path returned earlier landed
+  /// instead): grants match the path as imported, rules that ask where it
+  /// really is match that. Queries only: nothing prompts, no permission
+  /// broker is asked and nothing is audited. `None` for a path the
+  /// special-file guard looks at (`/dev`, on Linux `/proc` and `/sys`, a
+  /// Windows device path), which isn't read so. Under `-A`, the path as
+  /// written, granted.
+  pub fn query_file_import(
+    &self,
+    specifier: &Url,
+    moved_to: Option<PathBuf>,
+  ) -> Option<(CheckedPathBuf, PermissionState)> {
+    let path = url_to_file_path(specifier).ok()?;
+    if moved_to.is_none() && self.all_granted_up_the_chain() {
+      return Some((
+        CheckedPathBuf::unsafe_new(path),
+        PermissionState::Granted,
+      ));
+    }
+    let as_imported =
+      PathQueryDescriptor::new_known_absolute(Cow::Borrowed(&path));
+    // (path, whether it was resolved, whether the parser left it as
+    // written on purpose, whether the whole path resolved)
+    let (real, resolved, special, whole) = match moved_to {
+      Some(real) => (real, true, false, true),
+      None => match self
+        .descriptor_parser
+        .parse_special_file_descriptor(as_imported.clone())
+      {
+        Ok(special) => {
+          let resolved = special.canonicalized;
+          let whole = special.fully_resolved;
+          (special.path.into_owned(), resolved, !resolved, whole)
+        }
+        Err(_) => (path.clone(), false, false, false),
+      },
+    };
+    if special
+      || (cfg!(unix) && real.starts_with("/dev"))
+      || (cfg!(target_os = "linux")
+        && (real.starts_with("/proc") || real.starts_with("/sys")))
+    {
+      return None;
+    }
+    let state = if resolved {
+      self.query_resolved_read(&ResolvedImport {
+        as_imported: &as_imported,
+        real: &real,
+      })
+    } else {
+      self.query_read(Some(path.to_str()?)).ok()?
+    };
+    Some((
+      CheckedPathBuf {
+        path: PathBufWithRequested {
+          requested: Some(path.to_string_lossy().into_owned()),
+          path: real,
+        },
+        canonicalized: true,
+        resolved: whole,
+      },
+      state,
+    ))
+  }
+
+  /// The read state of a dynamic import of `resolved`, as
+  /// `check_specifier_resolved` decides it, by queries, here and in the
+  /// app this container is chained to.
+  fn query_resolved_read(
+    &self,
+    resolved: &ResolvedImport<'_>,
+  ) -> PermissionState {
+    let own = {
+      let inner = self.inner.lock();
+      if inner.read.is_allow_all() {
+        PermissionState::Granted
+      } else if self
+        .file_imports
+        .as_deref()
+        .is_some_and(|imports| imports.resolve_symlinks)
+      {
+        // As `own_check_specifier`: the file the import will read.
+        inner.read.query(Some(
+          &PathQueryDescriptor::new_known_absolute(Cow::Borrowed(
+            resolved.real,
+          ))
+          .into_read(),
+        ))
+      } else {
+        inner
+          .read
+          .query(Some(&resolved.descriptor(&inner.read).into_read()))
+      }
+    };
+    self
+      .query_app::<std::convert::Infallible>(own, |app| {
+        Ok(app.query_resolved_read(resolved))
+      })
+      .unwrap_or(own)
   }
 
   /// Whether every permission is granted here and up the sandbox chain
@@ -9145,6 +9291,7 @@ impl PermissionsContainer {
       path: path.path.clone(),
       requested: path.requested.clone(),
       canonicalized: path.canonicalized,
+      fully_resolved: path.fully_resolved,
     };
     let checked = self.own_check_special_file(path, access_kind, api_name)?;
     self.check_app(|app| {
@@ -10743,6 +10890,7 @@ mod tests {
         path: path.path,
         requested: None,
         canonicalized: false,
+        fully_resolved: false,
       })
     }
   }
@@ -18213,6 +18361,56 @@ mod tests {
       assert!(checked.as_checked_path().canonicalized(), "{kind:?}");
       assert_eq!(&*checked, path.as_path(), "{kind:?}");
     }
+  }
+
+  /// The error printer's query decides as an import's check does: a grant
+  /// matches the path as imported (here through a folder that links to the
+  /// real one, as `/tmp` does on macOS), a deny rule where it really is. A
+  /// missing file isn't resolved.
+  #[cfg(unix)]
+  #[test]
+  #[allow(clippy::disallowed_methods, reason = "test fixtures on disk")]
+  fn file_import_query_decides_as_the_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::fs::write(dir.join("real").join("secret.txt"), "").unwrap();
+    std::os::unix::fs::symlink("real", dir.join("alias")).unwrap();
+    let path = dir.join("alias").join("secret.txt");
+    let specifier = Url::from_file_path(&path).unwrap();
+
+    let granted = real_container(PermissionsOptions {
+      allow_read: Some(vec![path.to_string_lossy().into()]),
+      ..Default::default()
+    });
+    granted
+      .check_file_import(&specifier, CheckSpecifierKind::Dynamic, None)
+      .unwrap();
+    let (checked, state) = granted.query_file_import(&specifier, None).unwrap();
+    assert_eq!(state, PermissionState::Granted);
+    assert!(checked.resolved());
+    assert_eq!(&*checked, dir.join("real").join("secret.txt").as_path());
+
+    let denied = real_container(PermissionsOptions {
+      allow_read: Some(vec![dir.to_string_lossy().into()]),
+      deny_read: Some(vec![dir.join("real").to_string_lossy().into()]),
+      ..Default::default()
+    });
+    assert!(
+      denied
+        .check_file_import(&specifier, CheckSpecifierKind::Dynamic, None)
+        .is_err()
+    );
+    let (_, state) = denied.query_file_import(&specifier, None).unwrap();
+    assert_eq!(state, PermissionState::Denied);
+
+    let missing = Url::from_file_path(dir.join("missing.txt")).unwrap();
+    let (checked, _) = granted.query_file_import(&missing, None).unwrap();
+    assert!(!checked.resolved());
+    let checked = granted
+      .check_file_import(&missing, CheckSpecifierKind::Static, None)
+      .unwrap();
+    assert!(!checked.resolved());
   }
 
   /// On Windows the special-file guard holds an import only on a device

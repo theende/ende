@@ -1,0 +1,2 @@
+error: Module not found "file:///[WILDCARD]/outside/missing.txt".
+    at file:///[WILDCARD]/app/missing_text.ts:2:18

@@ -54,6 +54,38 @@
       "args": "run --no-prompt --deny-read=app/inside.txt app/inside.js",
       "output": "inside_hidden.out",
       "exitCode": 1
+    },
+    // A remote file is read only as the program's own graph holds it: the
+    // HTTP cache is shared, and holds what other runs fetched with their
+    // permissions.
+    "remote_cached_line_hidden": {
+      "envs": { "ENDE_DIR": "$PWD/ende_dir" },
+      "steps": [
+        {
+          "args": "cache --allow-import=localhost:4545 http://localhost:4545/subdir/print_hello.ts",
+          "output": "[WILDCARD]"
+        },
+        {
+          "args": "run --no-prompt app/remote_line.js",
+          "output": "remote_line_hidden.out",
+          "exitCode": 1
+        }
+      ]
+    },
+    "remote_cached_map_not_read": {
+      "envs": { "ENDE_DIR": "$PWD/ende_dir" },
+      "steps": [
+        {
+          "args": "run --no-prompt --allow-import=localhost:4545 app/remote_map.js",
+          "output": "[WILDCARD]original.ts:[WILDCARD]",
+          "exitCode": 1
+        },
+        {
+          "args": "run --no-prompt app/remote_map.js",
+          "output": "remote_map_hidden.out",
+          "exitCode": 1
+        }
+      ]
     }
   }
 }

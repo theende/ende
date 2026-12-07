@@ -112,6 +112,13 @@
       "args": "run --no-prompt --allow-read=linked/pkg linked/app/main.ts",
       "output": "data\n"
     },
+    // A link inside the project to a FIFO outside it, imported as text:
+    // refused before the FIFO is opened (see fifo_outside.ts).
+    "linked_fifo_outside_refused_unopened": {
+      "if": "unix",
+      "args": "run --quiet --no-config -A fifo_outside.ts",
+      "output": "refused\n"
+    },
     "linked_inside_needs_no_flags": {
       "args": "run --no-prompt linked_inside/main.ts",
       "output": "inside data\n"
@@ -216,6 +223,22 @@
     "syntax_error_outside_readable_shown": {
       "args": "run --no-prompt --allow-read=outside app/broken_static.ts",
       "output": "broken_static_readable.out",
+      "exitCode": 1
+    },
+    // A missing file outside the project folder is reported as missing, not
+    // refused: static, dynamic and text imports alike.
+    "missing_outside_static_not_found": {
+      "args": "run --no-prompt app/missing_static.ts",
+      "output": "missing_static.out",
+      "exitCode": 1
+    },
+    "missing_outside_dynamic_not_found": {
+      "args": "run --no-prompt app/missing_dynamic.ts",
+      "output": "Module not found \"file:///[WILDCARD]/outside/missing.js\".\n"
+    },
+    "missing_outside_text_not_found": {
+      "args": "run --no-prompt --unstable-raw-imports app/missing_text.ts",
+      "output": "missing_text.out",
       "exitCode": 1
     },
     "syntax_error_inside_shown": {

@@ -1,6 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -181,27 +182,67 @@ impl EmbeddedModuleLoader {
     }))
   }
 
-  /// (Ende only.) Whether the error printer may read `specifier`: an
-  /// external source map, or a file a map names, whose line an error would
-  /// show. Embedded files are the program's own. A file that would come from
-  /// the host file system only with read access, as the program itself
-  /// would need, so a map can't show a line of any file. Never prompts.
-  fn may_read_for_source_map(&self, specifier: &Url) -> bool {
-    if specifier.scheme() != "file" {
-      return true;
+  /// (Ende only.) Reads `specifier` for the error printer: an external
+  /// source map, or a file a map names, whose line an error would show.
+  /// Embedded files are the program's own. A file from the host file system
+  /// only with read access, as the program itself would need, so a map
+  /// can't show a line of any file: judged as written, then where the path
+  /// really is (`query_file_import`: queries only, so nothing prompts), and
+  /// read there (see `ende_fs::verified`); if the path changed since, where
+  /// it led is judged and opened once more.
+  fn read_for_source_map<'a>(
+    &'a self,
+    specifier: &'a Url,
+  ) -> Option<Cow<'a, [u8]>> {
+    if specifier.scheme() == "file" {
+      let path = deno_path_util::url_to_file_path(specifier).ok()?;
+      if self.shared.vfs.file_entry(&path).is_err() {
+        let host = self.read_host_file_for_source_map(specifier, &path)?;
+        let data = self
+          .shared
+          .modules
+          .read_or_else(specifier, move |_| Ok(host));
+        return Some(data.ok()??.data);
+      }
     }
-    let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
-      return false;
-    };
-    if self.shared.vfs.file_entry(&path).is_ok() {
-      return true;
+    Some(self.shared.modules.read(specifier).ok()??.data)
+  }
+
+  /// (Ende only.) The host file `specifier` (at `path`), read for the error
+  /// printer (see `read_for_source_map`).
+  fn read_host_file_for_source_map(
+    &self,
+    specifier: &Url,
+    path: &Path,
+  ) -> Option<Cow<'static, [u8]>> {
+    use std::io::Read;
+
+    if !matches!(
+      self.permissions.query_read(Some(path.to_str()?)),
+      Ok(PermissionState::Granted)
+    ) {
+      return None;
     }
-    path.to_str().is_some_and(|path| {
+    let may_read = |moved_to: Option<PathBuf>| {
+      let (checked, state) =
+        self.permissions.query_file_import(specifier, moved_to)?;
       matches!(
-        self.permissions.query_read(Some(path)),
-        Ok(PermissionState::Granted)
+        state,
+        PermissionState::Granted | PermissionState::GrantedPartial
       )
-    })
+      .then_some(checked)
+    };
+    let open = |checked: CheckedPathBuf| {
+      ende_runtime::ende_fs::verified::open_read(&checked.as_checked_path())
+    };
+    let mut file = match open(may_read(None)?) {
+      Err(FsError::Moved(real)) => open(may_read(Some(real))?),
+      result => result,
+    }
+    .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(Cow::Owned(bytes))
   }
 
   fn resolve_inner(
@@ -606,6 +647,17 @@ impl ModuleLoader for EmbeddedModuleLoader {
 
   fn get_source_map(&self, file_name: &str) -> Option<Cow<'_, [u8]>> {
     let url = Url::parse(file_name).ok()?;
+    // (Ende only.) A host file has no map here (it isn't transpiled with
+    // one): not opened.
+    if url.scheme() == "file"
+      && self
+        .shared
+        .vfs
+        .file_entry(&deno_path_util::url_to_file_path(&url).ok()?)
+        .is_err()
+    {
+      return None;
+    }
     let data = self.shared.modules.read(&url).ok()??;
     data.source_map
   }
@@ -615,11 +667,8 @@ impl ModuleLoader for EmbeddedModuleLoader {
     source_map_url: &str,
   ) -> Option<Cow<'_, [u8]>> {
     let url = Url::parse(source_map_url).ok()?;
-    if !self.may_read_for_source_map(&url) {
-      return None;
-    }
-    let data = self.shared.modules.read(&url).ok()??;
-    Some(Cow::Owned(data.data.to_vec()))
+    let data = self.read_for_source_map(&url)?;
+    Some(Cow::Owned(data.to_vec()))
   }
 
   fn source_map_source_exists(&self, _source_url: &str) -> Option<bool> {
@@ -632,12 +681,9 @@ impl ModuleLoader for EmbeddedModuleLoader {
     line_number: usize,
   ) -> Option<String> {
     let specifier = Url::parse(file_name).ok()?;
-    if !self.may_read_for_source_map(&specifier) {
-      return None;
-    }
-    let data = self.shared.modules.read(&specifier).ok()??;
+    let data = self.read_for_source_map(&specifier)?;
 
-    let source = String::from_utf8_lossy(&data.data);
+    let source = String::from_utf8_lossy(&data);
     // Do NOT use .lines(): it skips the terminating empty line.
     // (due to internally using_terminator() instead of .split())
     let lines: Vec<&str> = source.split('\n').collect();

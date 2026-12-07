@@ -1,0 +1,2 @@
+error: Module not found "file:///[WILDCARD]/outside/missing.js".
+    at file:///[WILDCARD]/app/missing_static.ts:2:8
