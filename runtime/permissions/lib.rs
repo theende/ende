@@ -562,21 +562,35 @@ static LABELLED_WRITE_GUARD: std::sync::RwLock<
 > = std::sync::RwLock::new(None);
 
 fn prepared_guard() -> Option<std::sync::Arc<PreparedGuard>> {
-  LABELLED_WRITE_GUARD.read().ok()?.clone()
+  read_prepared_guard(&LABELLED_WRITE_GUARD)
+}
+
+type GuardLock = std::sync::RwLock<Option<std::sync::Arc<PreparedGuard>>>;
+
+fn read_prepared_guard(
+  lock: &GuardLock,
+) -> Option<std::sync::Arc<PreparedGuard>> {
+  // A poisoned lock still holds the guard; an empty one would fence nothing.
+  lock
+    .read()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .clone()
 }
 
 /// Sets what labelled threads may never write (see [`LabelledWriteGuard`]).
 pub fn set_labelled_write_guard(guard: LabelledWriteGuard) {
   let prepared = prepare_guard(&guard);
-  if let Ok(mut current) = LABELLED_WRITE_GUARD.write() {
-    *current = Some(std::sync::Arc::new(prepared));
-  }
-  if let Ok(mut live) = LIVE_GRANTS.lock() {
-    *live = None;
-  }
-  if let Ok(mut targets) = GRANT_TARGETS.lock() {
-    targets.clear();
-  }
+  *LABELLED_WRITE_GUARD
+    .write()
+    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+    Some(std::sync::Arc::new(prepared));
+  *LIVE_GRANTS
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+  GRANT_TARGETS
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .clear();
 }
 
 fn prepare_guard(guard: &LabelledWriteGuard) -> PreparedGuard {
@@ -10383,6 +10397,32 @@ mod tests {
     assert!(sandbox.check_env("HOME").is_err());
     assert!(child.check_env("HOME").is_err());
     assert!(sandbox.deep_clone().check_env("HOME").is_err());
+  }
+
+  /// A panic while the guard's lock is held must not empty the guard.
+  #[test]
+  fn a_poisoned_guard_lock_still_denies_protected_writes() {
+    let dir = PathBuf::from(root_path("/poisoned-guard"));
+    let protected = dir.join("vendor");
+    let lock: GuardLock = std::sync::RwLock::new(Some(std::sync::Arc::new(
+      prepare_guard(&LabelledWriteGuard {
+        protected: vec![protected.clone()],
+        ..Default::default()
+      }),
+    )));
+    std::thread::scope(|scope| {
+      let poisoner = scope.spawn(|| {
+        let _held = lock.write().unwrap();
+        panic!("poisoning the guard lock on purpose");
+      });
+      assert!(poisoner.join().is_err());
+    });
+    assert!(lock.is_poisoned());
+    let guard = read_prepared_guard(&lock)
+      .expect("the guard is lost when its lock is poisoned");
+    let label = ThreadLabel::Sandbox("mine".to_string());
+    let denied = rename_denial(&label, &guard, &dir.join("a"), &protected);
+    assert!(denied.is_err(), "a write to a protected path was allowed");
   }
 
   #[test]
