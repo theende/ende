@@ -19,6 +19,8 @@ use ende_core::ModuleType;
 use ende_core::RequestedModuleType;
 use ende_core::ResolutionKind;
 use ende_core::SourceCodeCacheInfo;
+use ende_core::anyhow;
+use ende_core::anyhow::Context;
 use ende_core::error::AnyError;
 use ende_core::error::ModuleLoaderError;
 use ende_core::futures::FutureExt;
@@ -888,8 +890,7 @@ pub async fn run_with_options(
   let root_dir_url = Arc::new(Url::from_directory_path(&root_path).unwrap());
   let workspace_root_path =
     hmr_watch_dir.clone().unwrap_or_else(|| root_path.clone());
-  let workspace_root_dir_url =
-    Arc::new(Url::from_directory_path(&workspace_root_path).unwrap());
+  let workspace_root_dir_url = Arc::new(directory_url(&workspace_root_path)?);
   let entrypoint = root_dir_url.join(&metadata.entrypoint_key).unwrap();
   let main_module = entrypoint;
   let workspace_resolver = {
@@ -1410,6 +1411,16 @@ fn desktop_origin_data_folder(
   }
 }
 
+/// The `file:` URL of a directory. `ENDE_DESKTOP_HMR` may hold a relative
+/// path, which is taken relative to the working directory.
+fn directory_url(path: &Path) -> Result<Url, AnyError> {
+  let absolute = std::path::absolute(path)
+    .with_context(|| format!("cannot make '{}' absolute", path.display()))?;
+  Url::from_directory_path(&absolute).map_err(|()| {
+    anyhow::anyhow!("cannot make a URL from '{}'", absolute.display())
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use ende_runtime::ende_permissions::PermissionsOptions;
@@ -1420,10 +1431,26 @@ mod tests {
   use super::apply_desktop_permission_defaults;
   use super::desktop_origin_data_folder;
   use super::desktop_startup_error;
+  use super::directory_url;
   use super::grant_vfs_read_access;
 
   fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
+  }
+
+  #[test]
+  fn directory_url_of_a_relative_path_is_made_absolute() {
+    let url = directory_url(std::path::Path::new("src")).unwrap();
+    assert!(url.to_file_path().unwrap().is_absolute());
+    assert!(url.path().ends_with("/src/"), "{url}");
+  }
+
+  #[test]
+  fn directory_url_of_an_absolute_path_is_unchanged() {
+    let dir = std::env::temp_dir();
+    let url = directory_url(&dir).unwrap();
+    assert!(url.path().ends_with('/'), "{url}");
+    assert_eq!(url.to_file_path().unwrap(), dir.join(""));
   }
 
   // --- desktop_origin_data_folder ---

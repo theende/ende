@@ -557,3 +557,34 @@ async fn test_authenticated_fetch_bypasses_cached_not_found() {
   }
   assert_eq!(request_count.load(Ordering::SeqCst), 2);
 }
+
+// A server that answers 304 to a request without a validator is broken or
+// hostile; it must give an error, not abort the process.
+#[tokio::test]
+async fn test_not_modified_without_cached_entry_is_an_error() {
+  #[derive(Debug)]
+  struct TestHttpClient;
+
+  #[async_trait::async_trait(?Send)]
+  impl HttpClient for TestHttpClient {
+    async fn send_no_follow(
+      &self,
+      _url: &Url,
+      _headers: HeaderMap,
+    ) -> Result<SendResponse, SendError> {
+      Ok(SendResponse::NotModified)
+    }
+  }
+
+  let file_fetcher =
+    create_file_fetcher(InMemorySys::default(), TestHttpClient);
+  let url = Url::parse("http://localhost/never_cached.ts").unwrap();
+  let err = file_fetcher
+    .fetch_no_follow(&url, FetchNoFollowOptions::default())
+    .await
+    .unwrap_err();
+  assert_eq!(
+    err.to_string(),
+    "Import 'http://localhost/never_cached.ts' failed: the server answered 304 Not Modified to a request without a cached copy."
+  );
+}

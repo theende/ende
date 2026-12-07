@@ -1416,26 +1416,38 @@ fn get_file_env_vars(
 /// This function sets the subsystem field in the PE header to 2 (GUI subsystem)
 /// For more information about the PE header: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 fn set_windows_binary_to_gui(bin: &mut [u8]) -> Result<(), AnyError> {
+  // The binary can be any file (`ENDERT_BIN`), so nothing in it is trusted to
+  // be in bounds.
+  const NOT_PE: &str =
+    "cannot set the GUI subsystem: the runtime binary is not a valid PE file";
+  fn read_u16(bin: &[u8], at: Option<usize>) -> Option<u16> {
+    let at = at?;
+    let bytes = bin.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+  }
+
   // Get the PE header offset located in an i32 found at offset 60
   // See: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#ms-dos-stub-image-only
-  let start_pe = u32::from_le_bytes((bin[60..64]).try_into()?);
+  let Some(start_pe) = bin
+    .get(60..64)
+    .and_then(|bytes| bytes.try_into().ok())
+    .map(u32::from_le_bytes)
+  else {
+    bail!(NOT_PE);
+  };
+  let start_pe = start_pe as usize;
 
   // Get image type (PE32 or PE32+) indicates whether the binary is 32 or 64 bit
   // The used offset and size values can be found here:
   // https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-image-only
-  let start_32 = start_pe as usize + 28;
-  let magic_32 =
-    u16::from_le_bytes(bin[(start_32)..(start_32 + 2)].try_into()?);
-
-  let start_64 = start_pe as usize + 24;
-  let magic_64 =
-    u16::from_le_bytes(bin[(start_64)..(start_64 + 2)].try_into()?);
+  let magic_32 = read_u16(bin, start_pe.checked_add(28));
+  let magic_64 = read_u16(bin, start_pe.checked_add(24));
 
   // Take the standard fields size for the current architecture (32 or 64 bit)
   // This is the ofset for the Windows-Specific fields
-  let standard_fields_size = if magic_32 == 0x10b {
+  let standard_fields_size = if magic_32 == Some(0x10b) {
     28
-  } else if magic_64 == 0x20b {
+  } else if magic_64 == Some(0x20b) {
     24
   } else {
     bail!("Could not find a matching magic field in the PE header")
@@ -1444,11 +1456,15 @@ fn set_windows_binary_to_gui(bin: &mut [u8]) -> Result<(), AnyError> {
   // Set the subsystem field (offset 68) to 2 (GUI subsystem)
   // For all possible options, see: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-windows-specific-fields-image-only
   let subsystem_offset = 68;
-  let subsystem_start =
-    start_pe as usize + standard_fields_size + subsystem_offset;
   let subsystem: u16 = 2;
-  bin[(subsystem_start)..(subsystem_start + 2)]
-    .copy_from_slice(&subsystem.to_le_bytes());
+  let Some(field) = start_pe
+    .checked_add(standard_fields_size + subsystem_offset)
+    .and_then(|start| Some(start..start.checked_add(2)?))
+    .and_then(|range| bin.get_mut(range))
+  else {
+    bail!(NOT_PE);
+  };
+  field.copy_from_slice(&subsystem.to_le_bytes());
   Ok(())
 }
 
@@ -1459,7 +1475,52 @@ mod tests {
   use super::expected_runtime_sum;
   use super::runtime_archive_name;
   use super::runtime_download_url;
+  use super::set_windows_binary_to_gui;
   use crate::args::JavaScriptEngine;
+
+  /// A PE32+ file reduced to what `set_windows_binary_to_gui` reads: the
+  /// offset of the PE header at 60 and the optional header's magic.
+  fn minimal_pe(pe_offset: u32) -> Vec<u8> {
+    let start_pe = pe_offset as usize;
+    let mut bin = vec![0u8; start_pe + 24 + 68 + 2];
+    bin[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+    bin[start_pe + 24..start_pe + 26].copy_from_slice(&0x20b_u16.to_le_bytes());
+    bin
+  }
+
+  // `ENDERT_BIN` can point at any file.
+  #[test]
+  fn windows_gui_subsystem_is_set_in_a_pe_file() {
+    let mut bin = minimal_pe(64);
+    set_windows_binary_to_gui(&mut bin).unwrap();
+    let at = 64 + 24 + 68;
+    assert_eq!(&bin[at..at + 2], &2_u16.to_le_bytes());
+  }
+
+  #[test]
+  fn windows_gui_subsystem_of_a_file_that_is_not_a_pe_is_an_error() {
+    let mut huge_offset = minimal_pe(64);
+    huge_offset[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut no_magic = minimal_pe(64);
+    no_magic[64 + 24..64 + 26].fill(0);
+    let mut truncated = minimal_pe(64);
+    truncated.truncate(64 + 25);
+    for mut bin in [
+      Vec::new(),
+      vec![0; 63],
+      vec![0; 64],
+      b"#!/bin/sh\nexit 0\n".to_vec(),
+      huge_offset,
+      no_magic,
+      truncated,
+    ] {
+      assert!(
+        set_windows_binary_to_gui(&mut bin).is_err(),
+        "{}",
+        bin.len()
+      );
+    }
+  }
 
   // (Ende only.) Abbreviated: a real one lists all 8 archives.
   const RUNTIME_SUMS: &str = "\

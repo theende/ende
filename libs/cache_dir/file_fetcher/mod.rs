@@ -353,6 +353,11 @@ pub enum FetchNoFollowErrorKind {
     url: Url,
     status_code: http::StatusCode,
   },
+  #[class(generic)]
+  #[error(
+    "Import '{0}' failed: the server answered 304 Not Modified to a request without a cached copy."
+  )]
+  UnexpectedNotModified(Url),
   #[class("NoRemote")]
   #[error(
     "A remote specifier was requested: \"{0}\", but --no-remote is specified."
@@ -951,7 +956,13 @@ impl<TBlobStore: BlobStore, TSys: FileFetcherSys, THttpClient: HttpClient>
         Err(FetchNoFollowErrorKind::NotFound(url.clone()).into_box())
       }
       SendRequestResponse::NotModified => {
-        let (cache_entry, _) = maybe_etag_cache_entry.unwrap();
+        // Only a request with an etag can be answered with a 304.
+        let Some((cache_entry, _)) = maybe_etag_cache_entry else {
+          return Err(
+            FetchNoFollowErrorKind::UnexpectedNotModified(url.clone())
+              .into_box(),
+          );
+        };
         FileOrRedirect::from_ende_cache_entry(url, cache_entry).map_err(|err| {
           FetchNoFollowErrorKind::RedirectResolution(err).into_box()
         })

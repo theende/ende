@@ -1106,6 +1106,18 @@ fn combine_publish_errors(mut errors: Vec<AnyError>) -> AnyError {
   ende_core::anyhow::anyhow!(message)
 }
 
+/// The task of the earlier upload, as reported by a `duplicateVersionPublish`
+/// error.
+fn duplicate_publish_task(
+  err: &mut registry::ApiError,
+) -> Result<registry::PublishingTask, AnyError> {
+  let Some(task) = err.data.get_mut("task") else {
+    bail!("The registry reported a duplicate publish without its task");
+  };
+  serde_json::from_value::<registry::PublishingTask>(task.take())
+    .context("Failed to parse the task of the duplicate publish")
+}
+
 async fn publish_package(
   http_client: &HttpClient,
   package: Rc<PreparedPublishPackage>,
@@ -1151,10 +1163,7 @@ async fn publish_package(
   let mut task = match res {
     Ok(task) => task,
     Err(mut err) if err.code == "duplicateVersionPublish" => {
-      let task = serde_json::from_value::<registry::PublishingTask>(
-        err.data.get_mut("task").unwrap().take(),
-      )
-      .unwrap();
+      let task = duplicate_publish_task(&mut err)?;
       if task.status == "success" {
         log::info!(
           "{} @{}/{}@{}",
@@ -1658,10 +1667,45 @@ fn ring_bell() {
 mod tests {
   use std::collections::HashMap;
 
+  use ende_core::serde_json;
+
+  use super::duplicate_publish_task;
   use super::has_license_file;
   use super::tar::PublishableTarball;
   use super::tar::PublishableTarballFile;
   use super::verify_version_manifest;
+
+  fn duplicate_error(data: serde_json::Value) -> super::registry::ApiError {
+    super::registry::ApiError {
+      code: "duplicateVersionPublish".to_string(),
+      message: "version already published".to_string(),
+      data,
+      x_deno_ray: None,
+    }
+  }
+
+  #[test]
+  fn duplicate_publish_task_is_read_from_the_error() {
+    let mut err = duplicate_error(serde_json::json!({
+      "task": { "id": "t1", "status": "pending", "error": null },
+    }));
+    let task = duplicate_publish_task(&mut err).unwrap();
+    assert_eq!(task.id, "t1");
+    assert_eq!(task.status, "pending");
+  }
+
+  #[test]
+  fn duplicate_publish_task_that_is_missing_or_malformed_is_an_error() {
+    for data in [
+      serde_json::json!({}),
+      serde_json::json!({ "task": null }),
+      serde_json::json!({ "task": "t1" }),
+      serde_json::json!({ "task": { "id": 1 } }),
+    ] {
+      let mut err = duplicate_error(data);
+      assert!(duplicate_publish_task(&mut err).is_err());
+    }
+  }
 
   #[test]
   fn test_verify_version_manifest() {

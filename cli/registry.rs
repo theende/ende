@@ -104,7 +104,17 @@ pub async fn parse_response<T: DeserializeOwned>(
     .get("x-deno-ray")
     .and_then(|value| value.to_str().ok())
     .map(|s| s.to_string());
-  let text = http_util::body_to_string(response).await.unwrap();
+  let text = match http_util::body_to_string(response).await {
+    Ok(text) => text,
+    Err(err) => {
+      return Err(ApiError {
+        code: "unknown".to_string(),
+        message: format!("Failed to read response ({status}): {err}"),
+        x_deno_ray,
+        data: serde_json::json!({}),
+      });
+    }
+  };
 
   if !status.is_success() {
     match serde_json::from_str::<ApiError>(&text) {
@@ -433,5 +443,57 @@ mod test {
     );
     assert_eq!(format!("{err:?}"), display);
     assert_eq!(err.code, "bad\u{202e}code");
+  }
+
+  fn response_with_frames(
+    status: u16,
+    frames: Vec<Result<http_body::Frame<bytes::Bytes>, deno_error::JsErrorBox>>,
+  ) -> http::Response<ende_fetch::ResBody> {
+    use http_body_util::BodyExt;
+
+    let body =
+      http_body_util::StreamBody::new(ende_core::futures::stream::iter(frames))
+        .boxed();
+    let mut response = http::Response::new(body);
+    *response.status_mut() = http::StatusCode::from_u16(status).unwrap();
+    response
+  }
+
+  // A registry (or whatever sits in front of it) can answer with anything.
+  #[tokio::test]
+  async fn parse_response_with_a_body_that_is_not_utf8_is_an_error() {
+    for status in [200, 500] {
+      let response = response_with_frames(
+        status,
+        vec![Ok(http_body::Frame::data(bytes::Bytes::from_static(
+          b"{\"id\": \"\xff\xfe\"}",
+        )))],
+      );
+      let err = parse_response::<PublishingTask>(response)
+        .await
+        .err()
+        .unwrap();
+      assert_eq!(err.code, "unknown");
+      assert!(err.message.contains("utf-8"), "{}", err.message);
+    }
+  }
+
+  #[tokio::test]
+  async fn parse_response_with_a_body_that_breaks_off_is_an_error() {
+    let response = response_with_frames(
+      200,
+      vec![
+        Ok(http_body::Frame::data(bytes::Bytes::from_static(
+          b"{\"id\"",
+        ))),
+        Err(deno_error::JsErrorBox::generic("connection reset")),
+      ],
+    );
+    let err = parse_response::<PublishingTask>(response)
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.code, "unknown");
+    assert!(err.message.contains("connection reset"), "{}", err.message);
   }
 }

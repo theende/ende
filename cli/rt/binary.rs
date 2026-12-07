@@ -15,6 +15,7 @@ use ende_core::FastString;
 use ende_core::ModuleCodeBytes;
 use ende_core::ModuleSourceCode;
 use ende_core::ModuleType;
+use ende_core::anyhow;
 use ende_core::anyhow::Context;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
@@ -92,29 +93,10 @@ pub fn extract_standalone_with_finder(
     vfs_files_data,
   } = deserialize_binary_data_section(&root_url, remaining)?;
 
-  let cli_args = cli_args.into_owned();
   let current_exe = std::env::current_exe().ok();
-  let mut args_iter = cli_args.into_iter();
-  args_iter.next(); // skip argv[0]
-
-  // Node.js apps relaunch with spawn(process.execPath, [process.argv[1], ...args]).
-  // In standalone mode process.argv[1] === execPath (#32990), so the first arg
-  // after argv[0] is a duplicate of the exe path. Strip it.
-  //
-  // NOTE: this means `./myapp ./myapp --foo` would silently lose the first
-  // `./myapp` arg. In practice standalone binaries are never invoked this way,
-  // and this matches how Node.js SEA handles the relaunch pattern.
-  if let Some(first) = args_iter.next() {
-    let is_exe_dup = current_exe
-      .as_ref()
-      .is_some_and(|exe| Path::new(&first) == exe.as_path());
-    if !is_exe_dup {
-      metadata.argv.push(first.into_string().unwrap());
-    }
-  }
-  for arg in args_iter {
-    metadata.argv.push(arg.into_string().unwrap());
-  }
+  metadata
+    .argv
+    .extend(collect_argv(cli_args.into_owned(), current_exe.as_deref())?);
   let vfs = {
     let fs_root = VfsRoot {
       dir: VirtualDirectory {
@@ -1100,4 +1082,82 @@ fn read_u64(input: &[u8]) -> std::io::Result<(&[u8], u64)> {
   let (input, len_bytes) = read_bytes(input, 8)?;
   let len = u64::from_le_bytes(len_bytes.try_into().unwrap());
   Ok((input, len))
+}
+
+fn argument_to_string(arg: OsString) -> Result<String, AnyError> {
+  arg.into_string().map_err(|arg| {
+    anyhow::anyhow!("cannot use argument {arg:?}: it is not valid UTF-8")
+  })
+}
+
+/// The arguments the program sees: the command line without argv[0].
+fn collect_argv(
+  cli_args: Vec<OsString>,
+  current_exe: Option<&Path>,
+) -> Result<Vec<String>, AnyError> {
+  let mut argv = Vec::new();
+  let mut args_iter = cli_args.into_iter();
+  args_iter.next(); // skip argv[0]
+
+  // Node.js apps relaunch with spawn(process.execPath, [process.argv[1], ...args]).
+  // In standalone mode process.argv[1] === execPath (#32990), so the first arg
+  // after argv[0] is a duplicate of the exe path. Strip it.
+  //
+  // NOTE: this means `./myapp ./myapp --foo` would silently lose the first
+  // `./myapp` arg. In practice standalone binaries are never invoked this way,
+  // and this matches how Node.js SEA handles the relaunch pattern.
+  if let Some(first) = args_iter.next() {
+    let is_exe_dup = current_exe.is_some_and(|exe| Path::new(&first) == exe);
+    if !is_exe_dup {
+      argv.push(argument_to_string(first)?);
+    }
+  }
+  for arg in args_iter {
+    argv.push(argument_to_string(arg)?);
+  }
+  Ok(argv)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::ffi::OsString;
+  use std::path::Path;
+
+  use super::collect_argv;
+
+  fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+  }
+
+  #[test]
+  fn argv_skips_the_program_name() {
+    assert_eq!(
+      collect_argv(os(&["app", "--foo", "bar"]), None).unwrap(),
+      ["--foo", "bar"]
+    );
+  }
+
+  #[test]
+  fn argv_strips_the_relaunch_duplicate_of_the_exe() {
+    let exe = Path::new("/bin/app");
+    assert_eq!(
+      collect_argv(os(&["app", "/bin/app", "--foo"]), Some(exe)).unwrap(),
+      ["--foo"]
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn argv_that_is_not_utf8_is_an_error() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let bad = OsString::from_vec(vec![b'a', 0xff, b'b']);
+    for args in [
+      vec![OsString::from("app"), bad.clone()],
+      vec![OsString::from("app"), OsString::from("ok"), bad.clone()],
+    ] {
+      let err = collect_argv(args, None).unwrap_err();
+      assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+  }
 }

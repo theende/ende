@@ -945,6 +945,7 @@ impl<
                 | CacheSave { .. }
                 | UnsupportedScheme { .. }
                 | RedirectHeaderParse { .. }
+                | UnexpectedNotModified { .. }
                 | InvalidHeader { .. } => Err(load_error(JsErrorBox::from_err(err))),
                 NotCached { .. } => {
                   if options.cache_setting == LoaderCacheSetting::Only {

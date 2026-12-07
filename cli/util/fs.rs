@@ -25,7 +25,9 @@ pub fn create_file(file_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file) => Ok(file),
     Err(err) => {
       if err.kind() == ErrorKind::NotFound {
-        let parent_dir_path = file_path.parent().unwrap();
+        let Some(parent_dir_path) = file_path.parent() else {
+          return Err(add_file_context_to_err(file_path, err));
+        };
         match std::fs::create_dir_all(parent_dir_path) {
           Ok(()) => {
             return std::fs::File::create(file_path)
@@ -523,6 +525,21 @@ mod tests {
       .collect::<Vec<_>>();
     names.sort();
     names
+  }
+
+  // `ende test --junit-path ""` hands this an empty path, which has no parent.
+  #[test]
+  fn create_file_with_an_empty_path_is_an_error() {
+    let err = create_file(Path::new("")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+  }
+
+  #[test]
+  fn create_file_creates_missing_parents() {
+    let dir = TempDir::new();
+    let file = dir.path().join("a").join("b").join("out.xml");
+    create_file(file.as_path()).unwrap();
+    assert!(file.as_path().is_file());
   }
 
   // (Ende only.) The file is replaced, its mode kept, a symlink to it kept,

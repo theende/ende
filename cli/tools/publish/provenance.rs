@@ -7,9 +7,10 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::EcdsaKeyPair;
 use aws_lc_rs::signature::KeyPair;
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::prelude::BASE64_STANDARD;
 use ende_core::anyhow;
+use ende_core::anyhow::Context;
 use ende_core::anyhow::anyhow;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
@@ -484,6 +485,7 @@ impl<'a> FulcioSigner<'a> {
     // Create signing certificate
     let certificates =
       Box::pin(self.create_signing_certificate(&token, pem, challenge)).await?;
+    let certificate = first_certificate(certificates)?;
 
     let signature = self.ephemeral_signer.sign(&self.rng, data)?;
 
@@ -491,7 +493,7 @@ impl<'a> FulcioSigner<'a> {
       signature,
       KeyMaterial {
         _case: "x509Certificate",
-        certificate: certificates[0].clone(),
+        certificate,
       },
     ))
   }
@@ -562,6 +564,13 @@ impl<'a> FulcioSigner<'a> {
   }
 }
 
+fn first_certificate(certificates: Vec<String>) -> Result<String, AnyError> {
+  certificates
+    .into_iter()
+    .next()
+    .context("No certificate returned")
+}
+
 #[derive(Deserialize)]
 struct JwtSubject<'a> {
   email: Option<String>,
@@ -570,10 +579,10 @@ struct JwtSubject<'a> {
 }
 
 fn extract_jwt_subject(token: &str) -> Result<String, AnyError> {
-  let parts: Vec<&str> = token.split('.').collect();
-
-  let payload = parts[1];
-  let payload = STANDARD_NO_PAD.decode(payload)?;
+  let Some(payload) = token.split('.').nth(1) else {
+    bail!("The OIDC token is not a JWT");
+  };
+  let payload = URL_SAFE_NO_PAD.decode(payload)?;
 
   let subject: JwtSubject = serde_json::from_slice(&payload)?;
   match subject.iss {
@@ -722,6 +731,47 @@ mod tests {
   use super::ProvenanceAttestation;
   use super::Subject;
   use super::SubjectDigest;
+  use super::extract_jwt_subject;
+  use super::first_certificate;
+
+  // The token comes from the CI provider's token endpoint; its shape is not
+  // ours to assume.
+  #[test]
+  fn jwt_subject_of_a_malformed_token_is_an_error() {
+    for token in ["", "nodots", "header.", "header.!!!not-base64", "a.e30.c"] {
+      assert!(extract_jwt_subject(token).is_err(), "{token:?}");
+    }
+  }
+
+  #[test]
+  fn jwt_subject_is_read_from_the_payload() {
+    // {"sub":"repo:a/b","iss":"https://token.actions.githubusercontent.com"}
+    let token = "h.eyJzdWIiOiJyZXBvOmEvYiIsImlzcyI6Imh0dHBzOi8vdG9rZW4uYWN0aW9ucy5naXRodWJ1c2VyY29udGVudC5jb20ifQ.s";
+    assert_eq!(extract_jwt_subject(token).unwrap(), "repo:a/b");
+  }
+
+  // JWTs are base64url; this payload encodes to text containing '-' and '_'.
+  #[test]
+  fn jwt_subject_payload_is_base64url() {
+    use base64::Engine as _;
+    let payload = r#"{"sub":"s>>?","iss":"i"}"#;
+    let encoded =
+      base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+    assert!(encoded.contains('-') || encoded.contains('_'), "{encoded}");
+    assert_eq!(
+      extract_jwt_subject(&format!("h.{encoded}.s")).unwrap(),
+      "s>>?"
+    );
+  }
+
+  #[test]
+  fn an_empty_certificate_chain_is_an_error() {
+    assert!(first_certificate(vec![]).is_err());
+    assert_eq!(
+      first_certificate(vec!["leaf".to_string(), "root".to_string()]).unwrap(),
+      "leaf"
+    );
+  }
 
   // TODO(dsherret): use sys_traits in the implementation so that this can
   // be properly tested without polluting the process environment

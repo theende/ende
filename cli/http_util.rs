@@ -610,6 +610,9 @@ fn should_strip_auth_on_redirect(original: &Url, new_url: &Url) -> bool {
     || (original.scheme() == "https" && new_url.scheme() == "http")
 }
 
+/// The most memory reserved up front for a body of announced size.
+const MAX_BODY_PREALLOCATION: usize = 8 * 1024 * 1024;
+
 pub async fn get_response_body_with_progress(
   response: http::Response<ende_fetch::ResBody>,
   progress_guard: Option<&UpdateGuard>,
@@ -630,7 +633,11 @@ pub async fn get_response_body_with_progress(
     if let Some(total_size) = total_size {
       progress_guard.set_total_size(total_size);
       let mut current_size = 0;
-      let mut data = Vec::with_capacity(total_size as usize);
+      // The total is only what the server claims, so it must not decide how
+      // much memory is reserved up front.
+      let mut data = Vec::with_capacity(
+        total_size.min(MAX_BODY_PREALLOCATION as u64) as usize,
+      );
       let (parts, body) = response.into_parts();
       let mut stream = body.into_data_stream();
       while let Some(item) = stream.next().await {
@@ -1243,5 +1250,30 @@ mod test {
     .await;
     let body = client_with_timeouts(1).download(url).await.unwrap();
     assert_eq!(body, b"hello");
+  }
+
+  // `Content-Length` is only a claim by the server; it must not decide how
+  // much memory is reserved up front.
+  #[tokio::test]
+  async fn a_huge_content_length_does_not_abort() {
+    let frames = vec![Ok::<_, JsErrorBox>(http_body::Frame::data(
+      Bytes::from_static(b"ok"),
+    ))];
+    let body = BodyExt::boxed(http_body_util::StreamBody::new(
+      ende_core::futures::stream::iter(frames),
+    ));
+    let mut response = http::Response::new(body);
+    response.headers_mut().insert(
+      CONTENT_LENGTH,
+      HeaderValue::from_str(&u64::MAX.to_string()).unwrap(),
+    );
+    let progress_bar = crate::util::progress_bar::ProgressBar::new(
+      crate::util::progress_bar::ProgressBarStyle::TextOnly,
+    );
+    let guard = progress_bar.update("test");
+    let (_, data) = get_response_body_with_progress(response, Some(&guard))
+      .await
+      .unwrap();
+    assert_eq!(data, b"ok");
   }
 }

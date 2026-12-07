@@ -32,6 +32,7 @@ use crate::colors;
 use crate::http_util::HttpClientProvider;
 use crate::http_util::get_response_body_with_progress;
 use crate::sys::CliSys;
+use crate::util::console::escape_terminal_control_chars;
 use crate::util::progress_bar::ProgressBar;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -260,6 +261,13 @@ impl ende_cache_dir::file_fetcher::BlobStore for BlobStoreAdapter {
   }
 }
 
+/// A server-sent warning, safe to print: not UTF-8 is replaced and terminal
+/// control characters are escaped.
+fn warning_text(value: &http::HeaderValue) -> String {
+  escape_terminal_control_chars(&String::from_utf8_lossy(value.as_bytes()))
+    .into_owned()
+}
+
 #[derive(Debug)]
 pub struct HttpClientAdapter {
   http_client_provider: Arc<HttpClientProvider>,
@@ -338,7 +346,7 @@ impl ende_cache_dir::file_fetcher::HttpClient for HttpClientAdapter {
         log::warn!(
           "{} {}",
           crate::colors::yellow("Warning"),
-          warning.to_str().unwrap()
+          warning_text(warning)
         );
       }
 
@@ -1567,6 +1575,47 @@ mod tests {
     let result = client.send_no_follow(&url, Default::default()).await;
 
     assert!(matches!(result, Err(SendError::Failed(_))));
+  }
+
+  #[test]
+  fn warning_text_escapes_terminal_control_characters() {
+    let value =
+      http::HeaderValue::from_bytes(b"a\xc2\x9b31m \xe2\x80\xaeb \xff")
+        .unwrap();
+    assert_eq!(warning_text(&value), "a\\u{9b}31m \\u{202e}b \u{fffd}");
+  }
+
+  // A header value may hold any byte; a warning that is not UTF-8 must be
+  // shown, not abort the process.
+  #[tokio::test]
+  async fn test_x_deno_warning_header_that_is_not_utf8() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    // The warning is only formatted when warnings are enabled, as they are
+    // in the CLI.
+    log::set_max_level(log::LevelFilter::Warn);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let mut buf = [0; 1024];
+      let _ = stream.read(&mut buf).await.unwrap();
+      stream
+        .write_all(
+          b"HTTP/1.1 200 OK\r\nX-Deno-Warning: caf\xe9 \xff\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .await
+        .unwrap();
+    });
+    let url = Url::parse(&format!("http://{addr}/mod.ts")).unwrap();
+    let client = create_http_client_adapter();
+    let result = client.send_no_follow(&url, Default::default()).await;
+    server.await.unwrap();
+    match result {
+      Ok(SendResponse::Success(_, body)) => assert_eq!(body, b"ok"),
+      other => panic!("unexpected result: {other:?}"),
+    }
   }
 
   #[track_caller]
