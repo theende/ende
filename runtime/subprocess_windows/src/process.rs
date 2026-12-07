@@ -126,7 +126,6 @@ use windows_sys::w;
 use crate::env::CommandEnv;
 use crate::env::EnvKey;
 use crate::process_stdio::StdioContainer;
-use crate::process_stdio::free_stdio_buffer;
 use crate::process_stdio::uv_stdio_create;
 use crate::uv_error;
 use crate::widestr::WCStr;
@@ -526,6 +525,10 @@ pub fn spawn(options: &SpawnOptions) -> Result<ChildProcess, std::io::Error> {
   let mut startup = unsafe { mem::zeroed::<STARTUPINFOW>() };
   let mut info = unsafe { mem::zeroed::<PROCESS_INFORMATION>() };
 
+  // Create and set up stdio first: this takes ownership of the raw handles in
+  // `options.stdio`, so every error below frees them.
+  let child_stdio_buffer = uv_stdio_create(options)?;
+
   if options.file.is_empty() || options.args.is_empty() {
     return Err(std::io::Error::new(
       std::io::ErrorKind::InvalidInput,
@@ -593,9 +596,6 @@ pub fn spawn(options: &SpawnOptions) -> Result<ChildProcess, std::io::Error> {
         .map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>())
     });
 
-  // Create and set up stdio
-  let child_stdio_buffer = uv_stdio_create(options)?;
-
   // Search for the executable
   let Some(application_path) = search_path(
     application.as_slice_no_nul(),
@@ -654,7 +654,9 @@ pub fn spawn(options: &SpawnOptions) -> Result<ChildProcess, std::io::Error> {
   startup.hStdOutput = unsafe { child_stdio_buffer.get_handle(1) };
   startup.hStdError = unsafe { child_stdio_buffer.get_handle(2) };
 
-  startup.lpReserved2 = child_stdio_buffer.into_raw();
+  // `child_stdio_buffer` keeps owning the buffer and the duplicated handles
+  // in it, so every return below (including errors) frees them.
+  startup.lpReserved2 = child_stdio_buffer.as_ptr();
 
   // Set up process flags
   let mut process_flags = CREATE_UNICODE_ENVIRONMENT;
@@ -744,8 +746,11 @@ pub fn spawn(options: &SpawnOptions) -> Result<ChildProcess, std::io::Error> {
   if (process_flags & CREATE_SUSPENDED) != 0 {
     unsafe {
       if ResumeThread(info.hThread) == u32::MAX {
+        let err = std::io::Error::last_os_error();
         TerminateProcess(info.hProcess, 1);
-        return Err(std::io::Error::last_os_error());
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+        return Err(err);
       }
     }
   }
@@ -758,10 +763,6 @@ pub fn spawn(options: &SpawnOptions) -> Result<ChildProcess, std::io::Error> {
 
   // Close the thread handle as we don't need it
   unsafe { windows_sys::Win32::Foundation::CloseHandle(info.hThread) };
-
-  if !startup.lpReserved2.is_null() {
-    unsafe { free_stdio_buffer(startup.lpReserved2) };
-  }
 
   Ok(child)
 }

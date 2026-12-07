@@ -164,6 +164,22 @@ pub(crate) unsafe fn uv_stdio_handle(buffer: *mut u8, fd: i32) -> HANDLE {
   handle
 }
 
+/// Closes a handle that is owned by the caller, ignoring the sentinel values
+/// that [`uv_duplicate_handle`] rejects (null, -1, -2) and that must never be
+/// closed.
+///
+/// # Safety
+///
+/// `handle` must be owned by the caller and not used afterwards.
+pub(crate) unsafe fn close_owned_handle(handle: HANDLE) {
+  if handle != INVALID_HANDLE_VALUE
+    && !handle.is_null()
+    && handle != ((-2i32) as usize as HANDLE)
+  {
+    unsafe { CloseHandle(handle) };
+  }
+}
+
 pub unsafe fn uv_duplicate_handle(
   handle: HANDLE,
 ) -> Result<HANDLE, std::io::Error> {
@@ -196,10 +212,6 @@ pub unsafe fn uv_duplicate_handle(
   }
 
   Ok(dup)
-}
-
-pub unsafe fn free_stdio_buffer(buffer: *mut u8) {
-  let _ = unsafe { StdioBuffer::from_raw(buffer) };
 }
 
 /*INLINE static HANDLE uv__get_osfhandle(int fd)
@@ -244,9 +256,30 @@ pub enum StdioContainer {
   RawHandle(HANDLE),
 }
 
+/// Builds the child's stdio buffer. Takes ownership of every
+/// `StdioContainer::RawHandle` in `options.stdio`: they are closed whether this
+/// succeeds or fails.
 #[inline(never)]
 pub(crate) fn uv_stdio_create(
   options: &SpawnOptions,
+) -> Result<StdioBuffer, std::io::Error> {
+  // Number of leading slots whose raw handle has already been closed.
+  let mut consumed = 0;
+  let result = uv_stdio_create_inner(options, &mut consumed);
+  if result.is_err() {
+    for container in &options.stdio[consumed..] {
+      if let StdioContainer::RawHandle(handle) = container {
+        // SAFETY: this function owns the raw handles of its options.
+        unsafe { close_owned_handle(*handle) };
+      }
+    }
+  }
+  result
+}
+
+fn uv_stdio_create_inner(
+  options: &SpawnOptions,
+  consumed: &mut usize,
 ) -> Result<StdioBuffer, std::io::Error> {
   let mut count = options.stdio.len();
   if count > 255 {
@@ -270,10 +303,19 @@ pub(crate) fn uv_stdio_create(
     match fdopt {
       StdioContainer::RawHandle(handle) => {
         let dup = unsafe { uv_duplicate_handle(handle)? };
+        // Only store the handle once it can't fail anymore, so that the buffer
+        // is its single owner.
+        let flags = match unsafe { handle_file_type_flags(dup) } {
+          Ok(flags) => flags,
+          Err(e) => {
+            unsafe { CloseHandle(dup) };
+            return Err(e);
+          }
+        };
         unsafe { buffer.set_handle(i as i32, dup) };
-        let flags = unsafe { handle_file_type_flags(dup)? };
         unsafe { buffer.set_flags(i as i32, flags) };
         unsafe { CloseHandle(handle) };
+        *consumed = i + 1;
       }
       StdioContainer::Ignore => unsafe {
         if i <= 2 {
@@ -299,7 +341,13 @@ pub(crate) fn uv_stdio_create(
           Err(e) => return Err(e),
         };
 
-        let flags = unsafe { handle_file_type_flags(handle)? };
+        let flags = match unsafe { handle_file_type_flags(handle) } {
+          Ok(flags) => flags,
+          Err(e) => {
+            unsafe { CloseHandle(handle) };
+            return Err(e);
+          }
+        };
         unsafe { buffer.set_handle(fd, handle) };
         unsafe { buffer.set_flags(fd, flags) };
       }
@@ -309,6 +357,7 @@ pub(crate) fn uv_stdio_create(
   Ok(buffer)
 }
 
+/// Does not take ownership of `handle`: the caller closes it on error.
 unsafe fn handle_file_type_flags(handle: HANDLE) -> Result<u8, std::io::Error> {
   Ok(match unsafe { GetFileType(handle) } {
     FILE_TYPE_DISK => FOPEN,
@@ -316,7 +365,6 @@ unsafe fn handle_file_type_flags(handle: HANDLE) -> Result<u8, std::io::Error> {
     FILE_TYPE_CHAR | FILE_TYPE_REMOTE => FOPEN | FDEV,
     FILE_TYPE_UNKNOWN => {
       if unsafe { GetLastError() } != 0 {
-        unsafe { CloseHandle(handle) };
         return Err(std::io::Error::other("Unknown file type"));
       }
       FOPEN | FDEV
@@ -347,7 +395,6 @@ pub fn disable_stdio_inheritance() {
 
 mod buffer {
   use std::ffi::c_uint;
-  use std::mem::ManuallyDrop;
 
   use super::*;
   pub struct StdioBuffer {
@@ -406,17 +453,6 @@ mod buffer {
   }
 
   impl StdioBuffer {
-    /// # Safety
-    /// The buffer pointer must have been returned by `StdioBuffer::into_raw`
-    /// (or be otherwise allocated with `layout_for(count)`, where `count` is
-    /// the header value), and must not be freed elsewhere.
-    pub unsafe fn from_raw(ptr: *mut u8) -> Self {
-      Self {
-        ptr,
-        borrowed: false,
-      }
-    }
-
     pub unsafe fn from_raw_borrowed(ptr: *mut u8, size: usize) -> Option<Self> {
       if unsafe { !verify_buffer(ptr, size) } {
         return None;
@@ -428,8 +464,10 @@ mod buffer {
       })
     }
 
-    pub fn into_raw(self) -> *mut u8 {
-      ManuallyDrop::new(self).ptr
+    /// The raw buffer, still owned by `self`: it is only valid until `self`
+    /// is dropped.
+    pub fn as_ptr(&self) -> *mut u8 {
+      self.ptr
     }
 
     fn create_raw(count: usize) -> Self {
@@ -538,12 +576,5 @@ mod tests {
       }
       drop(buffer);
     }
-  }
-
-  #[test]
-  fn stdio_buffer_into_raw_roundtrip() {
-    let raw = StdioBuffer::new(3).into_raw();
-    // SAFETY: `raw` came from `into_raw` and is freed exactly once.
-    unsafe { free_stdio_buffer(raw) };
   }
 }

@@ -68,6 +68,18 @@ pub use process_stdio::disable_stdio_inheritance;
 use crate::process::*;
 use crate::process_stdio::*;
 
+/// Closes the raw handles it holds on drop, unless cleared first.
+struct PendingHandles(Vec<HANDLE>);
+
+impl Drop for PendingHandles {
+  fn drop(&mut self) {
+    for handle in &self.0 {
+      // SAFETY: each handle is owned by this guard.
+      unsafe { close_owned_handle(*handle) };
+    }
+  }
+}
+
 #[derive(Debug)]
 pub enum Stdio {
   Inherit,
@@ -289,6 +301,45 @@ pub struct Command {
   windows_hide: bool,
 }
 
+/// Moves a raw handle out of `slot` into `pending`, leaving `Stdio::Null`.
+fn take_raw_stdio(
+  slot: &mut Stdio,
+  pending: &mut PendingHandles,
+) -> Option<HANDLE> {
+  if let Stdio::RawHandle(handle) = *slot {
+    *slot = Stdio::Null;
+    pending.0.push(handle);
+    Some(handle)
+  } else {
+    None
+  }
+}
+
+/// Replaces `slot`, closing the raw handle it held that was never spawned with.
+fn replace_stdio(slot: &mut Stdio, new: Stdio) {
+  if let Stdio::RawHandle(handle) = std::mem::replace(slot, new) {
+    // SAFETY: the command owns the raw handles it was given.
+    unsafe { close_owned_handle(handle) };
+  }
+}
+
+impl Drop for Command {
+  /// Closes the raw handles that were handed to this command but never
+  /// spawned with.
+  fn drop(&mut self) {
+    for slot in [&self.stdin, &self.stdout, &self.stderr] {
+      if let Stdio::RawHandle(handle) = slot {
+        // SAFETY: the command owns the raw handles it was given.
+        unsafe { close_owned_handle(*handle) };
+      }
+    }
+    for handle in self.extra_handles.iter().flatten() {
+      // SAFETY: as above.
+      unsafe { close_owned_handle(*handle) };
+    }
+  }
+}
+
 impl Command {
   pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
     Self {
@@ -389,17 +440,17 @@ impl Command {
   }
 
   pub fn stdin(&mut self, stdin: Stdio) -> &mut Self {
-    self.stdin = stdin;
+    replace_stdio(&mut self.stdin, stdin);
     self
   }
 
   pub fn stdout(&mut self, stdout: Stdio) -> &mut Self {
-    self.stdout = stdout;
+    replace_stdio(&mut self.stdout, stdout);
     self
   }
 
   pub fn stderr(&mut self, stderr: Stdio) -> &mut Self {
-    self.stderr = stderr;
+    replace_stdio(&mut self.stderr, stderr);
     self
   }
 
@@ -408,6 +459,9 @@ impl Command {
     self
   }
 
+  /// Spawns the process. This consumes the raw handles given to the command
+  /// (stdio and extra handles) on every outcome: they are closed even if the
+  /// spawn fails, and a later `spawn` sees them as null/ignored.
   pub fn spawn(&mut self) -> Result<Child, std::io::Error> {
     let mut flags = 0;
     if self.detached {
@@ -420,58 +474,91 @@ impl Command {
       flags |= uv_process_flags::WindowsHide;
     }
 
-    let (stdin, child_stdin) = match self.stdin {
-      Stdio::Pipe => {
-        let pipes = crate::anon_pipe::anon_pipe(false, true)?;
-        let child_stdin_handle = pipes.ours.into_handle();
-        let stdin_handle = pipes.theirs.into_handle().into_raw_handle();
+    // Raw handles this call owns until `process::spawn` takes them over, so
+    // that an early return (e.g. a later pipe failing) closes them. The
+    // caller's handles are taken up front for the same reason.
+    let mut pending = PendingHandles(Vec::new());
+    let extra_handles: Vec<Option<HANDLE>> =
+      self.extra_handles.iter_mut().map(|h| h.take()).collect();
+    pending.0.extend(extra_handles.iter().flatten());
 
-        (
-          StdioContainer::RawHandle(stdin_handle),
-          Some(ChildStdin::from(child_stdin_handle)),
-        )
+    let raw_stdin = take_raw_stdio(&mut self.stdin, &mut pending);
+    let raw_stdout = take_raw_stdio(&mut self.stdout, &mut pending);
+    let raw_stderr = take_raw_stdio(&mut self.stderr, &mut pending);
+
+    let (stdin, child_stdin) = if let Some(handle) = raw_stdin {
+      (StdioContainer::RawHandle(handle), None)
+    } else {
+      match self.stdin {
+        Stdio::Pipe => {
+          let pipes = crate::anon_pipe::anon_pipe(false, true)?;
+          let child_stdin_handle = pipes.ours.into_handle();
+          let stdin_handle = pipes.theirs.into_handle().into_raw_handle();
+          pending.0.push(stdin_handle);
+
+          (
+            StdioContainer::RawHandle(stdin_handle),
+            Some(ChildStdin::from(child_stdin_handle)),
+          )
+        }
+        Stdio::Null => (StdioContainer::Ignore, None),
+        Stdio::Inherit => (StdioContainer::InheritFd(0), None),
+        // Taken into `pending` above.
+        Stdio::RawHandle(_) => (StdioContainer::Ignore, None),
       }
-      Stdio::Null => (StdioContainer::Ignore, None),
-      Stdio::Inherit => (StdioContainer::InheritFd(0), None),
-      Stdio::RawHandle(handle) => (StdioContainer::RawHandle(handle), None),
     };
-    let (stdout, child_stdout) = match self.stdout {
-      Stdio::Pipe => {
-        let pipes = crate::anon_pipe::anon_pipe(true, true)?;
-        let child_stdout_handle = pipes.ours.into_handle();
-        let stdout_handle = pipes.theirs.into_handle().into_raw_handle();
+    let (stdout, child_stdout) = if let Some(handle) = raw_stdout {
+      (StdioContainer::RawHandle(handle), None)
+    } else {
+      match self.stdout {
+        Stdio::Pipe => {
+          let pipes = crate::anon_pipe::anon_pipe(true, true)?;
+          let child_stdout_handle = pipes.ours.into_handle();
+          let stdout_handle = pipes.theirs.into_handle().into_raw_handle();
+          pending.0.push(stdout_handle);
 
-        (
-          StdioContainer::RawHandle(stdout_handle),
-          Some(ChildStdout::from(child_stdout_handle)),
-        )
+          (
+            StdioContainer::RawHandle(stdout_handle),
+            Some(ChildStdout::from(child_stdout_handle)),
+          )
+        }
+        Stdio::Null => (StdioContainer::Ignore, None),
+        Stdio::Inherit => (StdioContainer::InheritFd(1), None),
+        // Taken into `pending` above.
+        Stdio::RawHandle(_) => (StdioContainer::Ignore, None),
       }
-      Stdio::Null => (StdioContainer::Ignore, None),
-      Stdio::Inherit => (StdioContainer::InheritFd(1), None),
-      Stdio::RawHandle(handle) => (StdioContainer::RawHandle(handle), None),
     };
-    let (stderr, child_stderr) = match self.stderr {
-      Stdio::Pipe => {
-        let pipes = crate::anon_pipe::anon_pipe(true, true)?;
-        let child_stderr_handle = pipes.ours.into_handle();
-        let stderr_handle = pipes.theirs.into_handle().into_raw_handle();
+    let (stderr, child_stderr) = if let Some(handle) = raw_stderr {
+      (StdioContainer::RawHandle(handle), None)
+    } else {
+      match self.stderr {
+        Stdio::Pipe => {
+          let pipes = crate::anon_pipe::anon_pipe(true, true)?;
+          let child_stderr_handle = pipes.ours.into_handle();
+          let stderr_handle = pipes.theirs.into_handle().into_raw_handle();
+          pending.0.push(stderr_handle);
 
-        (
-          StdioContainer::RawHandle(stderr_handle),
-          Some(ChildStderr::from(child_stderr_handle)),
-        )
+          (
+            StdioContainer::RawHandle(stderr_handle),
+            Some(ChildStderr::from(child_stderr_handle)),
+          )
+        }
+        Stdio::Null => (StdioContainer::Ignore, None),
+        Stdio::Inherit => (StdioContainer::InheritFd(2), None),
+        // Taken into `pending` above.
+        Stdio::RawHandle(_) => (StdioContainer::Ignore, None),
       }
-      Stdio::Null => (StdioContainer::Ignore, None),
-      Stdio::Inherit => (StdioContainer::InheritFd(2), None),
-      Stdio::RawHandle(handle) => (StdioContainer::RawHandle(handle), None),
     };
 
     let mut stdio = Vec::with_capacity(3 + self.extra_handles.len());
     stdio.extend([stdin, stdout, stderr]);
-    stdio.extend(self.extra_handles.iter().map(|h| {
+    stdio.extend(extra_handles.into_iter().map(|h| {
       h.map(StdioContainer::RawHandle)
         .unwrap_or(StdioContainer::Ignore)
     }));
+
+    // From here on `process::spawn` owns (and always closes) the handles.
+    pending.0.clear();
 
     crate::process::spawn(&SpawnOptions {
       flags,

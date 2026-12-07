@@ -867,7 +867,21 @@ fn create_command(
           if handle == -1 {
             return Err(ProcessError::Io(std::io::Error::last_os_error()));
           }
-          command.extra_handle(Some(handle as _));
+          // The handle belongs to the JS-side CRT fd, but the command closes
+          // the handles it is given: pass it a duplicate (same class as
+          // #35994, see the `fd2` comment above).
+          // SAFETY: handle is a valid OS handle returned by get_osfhandle
+          // (checked above)
+          let borrowed = unsafe {
+            std::os::windows::io::BorrowedHandle::borrow_raw(
+              handle as std::os::windows::io::RawHandle,
+            )
+          };
+          let owned =
+            borrowed.try_clone_to_owned().map_err(ProcessError::Io)?;
+          command.extra_handle(Some(
+            std::os::windows::io::IntoRawHandle::into_raw_handle(owned) as _,
+          ));
           extra_pipe_fds.push(None);
         }
         _ => {
