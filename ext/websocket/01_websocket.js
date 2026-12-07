@@ -30,6 +30,7 @@ const {
   ArrayPrototypePush,
   ArrayPrototypeShift,
   ArrayPrototypeSome,
+  ArrayPrototypeSplice,
   DateNow,
   decodeURIComponent,
   Error,
@@ -927,6 +928,11 @@ class WebSocket extends EventTarget {
       } else if (ObjectPrototypeIsPrototypeOf(BlobPrototype, data)) {
         // deno-lint-ignore ende-internal/prefer-primordials
         const ab = await data.slice().arrayBuffer();
+        if (this[_readyState] !== OPEN) {
+          // The socket closed while the blob was being read.
+          ArrayPrototypeSplice(queue, 0, queue.length);
+          return;
+        }
         op_ws_send_binary_ab(this[_rid], ab);
         emitWebSocketFrame(this, "frameSent", 2, ab);
       } else {

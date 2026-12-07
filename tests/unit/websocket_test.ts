@@ -153,6 +153,33 @@ Deno.test(async function websocketSendLargeBlobPacket() {
   await promise;
 });
 
+// A Blob send reads the blob asynchronously. If the socket is closed
+// meanwhile, the send must be dropped instead of reaching a closed resource
+// id (which used to panic and abort the process).
+Deno.test(async function websocketSendBlobAfterClose() {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const ws = new WebSocket("ws://localhost:4242/");
+  const blob = new Blob(["a"]);
+  // Hold the read until the socket is fully closed.
+  // @ts-ignore replacing slice() to control when the blob resolves
+  blob.slice = () => ({
+    arrayBuffer: async () => {
+      await gate.promise;
+      return new ArrayBuffer(1);
+    },
+  });
+  ws.onerror = (e) => reject(e);
+  ws.onopen = () => {
+    ws.send(blob);
+    ws.close();
+  };
+  ws.onclose = () => resolve();
+  await promise;
+  gate.resolve();
+  await new Promise((r) => setTimeout(r, 100));
+});
+
 // https://github.com/denoland/deno/pull/17762
 // https://github.com/denoland/deno/issues/17761
 Deno.test(async function websocketPingPong() {

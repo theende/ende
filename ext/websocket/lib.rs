@@ -813,8 +813,12 @@ pub fn ws_create_server_stream_with_guard(
     .add(ServerWebSocket::new_with_guard(ws, lifetime_guard))
 }
 
-fn send_binary(state: &mut OpState, rid: ResourceId, data: &[u8]) {
-  let resource = state.resource_table.get::<ServerWebSocket>(rid).unwrap();
+fn send_binary(
+  state: &mut OpState,
+  rid: ResourceId,
+  data: &[u8],
+) -> Result<(), WebsocketError> {
+  let resource = state.resource_table.get::<ServerWebSocket>(rid)?;
   let data = data.to_vec();
   let len = data.len();
   resource.buffered.set(resource.buffered.get() + len);
@@ -832,6 +836,7 @@ fn send_binary(state: &mut OpState, rid: ResourceId, data: &[u8]) {
       }
     }
   });
+  Ok(())
 }
 
 #[op2]
@@ -839,7 +844,7 @@ pub fn op_ws_send_binary(
   state: &mut OpState,
   #[smi] rid: ResourceId,
   #[anybuffer] data: &[u8],
-) {
+) -> Result<(), WebsocketError> {
   send_binary(state, rid, data)
 }
 
@@ -848,7 +853,7 @@ pub fn op_ws_send_binary_ab(
   state: &mut OpState,
   #[smi] rid: ResourceId,
   #[arraybuffer] data: &[u8],
-) {
+) -> Result<(), WebsocketError> {
   send_binary(state, rid, data)
 }
 
@@ -857,8 +862,8 @@ pub fn op_ws_send_text(
   state: &mut OpState,
   #[smi] rid: ResourceId,
   #[string] data: String,
-) {
-  let resource = state.resource_table.get::<ServerWebSocket>(rid).unwrap();
+) -> Result<(), WebsocketError> {
+  let resource = state.resource_table.get::<ServerWebSocket>(rid)?;
   let len = data.len();
   resource.buffered.set(resource.buffered.get() + len);
   let lock = resource.reserve_lock();
@@ -878,6 +883,7 @@ pub fn op_ws_send_text(
       }
     }
   });
+  Ok(())
 }
 
 /// Async version of send. Does not update buffered amount as we rely on the socket itself for backpressure.
