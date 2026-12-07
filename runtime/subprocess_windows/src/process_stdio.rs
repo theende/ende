@@ -355,6 +355,12 @@ mod buffer {
     borrowed: bool,
   }
 
+  /// Layout shared by allocation and deallocation. Alignment is 1 because
+  /// the header, flags and handles are only accessed unaligned.
+  fn layout_for(count: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(child_stdio_size(count), 1).unwrap()
+  }
+
   impl Drop for StdioBuffer {
     fn drop(&mut self) {
       if self.borrowed {
@@ -369,12 +375,11 @@ mod buffer {
         }
       }
 
+      // SAFETY: `ptr` was allocated by `create_raw` with `layout_for(count)`,
+      // and the count header is never modified after allocation, so the
+      // layout matches.
       unsafe {
-        std::ptr::drop_in_place(self.ptr);
-        std::alloc::dealloc(
-          self.ptr as *mut _,
-          std::alloc::Layout::array::<u8>(self.get_count()).unwrap(),
-        );
+        std::alloc::dealloc(self.ptr, layout_for(count));
       }
     }
   }
@@ -402,8 +407,9 @@ mod buffer {
 
   impl StdioBuffer {
     /// # Safety
-    /// The buffer pointer must be valid and point to memory allocated by
-    /// `std::alloc::alloc`.
+    /// The buffer pointer must have been returned by `StdioBuffer::into_raw`
+    /// (or be otherwise allocated with `layout_for(count)`, where `count` is
+    /// the header value), and must not be freed elsewhere.
     pub unsafe fn from_raw(ptr: *mut u8) -> Self {
       Self {
         ptr,
@@ -427,9 +433,12 @@ mod buffer {
     }
 
     fn create_raw(count: usize) -> Self {
-      let layout =
-        std::alloc::Layout::array::<u8>(child_stdio_size(count)).unwrap();
+      let layout = layout_for(count);
+      // SAFETY: the layout has a non-zero size (it includes the count header).
       let ptr = unsafe { std::alloc::alloc(layout) };
+      if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+      }
 
       StdioBuffer {
         ptr,
@@ -440,9 +449,10 @@ mod buffer {
       let buffer = Self::create_raw(count);
 
       // SAFETY: Since the buffer is uninitialized, use raw pointers
-      // and do not read the data.
+      // and do not read the data. The buffer has alignment 1, so the
+      // write must be unaligned.
       unsafe {
-        std::ptr::write(buffer.ptr.cast::<c_uint>(), count as c_uint);
+        std::ptr::write_unaligned(buffer.ptr.cast::<c_uint>(), count as c_uint);
       }
 
       for i in 0..count {
@@ -506,5 +516,34 @@ mod buffer {
         }
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn stdio_buffer_create_and_drop() {
+    for count in [0usize, 1, 3, 255] {
+      let buffer = StdioBuffer::new(count);
+      assert_eq!(buffer.get_count(), count);
+      assert_eq!(buffer.size(), child_stdio_size(count));
+      for i in 0..count {
+        // SAFETY: `i` is within the count the buffer was created with.
+        assert_eq!(
+          unsafe { buffer.get_handle(i as i32) },
+          INVALID_HANDLE_VALUE
+        );
+      }
+      drop(buffer);
+    }
+  }
+
+  #[test]
+  fn stdio_buffer_into_raw_roundtrip() {
+    let raw = StdioBuffer::new(3).into_raw();
+    // SAFETY: `raw` came from `into_raw` and is freed exactly once.
+    unsafe { free_stdio_buffer(raw) };
   }
 }
