@@ -31,6 +31,8 @@ pub enum CSSValueCustomError {
   InvalidDimension,
   #[error("contains invalid function: {0}")]
   InvalidFunction(String),
+  #[error("functions are nested too deeply")]
+  NestingTooDeep,
 }
 
 #[derive(Clone, Debug)]
@@ -829,9 +831,23 @@ struct ParseState {
   function_depth: u8,
 }
 
+// Maximum nesting of functions and parenthesized blocks, which bounds
+// recursion and keeps `function_depth` from wrapping.
+const MAX_FUNCTION_DEPTH: u8 = 32;
+
 impl ParseState {
   fn new() -> Self {
     Self { function_depth: 0 }
+  }
+
+  fn enter(&mut self) -> Result<(), CSSValueCustomError> {
+    match self.function_depth.checked_add(1) {
+      Some(depth) if depth <= MAX_FUNCTION_DEPTH => {
+        self.function_depth = depth;
+        Ok(())
+      }
+      _ => Err(CSSValueCustomError::NestingTooDeep),
+    }
   }
 }
 
@@ -986,7 +1002,9 @@ impl NumericValue {
         }
       }
       Token::Function(name) => {
-        state.function_depth += 1;
+        if let Err(e) = state.enter() {
+          return Err(input.new_custom_error(e));
+        }
         let result = match_ignore_ascii_case! { &name,
           // https://www.w3.org/TR/css-values-4/#calc-func
           "calc" => {
@@ -1441,11 +1459,16 @@ impl NumericValue {
           let token = token.clone();
           return Err(input.new_unexpected_token_error(token));
         }
-        input.parse_nested_block(|arguments| {
+        if let Err(e) = state.enter() {
+          return Err(input.new_custom_error(e));
+        }
+        let result = input.parse_nested_block(|arguments| {
           let acc = Self::parse_additive_expression(arguments, state)?;
           arguments.expect_exhausted()?;
           Ok(acc)
-        })
+        });
+        state.function_depth -= 1;
+        result
       }
       Token::Ident(ident) => {
         if state.function_depth == 0 {

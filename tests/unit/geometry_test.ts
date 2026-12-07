@@ -1210,3 +1210,13 @@ Deno.test(function prototypeOverwrite() {
     "expected DOMMatrix",
   );
 });
+
+Deno.test(function domMatrixDeeplyNestedFunctionsThrow() {
+  // 256 nested functions used to wrap the u8 depth counter back to zero.
+  const nested = "rotate(" + "calc(".repeat(254) + "sin(0" + ")".repeat(256);
+  assertThrows(() => new DOMMatrix(nested), DOMException, "nested too deeply");
+  const parens = "rotate(calc(" + "(".repeat(100000) + "1" +
+    ")".repeat(100000) +
+    "))";
+  assertThrows(() => new DOMMatrix(parens), DOMException, "nested too deeply");
+});

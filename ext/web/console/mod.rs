@@ -380,7 +380,10 @@ fn apply_options<'s>(
         ctx.str_abbreviate_size = Some(coerce_number(scope, v));
       }
       "indentationLvl" => {
-        ctx.indentation_lvl = coerce_number(scope, v).max(0.0) as usize;
+        // `as usize` saturates, and later `" ".repeat(..)` / `+= 2` on
+        // usize::MAX would abort, so clamp to a sane maximum.
+        ctx.indentation_lvl =
+          (coerce_number(scope, v).max(0.0) as usize).min(MAX_INDENT_REPEAT);
       }
       "numericSeparator" => ctx.numeric_separator = Some(v),
       "userOptions" => {

@@ -3087,3 +3087,12 @@ Deno.test(function consoleInspectBrandedInstancesStillShowValues() {
     "closed: Promise { <pending> }",
   );
 });
+
+Deno.test(function consoleInspectHugeIndentationLvl() {
+  for (const indentationLvl of [Infinity, 1e300, 2 ** 53, 1e9]) {
+    // `indentationLvl` is an internal option, so it isn't in InspectOptions.
+    const options = { indentationLvl, compact: 1, breakLength: 20 };
+    const out = Deno.inspect({ a: [1, { b: 2 }], s: "x\ny" }, options);
+    assertStringIncludes(out, "a:");
+  }
+});
