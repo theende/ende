@@ -955,7 +955,7 @@ impl ende_core::Resource for BrowserWindow {
 
 struct EventTargetSetup {
   brand: v8::Global<v8::Value>,
-  set_event_target_data: v8::Global<v8::Value>,
+  set_event_target_data: v8::Global<v8::Function>,
 }
 
 #[op2]
@@ -1077,8 +1077,7 @@ impl BrowserWindow {
     let webidl_brand = v8::Local::new(scope, event_target_setup.brand.clone());
     window.set(scope, webidl_brand, webidl_brand);
     let set_event_target_data =
-      v8::Local::new(scope, event_target_setup.set_event_target_data.clone())
-        .cast::<v8::Function>();
+      v8::Local::new(scope, event_target_setup.set_event_target_data.clone());
     let null = v8::null(scope);
     set_event_target_data.call(scope, null.into(), &[window.into()]);
     let window = window.cast::<v8::Value>();
@@ -2080,12 +2079,20 @@ pub fn op_desktop_init(
   state: &mut OpState,
   scope: &mut v8::PinScope<'_, '_>,
   webidl_brand: v8::Local<v8::Value>,
-  set_event_target_data: v8::Local<v8::Value>,
-) {
+  set_event_target_data: v8::Local<v8::Function>,
+) -> Result<(), deno_error::JsErrorBox> {
+  // The setup is trusted by every desktop constructor, so only the first
+  // call (from DESKTOP_JS) may install it.
+  if state.has::<EventTargetSetup>() {
+    return Err(deno_error::JsErrorBox::type_error(
+      "op_desktop_init has already been called",
+    ));
+  }
   state.put(EventTargetSetup {
     brand: v8::Global::new(scope, webidl_brand),
     set_event_target_data: v8::Global::new(scope, set_event_target_data),
   });
+  Ok(())
 }
 
 #[op2(fast)]
@@ -2592,8 +2599,7 @@ impl Dock {
     let webidl_brand = v8::Local::new(scope, event_target_setup.brand.clone());
     dock.set(scope, webidl_brand, webidl_brand);
     let set_event_target_data =
-      v8::Local::new(scope, event_target_setup.set_event_target_data.clone())
-        .cast::<v8::Function>();
+      v8::Local::new(scope, event_target_setup.set_event_target_data.clone());
     let null = v8::null(scope);
     set_event_target_data.call(scope, null.into(), &[dock.into()]);
     let dock = dock.cast::<v8::Value>();
@@ -2658,8 +2664,7 @@ impl Tray {
     let webidl_brand = v8::Local::new(scope, event_target_setup.brand.clone());
     tray.set(scope, webidl_brand, webidl_brand);
     let set_event_target_data =
-      v8::Local::new(scope, event_target_setup.set_event_target_data.clone())
-        .cast::<v8::Function>();
+      v8::Local::new(scope, event_target_setup.set_event_target_data.clone());
     let null = v8::null(scope);
     set_event_target_data.call(scope, null.into(), &[tray.into()]);
     let tray = tray.cast::<v8::Value>();
@@ -2820,8 +2825,7 @@ impl Notification {
     let webidl_brand = v8::Local::new(scope, event_target_setup.brand.clone());
     notification.set(scope, webidl_brand, webidl_brand);
     let set_event_target_data =
-      v8::Local::new(scope, event_target_setup.set_event_target_data.clone())
-        .cast::<v8::Function>();
+      v8::Local::new(scope, event_target_setup.set_event_target_data.clone());
     let null = v8::null(scope);
     set_event_target_data.call(scope, null.into(), &[notification.into()]);
     let notification = notification.cast::<v8::Value>();

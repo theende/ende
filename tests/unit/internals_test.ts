@@ -131,3 +131,18 @@ Deno.test(function userViewObjectsAreFrozen() {
     assertEquals(Object.getPrototypeOf(internals[name]), null, name);
   }
 });
+
+// The desktop constructors call the stored event-target setter and trust the
+// stored brand, so the op must reject a non-function setter and a second call
+// instead of letting user code swap them in. (Ende only.)
+Deno.test(function desktopInitRejectsBadSetterAndSecondCall() {
+  // @ts-expect-error TypeScript does not support indexing namespaces by symbol
+  const { op_desktop_init } = Deno[Deno.internal].core.ops;
+  assertThrows(() => op_desktop_init({}, 1), TypeError);
+  op_desktop_init(Symbol("brand"), () => {});
+  assertThrows(
+    () => op_desktop_init(Symbol("other"), () => {}),
+    TypeError,
+    "already been called",
+  );
+});
