@@ -165,6 +165,19 @@ impl Protocol {
     &mut self,
     input: &'a [u8],
   ) -> Result<BodyStatus<'a>, ProtocolError> {
+    self.body_chunk_limited(input, usize::MAX)
+  }
+
+  /// Like [`Self::body_chunk`], but hands out at most `limit` body bytes.
+  /// The limit applies to body data only: chunk framing (size lines, CRLFs,
+  /// trailers) is always parsed from all of `input`, so a small limit can
+  /// never leave the parser starved of framing bytes it already has.
+  pub fn body_chunk_limited<'a>(
+    &mut self,
+    input: &'a [u8],
+    limit: usize,
+  ) -> Result<BodyStatus<'a>, ProtocolError> {
+    let limit = limit.max(1);
     match self.request_body {
       BodyKind::Empty | BodyKind::Upgrade => {
         Ok(BodyStatus::Complete { consumed: 0 })
@@ -177,7 +190,7 @@ impl Protocol {
         if input.is_empty() {
           return Ok(BodyStatus::Partial { consumed: 0 });
         }
-        let take = remaining.min(input.len() as u64) as usize;
+        let take = remaining.min(input.len().min(limit) as u64) as usize;
         let remaining = remaining - take as u64;
         self.request_body = if remaining == 0 {
           BodyKind::Empty
@@ -189,7 +202,7 @@ impl Protocol {
           consumed: take,
         })
       }
-      BodyKind::Chunked => self.chunked_body_chunk(input),
+      BodyKind::Chunked => self.chunked_body_chunk(input, limit),
     }
   }
 
@@ -210,6 +223,7 @@ impl Protocol {
   fn chunked_body_chunk<'a>(
     &mut self,
     input: &'a [u8],
+    limit: usize,
   ) -> Result<BodyStatus<'a>, ProtocolError> {
     if self.chunk_waiting_trailers {
       let trailers = match parse_trailers(input)? {
@@ -268,7 +282,7 @@ impl Protocol {
       return Ok(BodyStatus::Partial { consumed: cursor });
     }
     let available = input.len() - cursor;
-    let take = self.chunk_remaining.min(available);
+    let take = self.chunk_remaining.min(available).min(limit);
     self.chunk_remaining -= take;
     if self.chunk_remaining == 0 {
       self.chunk_needs_crlf = true;
@@ -659,5 +673,28 @@ mod tests {
       protocol.body_chunk(&input),
       Err(ProtocolError::Parse(ParseError::Invalid)),
     );
+  }
+
+  #[test]
+  fn chunked_limit_applies_to_data_not_framing() {
+    let mut protocol = Protocol::new();
+    let mut headers = [Header::EMPTY; MAX_HEADERS];
+    let head =
+      b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let RequestStatus::Complete { consumed, .. } =
+      protocol.next_request(head, &mut headers).unwrap()
+    else {
+      panic!("expected complete request");
+    };
+    assert_eq!(consumed, head.len());
+    // The whole size line is visible even though the limit is 1.
+    let input = b"1A;ext\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n";
+    let BodyStatus::Chunk { bytes, consumed } =
+      protocol.body_chunk_limited(input, 1).unwrap()
+    else {
+      panic!("expected chunk");
+    };
+    assert_eq!(bytes, b"a");
+    assert_eq!(consumed, 9);
   }
 }

@@ -385,8 +385,11 @@ impl<I> SharedConn<I> {
     let mut body_len = 0usize;
 
     loop {
-      let status =
-        body_status_from_buf(&mut protocol, &self.buffered[cursor..])?;
+      let status = body_status_from_buf(
+        &mut protocol,
+        &self.buffered[cursor..],
+        usize::MAX,
+      )?;
       match status {
         ConnBodyStatus::Chunk { len, consumed, .. } => {
           body_len += len;
@@ -407,8 +410,11 @@ impl<I> SharedConn<I> {
     let mut body = Vec::with_capacity(body_len);
 
     while cursor < consumed_total {
-      let status =
-        body_status_from_buf(&mut protocol, &self.buffered[cursor..])?;
+      let status = body_status_from_buf(
+        &mut protocol,
+        &self.buffered[cursor..],
+        usize::MAX,
+      )?;
       match status {
         ConnBodyStatus::Chunk {
           offset,
@@ -955,15 +961,15 @@ where
     loop {
       if self.buffered.is_empty()
         && let ConnBodyStatus::Complete { .. } =
-          body_status_from_buf(&mut self.protocol, &[])?
+          body_status_from_buf(&mut self.protocol, &[], usize::MAX)?
       {
         return Poll::Ready(Ok(SharedBodyChunk::Complete));
       }
 
       if !self.buffered.is_empty() {
-        let read = self.buffered.len().min(limit);
-        match body_status_from_buf(&mut self.protocol, &self.buffered[..read])?
-        {
+        // `limit` caps the body bytes handed out, never the bytes the parser
+        // may look at: chunk framing must be parsed from everything buffered.
+        match body_status_from_buf(&mut self.protocol, &self.buffered, limit)? {
           ConnBodyStatus::Chunk {
             offset,
             len,
@@ -993,7 +999,7 @@ where
       }
       let read = ready!(poll_read_into_scratch(&mut self.io, cx, scratch))?;
       if read == 0 {
-        match body_status_from_buf(&mut self.protocol, &[])? {
+        match body_status_from_buf(&mut self.protocol, &[], usize::MAX)? {
           ConnBodyStatus::Complete { .. } => {
             return Poll::Ready(Ok(SharedBodyChunk::Complete));
           }
@@ -1008,10 +1014,10 @@ where
         continue;
       }
 
-      let parse_read = read.min(limit);
       match body_status_from_buf(
         &mut self.protocol,
-        &scratch.read_buf[..parse_read],
+        &scratch.read_buf[..read],
+        limit,
       )? {
         ConnBodyStatus::Chunk {
           offset,
@@ -1027,28 +1033,18 @@ where
           return Poll::Ready(Ok(SharedBodyChunk::Chunk(result)));
         }
         ConnBodyStatus::Complete { consumed } => {
-          if consumed < parse_read {
+          if consumed < read {
             self
               .buffered
-              .extend_from_slice(&scratch.read_buf[consumed..parse_read]);
-          }
-          if parse_read < read {
-            self
-              .buffered
-              .extend_from_slice(&scratch.read_buf[parse_read..read]);
+              .extend_from_slice(&scratch.read_buf[consumed..read]);
           }
           return Poll::Ready(Ok(SharedBodyChunk::Complete));
         }
         ConnBodyStatus::Partial { consumed } => {
-          if consumed < parse_read {
+          if consumed < read {
             self
               .buffered
-              .extend_from_slice(&scratch.read_buf[consumed..parse_read]);
-          }
-          if parse_read < read {
-            self
-              .buffered
-              .extend_from_slice(&scratch.read_buf[parse_read..read]);
+              .extend_from_slice(&scratch.read_buf[consumed..read]);
           }
         }
       }
@@ -1613,8 +1609,11 @@ fn unexpected_eof() -> Error {
 fn body_status_from_buf(
   protocol: &mut Protocol,
   buf: &[u8],
+  limit: usize,
 ) -> Result<ConnBodyStatus, Error> {
-  let status = protocol.body_chunk(buf).map_err(protocol_error)?;
+  let status = protocol
+    .body_chunk_limited(buf, limit)
+    .map_err(protocol_error)?;
   Ok(match status {
     BodyStatus::Chunk { bytes, consumed } => ConnBodyStatus::Chunk {
       offset: consumed - bytes.len(),
@@ -2382,6 +2381,154 @@ mod tests {
     ])
     .await?;
     assert_eq!(body, b"abcdefghijklmnopqrstuvwxyz");
+    Ok(())
+  }
+
+  // Reads a request body through `poll_read_body_chunk_limited_with`. The
+  // client side stays open, so a parser that never makes progress would hang
+  // rather than fail: the timeout turns that regression into a test failure.
+  async fn read_limited_body(
+    request: &[u8],
+    limit: usize,
+    split_at: Option<usize>,
+  ) -> TestResult<Result<Vec<u8>, Error>> {
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let mut conn = SharedConn::new(server);
+    let mut scratch = SharedScratch::default();
+    match split_at {
+      Some(at) => {
+        client.write_all(&request[..at]).await?;
+        client.flush().await?;
+        let rest = request[at..].to_vec();
+        tokio::spawn(async move {
+          tokio::task::yield_now().await;
+          client.write_all(&rest).await.unwrap();
+          // Keep the connection open after the body.
+          std::future::pending::<()>().await;
+        });
+      }
+      None => client.write_all(request).await?,
+    }
+    let read = async {
+      std::future::poll_fn(|cx| {
+        conn.poll_next_request_with(cx, &mut scratch, |request| request.body)
+      })
+      .await?
+      .unwrap();
+      let mut body = Vec::new();
+      loop {
+        match std::future::poll_fn(|cx| {
+          conn.poll_read_body_chunk_limited_with(
+            cx,
+            &mut scratch,
+            limit,
+            |chunk| chunk.to_vec(),
+          )
+        })
+        .await?
+        {
+          SharedBodyChunk::Chunk(chunk) => {
+            assert!(chunk.len() <= limit);
+            body.extend_from_slice(&chunk);
+          }
+          SharedBodyChunk::Complete => return Ok(body),
+        }
+      }
+    };
+    let result: Result<Vec<u8>, Error> =
+      tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("body read hung");
+    Ok(result)
+  }
+
+  const CHUNKED_HEAD: &[u8] =
+    b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+  fn chunked_request(tail: &[u8]) -> Vec<u8> {
+    [CHUNKED_HEAD, tail].concat()
+  }
+
+  #[tokio::test]
+  async fn shared_conn_chunked_body_small_read_limit() -> TestResult<()> {
+    let cases: &[(&[u8], &[u8])] = &[
+      (b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", b"abcde"),
+      // Multi-digit sizes, upper and lower case.
+      (
+        b"1A\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n",
+        b"abcdefghijklmnopqrstuvwxyz",
+      ),
+      (b"a\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
+      // Chunk extensions.
+      (b"3;ext=1\r\nabc\r\n0;last\r\n\r\n", b"abc"),
+      // Trailers.
+      (b"3\r\nabc\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n", b"abc"),
+      // Empty body.
+      (b"0\r\n\r\n", b""),
+    ];
+    for limit in [1, 2, 3] {
+      for (tail, expected) in cases {
+        let request = chunked_request(tail);
+        let body = read_limited_body(&request, limit, None).await?.unwrap();
+        assert_eq!(&body, expected, "limit {limit}, {tail:?}");
+      }
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn shared_conn_chunked_body_small_read_limit_split_reads()
+  -> TestResult<()> {
+    let tail: &[u8] =
+      b"1A;x=y\r\nabcdefghijklmnopqrstuvwxyz\r\n3\r\nabc\r\n0\r\nX-A: 1\r\n\r\n";
+    let request = chunked_request(tail);
+    for limit in [1, 2, 3] {
+      // Split inside the size line, inside the extension, inside the data,
+      // inside the CRLFs and inside the trailers.
+      for offset in 0..tail.len() {
+        let at = CHUNKED_HEAD.len() + offset;
+        let body = read_limited_body(&request, limit, Some(at)).await?.unwrap();
+        assert_eq!(
+          body, b"abcdefghijklmnopqrstuvwxyzabc",
+          "limit {limit}, split {offset}"
+        );
+      }
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn shared_conn_content_length_body_small_read_limit() -> TestResult<()>
+  {
+    let request =
+      b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+    for limit in [1, 2, 3] {
+      let body = read_limited_body(request, limit, None).await?.unwrap();
+      assert_eq!(body, b"hello");
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn shared_conn_chunked_body_small_read_limit_keeps_line_cap()
+  -> TestResult<()> {
+    // A chunk-size line that never ends must still be rejected, not buffered
+    // without bound.
+    let mut tail = vec![b'a'; 8192];
+    tail.extend_from_slice(b"\r\n");
+    let request = chunked_request(&tail);
+    for limit in [1, 3] {
+      let result = read_limited_body(&request, limit, None).await?;
+      assert!(
+        matches!(result, Err(Error::Parse(_))),
+        "limit {limit}: {result:?}"
+      );
+    }
+    // Same, but the line never ends and the peer keeps the socket open.
+    let tail = vec![b'a'; 8192];
+    let request = chunked_request(&tail);
+    let result = read_limited_body(&request, 1, None).await?;
+    assert!(matches!(result, Err(Error::Parse(_))), "{result:?}");
     Ok(())
   }
 
