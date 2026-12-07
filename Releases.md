@@ -5,6 +5,72 @@ https://github.com/theende/ende/releases
 
 We also have one-line install commands at: https://ende.sh
 
+### 2026.12.07 / 2026.12.07
+
+- Merge pull request #19 from theende/ende_lock_v2026.12.01
+- feat(core): let extensions clone their objects natively
+- feat(desktop): pin the update signing key at build time
+- fix(canvas): limit image sizes and honour crops that start at 0
+- fix(cli): ask in plain lines when the terminal reports no size
+- fix(cli): reject values the parser would otherwise ignore
+- fix(cli): return errors for malformed server replies, arguments and paths
+- fix(cli): stop changing the environment after threads have started
+- fix(core): check cppgc tags and downcast resources without layout casts
+- fix(core): don't trust script names user code chooses
+- fix(core): keep transferred buffers with the isolate they're sent to
+- fix(core): let V8 own the tick, immediate and timer buffers
+- fix(core): look up external pointers in a per-thread handle table
+- fix(core): refuse to snapshot a runtime with pending immediates
+- fix(core): throw instead of aborting on unusual values from JS
+- fix(cron): reject schedules that never fire and drop jobs safely
+- fix(crypto): keep key data in CryptoKey and clone keys natively
+- fix(crypto): validate CryptoKey clone data and JWK private members
+- fix(desktop): keep the update ops away from user code
+- fix(errors): show source lines only from files the program may read
+- fix(fetch): keep a Request's internal state out of user code's reach
+- fix(fetch): keep the rest of a Request's internal state private
+- fix(ffi): turn bad callback results, void parameters and throwing getters into
+  errors
+- fix(fs): change only paths the permission check approved
+- fix(fs): describe and list only the path the permission check approved
+- fix(fs): don't let rename or copyFile move denied files somewhere readable
+- fix(fs): don't pass AT_SYMLINK_NOFOLLOW_ANY where older macOS refuses it
+- fix(fs): on Windows, act only on paths the permission check approved
+- fix(fs): on Windows, change only paths the permission check approved
+- fix(fs): on Windows, check what sandboxed code renames and links
+- fix(fs): read only the file the permission check approved
+- fix(fs): watchFs reports only paths the program may read
+- fix(fs): write only to the file the permission check approved
+- fix(http): check what the serve ops get, and keep Response internals private
+- fix(http): close the request before committing a native response
+- fix(http): manage native responses with the garbage collector
+- fix(http_h1): apply the read limit to body data, not chunk framing
+- fix(lint): run lint plugins with no permissions
+- fix(lsp): handle out-of-range edits, invalid URIs and odd requests without
+  crashing
+- fix(modules): load only the file the permission check approved
+- fix(permissions): check the path an op opens, and keep deny rules on symlinks
+- fix(permissions): imports from outside the project folder need read access
+- fix(permissions): judge files the error printer and imports open where they
+  are
+- fix(permissions): keep sandbox grants from being reshaped by moves
+- fix(permissions): keep the labelled-write guard when its lock is poisoned
+- fix(permissions): on Windows, name a path in errors as it was written
+- fix(process): free the Windows stdio buffer with its allocation layout
+- fix(process): release Windows stdio handles on every spawn path
+- fix(runtime): check op_desktop_init's arguments and run it once
+- fix(runtime): give user code its own frozen view of the internals
+- fix(runtime): keep removed ops off the user-visible ops object
+- fix(serde_v8): stop V8Slice and JsBuffer from being cloned
+- fix(serde_v8): stop detached buffers and partial slices from sharing bytes
+- fix(telemetry): handle negative or infinite span times
+- fix(web): bound inspect indentation and CSS function nesting
+- fix(web): cap ImageData sizes and allocate them fallibly
+- fix(web): decode base64 without referencing uninitialized memory
+- fix(webgpu): check write bounds, detached buffers and finished encoders
+- fix(webgpu): check writeBuffer sizes and buffer kinds as the spec requires
+- fix(websocket): error instead of aborting when sending on a closed socket
+
 ### 2026.12.01 / 2026.12.01
 
 - feat(auth): send auth tokens only to the host they name
