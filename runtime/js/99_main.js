@@ -116,6 +116,7 @@ const {
 } = core.loadExtScript("ext:ende_web/01_dom_exception.js");
 import {
   assertGlobalReceiver,
+  registerCryptoBrand,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,
 } from "ext:runtime/98_global_scope_shared.js";
@@ -1129,6 +1130,7 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
     ObjectPreventExtensions(ops);
 
     performance.setTimeOrigin();
+    registerCryptoBrand();
     globalThis_ = globalThis;
 
     // Remove bootstrapping data from the global scope. Lazy-loaded IIFE
@@ -1251,6 +1253,7 @@ function bootstrapWorkerRuntime(
     ObjectPreventExtensions(ops);
 
     performance.setTimeOrigin();
+    registerCryptoBrand();
     globalThis_ = globalThis;
 
     // Remove bootstrapping data from the global scope. Lazy-loaded IIFE

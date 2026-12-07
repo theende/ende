@@ -103,13 +103,12 @@ pub enum RustRawKeyData {
   Public(Uint8Array),
 }
 
-/// Owned WebCrypto key material, wrapped by a V8 garbage-collected handle
-/// ([`crate::key_store::CryptoKeyHandle`]).
+/// Owned WebCrypto key material, held by the `CryptoKey` that owns it.
 ///
 /// This mirrors [`V8RawKeyData`], but owns its bytes (rather than borrowing a
-/// `JsBuffer`) so the key material can live in Rust - held alive by the cppgc
-/// handle that JavaScript stores on the `CryptoKey` - instead of being
-/// serialized back to JavaScript and passed to every operation.
+/// `JsBuffer`) so the key material can live in Rust, inside the `CryptoKey`,
+/// instead of being serialized back to JavaScript and passed to every
+/// operation.
 ///
 /// The `Raw` variant is key material that is stored verbatim (e.g.
 /// Ed25519/X25519/X448/ML-KEM public key bytes) and carries no `secret`/

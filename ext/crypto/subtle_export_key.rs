@@ -26,6 +26,7 @@ use crate::crypto_key::CryptoKeyType;
 use crate::ed25519::export_pkcs8_ed25519;
 use crate::ed25519::export_spki_ed25519;
 use crate::ed25519::jwk_x_ed25519;
+use crate::make_key::put;
 use crate::mldsa::mldsa_export_pkcs8;
 use crate::mldsa::mldsa_export_spki;
 use crate::mldsa::mldsa_from_seed;
@@ -205,16 +206,17 @@ fn jwk_to_object<'s>(
   if let Some(v) = jwk.priv_field.as_deref() {
     set_str(scope, obj, b"priv", v);
   }
-  let arr = v8::Array::new(scope, jwk.key_ops.len() as i32);
-  for (i, op) in jwk.key_ops.iter().enumerate() {
-    let s = v8::String::new(scope, op).unwrap();
-    arr.set_index(scope, i as u32, s.into());
-  }
+  let ops: Vec<v8::Local<v8::Value>> = jwk
+    .key_ops
+    .iter()
+    .map(|op| v8::String::new(scope, op).unwrap().into())
+    .collect();
+  let arr = v8::Array::new_with_elements(scope, &ops);
   let key_ops_key = key_intern(scope, b"key_ops");
-  obj.set(scope, key_ops_key.into(), arr.into());
+  put(scope, obj, key_ops_key, arr.into());
   let ext_key = key_intern(scope, b"ext");
   let ext_val = v8::Boolean::new(scope, jwk.ext);
-  obj.set(scope, ext_key.into(), ext_val.into());
+  put(scope, obj, ext_key, ext_val.into());
   obj
 }
 
@@ -226,7 +228,7 @@ fn set_str<'s>(
 ) {
   let key = key_intern(scope, field);
   let v = v8::String::new(scope, value).unwrap();
-  obj.set(scope, key.into(), v.into());
+  put(scope, obj, key, v.into());
 }
 
 fn key_intern<'s>(

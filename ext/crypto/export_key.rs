@@ -110,7 +110,7 @@ pub enum ExportKeyResult {
 
 /// Rust-side entry that accepts an already-`RawKeyData` and dispatches
 /// per algorithm. Used by `getPublicKey` where the key material is owned
-/// by Rust (the `CryptoKeyHandle` lives in the cppgc heap).
+/// by Rust (it lives in the `CryptoKey`).
 pub fn export_key_with_raw(
   opts: ExportKeyOptions,
   key_data: &crate::shared::RawKeyData,

@@ -156,21 +156,19 @@ impl Crypto {
     Ok(typed_array)
   }
 
-  /// `Crypto.registerSymbols(webidlBrand, kKeyObject)` — internal static
-  /// method called by the crypto module bootstrap to hand the WebIDL brand
-  /// symbol (a private of `ext:ende_webidl/00_webidl.js`) and the
-  /// `kKeyObject` symbol (a private of `00_crypto.js`) over to the crypto cppgc
-  /// methods, which need them to brand every freshly-constructed
-  /// `CryptoKey`. Idempotent and effect-only; returns `true` on success.
+  /// `Crypto.registerSymbols(webidlBrand)` — internal static method called
+  /// by the crypto module bootstrap to hand the WebIDL brand symbol (a
+  /// private of `ext:ende_webidl/00_webidl.js`) over to the crypto cppgc
+  /// methods, which need it to brand every freshly-constructed `CryptoKey`.
+  /// Idempotent and effect-only; returns `true` on success.
   #[fast]
   #[rename("registerSymbols")]
   #[static_method]
   fn register_symbols<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     webidl_brand: v8::Local<'s, v8::Value>,
-    k_key_object: v8::Local<'s, v8::Value>,
   ) -> bool {
-    crate::make_key::register_symbols(scope, webidl_brand, k_key_object)
+    crate::make_key::register_symbols(scope, webidl_brand)
   }
 
   #[rename("randomUUID")]

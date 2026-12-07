@@ -147,8 +147,8 @@ impl SubtleCrypto {
   /// `additionalData`) is done by the `SubtleEncryptParams`
   /// `WebIdlConverter`; the `SubtleKey` `WebIdlConverter` snapshots the
   /// `CryptoKey` slots (`algorithm.name`, `algorithm.length`,
-  /// `algorithm.hash`, `usages`, `type`, and the underlying
-  /// [`crate::key_store::CryptoKeyHandle`] data) so the dispatch can run
+  /// `algorithm.hash`, `usages`, `type`, and the key material, all read from
+  /// the key's Rust state) so the dispatch can run
   /// off the v8 stack inside `spawn_blocking`.
   #[required(3)]
   #[arraybuffer]

@@ -357,59 +357,18 @@ fn read_required_public_key<'a, 'b>(
   };
   let cryptokey: &CryptoKey = &key_ptr;
 
-  let algorithm_name = cryptokey.algorithm_name(scope).ok_or_else(|| {
-    WebIdlError::other(
-      prefix.clone(),
-      context.borrowed(),
-      JsErrorBox::type_error("CryptoKey.algorithm.name is not a string"),
-    )
-  })?;
-
-  let usages = cryptokey.usages_as_vec(scope).ok_or_else(|| {
-    WebIdlError::other(
-      prefix.clone(),
-      context.borrowed(),
-      JsErrorBox::type_error("CryptoKey.usages has been tampered with"),
-    )
-  })?;
-  let Some(handle_ptr) = cryptokey.key_handle(scope) else {
-    return Err(WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error("CryptoKey handle has been tampered with"),
-    ));
-  };
-  let raw = handle_ptr.data().clone();
-  let algorithm_named_curve = read_algorithm_named_curve(scope, cryptokey);
+  let alg = cryptokey.algorithm_dict();
 
   Ok(SubtleKey {
-    algorithm_name,
+    algorithm_name: alg.name.clone(),
     algorithm_length: None,
     algorithm_hash: None,
-    algorithm_named_curve,
-    usages,
+    algorithm_named_curve: alg.named_curve.clone(),
+    usages: cryptokey.usage_names().to_vec(),
     key_type: cryptokey.key_type(),
     extractable: cryptokey.extractable_(),
-    raw,
+    raw: cryptokey.data().clone(),
   })
-}
-
-fn read_algorithm_named_curve<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  key: &CryptoKey,
-) -> Option<String> {
-  let alg = key.algorithm_local(scope)?;
-  let key_v8 = v8::String::new_from_one_byte(
-    scope,
-    b"namedCurve",
-    v8::NewStringType::Internalized,
-  )?;
-  let val = alg.get(scope, key_v8.into())?;
-  if val.is_undefined() || val.is_null() {
-    return None;
-  }
-  let s = val.to_string(scope)?;
-  Some(s.to_rust_string_lossy(scope))
 }
 
 const SUPPORTED_NAMED_CURVES: &[&str] = &["P-256", "P-384", "P-521"];

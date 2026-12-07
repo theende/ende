@@ -1,51 +1,108 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
-//! Structured-clone support for `CryptoKey`: rebuilds a key from the
-//! snapshot produced by the host-object brand callback.
+//! Structured-clone support for `CryptoKey`.
+//!
+//! A key is written natively (see `ende_core::NativeCloneHandler`): the
+//! bytes are built from the key's Rust state and read back by Rust, so no
+//! property or function of a key gives its material to script, and clone
+//! data can't be written from script. The bytes are still checked against
+//! the shapes the constructors in this crate can produce
+//! ([`validate_key_shape`]) before a key is rebuilt.
 
-use deno_error::JsErrorBox;
+use ende_core::NativeCloneHandler;
+use ende_core::OpState;
+use ende_core::cppgc::try_unwrap_cppgc_object;
+use ende_core::register_native_clone_handler;
 use ende_core::v8;
 
 use crate::CryptoError;
+use crate::crypto_key::CryptoKey;
+use crate::crypto_key::CryptoKeyType;
 use crate::make_key::AlgorithmDict;
 use crate::make_key::make_crypto_key;
 use crate::shared::RawKeyData;
 
-fn type_error(msg: String) -> CryptoError {
-  CryptoError::Other(JsErrorBox::type_error(msg))
+/// The handler's id in serialized bytes.
+const CRYPTO_KEY_CLONE_ID: u32 = 1;
+
+/// Registers how a `CryptoKey` is cloned. Called from the extension's
+/// `state` hook.
+pub fn register(state: &mut OpState) {
+  register_native_clone_handler(
+    state,
+    NativeCloneHandler {
+      id: CRYPTO_KEY_CLONE_ID,
+      is_instance,
+      write,
+      read,
+    },
+  );
 }
 
-/// Body of `CryptoKey.fromCloneData(data)` — invoked by the JS
-/// `registerCloneableResource("CryptoKey", ...)` callback to resurrect a
-/// `CryptoKey` from the snapshot produced by the host-object brand
-/// callback in [`crate::make_key`]. The snapshot has shape
-/// `{ type: "CryptoKey", keyType, extractable, usages, algorithm, keyData }`.
-pub fn from_clone_data<'s>(
+fn is_instance<'s>(
   scope: &mut v8::PinScope<'s, '_>,
-  data: v8::Local<'s, v8::Value>,
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
-  let obj = v8::Local::<v8::Object>::try_from(data).map_err(|_| {
-    CryptoError::Other(JsErrorBox::type_error("Clone data must be an object"))
-  })?;
-  let key_type_str = read_string_member(scope, obj, b"keyType")
-    .ok_or_else(|| type_error("Missing keyType".to_string()))?;
-  let key_type = match key_type_str.as_str() {
-    "public" => crate::crypto_key::CryptoKeyType::Public,
-    "private" => crate::crypto_key::CryptoKeyType::Private,
-    "secret" => crate::crypto_key::CryptoKeyType::Secret,
-    _ => return Err(type_error("Invalid keyType".to_string())),
-  };
-  let extractable =
-    read_bool_member(scope, obj, b"extractable").unwrap_or(true);
-  let usages_strs =
-    read_string_array(scope, obj, b"usages").unwrap_or_default();
-  let alg_name = read_algorithm_name(scope, obj)
-    .ok_or_else(|| type_error("Missing algorithm.name".to_string()))?;
-  let alg = build_algorithm_dict_from_v8(scope, obj, &alg_name);
-  let raw = read_key_data_from_v8(scope, obj)?;
-  validate_key_shape(key_type, &usages_strs, &alg, &raw)?;
-  let usages: Vec<&str> = usages_strs.iter().map(String::as_str).collect();
-  Ok(make_crypto_key(
+  object: v8::Local<'s, v8::Object>,
+) -> bool {
+  try_unwrap_cppgc_object::<CryptoKey>(scope, object.into()).is_some()
+}
+
+fn write<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  object: v8::Local<'s, v8::Object>,
+) -> Option<Vec<u8>> {
+  let key = try_unwrap_cppgc_object::<CryptoKey>(scope, object.into())?;
+  let mut w = Writer::default();
+  w.u8(match key.key_type() {
+    CryptoKeyType::Public => 0,
+    CryptoKeyType::Private => 1,
+    CryptoKeyType::Secret => 2,
+  });
+  w.u8(u8::from(key.extractable_()));
+  w.u32(u32::try_from(key.usage_names().len()).ok()?);
+  for usage in key.usage_names() {
+    w.bytes(usage.as_bytes());
+  }
+  let alg = key.algorithm_dict();
+  w.bytes(alg.name.as_bytes());
+  w.opt_u32(alg.length);
+  w.opt_bytes(alg.hash_name.as_deref().map(str::as_bytes));
+  w.opt_bytes(alg.named_curve.as_deref().map(str::as_bytes));
+  w.opt_u32(alg.modulus_length);
+  w.opt_bytes(alg.public_exponent.as_deref());
+  match key.data() {
+    RawKeyData::Raw(d) => {
+      w.u8(0);
+      w.bytes(d);
+    }
+    RawKeyData::Secret(d) => {
+      w.u8(1);
+      w.bytes(d);
+    }
+    RawKeyData::Private(d) => {
+      w.u8(2);
+      w.bytes(d);
+    }
+    RawKeyData::Public(d) => {
+      w.u8(3);
+      w.bytes(d);
+    }
+    RawKeyData::SeededPrivate { seed, private_key } => {
+      w.u8(4);
+      w.opt_bytes(seed.as_deref());
+      w.bytes(private_key);
+    }
+  }
+  Some(w.0)
+}
+
+fn read<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  bytes: &[u8],
+) -> Option<v8::Local<'s, v8::Object>> {
+  let (key_type, extractable, usages, alg, raw) = decode(bytes)?;
+  validate_key_shape(key_type, &usages, &alg, &raw).ok()?;
+  let usages: Vec<&str> = usages.iter().map(String::as_str).collect();
+  Some(make_crypto_key(
     scope,
     key_type,
     extractable,
@@ -53,6 +110,143 @@ pub fn from_clone_data<'s>(
     alg,
     raw,
   ))
+}
+
+#[derive(Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+  fn u8(&mut self, v: u8) {
+    self.0.push(v);
+  }
+
+  fn u32(&mut self, v: u32) {
+    self.0.extend_from_slice(&v.to_le_bytes());
+  }
+
+  fn bytes(&mut self, v: &[u8]) {
+    // Lengths of key material and names are far below 4 GiB.
+    self.u32(v.len() as u32);
+    self.0.extend_from_slice(v);
+  }
+
+  fn opt_u32(&mut self, v: Option<u32>) {
+    self.u8(u8::from(v.is_some()));
+    if let Some(v) = v {
+      self.u32(v);
+    }
+  }
+
+  fn opt_bytes(&mut self, v: Option<&[u8]>) {
+    self.u8(u8::from(v.is_some()));
+    if let Some(v) = v {
+      self.bytes(v);
+    }
+  }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+  fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    let (head, tail) = self.0.split_at_checked(n)?;
+    self.0 = tail;
+    Some(head)
+  }
+
+  fn u8(&mut self) -> Option<u8> {
+    Some(self.take(1)?[0])
+  }
+
+  fn flag(&mut self) -> Option<bool> {
+    match self.u8()? {
+      0 => Some(false),
+      1 => Some(true),
+      _ => None,
+    }
+  }
+
+  fn u32(&mut self) -> Option<u32> {
+    Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+  }
+
+  fn bytes(&mut self) -> Option<&'a [u8]> {
+    let len = self.u32()? as usize;
+    self.take(len)
+  }
+
+  fn string(&mut self) -> Option<String> {
+    String::from_utf8(self.bytes()?.to_vec()).ok()
+  }
+
+  fn opt_u32(&mut self) -> Option<Option<u32>> {
+    if self.flag()? {
+      Some(Some(self.u32()?))
+    } else {
+      Some(None)
+    }
+  }
+
+  fn opt_string(&mut self) -> Option<Option<String>> {
+    if self.flag()? {
+      Some(Some(self.string()?))
+    } else {
+      Some(None)
+    }
+  }
+
+  fn opt_bytes(&mut self) -> Option<Option<Vec<u8>>> {
+    if self.flag()? {
+      Some(Some(self.bytes()?.to_vec()))
+    } else {
+      Some(None)
+    }
+  }
+}
+
+type KeyParts = (CryptoKeyType, bool, Vec<String>, AlgorithmDict, RawKeyData);
+
+fn decode(bytes: &[u8]) -> Option<KeyParts> {
+  let mut r = Reader(bytes);
+  let key_type = match r.u8()? {
+    0 => CryptoKeyType::Public,
+    1 => CryptoKeyType::Private,
+    2 => CryptoKeyType::Secret,
+    _ => return None,
+  };
+  let extractable = r.flag()?;
+  let usage_count = r.u32()? as usize;
+  // Each usage takes at least its length prefix.
+  if usage_count > r.0.len() / 4 {
+    return None;
+  }
+  let mut usages = Vec::with_capacity(usage_count);
+  for _ in 0..usage_count {
+    usages.push(r.string()?);
+  }
+  let alg = AlgorithmDict {
+    name: r.string()?,
+    length: r.opt_u32()?,
+    hash_name: r.opt_string()?,
+    named_curve: r.opt_string()?,
+    modulus_length: r.opt_u32()?,
+    public_exponent: r.opt_bytes()?,
+  };
+  let raw = match r.u8()? {
+    0 => RawKeyData::Raw(r.bytes()?.into()),
+    1 => RawKeyData::Secret(r.bytes()?.into()),
+    2 => RawKeyData::Private(r.bytes()?.into()),
+    3 => RawKeyData::Public(r.bytes()?.into()),
+    4 => RawKeyData::SeededPrivate {
+      seed: r.opt_bytes()?.map(Vec::into_boxed_slice),
+      private_key: r.bytes()?.into(),
+    },
+    _ => return None,
+  };
+  if !r.0.is_empty() {
+    return None;
+  }
+  Some((key_type, extractable, usages, alg, raw))
 }
 
 fn data_error(msg: &str) -> CryptoError {
@@ -147,11 +341,14 @@ fn validate_key_shape(
         _ => true,
       }
     }
-    // Generated public keys carry the private key's data, so both variants
-    // are accepted for either key type.
-    (Family::Rsa, RawKeyData::Private(_) | RawKeyData::Public(_)) => true,
-    (Family::Ec, RawKeyData::Private(_) | RawKeyData::Public(_)) => {
-      is_ec_curve(alg)
+    // A public key holds only public data, a private key private data.
+    (Family::Rsa, RawKeyData::Private(_)) => key_type == T::Private,
+    (Family::Rsa, RawKeyData::Public(_)) => key_type == T::Public,
+    (Family::Ec, RawKeyData::Private(_)) => {
+      key_type == T::Private && is_ec_curve(alg)
+    }
+    (Family::Ec, RawKeyData::Public(_)) => {
+      key_type == T::Public && is_ec_curve(alg)
     }
     (
       Family::Okp(len),
@@ -189,204 +386,4 @@ fn is_ml_dsa(name: &str) -> bool {
 
 fn is_slh_dsa(name: &str) -> bool {
   crate::slhdsa::variant_from_name(name).is_some()
-}
-
-fn read_string_member<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-  field: &[u8],
-) -> Option<String> {
-  let key = v8::String::new_from_one_byte(
-    scope,
-    field,
-    v8::NewStringType::Internalized,
-  )?;
-  let v = obj.get(scope, key.into())?;
-  if v.is_undefined() || v.is_null() {
-    return None;
-  }
-  Some(v.to_rust_string_lossy(scope))
-}
-
-fn read_bool_member<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-  field: &[u8],
-) -> Option<bool> {
-  let key = v8::String::new_from_one_byte(
-    scope,
-    field,
-    v8::NewStringType::Internalized,
-  )?;
-  let v = obj.get(scope, key.into())?;
-  if v.is_undefined() || v.is_null() {
-    return None;
-  }
-  Some(v.boolean_value(scope))
-}
-
-fn read_string_array<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-  field: &[u8],
-) -> Option<Vec<String>> {
-  let key = v8::String::new_from_one_byte(
-    scope,
-    field,
-    v8::NewStringType::Internalized,
-  )?;
-  let v = obj.get(scope, key.into())?;
-  let arr = v8::Local::<v8::Array>::try_from(v).ok()?;
-  let len = arr.length();
-  let mut out = Vec::with_capacity(len as usize);
-  for i in 0..len {
-    let item = arr.get_index(scope, i)?;
-    let s = item.to_string(scope)?;
-    out.push(s.to_rust_string_lossy(scope));
-  }
-  Some(out)
-}
-
-fn read_algorithm_name<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-) -> Option<String> {
-  let k = v8::String::new_from_one_byte(
-    scope,
-    b"algorithm",
-    v8::NewStringType::Internalized,
-  )?;
-  let v = obj.get(scope, k.into())?;
-  let alg = v8::Local::<v8::Object>::try_from(v).ok()?;
-  read_string_member(scope, alg, b"name")
-}
-
-fn build_algorithm_dict_from_v8<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-  name: &str,
-) -> AlgorithmDict {
-  let mut dict = AlgorithmDict::new(name);
-  let alg_key = v8::String::new(scope, "algorithm").unwrap();
-  if let Some(alg_val) = obj.get(scope, alg_key.into())
-    && let Ok(alg_obj) = v8::Local::<v8::Object>::try_from(alg_val)
-  {
-    let length_key = v8::String::new(scope, "length").unwrap();
-    if let Some(l) = alg_obj.get(scope, length_key.into()).and_then(|v| {
-      if v.is_undefined() {
-        None
-      } else {
-        v.uint32_value(scope)
-      }
-    }) {
-      dict.length = Some(l);
-    }
-    let curve_key = v8::String::new(scope, "namedCurve").unwrap();
-    if let Some(s) = alg_obj.get(scope, curve_key.into()).and_then(|v| {
-      if v.is_undefined() {
-        None
-      } else {
-        Some(v.to_rust_string_lossy(scope))
-      }
-    }) {
-      dict.named_curve = Some(s);
-    }
-    let hash_key = v8::String::new(scope, "hash").unwrap();
-    if let Some(h) = alg_obj.get(scope, hash_key.into())
-      && !h.is_undefined()
-      && !h.is_null()
-    {
-      let h_name = if h.is_string() {
-        Some(h.to_rust_string_lossy(scope))
-      } else {
-        v8::Local::<v8::Object>::try_from(h).ok().and_then(|ho| {
-          let nk = v8::String::new(scope, "name").unwrap();
-          ho.get(scope, nk.into())
-            .map(|nv| nv.to_rust_string_lossy(scope))
-        })
-      };
-      dict.hash_name = h_name;
-    }
-    let ml_key = v8::String::new(scope, "modulusLength").unwrap();
-    if let Some(ml) = alg_obj.get(scope, ml_key.into()).and_then(|v| {
-      if v.is_undefined() {
-        None
-      } else {
-        v.uint32_value(scope)
-      }
-    }) {
-      dict.modulus_length = Some(ml);
-    }
-    let pe_key = v8::String::new(scope, "publicExponent").unwrap();
-    if let Some(pe) = alg_obj.get(scope, pe_key.into())
-      && let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(pe)
-    {
-      let mut out = vec![0u8; view.byte_length()];
-      let n = view.copy_contents(&mut out);
-      out.truncate(n);
-      dict.public_exponent = Some(out);
-    }
-  }
-  dict
-}
-
-fn read_key_data_from_v8<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-) -> Result<RawKeyData, CryptoError> {
-  let k = v8::String::new(scope, "keyData").unwrap();
-  let v = obj
-    .get(scope, k.into())
-    .ok_or_else(|| type_error("Missing keyData".to_string()))?;
-  // Match the shape produced by `key_data_to_jsval` in `make_key.rs`:
-  // either `{ type, data }`, `{ seed, privateKey }`, or a bare
-  // `Uint8Array` for `Raw`.
-  if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(v) {
-    let mut out = vec![0u8; view.byte_length()];
-    let n = view.copy_contents(&mut out);
-    out.truncate(n);
-    return Ok(RawKeyData::Raw(out.into_boxed_slice()));
-  }
-  let data_obj = v8::Local::<v8::Object>::try_from(v)
-    .map_err(|_| type_error("keyData must be object/Uint8Array".to_string()))?;
-  if let Some(type_str) = read_string_member(scope, data_obj, b"type") {
-    let data_bytes = read_uint8array_member(scope, data_obj, b"data")
-      .ok_or_else(|| type_error("Missing keyData.data".to_string()))?;
-    let boxed = data_bytes.into_boxed_slice();
-    return Ok(match type_str.as_str() {
-      "secret" => RawKeyData::Secret(boxed),
-      "private" => RawKeyData::Private(boxed),
-      "public" => RawKeyData::Public(boxed),
-      _ => RawKeyData::Raw(boxed),
-    });
-  }
-  // SeededPrivate form.
-  let pk = read_uint8array_member(scope, data_obj, b"privateKey")
-    .ok_or_else(|| type_error("Missing keyData.privateKey".to_string()))?;
-  let seed = read_uint8array_member(scope, data_obj, b"seed");
-  Ok(RawKeyData::SeededPrivate {
-    seed: seed.map(|s| s.into_boxed_slice()),
-    private_key: pk.into_boxed_slice(),
-  })
-}
-
-fn read_uint8array_member<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
-  obj: v8::Local<'s, v8::Object>,
-  field: &[u8],
-) -> Option<Vec<u8>> {
-  let k = v8::String::new_from_one_byte(
-    scope,
-    field,
-    v8::NewStringType::Internalized,
-  )?;
-  let v = obj.get(scope, k.into())?;
-  if v.is_undefined() || v.is_null() {
-    return None;
-  }
-  let view = v8::Local::<v8::ArrayBufferView>::try_from(v).ok()?;
-  let mut out = vec![0u8; view.byte_length()];
-  let n = view.copy_contents(&mut out);
-  out.truncate(n);
-  Some(out)
 }

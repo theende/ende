@@ -14,11 +14,9 @@ const loadEncoding = () =>
 const console = core.loadExtScript("ext:ende_web/01_console.js");
 const worker = core.loadExtScript("ext:runtime/11_workers.js");
 const performance = core.loadExtScript("ext:ende_web/15_performance.js");
-// crypto is installed eagerly: evaluating 00_crypto.js at startup runs its
-// `registerCloneableResource("CryptoKey", ...)` side effect, which workers need
-// to deserialize a CryptoKey transferred via postMessage/workerData. The impl
-// is a thin cppgc port, so eager eval is cheap. `crypto.crypto` itself is a
-// getter that mints the cppgc Crypto instance lazily (see propGetterOnly below).
+// crypto is installed eagerly: the impl is a thin cppgc port, so eager eval is
+// cheap. `crypto.crypto` itself is a getter that mints the cppgc Crypto
+// instance lazily (see propGetterOnly below).
 const crypto = core.loadExtScript("ext:ende_crypto/00_crypto.js");
 const url = core.loadExtScript("ext:ende_web/00_url.js");
 const loadUrlPattern = () =>
@@ -565,8 +563,15 @@ unstableForWindowOrWorkerGlobalScope[unstableIds.rawImports] = {
   ),
 };
 
+// Brands CryptoKeys that arrive by structured clone in a realm that never
+// read `crypto.subtle`. Called when a runtime starts, not at snapshot time.
+function registerCryptoBrand() {
+  crypto.registerCryptoBrand();
+}
+
 export {
   assertGlobalReceiver,
+  registerCryptoBrand,
   selfDescriptor,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,

@@ -58,7 +58,6 @@ mod generate_key;
 mod import_key;
 mod key;
 mod key_clone;
-mod key_store;
 mod make_key;
 mod mldsa;
 mod mlkem;
@@ -130,6 +129,7 @@ ende_core::extension!(ende_crypto,
     if let Some(seed) = options.maybe_seed {
       state.put(StdRng::seed_from_u64(seed));
     }
+    key_clone::register(state);
   },
 );
 

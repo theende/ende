@@ -10,9 +10,9 @@
 // modules they delegate to. What remains in JS is bookkeeping the v8 layer
 // requires us to do outside cppgc: the privateCustomInspect decoration on
 // the three prototypes, the lazy minting of the `Crypto` / `SubtleCrypto`
-// singletons (cppgc allocations can't run at snapshot-build time), the
-// structured-clone resurrection callback, and the small `deriveBits`
-// forwarder that gives the spec-mandated `Function.length === 2`.
+// singletons (cppgc allocations can't run at snapshot-build time), and the
+// small `deriveBits` forwarder that gives the spec-mandated
+// `Function.length === 2`.
 
 (function () {
 const { core, primordials } = __bootstrap;
@@ -30,7 +30,6 @@ const {
   ObjectPrototypeIsPrototypeOf,
   SafeArrayIterator,
   StringPrototypeSlice,
-  Symbol,
   SymbolFor,
 } = primordials;
 
@@ -41,9 +40,6 @@ const { markNotSerializable } = core.loadExtScript(
 const { createFilteredInspectProxy } = core.loadExtScript(
   "ext:ende_web/01_console.js",
 );
-// Brand stamped on every CryptoKey (alongside `webidl.brand`) that carries
-// the key's raw material, see `ext/crypto/make_key.rs`.
-const kKeyObject = Symbol("kKeyObject");
 markNotSerializable(Crypto.prototype);
 markNotSerializable(SubtleCrypto.prototype);
 
@@ -105,25 +101,9 @@ ObjectDefineProperty(
 webidl.configureInterface(CryptoKey);
 applyWebIdlInterfaceShape(CryptoKey);
 
-// Structured-clone resurrection. The host-object brand stamped onto every
-// CryptoKey by `make_crypto_key` (`ext/crypto/make_key.rs`) returns a
-// snapshot with shape `{ type: "CryptoKey", keyType, extractable, usages,
-// algorithm, keyData }`; the static method `CryptoKey.fromCloneData(data)`
-// (`ext/crypto/key_clone.rs::from_clone_data`) parses the snapshot back
-// into a freshly-minted cppgc instance.
-// The hook is captured here and removed from the public class so scripts
-// cannot build keys from arbitrary clone data.
-const cryptoKeyFromCloneData = CryptoKey.fromCloneData;
-delete CryptoKey.fromCloneData;
-core.registerCloneableResource(
-  "CryptoKey",
-  (data) => {
-    // Keys built here need the brand symbols, which are otherwise only
-    // registered when `crypto.subtle` is first read in this realm.
-    getSubtleSingleton();
-    return FunctionPrototypeCall(cryptoKeyFromCloneData, CryptoKey, data);
-  },
-);
+// Structured clone of a CryptoKey is native (`ext/crypto/key_clone.rs`):
+// nothing on a key, and nothing registered here, gives its material to
+// script or builds a key from script-made data.
 
 // `SubtleCrypto.prototype.deriveBits` is a cppgc method declared with three
 // formal params (`algorithm`, `baseKey`, `length`). The op2 macro has no
@@ -247,12 +227,19 @@ applyWebIdlInterfaceShape(SubtleCrypto);
 // runtime read of `crypto.subtle` calls `getSubtleSingleton`, which also
 // stamps the `webidl.brand` symbol onto the instance so the
 // `assertBranded` checks at the top of every method body pass. The same
-// call hands `webidl.brand` and `kKeyObject` to Rust so freshly-minted
-// `CryptoKey`s carry both brands.
+// call hands `webidl.brand` to Rust so freshly-minted `CryptoKey`s carry it.
+// `registerCryptoBrand` does the same at startup, so a key received by
+// structured clone in a realm that never read `crypto.subtle` is branded too.
+// The hook is captured here and removed from the public class.
+const cryptoRegisterSymbols = Crypto.registerSymbols;
+delete Crypto.registerSymbols;
+function registerCryptoBrand() {
+  FunctionPrototypeCall(cryptoRegisterSymbols, Crypto, webidl.brand);
+}
 let subtleSingleton;
 function getSubtleSingleton() {
   if (subtleSingleton === undefined) {
-    Crypto.registerSymbols(webidl.brand, kKeyObject);
+    registerCryptoBrand();
     subtleSingleton = SubtleCrypto.create();
     subtleSingleton[webidl.brand] = webidl.brand;
   }
@@ -262,7 +249,8 @@ function getSubtleSingleton() {
 // `Crypto` is the cppgc-wrapped Rust class imported above. `getRandomValues`
 // and the `subtle` getter are implemented natively in `crypto.rs`. The normal
 // `randomUUID` path batches complete UUID strings so calls after a refill stay
-// in JS; seeded runtimes use the native method to preserve exact RNG call order.
+// in JS; seeded runtimes use the native method to preserve exact RNG call
+// order.
 const CryptoPrototype = Crypto.prototype;
 const cppgcRandomUUID = CryptoPrototype.randomUUID;
 
@@ -334,5 +322,6 @@ return {
   },
   CryptoKey,
   SubtleCrypto,
+  registerCryptoBrand,
 };
 })();

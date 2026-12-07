@@ -29,6 +29,7 @@ use crate::generate_key::generate_hmac;
 use crate::generate_key::generate_rsa;
 use crate::make_key::AlgorithmDict;
 use crate::make_key::make_crypto_key;
+use crate::make_key::put;
 use crate::shared::EcNamedCurve;
 use crate::shared::RawKeyData;
 use crate::shared::ShaHash;
@@ -288,13 +289,35 @@ impl<'a> ToV8<'a> for GenerateKeyOutput {
         );
         let obj = v8::Object::new(scope);
         let pub_k = v8::String::new(scope, "publicKey").unwrap();
-        obj.set(scope, pub_k.into(), pub_key.into());
+        put(scope, obj, pub_k, pub_key.into());
         let priv_k = v8::String::new(scope, "privateKey").unwrap();
-        obj.set(scope, priv_k.into(), priv_key.into());
+        put(scope, obj, priv_k, priv_key.into());
         Ok(obj.into())
       }
     }
   }
+}
+
+/// The public half of a generated RSA key (PKCS#1 DER), so the public key
+/// holds no private data.
+fn rsa_public_half(private_der: &[u8]) -> Result<RawKeyData, CryptoError> {
+  let private = RawKeyData::Private(private_der.into());
+  let public = private.as_rsa_public_key()?;
+  Ok(RawKeyData::Public(public.as_ref().into()))
+}
+
+/// The public half of a generated EC key (an uncompressed SEC1 point).
+fn ec_public_half(
+  curve: EcNamedCurve,
+  private_der: &[u8],
+) -> Result<RawKeyData, CryptoError> {
+  let private = RawKeyData::Private(private_der.into());
+  let point: Vec<u8> = match curve {
+    EcNamedCurve::P256 => private.as_ec_public_key_p256()?.as_bytes().to_vec(),
+    EcNamedCurve::P384 => private.as_ec_public_key_p384()?.as_bytes().to_vec(),
+    EcNamedCurve::P521 => private.as_ec_public_key_p521()?.as_bytes().to_vec(),
+  };
+  Ok(RawKeyData::Public(point.into()))
 }
 
 fn clone_alg(a: &AlgorithmDict) -> AlgorithmDict {
@@ -358,7 +381,7 @@ pub async fn run(
         algorithm: alg,
         pub_usages: pub_us,
         priv_usages: priv_us,
-        pub_raw: RawKeyData::Private(key_data.clone().into_boxed_slice()),
+        pub_raw: rsa_public_half(&key_data)?,
         priv_raw: RawKeyData::Private(key_data.into_boxed_slice()),
         extractable,
       })
@@ -389,7 +412,7 @@ pub async fn run(
         algorithm: alg,
         pub_usages: pub_us,
         priv_usages: priv_us,
-        pub_raw: RawKeyData::Private(key_data.clone().into_boxed_slice()),
+        pub_raw: ec_public_half(curve, &key_data)?,
         priv_raw: RawKeyData::Private(key_data.into_boxed_slice()),
         extractable,
       })

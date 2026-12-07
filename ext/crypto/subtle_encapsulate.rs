@@ -23,6 +23,7 @@ use ende_core::webidl::WebIdlError;
 
 use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
+use crate::make_key::put;
 use crate::mlkem::MlKemVariant;
 use crate::subtle_encrypt::extract_name_and_obj;
 use crate::subtle_key::SubtleKey;
@@ -89,14 +90,14 @@ impl<'a> ToV8<'a> for EncapsulateBitsOutput {
       v8::NewStringType::Internalized,
     )
     .ok_or_else(|| JsErrorBox::type_error("ciphertext key"))?;
-    obj.set(scope, key.into(), ciphertext.into());
+    put(scope, obj, key, ciphertext.into());
     let key = v8::String::new_from_one_byte(
       scope,
       b"sharedKey",
       v8::NewStringType::Internalized,
     )
     .ok_or_else(|| JsErrorBox::type_error("sharedKey key"))?;
-    obj.set(scope, key.into(), shared_key.into());
+    put(scope, obj, key, shared_key.into());
     Ok(obj.into())
   }
 }

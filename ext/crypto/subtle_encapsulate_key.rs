@@ -13,6 +13,7 @@ use ende_core::v8;
 
 use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
+use crate::make_key::put;
 use crate::subtle_encapsulate::SubtleEncapsulateParams;
 use crate::subtle_encapsulate::run_decapsulate_bits;
 use crate::subtle_encapsulate::run_encapsulate_bits;
@@ -46,14 +47,14 @@ impl<'a> ToV8<'a> for EncapsulateKeyOutput<'a> {
       v8::NewStringType::Internalized,
     )
     .ok_or_else(|| JsErrorBox::type_error("ciphertext"))?;
-    obj.set(scope, key1.into(), ciphertext.into());
+    put(scope, obj, key1, ciphertext.into());
     let key2 = v8::String::new_from_one_byte(
       scope,
       b"sharedKey",
       v8::NewStringType::Internalized,
     )
     .ok_or_else(|| JsErrorBox::type_error("sharedKey"))?;
-    obj.set(scope, key2.into(), self.shared_key.into());
+    put(scope, obj, key2, self.shared_key.into());
     Ok(obj.into())
   }
 }

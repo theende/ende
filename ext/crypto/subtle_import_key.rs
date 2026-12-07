@@ -1966,6 +1966,9 @@ fn read_u32_member<'s>(
   val.uint32_value(scope)
 }
 
+/// The most `key_ops` entries read from a JWK.
+const MAX_KEY_OPS: u32 = 256;
+
 fn read_string_array_member<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   obj: v8::Local<'s, v8::Object>,
@@ -1982,6 +1985,11 @@ fn read_string_array_member<'s>(
   }
   let arr = v8::Local::<v8::Array>::try_from(val).ok()?;
   let len = arr.length();
+  // Few usages are valid, so a longer list is invalid: answer with an entry
+  // no caller accepts, without reading (or reserving room for) the rest.
+  if len > MAX_KEY_OPS {
+    return Some(vec![String::new()]);
+  }
   let mut out = Vec::with_capacity(len as usize);
   for i in 0..len {
     let item = arr.get_index(scope, i)?;

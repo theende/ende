@@ -3,21 +3,22 @@
 //! WebCrypto `CryptoKey` as a cppgc-wrapped Rust object.
 //!
 //! The class identity (`CryptoKey`, `CryptoKey.prototype`) and the per-key
-//! state -- `type`, `extractable`, `algorithm`, `usages`, and the internal
-//! handle pointing at the key material in [`crate::key_store`] -- all live
-//! on this Rust struct. The JS shim only attaches the inspector hook and
-//! the structured-clone `hostObjectBrand` to the prototype/instance.
+//! state -- `type`, `extractable`, `algorithm`, `usages` and the key
+//! material -- all live on this Rust struct. The JS shim only attaches the
+//! inspector hook to the prototype. Every decision the crate makes about a
+//! key reads this Rust state, never the `algorithm` and `usages` objects
+//! script can see. Structured clone is native, see [`crate::key_clone`]:
+//! nothing on a key gives its material to script.
 
 use std::ffi::CStr;
 
 use ende_core::GarbageCollected;
-use ende_core::cppgc::UnsafePtr;
-use ende_core::cppgc::try_unwrap_cppgc_object;
 use ende_core::op2;
 use ende_core::v8;
 use ende_core::webidl::WebIdlInterfaceConverter;
 
-use crate::key_store::CryptoKeyHandle;
+use crate::make_key::AlgorithmDict;
+use crate::shared::RawKeyData;
 use crate::shared::SharedError;
 
 /// `CryptoKey.type` — the lowercase string returned by the `type` getter.
@@ -47,11 +48,12 @@ pub struct CryptoKey {
   /// The algorithm dictionary returned by the `algorithm` getter (also
   /// `SameObject`).
   algorithm: v8::Global<v8::Value>,
-  /// Opaque, JS-side wrapper carrying a cppgc-tracked
-  /// [`crate::key_store::CryptoKeyHandle`] on its `cppgc` property. Held by
-  /// reference so two `CryptoKey`s representing the two halves of a key pair
-  /// can share the same underlying key material.
-  handle: v8::Global<v8::Value>,
+  /// What `usages` and `algorithm` hold. Operations and structured clone
+  /// read these, not the objects above.
+  usage_names: Vec<String>,
+  algorithm_dict: AlgorithmDict,
+  /// The key material. No JS object refers to it.
+  data: RawKeyData,
 }
 
 impl WebIdlInterfaceConverter for CryptoKey {
@@ -104,20 +106,6 @@ impl CryptoKey {
   ) -> v8::Local<'s, v8::Value> {
     v8::Local::new(scope, &self.algorithm)
   }
-
-  /// Internal `CryptoKey.fromCloneData(data)` — reconstructs a
-  /// `CryptoKey` from the snapshot produced by the host-object brand
-  /// during structured clone. Used by the JS `registerCloneableResource`
-  /// callback.
-  #[rename("fromCloneData")]
-  #[required(1)]
-  #[static_method]
-  fn from_clone_data<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    data: v8::Local<'s, v8::Value>,
-  ) -> Result<v8::Local<'s, v8::Object>, crate::CryptoError> {
-    crate::key_clone::from_clone_data(scope, data)
-  }
 }
 
 #[allow(
@@ -133,113 +121,51 @@ impl CryptoKey {
     self.extractable
   }
 
-  /// Snapshot the `algorithm` dictionary's `.name` field as a Rust String.
-  /// Returns `None` if the slot doesn't expose a string-coercible `name`,
-  /// which on a spec-conformant `CryptoKey` cannot happen (the prototype
-  /// `algorithm` getter always yields a frozen object with a string `name`).
-  pub fn algorithm_name<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-  ) -> Option<String> {
-    let alg = v8::Local::new(scope, &self.algorithm);
-    let obj = v8::Local::<v8::Object>::try_from(alg).ok()?;
-    let key = v8::String::new_from_one_byte(
-      scope,
-      b"name",
-      v8::NewStringType::Internalized,
-    )?;
-    let val = obj.get(scope, key.into())?;
-    let s = val.to_string(scope)?;
-    Some(s.to_rust_string_lossy(scope))
+  pub fn usage_names(&self) -> &[String] {
+    &self.usage_names
   }
 
-  /// Membership test for the `usages` frozen array. Spec callers use this
-  /// to enforce the "valid usage" InvalidAccessError throw on every method
-  /// that takes a key. Returns `false` if the slot isn't an array (which
-  /// can't happen on a spec-conformant instance).
-  pub fn has_usage<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-    usage: &str,
-  ) -> bool {
-    let Some(usages) = self.usages_as_vec(scope) else {
-      return false;
-    };
-    usages.iter().any(|u| u == usage)
+  pub fn algorithm_dict(&self) -> &AlgorithmDict {
+    &self.algorithm_dict
   }
 
-  /// Materialize the `usages` frozen array as a Rust `Vec<String>`. Returns
-  /// `None` if the slot has been tampered with from JS, which can't happen
-  /// on a spec-conformant instance. Used by the [`SubtleKey`] converter so
-  /// every method that takes a key can validate its usage list in plain
-  /// Rust, off the v8 stack.
-  ///
-  /// [`SubtleKey`]: crate::subtle_key::SubtleKey
-  pub fn usages_as_vec<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-  ) -> Option<Vec<String>> {
-    let usages = v8::Local::new(scope, &self.usages);
-    let arr = v8::Local::<v8::Array>::try_from(usages).ok()?;
-    let len = arr.length();
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-      let item = arr.get_index(scope, i)?;
-      let s = item.to_string(scope)?;
-      out.push(s.to_rust_string_lossy(scope));
-    }
-    Some(out)
+  pub fn data(&self) -> &RawKeyData {
+    &self.data
   }
 
-  /// Borrow the algorithm dictionary as a v8 `Object`. Returns `None` when
-  /// the slot has been replaced from JS with a non-object, which can't
-  /// happen on a spec-conformant instance.
-  pub fn algorithm_local<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-  ) -> Option<v8::Local<'s, v8::Object>> {
-    let alg = v8::Local::new(scope, &self.algorithm);
-    v8::Local::<v8::Object>::try_from(alg).ok()
-  }
-
-  /// Unwrap the cppgc-tracked [`CryptoKeyHandle`] hidden behind the JS-side
-  /// `{ cppgc: CryptoKeyHandle }` handle object stored on this `CryptoKey`.
-  /// Returns `None` only if the handle slot has been tampered with from
-  /// JS, in which case the caller should propagate that as an
-  /// `InvalidAccessError` via [`SharedError::InvalidKeyHandle`].
-  pub fn key_handle<'s>(
-    &self,
-    scope: &mut v8::PinScope<'s, '_>,
-  ) -> Option<UnsafePtr<CryptoKeyHandle>> {
-    let handle = v8::Local::new(scope, &self.handle);
-    let obj = v8::Local::<v8::Object>::try_from(handle).ok()?;
-    let key = v8::String::new_from_one_byte(
-      scope,
-      b"cppgc",
-      v8::NewStringType::Internalized,
-    )?;
-    let cppgc_val = obj.get(scope, key.into())?;
-    try_unwrap_cppgc_object::<CryptoKeyHandle>(scope, cppgc_val)
+  /// Membership test for the usages. Spec callers use this to enforce the
+  /// "valid usage" InvalidAccessError throw on every method that takes a
+  /// key.
+  pub fn has_usage(&self, usage: &str) -> bool {
+    self.usage_names.iter().any(|u| u == usage)
   }
 }
 
 impl CryptoKey {
   /// Construct a `CryptoKey` from its slot values. Used by the Rust-side
   /// `make_crypto_key` helper that replaces the legacy JS `constructKey`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per slot of the key"
+  )]
   pub fn from_parts(
     scope: &mut v8::PinScope<'_, '_>,
     key_type: CryptoKeyType,
     extractable: bool,
     usages: v8::Local<v8::Value>,
     algorithm: v8::Local<v8::Value>,
-    handle: v8::Local<v8::Value>,
+    usage_names: Vec<String>,
+    algorithm_dict: AlgorithmDict,
+    data: RawKeyData,
   ) -> Self {
     Self {
       key_type,
       extractable,
       usages: v8::Global::new(scope, usages),
       algorithm: v8::Global::new(scope, algorithm),
-      handle: v8::Global::new(scope, handle),
+      usage_names,
+      algorithm_dict,
+      data,
     }
   }
 }

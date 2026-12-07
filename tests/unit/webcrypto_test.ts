@@ -4577,8 +4577,8 @@ Deno.test(async function importJwkPrivateFieldReadOnce() {
 
 const hostObjectBrand = Symbol.for("Deno.core.hostObject");
 
-// Rebuilds a CryptoKey from hand-written clone data, through the public
-// structured clone brand and through the registered deserializer.
+// Tries to build a CryptoKey from hand-written clone data, through the public
+// structured clone brand. No registered deserializer builds keys either.
 function keysFromCloneData(data: Record<string, unknown>): (() => unknown)[] {
   const snapshot = { type: "CryptoKey", ...data };
   // deno-lint-ignore no-explicit-any
@@ -4730,4 +4730,1079 @@ Deno.test(async function cryptoKeyEchoedThroughWorkerThatNeverUsesSubtle() {
     worker.terminate();
     URL.revokeObjectURL(url);
   }
+});
+
+// Keys keep their material in Rust. Nothing script can reach from a key gives
+// it away: not the symbol properties on the key or its prototypes, not the
+// functions behind them, and not the serialization helpers.
+
+function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const padded = value.replaceAll("-", "+").replaceAll("_", "/")
+    .padEnd(Math.ceil(value.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+}
+
+// Every byte sequence reachable from `key` through its symbol properties
+// (functions are called with the key as `this`) and through the internal
+// serialization helpers.
+function bytesReachableFrom(key: CryptoKey): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  const seen = new Set<unknown>();
+  const walk = (value: unknown, depth: number) => {
+    if (depth > 6 || value === null || seen.has(value)) return;
+    if (typeof value === "function") {
+      seen.add(value);
+      try {
+        walk(value.call(key), depth + 1);
+      } catch {
+        // Not callable that way.
+      }
+      return;
+    }
+    if (typeof value !== "object") return;
+    seen.add(value);
+    if (ArrayBuffer.isView(value)) {
+      out.push(
+        new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+      );
+      return;
+    }
+    if (value instanceof ArrayBuffer) {
+      out.push(new Uint8Array(value));
+      return;
+    }
+    for (const name of Reflect.ownKeys(value)) {
+      try {
+        walk((value as Record<string | symbol, unknown>)[name], depth + 1);
+      } catch {
+        // Unreadable property.
+      }
+    }
+  };
+  const brandSymbols = [Symbol.for("Deno.core.hostObject")];
+  for (
+    let obj: object | null = key;
+    obj !== null && obj !== Object.prototype;
+    obj = Object.getPrototypeOf(obj)
+  ) {
+    for (const sym of Object.getOwnPropertySymbols(obj)) {
+      if (sym.description === "Deno.privateCustomInspect") continue;
+      brandSymbols.push(sym);
+    }
+  }
+  for (const sym of brandSymbols) {
+    // deno-lint-ignore no-explicit-any
+    walk((key as any)[sym], 0);
+  }
+  // deno-lint-ignore no-explicit-any
+  const ende = (globalThis as any).Ende;
+  const core = ende?.[ende?.internal]?.core;
+  try {
+    const serialized = core?.serialize?.(key);
+    if (serialized) walk(serialized, 0);
+  } catch {
+    // Refusing to serialize is fine.
+  }
+  const deserializers = core?.getCloneableDeserializers?.();
+  if (deserializers) {
+    walk(deserializers.CryptoKey, 0);
+    for (const fn of Object.values(deserializers)) {
+      if (typeof fn !== "function") continue;
+      try {
+        walk(fn({ type: "CryptoKey" }), 0);
+      } catch {
+        // Not a key deserializer.
+      }
+    }
+  }
+  return out;
+}
+
+function assertNoneContain(chunks: Uint8Array[], needle: Uint8Array) {
+  assert(needle.length >= 16);
+  for (const chunk of chunks) {
+    assert(
+      !containsBytes(chunk, needle),
+      "key material is reachable from the key",
+    );
+  }
+}
+
+Deno.test("key material of a non-extractable secret key is not reachable", async () => {
+  const bytes = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 3) & 0xff);
+  const cases: [AlgorithmIdentifier | HmacImportParams, KeyUsage[]][] = [
+    [{ name: "HMAC", hash: "SHA-256" }, ["sign", "verify"]],
+    [{ name: "AES-GCM" }, ["encrypt", "decrypt"]],
+    [{ name: "AES-KW" }, ["wrapKey", "unwrapKey"]],
+    [{ name: "HKDF" }, ["deriveBits"]],
+  ];
+  for (const [algorithm, usages] of cases) {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      bytes,
+      algorithm,
+      false,
+      usages,
+    );
+    assertNoneContain(bytesReachableFrom(key), bytes);
+  }
+});
+
+Deno.test("key material of a non-extractable private key is not reachable", async () => {
+  const pairs: [
+    AlgorithmIdentifier | RsaHashedKeyGenParams | EcKeyGenParams,
+    KeyUsage[],
+  ][] = [
+    [{ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"]],
+    [{
+      name: "RSA-PSS",
+      hash: "SHA-256",
+      modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]),
+    }, ["sign", "verify"]],
+    [{ name: "Ed25519" }, ["sign", "verify"]],
+    [{ name: "X25519" }, ["deriveBits"]],
+  ];
+  for (const [algorithm, usages] of pairs) {
+    const pair = await crypto.subtle.generateKey(
+      algorithm,
+      true,
+      usages,
+    ) as CryptoKeyPair;
+    const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    const pkcs8 = await crypto.subtle.exportKey("pkcs8", pair.privateKey);
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      algorithm as EcKeyImportParams,
+      false,
+      usages.filter((u) => u !== "verify"),
+    );
+    assertNoneContain(bytesReachableFrom(key), base64UrlToBytes(jwk.d!));
+  }
+});
+
+Deno.test("a public key holds and gives only public data", async () => {
+  const rsa = (name: string) => ({
+    name,
+    hash: "SHA-256",
+    modulusLength: 1024,
+    publicExponent: new Uint8Array([1, 0, 1]),
+  });
+  const pairs: [{ name: string; [k: string]: unknown }, KeyUsage[]][] = [
+    [rsa("RSASSA-PKCS1-v1_5"), ["sign", "verify"]],
+    [rsa("RSA-PSS"), ["sign", "verify"]],
+    [rsa("RSA-OAEP"), ["encrypt", "decrypt"]],
+    [{ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"]],
+    [{ name: "ECDSA", namedCurve: "P-384" }, ["sign", "verify"]],
+    [{ name: "ECDSA", namedCurve: "P-521" }, ["sign", "verify"]],
+    [{ name: "ECDH", namedCurve: "P-256" }, ["deriveBits"]],
+    [{ name: "Ed25519" }, ["sign", "verify"]],
+    [{ name: "X25519" }, ["deriveBits"]],
+  ];
+  for (const [algorithm, usages] of pairs) {
+    const pair = await subtleAny.generateKey(
+      algorithm,
+      true,
+      usages,
+    ) as CryptoKeyPair;
+    const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    const privateBytes = base64UrlToBytes(jwk.d!);
+    assertNoneContain(bytesReachableFrom(pair.publicKey), privateBytes);
+
+    // The public half exports as it does when it is derived from the
+    // private key.
+    const derived = await subtleAny.getPublicKey(
+      pair.privateKey,
+      pair.publicKey.usages as KeyUsage[],
+    );
+    const formats = ["spki", "jwk"];
+    if (["Ed25519", "X25519"].includes(algorithm.name)) formats.push("raw");
+    for (const format of formats) {
+      assertEquals(
+        await subtleAny.exportKey(format, pair.publicKey),
+        await subtleAny.exportKey(format, derived),
+      );
+    }
+    // A clone of it has no private data to import.
+    const clone = structuredClone(pair.publicKey);
+    await assertRejects(
+      () => crypto.subtle.exportKey("pkcs8", clone),
+      DOMException,
+    );
+  }
+});
+
+Deno.test("an EC public key exports as a raw point", async () => {
+  const pair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const raw = new Uint8Array(
+    await crypto.subtle.exportKey("raw", pair.publicKey),
+  );
+  assertEquals(raw.length, 65);
+  assertEquals(raw[0], 4);
+  const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  assertEquals(raw.slice(1, 33), base64UrlToBytes(jwk.x!));
+  assertEquals(raw.slice(33), base64UrlToBytes(jwk.y!));
+});
+
+Deno.test("no registered deserializer builds a CryptoKey", () => {
+  // deno-lint-ignore no-explicit-any
+  const ende = (globalThis as any).Ende;
+  const deserializers = ende?.[ende?.internal]?.core
+    ?.getCloneableDeserializers?.();
+  assertEquals(deserializers?.CryptoKey, undefined);
+});
+
+Deno.test("serializing a CryptoKey to bytes is refused", async () => {
+  // deno-lint-ignore no-explicit-any
+  const ende = (globalThis as any).Ende;
+  const core = ende?.[ende?.internal]?.core;
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  assertThrows(() => core.serialize(key), TypeError, "Cannot store");
+  assertThrows(
+    () => core.serialize({ nested: [key] }),
+    TypeError,
+    "Cannot store",
+  );
+});
+
+Deno.test("clone data written by script never builds a CryptoKey", () => {
+  const validSnapshots: Record<string, unknown>[] = [
+    {
+      keyType: "secret",
+      extractable: true,
+      usages: ["sign"],
+      algorithm: hmacAlgorithm,
+      keyData: { type: "secret", data: new Uint8Array(32) },
+    },
+    {
+      keyType: "secret",
+      extractable: true,
+      usages: ["encrypt", "decrypt"],
+      algorithm: { name: "AES-GCM", length: 128 },
+      keyData: { type: "secret", data: new Uint8Array(16) },
+    },
+    {
+      keyType: "private",
+      extractable: true,
+      usages: ["deriveBits"],
+      algorithm: { name: "X25519" },
+      keyData: { type: "private", data: new Uint8Array(32) },
+    },
+  ];
+  for (const snapshot of validSnapshots) {
+    for (const build of keysFromCloneData(snapshot)) {
+      assertThrows(build);
+    }
+  }
+});
+
+Deno.test("a CryptoKey can't be transferred or cloned as a different type", async () => {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    true,
+    ["sign"],
+  );
+  assertThrows(
+    () => structuredClone(key, { transfer: [key as unknown as Transferable] }),
+    DOMException,
+  );
+  assertThrows(() => structuredClone(crypto.subtle), DOMException);
+});
+
+// Round trips through structuredClone and through a worker, for every
+// algorithm family, extractable and not.
+
+const rsaParams = (name: string) => ({
+  name,
+  hash: "SHA-256",
+  modulusLength: 1024,
+  publicExponent: new Uint8Array([1, 0, 1]),
+});
+
+type Probe = (
+  a: CryptoKey | CryptoKeyPair,
+  b: CryptoKey | CryptoKeyPair,
+) => Promise<void>;
+
+const data = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+
+// `a` and `b` are the original and its clone; each probe makes the clone
+// agree with the original, in both directions where the algorithm is
+// randomized.
+const signProbe =
+  (alg: AlgorithmIdentifier | RsaPssParams | EcdsaParams): Probe =>
+  async (a, b) => {
+    const pa = a as CryptoKeyPair;
+    const pb = b as CryptoKeyPair;
+    const sigFromClone = await crypto.subtle.sign(alg, pb.privateKey, data);
+    assert(await crypto.subtle.verify(alg, pa.publicKey, sigFromClone, data));
+    const sigFromOriginal = await crypto.subtle.sign(alg, pa.privateKey, data);
+    assert(
+      await crypto.subtle.verify(alg, pb.publicKey, sigFromOriginal, data),
+    );
+  };
+
+const macProbe = (alg: AlgorithmIdentifier): Probe => async (a, b) => {
+  assertEquals(
+    new Uint8Array(await crypto.subtle.sign(alg, a as CryptoKey, data)),
+    new Uint8Array(await crypto.subtle.sign(alg, b as CryptoKey, data)),
+  );
+};
+
+const aeadProbe = (
+  alg: AlgorithmIdentifier & Record<string, unknown>,
+): Probe =>
+async (a, b) => {
+  const sealed = await crypto.subtle.encrypt(alg, a as CryptoKey, data);
+  assertEquals(
+    new Uint8Array(await crypto.subtle.decrypt(alg, b as CryptoKey, sealed)),
+    data,
+  );
+  const sealedByClone = await crypto.subtle.encrypt(alg, b as CryptoKey, data);
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.decrypt(alg, a as CryptoKey, sealedByClone),
+    ),
+    data,
+  );
+};
+
+const deriveProbe = (alg: Record<string, unknown>): Probe => async (a, b) => {
+  const pa = a as CryptoKeyPair;
+  const pb = b as CryptoKeyPair;
+  const expected = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { ...alg, public: pa.publicKey } as EcdhKeyDeriveParams,
+      pa.privateKey,
+      128,
+    ),
+  );
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.deriveBits(
+        { ...alg, public: pa.publicKey } as EcdhKeyDeriveParams,
+        pb.privateKey,
+        128,
+      ),
+    ),
+    expected,
+  );
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.deriveBits(
+        { ...alg, public: pb.publicKey } as EcdhKeyDeriveParams,
+        pa.privateKey,
+        128,
+      ),
+    ),
+    expected,
+  );
+};
+
+const kdfProbe = (alg: Record<string, unknown>): Probe => async (a, b) => {
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.deriveBits(
+        alg as unknown as HkdfParams,
+        a as CryptoKey,
+        128,
+      ),
+    ),
+    new Uint8Array(
+      await crypto.subtle.deriveBits(
+        alg as unknown as HkdfParams,
+        b as CryptoKey,
+        128,
+      ),
+    ),
+  );
+};
+
+const oaepProbe: Probe = async (a, b) => {
+  const pa = a as CryptoKeyPair;
+  const pb = b as CryptoKeyPair;
+  const sealed = await crypto.subtle.encrypt(
+    { name: "RSA-OAEP" },
+    pb.publicKey,
+    data,
+  );
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.decrypt({ name: "RSA-OAEP" }, pa.privateKey, sealed),
+    ),
+    data,
+  );
+  const sealedByOriginal = await crypto.subtle.encrypt(
+    { name: "RSA-OAEP" },
+    pa.publicKey,
+    data,
+  );
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: "RSA-OAEP" },
+        pb.privateKey,
+        sealedByOriginal,
+      ),
+    ),
+    data,
+  );
+};
+
+const kemProbe: Probe = async (a, b) => {
+  const pa = a as CryptoKeyPair;
+  const pb = b as CryptoKeyPair;
+  const name = (pa.publicKey.algorithm as KeyAlgorithm).name;
+  const enc = await subtleAny.encapsulateBits({ name }, pb.publicKey);
+  assertEquals(
+    new Uint8Array(
+      await subtleAny.decapsulateBits(
+        { name },
+        pa.privateKey,
+        enc.ciphertext,
+      ),
+    ),
+    new Uint8Array(enc.sharedKey),
+  );
+  const encByOriginal = await subtleAny.encapsulateBits(
+    { name },
+    pa.publicKey,
+  );
+  assertEquals(
+    new Uint8Array(
+      await subtleAny.decapsulateBits(
+        { name },
+        pb.privateKey,
+        encByOriginal.ciphertext,
+      ),
+    ),
+    new Uint8Array(encByOriginal.sharedKey),
+  );
+};
+
+const aesUsages: KeyUsage[] = ["encrypt", "decrypt"];
+const iv = new Uint8Array(16).fill(9);
+
+const keyCases: {
+  label: string;
+  // Makes the key, or the pair, with the given extractability.
+  make: (extractable: boolean) => Promise<CryptoKey | CryptoKeyPair>;
+  probe: Probe;
+}[] = [
+  ...["SHA-1", "SHA-256", "SHA3-256"].map((hash) => ({
+    label: `HMAC ${hash}`,
+    make: (e: boolean) =>
+      crypto.subtle.generateKey({ name: "HMAC", hash }, e, ["sign", "verify"]),
+    probe: macProbe({ name: "HMAC" }),
+  })),
+  ...["AES-CBC", "AES-CTR", "AES-GCM"].flatMap((name) =>
+    [128, 192, 256].map((length) => ({
+      label: `${name} ${length}`,
+      make: (e: boolean) =>
+        crypto.subtle.generateKey({ name, length }, e, aesUsages),
+      probe: aeadProbe(
+        name === "AES-GCM"
+          ? { name, iv: iv.slice(0, 12) }
+          : name === "AES-CTR"
+          ? { name, counter: iv, length: 64 }
+          : { name, iv },
+      ),
+    }))
+  ),
+  {
+    label: "AES-OCB",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "AES-OCB", length: 256 }, e, aesUsages),
+    probe: aeadProbe({ name: "AES-OCB", iv: iv.slice(0, 12) }),
+  },
+  {
+    label: "ChaCha20-Poly1305",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "ChaCha20-Poly1305" }, e, aesUsages),
+    probe: aeadProbe({ name: "ChaCha20-Poly1305", iv: iv.slice(0, 12) }),
+  },
+  {
+    label: "KMAC128",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "KMAC128" }, e, ["sign", "verify"]),
+    probe: macProbe(
+      { name: "KMAC128", outputLength: 128 } as AlgorithmIdentifier,
+    ),
+  },
+  {
+    label: "HKDF",
+    make: (e) =>
+      crypto.subtle.importKey("raw", data, "HKDF", e, ["deriveBits"]),
+    probe: kdfProbe({
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: data,
+      info: data,
+    }),
+  },
+  {
+    label: "PBKDF2",
+    make: (e) =>
+      crypto.subtle.importKey("raw", data, "PBKDF2", e, ["deriveBits"]),
+    probe: kdfProbe({
+      name: "PBKDF2",
+      hash: "SHA-256",
+      salt: data,
+      iterations: 2,
+    }),
+  },
+  {
+    label: "RSASSA-PKCS1-v1_5",
+    make: (e) =>
+      crypto.subtle.generateKey(rsaParams("RSASSA-PKCS1-v1_5"), e, [
+        "sign",
+        "verify",
+      ]),
+    probe: signProbe({ name: "RSASSA-PKCS1-v1_5" }),
+  },
+  {
+    label: "RSA-PSS",
+    make: (e) =>
+      crypto.subtle.generateKey(rsaParams("RSA-PSS"), e, ["sign", "verify"]),
+    probe: signProbe({ name: "RSA-PSS", saltLength: 16 }),
+  },
+  {
+    label: "RSA-OAEP",
+    make: (e) =>
+      crypto.subtle.generateKey(rsaParams("RSA-OAEP"), e, [
+        "encrypt",
+        "decrypt",
+      ]),
+    probe: oaepProbe,
+  },
+  ...(["P-256", "P-384", "P-521"] as const).flatMap((namedCurve) => [
+    {
+      label: `ECDSA ${namedCurve}`,
+      make: (e: boolean) =>
+        crypto.subtle.generateKey({ name: "ECDSA", namedCurve }, e, [
+          "sign",
+          "verify",
+        ]),
+      probe: signProbe({ name: "ECDSA", hash: "SHA-256" }),
+    },
+    {
+      label: `ECDH ${namedCurve}`,
+      make: (e: boolean) =>
+        crypto.subtle.generateKey({ name: "ECDH", namedCurve }, e, [
+          "deriveBits",
+        ]),
+      probe: deriveProbe({ name: "ECDH" }),
+    },
+  ]),
+  {
+    label: "Ed25519",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "Ed25519" }, e, ["sign", "verify"]),
+    probe: signProbe({ name: "Ed25519" }),
+  },
+  {
+    label: "X25519",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "X25519" }, e, ["deriveBits"]),
+    probe: deriveProbe({ name: "X25519" }),
+  },
+  {
+    label: "X448",
+    make: (e) => crypto.subtle.generateKey({ name: "X448" }, e, ["deriveBits"]),
+    probe: deriveProbe({ name: "X448" }),
+  },
+  ...["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"].map((name) => ({
+    label: name,
+    make: (e: boolean) =>
+      subtleAny.generateKey({ name }, e, [
+        "encapsulateBits",
+        "decapsulateBits",
+      ]),
+    probe: kemProbe,
+  })),
+  ...["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"].map((name) => ({
+    label: name,
+    make: (e: boolean) =>
+      subtleAny.generateKey({ name }, e, ["sign", "verify"]),
+    probe: signProbe({ name }),
+  })),
+  {
+    label: "SLH-DSA-SHAKE-128f",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "SLH-DSA-SHAKE-128f" }, e, [
+        "sign",
+        "verify",
+      ]),
+    probe: signProbe({ name: "SLH-DSA-SHAKE-128f" }),
+  },
+];
+
+function describeKey(key: CryptoKey): string {
+  return JSON.stringify(
+    [key.type, key.extractable, [...key.usages], key.algorithm],
+    (_k, v) => ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer)] : v,
+  );
+}
+
+async function exportedForms(key: CryptoKey): Promise<string> {
+  const forms: Record<string, string> = {};
+  for (const format of ["raw", "spki", "pkcs8", "jwk"] as const) {
+    try {
+      const out = await subtleAny.exportKey(format, key);
+      forms[format] = JSON.stringify(
+        out instanceof ArrayBuffer ? [...new Uint8Array(out)] : out,
+      );
+    } catch (e) {
+      forms[format] = `${(e as Error).name}`;
+    }
+  }
+  return JSON.stringify(forms);
+}
+
+async function assertSameKey(original: CryptoKey, clone: CryptoKey) {
+  assert(clone instanceof CryptoKey);
+  assert(clone !== original);
+  assertEquals(describeKey(clone), describeKey(original));
+  assertEquals(await exportedForms(clone), await exportedForms(original));
+}
+
+async function assertSameKeys(
+  original: CryptoKey | CryptoKeyPair,
+  clone: CryptoKey | CryptoKeyPair,
+) {
+  if (original instanceof CryptoKey) {
+    await assertSameKey(original, clone as CryptoKey);
+  } else {
+    const c = clone as CryptoKeyPair;
+    await assertSameKey(original.publicKey, c.publicKey);
+    await assertSameKey(original.privateKey, c.privateKey);
+  }
+}
+
+const keyEchoWorker = `self.onmessage = (e) => {
+  const keys = e.data.flatMap((k) => k instanceof CryptoKey ? [k] : [k.publicKey, k.privateKey]);
+  const ok = keys.every((k) => k instanceof CryptoKey);
+  self.postMessage({ ok, keys: e.data });
+};`;
+
+for (const extractable of [true, false]) {
+  Deno.test(`CryptoKeys round trip through structuredClone (extractable: ${extractable})`, async () => {
+    for (const { label, make, probe } of keyCases) {
+      const original = await make(extractable);
+      const clone = structuredClone(original);
+      try {
+        await assertSameKeys(original, clone);
+        await probe(original, clone);
+        if (!extractable) {
+          const key = original instanceof CryptoKey
+            ? original
+            : original.privateKey;
+          await assertRejects(
+            () => crypto.subtle.exportKey("jwk", structuredClone(key)),
+            DOMException,
+          );
+        }
+      } catch (e) {
+        throw new Error(`${label}: ${(e as Error).message}`, { cause: e });
+      }
+    }
+  });
+
+  Deno.test(`CryptoKeys round trip main to worker to main (extractable: ${extractable})`, async () => {
+    const originals: (CryptoKey | CryptoKeyPair)[] = [];
+    for (const { make } of keyCases) originals.push(await make(extractable));
+    const url = URL.createObjectURL(
+      new Blob([keyEchoWorker], { type: "application/javascript" }),
+    );
+    const worker = new Worker(url, { type: "module" });
+    try {
+      const reply = await new Promise<
+        { ok: boolean; keys: (CryptoKey | CryptoKeyPair)[] }
+      >((resolve, reject) => {
+        worker.onmessage = (e) => resolve(e.data);
+        worker.onmessageerror = () => reject(new Error("messageerror"));
+        worker.onerror = (e) => reject(e);
+        worker.postMessage(originals);
+      });
+      assert(reply.ok, "the worker received CryptoKeys");
+      assertEquals(reply.keys.length, originals.length);
+      for (const [i, { label, probe }] of keyCases.entries()) {
+        try {
+          await assertSameKeys(originals[i], reply.keys[i]);
+          await probe(originals[i], reply.keys[i]);
+        } catch (e) {
+          throw new Error(`${label}: ${(e as Error).message}`, { cause: e });
+        }
+      }
+    } finally {
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    }
+  });
+}
+
+Deno.test("a CryptoKey received by a worker is usable there", async () => {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const url = URL.createObjectURL(
+    new Blob([
+      `self.onmessage = async (e) => {
+        const sig = await crypto.subtle.sign("HMAC", e.data, new Uint8Array(4));
+        const refused = await crypto.subtle.exportKey("raw", e.data).then(() => false, (err) => err.name);
+        self.postMessage({ sig, refused, extractable: e.data.extractable });
+      };`,
+    ], { type: "application/javascript" }),
+  );
+  const worker = new Worker(url, { type: "module" });
+  try {
+    const reply = await new Promise<
+      { sig: ArrayBuffer; refused: string; extractable: boolean }
+    >((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+      worker.postMessage(key);
+    });
+    assertEquals(reply.refused, "InvalidAccessError");
+    assertEquals(reply.extractable, false);
+    assertEquals(
+      new Uint8Array(reply.sig),
+      new Uint8Array(
+        await crypto.subtle.sign("HMAC", key, new Uint8Array(4)),
+      ),
+    );
+  } finally {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  }
+});
+
+// Building a key, and every decision about one, must not run script that
+// sits on Object.prototype, nor read back what script can reach.
+
+// Runs `fn` with an accessor named `name` installed on Object.prototype.
+async function withPrototypeAccessor<T>(
+  name: string,
+  accessor: { get?: () => unknown; set?: (v: unknown) => void },
+  fn: () => Promise<T>,
+): Promise<T> {
+  Object.defineProperty(Object.prototype, name, {
+    configurable: true,
+    get: accessor.get ?? (() => undefined),
+    set: accessor.set ?? (() => {}),
+  });
+  try {
+    return await fn();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[name];
+  }
+}
+
+const prototypeSetterNames = [
+  "cppgc",
+  "name",
+  "hash",
+  "length",
+  "0",
+  "modulusLength",
+  "namedCurve",
+  "publicExponent",
+];
+
+// A setter that is installed while a key is cloned or received must neither
+// run nor stop the clone. If it ran script where none may run, the whole
+// process would abort, so each name runs in its own process.
+for (const setterName of prototypeSetterNames) {
+  Deno.test(`a key is cloned and received with a prototype setter on "${setterName}"`, async () => {
+    const script = `
+      const setterName = ${JSON.stringify(setterName)};
+      const arm = () => Object.defineProperty(Object.prototype, setterName, {
+        configurable: true,
+        get() { return undefined; },
+        set(_v) { globalThis.setterRan = true; },
+      });
+      const keys = [
+        await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+        await crypto.subtle.generateKey({ name: "RSA-PSS", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, false, ["sign", "verify"]),
+        await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]),
+      ].flatMap((k) => k.privateKey ? [k.privateKey, k.publicKey] : [k]);
+
+      // An inherited getter for index 0 also changes how the event code
+      // reads its own empty arrays, so that name covers only the clone,
+      // which is synchronous.
+      const syncOnly = setterName === "0";
+      arm();
+      const cloned = structuredClone(keys).every((k) => k instanceof CryptoKey);
+      const results = [];
+      if (syncOnly) {
+        delete Object.prototype[setterName];
+        results.push(cloned, true, true);
+      } else {
+        results.push(cloned);
+        const workerSource = \`
+          Object.defineProperty(Object.prototype, \${JSON.stringify(setterName)}, {
+            configurable: true,
+            get() { return undefined; },
+            set(_v) {},
+          });
+          self.onmessage = (e) => self.postMessage(e.data.every((k) => k instanceof CryptoKey));
+        \`;
+        const url = URL.createObjectURL(new Blob([workerSource], { type: "application/javascript" }));
+        const worker = new Worker(url, { type: "module" });
+        const { promise, resolve } = Promise.withResolvers();
+        worker.onmessage = (e) => resolve(e.data);
+        const { port1, port2 } = new MessageChannel();
+        const received = new Promise((r) => { port2.onmessage = (e) => r(e.data); });
+        port1.postMessage(keys);
+        results.push((await received).every((k) => k instanceof CryptoKey));
+        worker.postMessage(keys);
+        results.push(await promise);
+        delete Object.prototype[setterName];
+        port1.close(); port2.close(); worker.terminate();
+      }
+      console.log(JSON.stringify([results, globalThis.setterRan === true]));
+    `;
+    const file = await Deno.makeTempFile({ suffix: ".js" });
+    try {
+      await Deno.writeTextFile(file, script);
+      const out = await new Deno.Command(Deno.execPath(), {
+        args: ["run", "-A", file],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const stdout = new TextDecoder().decode(out.stdout).trim();
+      assertEquals(
+        [out.code, stdout.split("\n").at(-1)],
+        [0, "[[true,true,true],false]"],
+        new TextDecoder().decode(out.stderr),
+      );
+    } finally {
+      await Deno.remove(file);
+    }
+  });
+}
+
+Deno.test("an accessor for cppgc on Object.prototype can't capture or swap key material", async () => {
+  const secret = new Uint8Array(32).fill(0x41);
+  const params = { name: "HMAC", hash: "SHA-256" };
+  const seen: unknown[] = [];
+  let pick: unknown = undefined;
+  let setterCalls = 0;
+  const exported = await withPrototypeAccessor("cppgc", {
+    set: (v) => {
+      setterCalls++;
+      seen.push(v);
+    },
+    get: () => pick ?? seen.at(-1),
+  }, async () => {
+    await crypto.subtle.importKey("raw", secret, params, false, ["sign"]);
+    pick = seen[0];
+    const other = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(16),
+      params,
+      true,
+      ["sign"],
+    );
+    return new Uint8Array(await crypto.subtle.exportKey("raw", other));
+  });
+  assertEquals(setterCalls, 0);
+  assertEquals(exported, new Uint8Array(16));
+});
+
+Deno.test("an accessor for an index on Object.prototype can't change a key's usages", async () => {
+  const [usages, signError] = await withPrototypeAccessor("0", {
+    get: () => "sign",
+  }, async () => {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(32).fill(7),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const error = await crypto.subtle.sign("HMAC", key, new Uint8Array(1))
+      .then(() => "signed", (e: Error) => e.name);
+    return [JSON.stringify(key.usages), error];
+  });
+  assertEquals(usages, '["verify"]');
+  assertEquals(signError, "InvalidAccessError");
+});
+
+Deno.test("accessors on Object.prototype can't change a key's algorithm", async () => {
+  const hmacParams = { name: "HMAC", hash: "SHA-256" };
+  const raw = new Uint8Array(32).fill(9);
+  const message = new Uint8Array(4);
+  const reference = new Uint8Array(
+    await crypto.subtle.sign(
+      "HMAC",
+      await crypto.subtle.importKey("raw", raw, hmacParams, false, ["sign"]),
+      message,
+    ),
+  );
+  const iv = new Uint8Array(12);
+
+  // `hash` and `name` read back from the algorithm object would pick another
+  // hash or algorithm.
+  const viaHash = await withPrototypeAccessor("hash", {
+    get: () => ({ name: "SHA-1" }),
+  }, async () => {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      raw,
+      hmacParams,
+      false,
+      ["sign"],
+    );
+    return {
+      hash: (key.algorithm as HmacKeyAlgorithm).hash.name,
+      signature: new Uint8Array(await crypto.subtle.sign("HMAC", key, message)),
+    };
+  });
+  assertEquals(viaHash.hash, "SHA-256");
+  assertEquals(viaHash.signature, reference);
+
+  const viaName = await withPrototypeAccessor("name", {
+    get: () => "AES-CBC",
+  }, async () => {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(16),
+      "AES-GCM",
+      false,
+      ["encrypt"],
+    );
+    const sealed = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      key,
+      message,
+    ).then((c) => c.byteLength, (e: Error) => e.name);
+    return { name: key.algorithm.name, sealed };
+  });
+  assertEquals(viaName.name, "AES-GCM");
+  assertEquals(viaName.sealed, message.length + 16);
+
+  const viaLength = await withPrototypeAccessor("length", {
+    get: () => 256,
+  }, async () => {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(16),
+      "AES-GCM",
+      false,
+      ["encrypt"],
+    );
+    return (key.algorithm as AesKeyAlgorithm).length;
+  });
+  assertEquals(viaLength, 128);
+});
+
+Deno.test("results are own data properties even with setters on Object.prototype", async () => {
+  const names = [
+    "publicKey",
+    "privateKey",
+    "ciphertext",
+    "sharedKey",
+    "kty",
+    "k",
+    "key_ops",
+  ];
+  let setterCalls = 0;
+  for (const name of names) {
+    Object.defineProperty(Object.prototype, name, {
+      configurable: true,
+      get: () => undefined,
+      set: () => {
+        setterCalls++;
+      },
+    });
+  }
+  let pair: CryptoKeyPair;
+  let encapsulated: { ciphertext: unknown; sharedKey: unknown };
+  let jwkJson: string;
+  let keyOps: unknown;
+  let clonedPair: CryptoKeyPair;
+  try {
+    pair = await subtleAny.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      [
+        "sign",
+        "verify",
+      ],
+    );
+    clonedPair = structuredClone(pair);
+    const kem = await subtleAny.generateKey({ name: "ML-KEM-512" }, true, [
+      "encapsulateBits",
+      "decapsulateBits",
+    ]);
+    encapsulated = await subtleAny.encapsulateBits(
+      { name: "ML-KEM-512" },
+      kem.publicKey,
+    );
+    const hmac = await crypto.subtle.generateKey(
+      { name: "HMAC", hash: "SHA-256" },
+      true,
+      ["sign"],
+    );
+    const jwk = await crypto.subtle.exportKey("jwk", hmac);
+    jwkJson = JSON.stringify(jwk);
+    keyOps = Object.getOwnPropertyDescriptor(jwk, "key_ops")?.value;
+  } finally {
+    for (const name of names) {
+      delete (Object.prototype as Record<string, unknown>)[name];
+    }
+  }
+  assertEquals(setterCalls, 0);
+  assert(pair.publicKey instanceof CryptoKey);
+  assert(pair.privateKey instanceof CryptoKey);
+  assert(clonedPair.publicKey instanceof CryptoKey);
+  assert(clonedPair.privateKey instanceof CryptoKey);
+  assert(encapsulated.ciphertext instanceof ArrayBuffer);
+  assert(encapsulated.sharedKey instanceof ArrayBuffer);
+  assert(jwkJson.includes('"kty":"oct"'));
+  assert(jwkJson.includes('"k":'));
+  assertEquals(keyOps, ["sign"]);
+});
+
+Deno.test("a JWK with a huge sparse key_ops is rejected quickly", async () => {
+  const keyOps: string[] = [];
+  keyOps.length = 2 ** 32 - 1;
+  const start = performance.now();
+  await assertRejects(
+    () =>
+      crypto.subtle.importKey(
+        "jwk",
+        {
+          kty: "oct",
+          k: "AAAAAAAAAAAAAAAAAAAAAA",
+          key_ops: keyOps,
+        },
+        { name: "AES-GCM" },
+        true,
+        ["encrypt"],
+      ),
+    DOMException,
+  );
+  assert(performance.now() - start < 5000);
 });
