@@ -21,6 +21,10 @@ use crate::error::is_instance_of_error;
 use crate::io::ResourceError;
 use crate::modules::is_internal_module_specifier;
 use crate::modules::script_origin;
+use crate::native_clone::NATIVE_CLONE_TAG;
+use crate::native_clone::NativeCloneHandler;
+use crate::native_clone::find_native_clone_handler;
+use crate::native_clone::native_clone_handler_by_id;
 use crate::op2;
 use crate::ops_builtin::WasmStreamingResource;
 use crate::resolve_url;
@@ -634,6 +638,15 @@ fn throw_data_clone_error<'s, 'i>(
   scope.throw_exception(error);
 }
 
+/// The handler of the native object `object` is, if it is one.
+fn native_clone_handler_for<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  object: v8::Local<'s, v8::Object>,
+) -> Option<NativeCloneHandler> {
+  let state = JsRuntime::op_state_from(scope);
+  find_native_clone_handler(&state.borrow(), scope, object)
+}
+
 struct SerializeDeserialize<'a> {
   host_objects: Option<v8::Local<'a, v8::Array>>,
   error_callback: Option<v8::Local<'a, v8::Function>>,
@@ -730,6 +743,9 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
     {
       return Some(true);
     }
+    if native_clone_handler_for(scope, object).is_some() {
+      return Some(true);
+    }
     match self.host_object_brand {
       Some(symbol) => object.has(scope, symbol.into()),
       _ => Some(false),
@@ -750,6 +766,32 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
           return Some(true);
         }
       }
+    }
+    // A native object is written by its handler, and only in memory.
+    if let Some(handler) = native_clone_handler_for(scope, object) {
+      // A length that doesn't fit the wire format can't be cloned either.
+      let bytes = if self.for_storage {
+        None
+      } else {
+        (handler.write)(scope, object)
+          .filter(|bytes| u32::try_from(bytes.len()).is_ok())
+      };
+      let Some(bytes) = bytes else {
+        let message = if self.for_storage {
+          "Cannot store an object of this type"
+        } else {
+          "Cannot clone object of unsupported type."
+        };
+        let message = v8::String::new(scope, message).unwrap();
+        self.throw_data_clone_error(scope, message);
+        return None;
+      };
+      value_serializer.write_uint32(NATIVE_CLONE_TAG);
+      value_serializer.write_uint32(handler.id);
+      // Checked above.
+      value_serializer.write_uint32(bytes.len() as u32);
+      value_serializer.write_raw_bytes(&bytes);
+      return Some(true);
     }
     // A serializable host object (its brand is a function returning its
     // serialized data) is cloned unless it is in the transfer list, as an
@@ -848,7 +890,26 @@ impl v8::ValueDeserializerImpl for SerializeDeserialize<'_> {
     if !value_deserializer.read_uint32(&mut i) {
       return None;
     }
-    if i == u32::MAX {
+    if i == NATIVE_CLONE_TAG {
+      // Only bytes this process wrote carry the tag: not bytes that came
+      // from storage, which script can write.
+      if !self.for_storage {
+        let mut id = 0;
+        let mut len = 0;
+        if value_deserializer.read_uint32(&mut id)
+          && value_deserializer.read_uint32(&mut len)
+          && let Some(bytes) = value_deserializer.read_raw_bytes(len as usize)
+        {
+          let state = JsRuntime::op_state_from(scope);
+          let handler = native_clone_handler_by_id(&state.borrow(), id);
+          if let Some(handler) = handler
+            && let Some(object) = (handler.read)(scope, bytes)
+          {
+            return Some(object);
+          }
+        }
+      }
+    } else if i == u32::MAX {
       if let Some(deserializers) = self.deserializers
         && let Some(value) =
           value_deserializer.read_value(scope.get_current_context())

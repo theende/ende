@@ -2423,6 +2423,115 @@ fn structured_clone_without_a_deserializer() {
   );
 }
 
+/// A native object with a registered handler is cloned by its handler, in
+/// memory only: script can't serialize it for storage, and bytes from storage
+/// can't carry the native tag.
+#[test]
+fn structured_clone_of_a_native_object() {
+  struct Probe(u32);
+
+  // SAFETY: `Probe` holds no references into the V8 heap.
+  unsafe impl GarbageCollected for Probe {
+    fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static std::ffi::CStr {
+      c"Probe"
+    }
+  }
+
+  #[op2]
+  #[cppgc]
+  fn op_probe_new(#[smi] n: u32) -> Probe {
+    Probe(n)
+  }
+
+  #[op2(fast)]
+  #[smi]
+  fn op_probe_value(#[cppgc] probe: &Probe) -> u32 {
+    probe.0
+  }
+
+  fn is_instance<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+  ) -> bool {
+    cppgc::try_unwrap_cppgc_object::<Probe>(scope, object.into()).is_some()
+  }
+
+  fn write<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+  ) -> Option<Vec<u8>> {
+    let probe = cppgc::try_unwrap_cppgc_object::<Probe>(scope, object.into())?;
+    Some(probe.0.to_le_bytes().to_vec())
+  }
+
+  fn read<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+  ) -> Option<v8::Local<'s, v8::Object>> {
+    let n = u32::from_le_bytes(bytes.try_into().ok()?);
+    Some(cppgc::make_cppgc_object(scope, Probe(n)))
+  }
+
+  ende_core::extension!(
+    test_ext,
+    ops = [op_probe_new, op_probe_value],
+    state = |state| {
+      register_native_clone_handler(
+        state,
+        NativeCloneHandler {
+          id: 7,
+          is_instance,
+          write,
+          read,
+        },
+      );
+    },
+  );
+  let mut runtime = JsRuntime::new(RuntimeOptions {
+    extensions: vec![test_ext::init()],
+    ..Default::default()
+  });
+  let value_global = runtime
+    .execute_script(
+      "a.js",
+      r#"
+        const { op_probe_new, op_probe_value } = Ende.core.ops;
+        const probe = op_probe_new(41);
+        const results = [];
+        const attempt = (name, fn) => {
+          try {
+            results.push(`${name}: ${fn()}`);
+          } catch (e) {
+            results.push(`${name}: ${e.constructor.name}`);
+          }
+        };
+        attempt("clone", () => op_probe_value(Ende.core.structuredClone(probe)));
+        attempt(
+          "nested",
+          () => op_probe_value(Ende.core.structuredClone({ a: [probe] }).a[0]),
+        );
+        const bytes = Ende.core.serialize(probe);
+        attempt("round trip", () => op_probe_value(Ende.core.deserialize(bytes)));
+        attempt("store", () => Ende.core.serialize(probe, { forStorage: true }));
+        attempt(
+          "read from storage",
+          () => Ende.core.deserialize(bytes, { forStorage: true }),
+        );
+        results.join("\n");
+      "#,
+    )
+    .unwrap();
+  ende_core::scope!(scope, runtime);
+  let value = v8::Local::new(scope, &value_global);
+  assert_eq!(
+    value.to_rust_string_lossy(scope),
+    "clone: 41\nnested: 41\nround trip: 41\nstore: TypeError\n\
+     read from storage: Error"
+  );
+}
+
 // A transferred ArrayBuffer waits in the store every isolate shares under a
 // random token, so the sequential ids other entries use (which any isolate
 // can count) don't reach it, and only the token's holder can take it.
