@@ -1,6 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use core::ops::Range;
+use std::cell::Cell;
 use std::ops::Deref;
 use std::ops::DerefMut;
 
@@ -10,40 +11,71 @@ use super::v8slice::V8Slice;
 use super::v8slice::to_ranged_buffer;
 use crate::magic::transl8::impl_magic;
 
-// A buffer that detaches when deserialized from JS
-pub struct DetachedBuffer(V8Slice<u8>);
+/// A buffer that detaches when deserialized from JS.
+///
+/// Converting it back to JS with `to_v8` gives the backing store to JS. That
+/// can happen only once (`to_v8` takes `&self` because of the serde API), and
+/// afterwards any access to the bytes from Rust panics: otherwise the Rust
+/// side would keep a `&mut [u8]` over memory that JS (and a later `from_v8`)
+/// can reach.
+pub struct DetachedBuffer {
+  slice: V8Slice<u8>,
+  // Set once the store has been handed to JS.
+  given_to_js: Cell<bool>,
+}
 impl_magic!(DetachedBuffer);
 
 impl DetachedBuffer {
   /// Create a `DetachedBuffer` from an existing `V8Slice`, for cases where
   /// we already have a detached buffer (e.g., from a `JsBuffer`).
   pub fn from_v8slice(slice: V8Slice<u8>) -> Self {
-    DetachedBuffer(slice)
+    DetachedBuffer {
+      slice,
+      given_to_js: Cell::new(false),
+    }
+  }
+
+  #[track_caller]
+  fn slice(&self) -> &V8Slice<u8> {
+    assert!(
+      !self.given_to_js.get(),
+      "DetachedBuffer used after it was given to JS"
+    );
+    &self.slice
+  }
+
+  #[track_caller]
+  fn slice_mut(&mut self) -> &mut V8Slice<u8> {
+    assert!(
+      !self.given_to_js.get(),
+      "DetachedBuffer used after it was given to JS"
+    );
+    &mut self.slice
   }
 }
 
 impl AsRef<[u8]> for DetachedBuffer {
   fn as_ref(&self) -> &[u8] {
-    self.0.as_ref()
+    self.slice().as_ref()
   }
 }
 
 impl AsMut<[u8]> for DetachedBuffer {
   fn as_mut(&mut self) -> &mut [u8] {
-    self.0.as_mut()
+    self.slice_mut().as_mut()
   }
 }
 
 impl Deref for DetachedBuffer {
   type Target = [u8];
   fn deref(&self) -> &[u8] {
-    self.0.deref()
+    self.slice().deref()
   }
 }
 
 impl DerefMut for DetachedBuffer {
   fn deref_mut(&mut self) -> &mut [u8] {
-    self.0.deref_mut()
+    self.slice_mut().deref_mut()
   }
 }
 
@@ -52,8 +84,13 @@ impl ToV8 for DetachedBuffer {
     &self,
     scope: &mut v8::PinScope<'scope, 'i>,
   ) -> Result<v8::Local<'scope, v8::Value>, crate::Error> {
-    let buffer = v8::ArrayBuffer::with_backing_store(scope, &self.0.store);
-    let Range { start, end } = self.0.range;
+    if self.given_to_js.replace(true) {
+      return Err(crate::Error::Message(
+        "DetachedBuffer was already given to JS".into(),
+      ));
+    }
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &self.slice.store);
+    let Range { start, end } = self.slice.range;
     let (off, len) = (start, end - start);
     let v = v8::Uint8Array::new(scope, buffer, off, len).unwrap();
     Ok(v.into())
@@ -73,6 +110,8 @@ impl FromV8 for DetachedBuffer {
     let store = b.get_backing_store();
     b.detach(None); // Detach
     // SAFETY: We got these values from to_ranged_buffer
-    Ok(Self(unsafe { V8Slice::from_parts(store, range) }))
+    Ok(Self::from_v8slice(unsafe {
+      V8Slice::from_parts(store, range)
+    }))
   }
 }

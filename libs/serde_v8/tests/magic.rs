@@ -230,3 +230,62 @@ fn magic_value() {
     assert_eq!(test.as_str(), "test");
   })
 }
+
+#[test]
+fn detached_buffer_to_v8_gives_up_the_store() {
+  v8_do(|| {
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    v8::scope!(handle_scope, isolate);
+    let context = v8::Context::new(handle_scope, Default::default());
+    let scope = &mut v8::ContextScope::new(handle_scope, context);
+
+    let v8_array = js_exec(scope, "new Uint8Array([1,2,3,4,5])");
+    let mut buf: serde_v8::DetachedBuffer =
+      serde_v8::from_v8(scope, v8_array).unwrap();
+    buf[0] = 9;
+
+    // The first conversion hands the bytes to JS.
+    let back = serde_v8::to_v8(scope, &buf).unwrap();
+    let again: serde_v8::JsBuffer = serde_v8::from_v8(scope, back).unwrap();
+    assert_eq!(&*again, &[9, 2, 3, 4, 5]);
+
+    // A second conversion must be refused.
+    assert!(serde_v8::to_v8(scope, &buf).is_err());
+
+    // The Rust side must not keep a handle (shared or mutable) to the bytes.
+    let mut_access =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        buf[1] = 7;
+      }));
+    assert!(mut_access.is_err());
+    let shared_access =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.len()));
+    assert!(shared_access.is_err());
+  })
+}
+
+#[test]
+fn unsliced_arraybuffer_covers_only_the_slice_range() {
+  v8_do(|| {
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    v8::scope!(handle_scope, isolate);
+    let context = v8::Context::new(handle_scope, Default::default());
+    let scope = &mut v8::ContextScope::new(handle_scope, context);
+
+    let v8_array = js_exec(scope, "new Uint8Array([1,2,3,4,5,6])");
+    let buf: serde_v8::JsBuffer = serde_v8::from_v8(scope, v8_array).unwrap();
+    let mut slice = buf.into_parts();
+    let head = slice.split_to(2);
+
+    let ab = slice.into_v8_unsliced_arraybuffer_local(scope);
+    assert_eq!(ab.byte_length(), 4);
+    let ab = head.into_v8_unsliced_arraybuffer_local(scope);
+    assert_eq!(ab.byte_length(), 2);
+
+    // An unsplit slice over the whole store still exposes the store itself.
+    let v8_array = js_exec(scope, "new Uint8Array([1,2,3])");
+    let buf: serde_v8::JsBuffer = serde_v8::from_v8(scope, v8_array).unwrap();
+    let ab = buf.into_parts().into_v8_unsliced_arraybuffer_local(scope);
+    assert_eq!(ab.byte_length(), 3);
+  })
+}

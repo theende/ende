@@ -87,16 +87,19 @@ impl V8Sliceable for f64 {
 /// does not make `DerefMut` sound in general. Known remaining ways to get two
 /// handles over the same bytes:
 /// - `serde_v8::from_v8` called twice on the same value: it neither detaches
-///   the buffer nor checks exclusivity.
-/// - `DetachedBuffer::to_v8(&self)` hands the same store back to JS while the
-///   `DetachedBuffer` keeps `DerefMut`; `from_v8` then yields a second handle.
-/// - `split_to`/`split_off`, then `into_v8_unsliced_arraybuffer_local()` on
-///   one half exposes the whole store, and `from_v8` turns it into a handle
-///   overlapping the other half.
+///   the buffer nor checks exclusivity. This is inherent to borrowing JS
+///   memory, and is the same situation as JS passing one ArrayBuffer twice to
+///   an op.
 /// - JavaScript passing the same ArrayBuffer twice to one op, or mutating it
 ///   while Rust holds a borrow (for example across an `await`).
+/// - `into_v8_local` (a `V8Slice`/`JsBuffer` returned to JS as a typed array)
+///   shares the whole backing store. After `split_to`/`split_off`, JS can reach
+///   the sibling's bytes through the array's `.buffer`, and `from_v8` on that
+///   buffer yields a handle overlapping the sibling.
 ///
-/// These are known and not addressed here.
+/// These are known and not addressed here. Two other routes are guarded:
+/// `DetachedBuffer::to_v8` can run once and revokes the Rust side's access,
+/// and `into_v8_unsliced_arraybuffer_local` exposes only the slice's range.
 pub struct V8Slice<T>
 where
   T: V8Sliceable,
@@ -273,12 +276,37 @@ where
     )
   }
 
-  /// Takes this slice and converts it into a strongly-typed v8 array, ignoring the underlying range.
+  /// Takes this slice and converts it into a v8 `ArrayBuffer` covering exactly
+  /// this slice's range.
+  ///
+  /// If the range is the whole backing store, the store is shared with JS. Any
+  /// other range is copied into a new `ArrayBuffer`: sharing the store would
+  /// expose bytes outside the range (for example a sibling from
+  /// [`V8Slice::split_to`]) and allow an overlapping handle via `from_v8`.
   pub fn into_v8_unsliced_arraybuffer_local<'a, 'b>(
     self,
     scope: &mut v8::PinScope<'a, 'b>,
   ) -> v8::Local<'a, v8::ArrayBuffer> {
-    let (store, _range) = self.into_parts();
+    let size = std::mem::size_of::<T>();
+    if self.range.start == 0 && self.len() * size == self.store.len() {
+      let (store, _range) = self.into_parts();
+      return v8::ArrayBuffer::with_backing_store(scope, &store);
+    }
+    let elements = self.as_slice();
+    // SAFETY: `elements` is a valid, initialized slice of `T: V8Sliceable`
+    // (plain integers/floats), so viewing its memory as bytes is valid.
+    let bytes = unsafe {
+      std::slice::from_raw_parts(
+        elements.as_ptr().cast::<u8>(),
+        std::mem::size_of_val(elements),
+      )
+    };
+    if bytes.is_empty() {
+      return v8::ArrayBuffer::new(scope, 0);
+    }
+    let store =
+      v8::ArrayBuffer::new_backing_store_from_boxed_slice(bytes.into())
+        .make_shared();
     v8::ArrayBuffer::with_backing_store(scope, &store)
   }
 
