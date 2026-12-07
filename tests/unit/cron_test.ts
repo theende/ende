@@ -93,6 +93,16 @@ Deno.test(function invalidScheduleTest() {
   );
 });
 
+Deno.test(function neverFiringScheduleTest() {
+  // Parses, but no 31st of February ever exists. It used to stop the cron
+  // loop and abort the process once the job asked for its first run.
+  assertThrows(
+    () => Deno.cron("never", "0 0 31 FEB *", () => {}),
+    TypeError,
+    "Invalid cron schedule",
+  );
+});
+
 Deno.test(function invalidBackoffScheduleTest() {
   assertThrows(
     () =>

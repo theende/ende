@@ -46,7 +46,8 @@ struct RuntimeState {
 
 struct Cron {
   spec: CronSpec,
-  next_tx: mpsc::WeakSender<()>,
+  // The entry owns the channel: removing it ends the handle's `next()`.
+  next_tx: mpsc::Sender<()>,
   current_execution_retries: u32,
 }
 
@@ -124,17 +125,37 @@ impl LocalCronHandler {
               backoff_schedule[cron.current_execution_retries as usize];
             let now = chrono::Utc::now().timestamp_millis() as u64;
             cron.current_execution_retries += 1;
-            now + backoff_ms as u64
+            Some(now + backoff_ms as u64)
           } else {
-            let next_ts = compute_next_deadline(&cron.spec.cron_schedule)?;
-            cron.current_execution_retries = 0;
-            next_ts
+            match compute_next_deadline(&cron.spec.cron_schedule) {
+              Ok(next_ts) => {
+                cron.current_execution_retries = 0;
+                Some(next_ts)
+              }
+              Err(err) => {
+                #[allow(
+                  clippy::print_stderr,
+                  reason = "no logger in this crate"
+                )]
+                {
+                  eprintln!(
+                    "error: dropping cron '{name}': cannot compute its next run: {err}"
+                  );
+                }
+                None
+              }
+            }
           };
-          runtime_state
-            .scheduled_deadlines
-            .entry(next_deadline)
-            .or_default()
-            .push(name.to_string());
+          match next_deadline {
+            Some(next_deadline) => runtime_state
+              .scheduled_deadlines
+              .entry(next_deadline)
+              .or_default()
+              .push(name.to_string()),
+            None => {
+              runtime_state.crons.remove(&name);
+            }
+          }
         }
       }
 
@@ -144,18 +165,31 @@ impl LocalCronHandler {
         runtime_state.get_ready_crons()?
       };
       for (_, tx) in crons_to_execute {
-        if let Some(tx) = tx.upgrade() {
-          let _ = tx.send(()).await;
-        }
+        let _ = tx.send(()).await;
       }
     }
   }
 }
 
 impl RuntimeState {
+  /// Removes the cron registered under `name` only if it is the one that
+  /// `owner` was created for. A stale handle must not remove a newer cron that
+  /// reused the name.
+  fn remove_cron_owned_by(&mut self, name: &str, owner: &WeakSender<()>) {
+    let owned = owner.upgrade().is_some_and(|tx| {
+      self
+        .crons
+        .get(name)
+        .is_some_and(|c| c.next_tx.same_channel(&tx))
+    });
+    if owned {
+      self.crons.remove(name);
+    }
+  }
+
   fn get_ready_crons(
     &mut self,
-  ) -> Result<Vec<(String, WeakSender<()>)>, CronError> {
+  ) -> Result<Vec<(String, mpsc::Sender<()>)>, CronError> {
     let now = chrono::Utc::now().timestamp_millis() as u64;
 
     let ready = {
@@ -197,9 +231,14 @@ impl CronHandler for LocalCronHandler {
       self.cron_schedule_tx.set(cron_schedule_tx).unwrap();
       let runtime_state = self.runtime_state.clone();
       spawn(async move {
-        LocalCronHandler::cron_loop(runtime_state, cron_schedule_rx)
-          .await
-          .unwrap();
+        if let Err(err) =
+          LocalCronHandler::cron_loop(runtime_state, cron_schedule_rx).await
+        {
+          #[allow(clippy::print_stderr, reason = "no logger in this crate")]
+          {
+            eprintln!("error: cron loop stopped: {err}");
+          }
+        }
       })
     });
 
@@ -213,10 +252,14 @@ impl CronHandler for LocalCronHandler {
     }
 
     // Validate schedule expression.
-    spec
+    let schedule = spec
       .cron_schedule
       .parse::<Schedule>()
       .map_err(|_| CronError::InvalidCron)?;
+    // A schedule such as "0 0 31 FEB *" parses but never fires.
+    if schedule.next_after(chrono::Utc::now()).is_none() {
+      return Err(CronError::InvalidCron);
+    }
 
     // Validate backoff_schedule.
     if let Some(backoff_schedule) = &spec.backoff_schedule {
@@ -226,7 +269,7 @@ impl CronHandler for LocalCronHandler {
     let (next_tx, next_rx) = mpsc::channel::<()>(1);
     let cron = Cron {
       spec: spec.clone(),
-      next_tx: next_tx.downgrade(),
+      next_tx: next_tx.clone(),
       current_execution_retries: 0,
     };
     runtime_state.crons.insert(spec.name.clone(), cron);
@@ -238,7 +281,7 @@ impl CronHandler for LocalCronHandler {
       runtime_state: Rc::downgrade(&self.runtime_state),
       inner: RefCell::new(Inner {
         next_rx: Some(next_rx),
-        shutdown_tx: Some(next_tx),
+        next_tx: next_tx.downgrade(),
         permit: None,
       }),
     }))
@@ -263,7 +306,7 @@ pub struct CronExecutionHandle {
 
 struct Inner {
   next_rx: Option<mpsc::Receiver<()>>,
-  shutdown_tx: Option<mpsc::Sender<()>>,
+  next_tx: mpsc::WeakSender<()>,
   permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -311,12 +354,11 @@ impl CronHandle for CronExecutionHandle {
   }
 
   fn close(&self) {
-    if let Some(tx) = self.inner.borrow_mut().shutdown_tx.take() {
-      drop(tx)
-    }
+    let next_tx = self.inner.borrow().next_tx.clone();
     if let Some(runtime_state) = self.runtime_state.upgrade() {
-      let mut runtime_state = runtime_state.borrow_mut();
-      runtime_state.crons.remove(&self.name);
+      runtime_state
+        .borrow_mut()
+        .remove_cron_owned_by(&self.name, &next_tx);
     }
   }
 }
@@ -363,5 +405,57 @@ mod tests {
     assert!(compute_next_deadline("bogus").is_err());
     assert!(compute_next_deadline("* * * * * *").is_err());
     assert!(compute_next_deadline("* * *").is_err());
+  }
+
+  fn cron(name: &str) -> (Cron, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel::<()>(1);
+    let spec = CronSpec {
+      name: name.to_string(),
+      cron_schedule: "* * * * *".to_string(),
+      backoff_schedule: None,
+    };
+    let cron = Cron {
+      spec,
+      next_tx: tx,
+      current_execution_retries: 0,
+    };
+    (cron, rx)
+  }
+
+  #[test]
+  fn stale_handle_cannot_remove_newer_cron() {
+    let mut state = RuntimeState {
+      crons: HashMap::new(),
+      scheduled_deadlines: BTreeMap::new(),
+    };
+    let (old, mut old_rx) = cron("a");
+    let old_handle_tx = old.next_tx.downgrade();
+    state.crons.insert("a".to_string(), old);
+
+    // The loop drops the job: the old handle's receiver ends.
+    state.crons.remove("a");
+    assert!(matches!(
+      old_rx.try_recv(),
+      Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert!(old_handle_tx.upgrade().is_none());
+
+    let (newer, _newer_rx) = cron("a");
+    state.crons.insert("a".to_string(), newer);
+    state.remove_cron_owned_by("a", &old_handle_tx);
+    assert!(state.crons.contains_key("a"));
+  }
+
+  #[test]
+  fn handle_removes_its_own_cron() {
+    let mut state = RuntimeState {
+      crons: HashMap::new(),
+      scheduled_deadlines: BTreeMap::new(),
+    };
+    let (c, _rx) = cron("a");
+    let owner = c.next_tx.downgrade();
+    state.crons.insert("a".to_string(), c);
+    state.remove_cron_owned_by("a", &owner);
+    assert!(!state.crons.contains_key("a"));
   }
 }
