@@ -720,3 +720,32 @@ fn test_snapshot_after_tick_and_immediate() {
   assert!(state.has_tick_scheduled());
   assert_eq!(state.immediate_info_at(0), 1);
 }
+
+/// The immediate counters live in a V8-owned buffer that starts out zeroed in
+/// the restored runtime, so an immediate queued at snapshot time would be
+/// restored in JS but invisible to Rust (and the counters would underflow once
+/// it ran). Snapshotting must refuse instead.
+#[test]
+#[should_panic(expected = "pending immediates")]
+fn test_snapshot_refuses_pending_immediate() {
+  let _snapshot_lock = super::snapshot_test_lock();
+  let mut runtime = JsRuntimeForSnapshot::new(Default::default());
+  runtime
+    .execute_script(
+      "a.js",
+      r#"
+        Ende.core.queueImmediate({
+          _idleNext: null,
+          _idlePrev: null,
+          _onImmediate: () => {},
+          _argv: null,
+          _destroyed: false,
+          _refed: true,
+          ref() { return this; },
+          unref() { return this; },
+        });
+      "#,
+    )
+    .unwrap();
+  runtime.snapshot();
+}

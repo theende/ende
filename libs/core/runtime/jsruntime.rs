@@ -2755,7 +2755,11 @@ impl JsRuntimeForSnapshot {
 
   /// Takes a snapshot and consumes the runtime.
   ///
-  /// `Error` can usually be downcast to `JsError`.
+  /// # Panics
+  ///
+  /// Panics if immediates are still pending (queued, or running): the
+  /// restored runtime would not count them. Run the event loop until they
+  /// have run first.
   pub fn snapshot(mut self) -> Box<[u8]> {
     // Ensure there are no live inspectors to prevent crashes.
     self.inner.prepare_for_cleanup();
@@ -2797,6 +2801,20 @@ impl JsRuntimeForSnapshot {
       .chain(external_strings)
       .collect();
     let realm = JsRealm::clone(&self.inner.main_realm);
+
+    // The restored runtime gets fresh, zeroed immediate counters, but the JS
+    // immediate queue itself is snapshotted. A queued immediate would then run
+    // without ever having been counted: the counters would underflow and keep
+    // the event loop alive forever. Refuse rather than corrupt it.
+    {
+      let state = realm.0.state();
+      assert!(
+        [IMM_IDX_COUNT, IMM_IDX_REF_COUNT, IMM_IDX_HAS_OUTSTANDING]
+          .into_iter()
+          .all(|index| state.immediate_info_at(index) == 0),
+        "cannot snapshot a runtime with pending immediates; run the event loop until they have run first"
+      );
+    }
 
     // Set the context to be snapshot's default context
     {
