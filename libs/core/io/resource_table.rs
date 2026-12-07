@@ -87,7 +87,6 @@ impl ResourceTable {
       .index
       .get(&rid)
       .and_then(|rc| rc.downcast_rc::<T>())
-      .cloned()
       .ok_or(ResourceError::BadResourceId)
   }
 
@@ -246,4 +245,30 @@ pub enum ResourceError {
   #[class("BadResource")]
   #[error("{0}")]
   Other(String),
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct First(u32);
+  impl Resource for First {}
+
+  struct Second;
+  impl Resource for Second {}
+
+  #[test]
+  fn get_returns_a_counted_handle_of_the_right_type() {
+    let mut table = ResourceTable::default();
+    let rid = table.add(First(7));
+
+    let first = table.get::<First>(rid).unwrap();
+    assert_eq!(first.0, 7);
+    // One count for the table, one for `first`.
+    assert_eq!(Rc::strong_count(&first), 2);
+    assert!(table.get::<Second>(rid).is_err());
+    drop(first);
+    let any = table.get_any(rid).unwrap();
+    assert_eq!(Rc::strong_count(&any), 2);
+  }
 }

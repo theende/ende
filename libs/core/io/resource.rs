@@ -221,19 +221,15 @@ impl dyn Resource {
   }
 
   #[inline(always)]
-  #[allow(
-    clippy::needless_lifetimes,
-    reason = "explicit lifetimes improve clarity"
-  )]
-  pub fn downcast_rc<'a, T: Resource>(self: &'a Rc<Self>) -> Option<&'a Rc<T>> {
+  pub fn downcast_rc<T: Resource>(self: &Rc<Self>) -> Option<Rc<T>> {
     if self.is::<T>() {
-      let ptr = self as *const Rc<_> as *const Rc<T>;
-      // TODO(piscisaureus): safety comment
-      #[allow(
-        clippy::undocumented_unsafe_blocks,
-        reason = "safety comment on the containing block"
-      )]
-      Some(unsafe { &*ptr })
+      let ptr = Rc::into_raw(self.clone());
+      // SAFETY: the type id check above shows that the allocation behind this
+      // `Rc<dyn Resource>` holds a `T`, so the data pointer of `ptr` is the
+      // pointer of an `Rc<T>`; casting drops the vtable half of the fat
+      // pointer. `Rc::into_raw` of the clone keeps its strong count, which
+      // the new `Rc<T>` takes over, so each handle still owns one count.
+      Some(unsafe { Rc::from_raw(ptr.cast::<T>()) })
     } else {
       None
     }

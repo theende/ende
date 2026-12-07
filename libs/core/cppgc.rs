@@ -20,6 +20,40 @@ struct CppGcObject<T: GarbageCollected> {
   member: T,
 }
 
+/// The type-erased prefix of every `CppGcObject<T>`. It is how the tag of an
+/// object of unknown type is read: the object may be a smaller allocation
+/// than the `CppGcObject<T>` being asked for, so no reference to that can be
+/// formed before the tag has been checked. Never allocated itself.
+#[repr(C)]
+struct CppGcHeader {
+  tag: TypeId,
+}
+
+// SAFETY: `CppGcHeader` is only ever viewed through a pointer to an object
+// that was allocated as a `CppGcObject<T>`; it is never constructed, so it is
+// never traced or named by the garbage collector.
+unsafe impl v8::cppgc::GarbageCollected for CppGcHeader {
+  fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+  fn get_name(&self) -> &'static std::ffi::CStr {
+    c"CppGcHeader"
+  }
+}
+
+// `CppGcHeader` and every `CppGcObject<T>` start with the tag, at offset 0.
+// The cppgc allocation places its value after a fixed header, rounded up to
+// the alignment of the value type, so the value of a `CppGcObject<T>` sits at
+// the same offset as a `CppGcHeader` exactly when their alignments are equal.
+// `wrap_object` checks that for every `T`.
+const _: () = {
+  assert!(std::mem::offset_of!(CppGcHeader, tag) == 0);
+  assert!(std::mem::offset_of!(CppGcObject<CppGcHeader>, tag) == 0);
+  assert!(
+    std::mem::align_of::<CppGcHeader>()
+      == std::mem::align_of::<CppGcObject<CppGcHeader>>()
+  );
+};
+
 unsafe impl<T: GarbageCollected> v8::cppgc::GarbageCollected
   for CppGcObject<T>
 {
@@ -81,6 +115,16 @@ pub fn wrap_object<'a, T: GarbageCollected + 'static>(
   obj: v8::Local<'a, v8::Object>,
   t: T,
 ) -> v8::Local<'a, v8::Object> {
+  const {
+    // The value's offset in the allocation must match that of `CppGcHeader`,
+    // which is what `try_unwrap_cppgc_with` reads the tag through: a `T`
+    // that is over-aligned relative to the tag fails to compile here.
+    assert!(std::mem::offset_of!(CppGcObject<T>, tag) == 0);
+    assert!(
+      std::mem::align_of::<CppGcObject<T>>()
+        == std::mem::align_of::<CppGcHeader>()
+    );
+  }
   let heap = isolate.get_cpp_heap().unwrap();
   unsafe {
     let member = v8::cppgc::make_garbage_collected(
@@ -152,14 +196,35 @@ fn try_unwrap_cppgc_with<'sc, T: GarbageCollected + 'static>(
     return None;
   }
 
-  let obj = unsafe {
-    v8::Object::unwrap::<CPPGC_SINGLE_TAG, CppGcObject<T>>(isolate, obj)
+  const {
+    // See `wrap_object`: the tag is read through `CppGcHeader`.
+    assert!(
+      std::mem::align_of::<CppGcObject<T>>()
+        == std::mem::align_of::<CppGcHeader>()
+    );
+  }
+  // SAFETY: the wrapped object was allocated by `wrap_object` as some
+  // `CppGcObject<U>`, which starts with a `CppGcHeader`. The pointer is kept
+  // on the stack, and only a reference to the header is formed here: the
+  // allocation may be smaller than a `CppGcObject<T>`.
+  let header = unsafe {
+    v8::Object::unwrap::<CPPGC_SINGLE_TAG, CppGcHeader>(isolate, obj)
   }?;
 
-  let tag = unsafe { obj.as_ref() }.tag;
+  // SAFETY: see above; `header` points at a live `CppGcHeader` prefix.
+  let tag = unsafe { header.as_ref() }.tag;
   if tag != TypeId::of::<T>() && !inheriting.contains(&tag) {
     return None;
   }
+
+  // SAFETY: the tag is `T`'s, or that of a type that inherits from `T` and
+  // starts with a `T`, so the allocation holds a `CppGcObject<T>` prefix. The
+  // pointer is the same one `header` holds, kept on the stack.
+  let obj = unsafe {
+    v8::cppgc::UnsafePtr::<CppGcObject<T>>::new(&v8::cppgc::GetRustObj::<
+      CppGcHeader,
+    >::get_rust_obj(&header))
+  }?;
 
   Some(UnsafePtr {
     inner: obj,
@@ -572,6 +637,47 @@ mod tests {
     fn get_name(&self) -> &'static std::ffi::CStr {
       c"DerivedType"
     }
+  }
+
+  struct Small {
+    _value: u8,
+  }
+
+  unsafe impl GarbageCollected for Small {
+    fn trace(&self, _: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static std::ffi::CStr {
+      c"Small"
+    }
+  }
+
+  struct Large {
+    _value: [u64; 512],
+  }
+
+  unsafe impl GarbageCollected for Large {
+    fn trace(&self, _: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static std::ffi::CStr {
+      c"Large"
+    }
+  }
+
+  // An object of another type is refused, including one whose allocation is
+  // smaller than the type asked for. This checks behaviour only: the old
+  // reference-before-tag-check UB can't be detected without Miri/ASan.
+  #[test]
+  fn unwrapping_another_type_is_refused() {
+    let mut runtime = JsRuntime::new(Default::default());
+    ende_core::scope!(scope, runtime);
+    let small = make_cppgc_object(scope, Small { _value: 1 });
+    let large = make_cppgc_object(scope, Large { _value: [2; 512] });
+
+    assert!(try_unwrap_cppgc_object::<Large>(scope, small.into()).is_none());
+    assert!(try_unwrap_cppgc_object::<Small>(scope, large.into()).is_none());
+    assert!(try_unwrap_cppgc_object::<Small>(scope, small.into()).is_some());
+    let unwrapped = try_unwrap_cppgc_object::<Large>(scope, large.into());
+    assert_eq!(unwrapped.unwrap()._value[511], 2);
   }
 
   const fn check<A: Inherits<B>, B: Base>() {}
