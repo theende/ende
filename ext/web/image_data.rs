@@ -55,10 +55,19 @@ pub enum ImageDataError {
     "Failed to construct 'ImageData': Float16Array must use rgba-float16 pixelFormat."
   )]
   Float16NeedsFloat16,
+  #[class(range)]
+  #[error("Failed to construct 'ImageData': the image is too large")]
+  TooLarge,
   #[class(generic)]
   #[error("Failed to allocate ImageData backing store")]
   AllocationFailed,
 }
+
+/// The largest backing store, in bytes, that `new ImageData(width, height)`
+/// may allocate. Matches the cap on ImageBitmap and OffscreenCanvas images.
+/// V8 aborts the whole process when an ArrayBuffer allocation fails, so
+/// oversized requests must be rejected up front.
+const MAX_IMAGE_DATA_BYTES: u64 = 1 << 31;
 
 #[derive(WebIDL, Debug, Clone, Copy, PartialEq, Eq)]
 #[webidl(enum)]
@@ -154,6 +163,29 @@ fn convert_settings<'a>(
   )
 }
 
+/// A zero-filled ArrayBuffer of `byte_length` (non-zero) bytes. Unlike
+/// `v8::ArrayBuffer::new`, running out of memory is an error instead of a
+/// fatal process abort.
+fn alloc_zeroed_array_buffer<'a>(
+  scope: &mut v8::PinScope<'a, '_>,
+  byte_length: usize,
+) -> Result<v8::Local<'a, v8::ArrayBuffer>, ImageDataError> {
+  debug_assert!(byte_length > 0);
+  let layout = std::alloc::Layout::array::<u8>(byte_length)
+    .map_err(|_| ImageDataError::TooLarge)?;
+  // SAFETY: `byte_length` is non-zero, so the layout has a non-zero size.
+  let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+  if ptr.is_null() {
+    return Err(ImageDataError::TooLarge);
+  }
+  // SAFETY: `ptr` was allocated by the global allocator with the layout of
+  // `byte_length` bytes of `u8`, and all of them are initialized (zeroed).
+  let bytes = unsafe { Vec::from_raw_parts(ptr, byte_length, byte_length) };
+  let backing_store =
+    v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+  Ok(v8::ArrayBuffer::with_backing_store(scope, &backing_store))
+}
+
 #[inline]
 fn alloc_typed_array<'a>(
   scope: &mut v8::PinScope<'a, '_>,
@@ -161,22 +193,27 @@ fn alloc_typed_array<'a>(
   width: u32,
   height: u32,
 ) -> Result<v8::Local<'a, v8::Object>, ImageDataError> {
-  let pixel_count = (width as usize)
-    .checked_mul(height as usize)
-    .and_then(|v| v.checked_mul(4))
-    .ok_or(ImageDataError::AllocationFailed)?;
+  let bytes_per_component: u64 = match pixel_format {
+    ImageDataPixelFormat::RgbaUnorm8 => 1,
+    ImageDataPixelFormat::RgbaFloat16 => 2,
+  };
+  u64::from(width)
+    .checked_mul(u64::from(height))
+    .and_then(|v| v.checked_mul(4 * bytes_per_component))
+    .filter(|bytes| *bytes <= MAX_IMAGE_DATA_BYTES)
+    .ok_or(ImageDataError::TooLarge)?;
+  // Cannot overflow: the byte size was checked against the cap above.
+  let pixel_count = width as usize * height as usize * 4;
   match pixel_format {
     ImageDataPixelFormat::RgbaUnorm8 => {
-      let buffer = v8::ArrayBuffer::new(scope, pixel_count);
+      let buffer = alloc_zeroed_array_buffer(scope, pixel_count)?;
       v8::Uint8ClampedArray::new(scope, buffer, 0, pixel_count)
         .map(Into::into)
         .ok_or(ImageDataError::AllocationFailed)
     }
     ImageDataPixelFormat::RgbaFloat16 => {
-      let byte_length = pixel_count
-        .checked_mul(2)
-        .ok_or(ImageDataError::AllocationFailed)?;
-      let buffer = v8::ArrayBuffer::new(scope, byte_length);
+      let byte_length = pixel_count * 2;
+      let buffer = alloc_zeroed_array_buffer(scope, byte_length)?;
       let arr = v8::Float16Array::new(scope, buffer, 0, pixel_count)
         .ok_or(ImageDataError::AllocationFailed)?;
       // SAFETY: a Float16Array is a v8::Object (transmute is the existing
@@ -269,7 +306,8 @@ impl ImageData {
       if pixel_count % source_width as usize != 0 {
         return Err(ImageDataError::NotMultipleOfRow);
       }
-      let derived_height = (pixel_count / source_width as usize) as u32;
+      let derived_height = u32::try_from(pixel_count / source_width as usize)
+        .map_err(|_| ImageDataError::TooLarge)?;
       if let Some(h) = source_height
         && h != derived_height
       {

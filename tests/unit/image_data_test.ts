@@ -1,6 +1,6 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
-import { assertEquals, assertStrictEquals } from "./test_util.ts";
+import { assertEquals, assertStrictEquals, assertThrows } from "./test_util.ts";
 
 Deno.test(function imageDataInitializedWithSourceWidthAndHeight() {
   const imageData = new ImageData(16, 9);
@@ -88,3 +88,24 @@ Deno.test(
     await promise;
   },
 );
+
+Deno.test(function imageDataTooLargeThrowsRangeError() {
+  // 40000 * 40000 * 4 bytes is ~6.4 GB, far above the 2 GiB cap.
+  assertThrows(() => new ImageData(40000, 40000), RangeError, "too large");
+  // width * height * 4 overflows a u64 when computed naively.
+  assertThrows(
+    () => new ImageData(0xffffffff, 0xffffffff),
+    RangeError,
+    "too large",
+  );
+});
+
+Deno.test(function imageDataFloat16TooLargeThrowsRangeError() {
+  // 20000 * 20000 * 4 * 2 bytes is ~3.2 GB, above the cap even though the
+  // pixel count alone would fit.
+  assertThrows(
+    () => new ImageData(20000, 20000, { pixelFormat: "rgba-float16" }),
+    RangeError,
+    "too large",
+  );
+});
