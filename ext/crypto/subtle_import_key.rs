@@ -541,7 +541,9 @@ fn import_key_rsa<'s>(
         let e = read_string_member(scope, jwk, b"e").ok_or_else(|| {
           data_error("'e' property of JsonWebKey is required".into())
         })?;
-        let d = read_string_member(scope, jwk, b"d").unwrap();
+        let d = read_string_member(scope, jwk, b"d").ok_or_else(|| {
+          data_error("'d' property of JsonWebKey is required".into())
+        })?;
         let result = op_crypto_import_key_inner(
           opts,
           KeyData::JwkPrivateRsa {
@@ -746,7 +748,10 @@ fn import_key_ml_kem<'s>(
       check_usages_subset(usages, expected)?;
       validate_jwk_akp(scope, jwk, name, "enc", usages, extractable)?;
       if wants_private {
-        let priv_s = read_string_member(scope, jwk, b"priv").unwrap();
+        let priv_s =
+          read_string_member(scope, jwk, b"priv").ok_or_else(|| {
+            data_error("'priv' property of JsonWebKey is required".into())
+          })?;
         let seed = BASE64_URL_SAFE_NO_PAD
           .decode(priv_s.trim_end_matches('='))
           .map_err(|_| data_error("Invalid private key data".into()))?;
@@ -872,7 +877,10 @@ fn import_key_ml_dsa<'s>(
       check_usages_subset(usages, expected)?;
       validate_jwk_akp(scope, jwk, name, "sig", usages, extractable)?;
       if wants_private {
-        let priv_s = read_string_member(scope, jwk, b"priv").unwrap();
+        let priv_s =
+          read_string_member(scope, jwk, b"priv").ok_or_else(|| {
+            data_error("'priv' property of JsonWebKey is required".into())
+          })?;
         let seed = BASE64_URL_SAFE_NO_PAD
           .decode(priv_s.trim_end_matches('='))
           .map_err(|_| data_error("Invalid private key data".into()))?;
@@ -984,7 +992,10 @@ fn import_key_slh_dsa<'s>(
       check_usages_subset(usages, expected)?;
       validate_jwk_akp(scope, jwk, name, "sig", usages, extractable)?;
       if wants_private {
-        let priv_s = read_string_member(scope, jwk, b"priv").unwrap();
+        let priv_s =
+          read_string_member(scope, jwk, b"priv").ok_or_else(|| {
+            data_error("'priv' property of JsonWebKey is required".into())
+          })?;
         let private_key = BASE64_URL_SAFE_NO_PAD
           .decode(priv_s.trim_end_matches('='))
           .map_err(|_| data_error("Invalid private key data".into()))?;
@@ -1244,7 +1255,9 @@ fn import_key_ec<'s>(
         CryptoKeyType::Public
       };
       let result = if is_priv {
-        let d = read_string_member(scope, jwk, b"d").unwrap();
+        let d = read_string_member(scope, jwk, b"d").ok_or_else(|| {
+          data_error("'d' property of JsonWebKey is required".into())
+        })?;
         op_crypto_import_key_inner(opts, KeyData::JwkPrivateEc { x, y, d })
           .map_err(|e| {
             CryptoError::Other(deno_error::JsErrorBox::from_err(e))

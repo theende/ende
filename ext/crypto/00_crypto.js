@@ -111,9 +111,18 @@ applyWebIdlInterfaceShape(CryptoKey);
 // algorithm, keyData }`; the static method `CryptoKey.fromCloneData(data)`
 // (`ext/crypto/key_clone.rs::from_clone_data`) parses the snapshot back
 // into a freshly-minted cppgc instance.
+// The hook is captured here and removed from the public class so scripts
+// cannot build keys from arbitrary clone data.
+const cryptoKeyFromCloneData = CryptoKey.fromCloneData;
+delete CryptoKey.fromCloneData;
 core.registerCloneableResource(
   "CryptoKey",
-  (data) => CryptoKey.fromCloneData(data),
+  (data) => {
+    // Keys built here need the brand symbols, which are otherwise only
+    // registered when `crypto.subtle` is first read in this realm.
+    getSubtleSingleton();
+    return FunctionPrototypeCall(cryptoKeyFromCloneData, CryptoKey, data);
+  },
 );
 
 // `SubtleCrypto.prototype.deriveBits` is a cppgc method declared with three

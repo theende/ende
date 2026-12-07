@@ -43,6 +43,7 @@ pub fn from_clone_data<'s>(
     .ok_or_else(|| type_error("Missing algorithm.name".to_string()))?;
   let alg = build_algorithm_dict_from_v8(scope, obj, &alg_name);
   let raw = read_key_data_from_v8(scope, obj)?;
+  validate_key_shape(key_type, &usages_strs, &alg, &raw)?;
   let usages: Vec<&str> = usages_strs.iter().map(String::as_str).collect();
   Ok(make_crypto_key(
     scope,
@@ -52,6 +53,142 @@ pub fn from_clone_data<'s>(
     alg,
     raw,
   ))
+}
+
+fn data_error(msg: &str) -> CryptoError {
+  crate::subtle_import_key::data_error(msg.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Family {
+  Symmetric,
+  Rsa,
+  Ec,
+  Okp(usize),
+  Composite,
+}
+
+const SIGN_VERIFY: &[&str] = &["sign", "verify"];
+const SYMMETRIC_CIPHER: &[&str] =
+  &["encrypt", "decrypt", "wrapKey", "unwrapKey"];
+const DERIVE: &[&str] = &["deriveKey", "deriveBits"];
+
+/// Check that the decoded clone data describes a key that the constructors
+/// in this crate can produce: the algorithm, key type, key data variant,
+/// fixed lengths and usages must all agree. Anything else is rejected.
+fn validate_key_shape(
+  key_type: crate::crypto_key::CryptoKeyType,
+  usages: &[String],
+  alg: &AlgorithmDict,
+  raw: &RawKeyData,
+) -> Result<(), CryptoError> {
+  use crate::crypto_key::CryptoKeyType as T;
+  let name = alg.name.as_str();
+  let (family, allowed): (Family, &[&str]) = match (name, key_type) {
+    ("HMAC" | "KMAC128" | "KMAC256", T::Secret) => {
+      (Family::Symmetric, SIGN_VERIFY)
+    }
+    ("AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-OCB", T::Secret)
+    | ("ChaCha20-Poly1305", T::Secret) => (Family::Symmetric, SYMMETRIC_CIPHER),
+    ("AES-KW", T::Secret) => (Family::Symmetric, &["wrapKey", "unwrapKey"]),
+    ("HKDF" | "PBKDF2" | "Argon2d" | "Argon2i" | "Argon2id", T::Secret) => {
+      (Family::Symmetric, DERIVE)
+    }
+    ("RSASSA-PKCS1-v1_5" | "RSA-PSS", T::Private) => (Family::Rsa, &["sign"]),
+    ("RSASSA-PKCS1-v1_5" | "RSA-PSS", T::Public) => (Family::Rsa, &["verify"]),
+    ("RSA-OAEP", T::Private) => (Family::Rsa, &["decrypt", "unwrapKey"]),
+    ("RSA-OAEP", T::Public) => (Family::Rsa, &["encrypt", "wrapKey"]),
+    ("ECDSA", T::Private) => (Family::Ec, &["sign"]),
+    ("ECDSA", T::Public) => (Family::Ec, &["verify"]),
+    ("ECDH", T::Private | T::Public) => (Family::Ec, DERIVE),
+    ("Ed25519", T::Private) => (Family::Okp(32), &["sign"]),
+    ("Ed25519", T::Public) => (Family::Okp(32), &["verify"]),
+    ("X25519", T::Private | T::Public) => (Family::Okp(32), DERIVE),
+    ("X448", T::Private | T::Public) => (Family::Okp(56), DERIVE),
+    (n, T::Private) if is_ml_dsa(n) || is_slh_dsa(n) => {
+      (Family::Composite, &["sign"])
+    }
+    (n, T::Public) if is_ml_dsa(n) || is_slh_dsa(n) => {
+      (Family::Composite, &["verify"])
+    }
+    (n, T::Private) if is_ml_kem(n) => {
+      (Family::Composite, &["decapsulateKey", "decapsulateBits"])
+    }
+    (n, T::Public) if is_ml_kem(n) => {
+      (Family::Composite, &["encapsulateKey", "encapsulateBits"])
+    }
+    _ => {
+      return Err(data_error("Unsupported algorithm or key type"));
+    }
+  };
+  if !usages.iter().all(|u| allowed.contains(&u.as_str())) {
+    return Err(data_error("Invalid key usages"));
+  }
+  let ok = match (family, raw) {
+    (Family::Symmetric, RawKeyData::Secret(d) | RawKeyData::Raw(d)) => {
+      match name {
+        "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-OCB" | "AES-KW" => {
+          matches!(d.len(), 16 | 24 | 32)
+            && alg.length == u32::try_from(d.len() * 8).ok()
+        }
+        "ChaCha20-Poly1305" => d.len() == 32,
+        "HMAC" => matches!(
+          alg.hash_name.as_deref(),
+          Some(
+            "SHA-1"
+              | "SHA-256"
+              | "SHA-384"
+              | "SHA-512"
+              | "SHA3-256"
+              | "SHA3-384"
+              | "SHA3-512"
+          )
+        ),
+        _ => true,
+      }
+    }
+    // Generated public keys carry the private key's data, so both variants
+    // are accepted for either key type.
+    (Family::Rsa, RawKeyData::Private(_) | RawKeyData::Public(_)) => true,
+    (Family::Ec, RawKeyData::Private(_) | RawKeyData::Public(_)) => {
+      is_ec_curve(alg)
+    }
+    (
+      Family::Okp(len),
+      RawKeyData::Raw(d) | RawKeyData::Private(d) | RawKeyData::Public(d),
+    ) => d.len() == len,
+    (Family::Composite, RawKeyData::SeededPrivate { .. }) => {
+      key_type == T::Private
+    }
+    (Family::Composite, RawKeyData::Raw(_) | RawKeyData::Public(_)) => {
+      key_type == T::Public
+    }
+    _ => false,
+  };
+  if ok {
+    Ok(())
+  } else {
+    Err(data_error("Invalid key data"))
+  }
+}
+
+fn is_ec_curve(alg: &AlgorithmDict) -> bool {
+  matches!(
+    alg.named_curve.as_deref(),
+    Some("P-256" | "P-384" | "P-521")
+  )
+}
+
+fn is_ml_kem(name: &str) -> bool {
+  matches!(name, "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024")
+}
+
+fn is_ml_dsa(name: &str) -> bool {
+  matches!(name, "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87")
+}
+
+fn is_slh_dsa(name: &str) -> bool {
+  crate::slhdsa::variant_from_name(name).is_some()
 }
 
 fn read_string_member<'s>(

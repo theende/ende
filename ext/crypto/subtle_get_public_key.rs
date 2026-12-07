@@ -190,7 +190,8 @@ pub fn run<'s>(
       let x = match algorithm_name {
         "Ed25519" => jwk_x_ed25519(key.raw.bytes())
           .map_err(|_| op_error("Failed to derive public key".into()))?,
-        "X25519" => x25519_public_key(key.raw.bytes()),
+        "X25519" => x25519_public_key(key.raw.bytes())
+          .map_err(|_| op_error("Failed to derive public key".into()))?,
         "X448" => x448_public_key(key.raw.bytes())
           .map_err(|_| op_error("Failed to derive public key".into()))?,
         _ => unreachable!(),

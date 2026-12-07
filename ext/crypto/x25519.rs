@@ -33,12 +33,17 @@ pub fn generate_x25519_keypair(pkey: &mut [u8], pubkey: &mut [u8]) {
   pubkey.copy_from_slice(&x25519_dalek::x25519(pkey, X25519_BASEPOINT_BYTES));
 }
 
-pub(crate) fn x25519_public_key(private_key: &[u8]) -> String {
+pub(crate) fn x25519_public_key(
+  private_key: &[u8],
+) -> Result<String, X25519Error> {
   use base64::Engine;
-  let private_key: [u8; 32] =
-    private_key.try_into().expect("Expected byteLength 32");
-  BASE64_URL_SAFE_NO_PAD
-    .encode(x25519_dalek::x25519(private_key, X25519_BASEPOINT_BYTES))
+  let private_key: [u8; 32] = private_key
+    .try_into()
+    .map_err(|_| X25519Error::InvalidKeyLength)?;
+  Ok(
+    BASE64_URL_SAFE_NO_PAD
+      .encode(x25519_dalek::x25519(private_key, X25519_BASEPOINT_BYTES)),
+  )
 }
 
 const MONTGOMERY_IDENTITY: MontgomeryPoint = MontgomeryPoint([0; 32]);

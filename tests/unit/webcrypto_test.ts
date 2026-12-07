@@ -4494,3 +4494,240 @@ Deno.test(async function subtleMlDsaNonEmptyContextRejected() {
   );
   assertEquals(verified, false);
 });
+
+// A JWK whose `field` getter yields the real value on the first read and
+// `undefined` afterwards must be rejected with a JS error, not abort.
+function jwkWithOneShotField(jwk: JsonWebKey, field: string): JsonWebKey {
+  const value = (jwk as Record<string, unknown>)[field];
+  let reads = 0;
+  const copy: Record<string, unknown> = { ...jwk };
+  delete copy[field];
+  Object.defineProperty(copy, field, {
+    enumerable: true,
+    get() {
+      return reads++ === 0 ? value : undefined;
+    },
+  });
+  return copy as JsonWebKey;
+}
+
+Deno.test(async function importJwkPrivateFieldReadOnce() {
+  const cases: [
+    // deno-lint-ignore no-explicit-any
+    any,
+    // deno-lint-ignore no-explicit-any
+    any,
+    string[],
+    string,
+  ][] = [
+    [
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      ["sign"],
+      "d",
+    ],
+    [
+      { name: "ECDSA", namedCurve: "P-256" } as EcKeyImportParams,
+      { name: "ECDSA", namedCurve: "P-256" },
+      ["sign"],
+      "d",
+    ],
+    [
+      { name: "ML-KEM-768" },
+      { name: "ML-KEM-768" },
+      ["decapsulateBits"],
+      "priv",
+    ],
+    [{ name: "ML-DSA-65" }, { name: "ML-DSA-65" }, ["sign"], "priv"],
+    [
+      { name: "SLH-DSA-SHAKE-128f" },
+      { name: "SLH-DSA-SHAKE-128f" },
+      ["sign"],
+      "priv",
+    ],
+  ];
+  for (const [genAlg, importAlg, usages, field] of cases) {
+    const pair = await crypto.subtle.generateKey(
+      genAlg,
+      true,
+      (usages.includes("decapsulateBits")
+        ? ["encapsulateBits", "decapsulateBits"]
+        : usages) as KeyUsage[],
+    ) as CryptoKeyPair;
+    const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    const err = await assertRejects(
+      () =>
+        crypto.subtle.importKey(
+          "jwk",
+          jwkWithOneShotField(jwk, field),
+          importAlg,
+          true,
+          usages as KeyUsage[],
+        ),
+      DOMException,
+    );
+    assertEquals(err.name, "DataError");
+  }
+});
+
+const hostObjectBrand = Symbol.for("Deno.core.hostObject");
+
+// Rebuilds a CryptoKey from hand-written clone data, through the public
+// structured clone brand and through the registered deserializer.
+function keysFromCloneData(data: Record<string, unknown>): (() => unknown)[] {
+  const snapshot = { type: "CryptoKey", ...data };
+  // deno-lint-ignore no-explicit-any
+  const ende = (globalThis as any).Ende;
+  const internal = ende?.[ende?.internal]?.core;
+  const out: (() => unknown)[] = [
+    () => structuredClone({ [hostObjectBrand]: () => snapshot }),
+  ];
+  const deserializers = internal?.getCloneableDeserializers?.();
+  if (deserializers?.CryptoKey) {
+    out.push(() => deserializers.CryptoKey(snapshot));
+  }
+  return out;
+}
+
+const hmacAlgorithm = {
+  name: "HMAC",
+  hash: { name: "SHA-256" },
+  length: 256,
+};
+
+const malformedKeyShapes: Record<string, Record<string, unknown>> = {
+  // SeededPrivate key data on an algorithm that takes plain bytes.
+  hmacWithSeededData: {
+    keyType: "secret",
+    extractable: true,
+    usages: ["sign"],
+    algorithm: hmacAlgorithm,
+    keyData: { privateKey: new Uint8Array(4) },
+  },
+  // Plain private bytes on an algorithm that needs seeded key data.
+  mlKemWithPlainPrivateData: {
+    keyType: "private",
+    extractable: true,
+    usages: ["decapsulateBits"],
+    algorithm: { name: "ML-KEM-768" },
+    keyData: { type: "private", data: new Uint8Array(4) },
+  },
+  // Seeded key data on an EC key.
+  ecdsaWithSeededData: {
+    keyType: "private",
+    extractable: true,
+    usages: ["sign"],
+    algorithm: { name: "ECDSA", namedCurve: "P-256" },
+    keyData: { privateKey: new Uint8Array(4), seed: new Uint8Array(2) },
+  },
+  // Secret key data on an RSA key.
+  rsaWithBareBytes: {
+    keyType: "public",
+    extractable: true,
+    usages: ["verify"],
+    algorithm: {
+      name: "RSA-PSS",
+      hash: { name: "SHA-256" },
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+    },
+    keyData: new Uint8Array(3),
+  },
+  x25519ShortKey: {
+    keyType: "private",
+    extractable: true,
+    usages: ["deriveBits"],
+    algorithm: { name: "X25519" },
+    keyData: { type: "private", data: new Uint8Array(1) },
+  },
+  aesCbcLengthMismatch: {
+    keyType: "secret",
+    extractable: true,
+    usages: ["decrypt"],
+    algorithm: { name: "AES-CBC", length: 999 },
+    keyData: { type: "secret", data: new Uint8Array(16) },
+  },
+  aesCbcZeroLength: {
+    keyType: "secret",
+    extractable: true,
+    usages: ["decrypt"],
+    algorithm: { name: "AES-CBC", length: 0 },
+    keyData: { type: "secret", data: new Uint8Array(16) },
+  },
+  aesCtrLengthMismatch: {
+    keyType: "secret",
+    extractable: true,
+    usages: ["encrypt"],
+    algorithm: { name: "AES-CTR", length: 192 },
+    keyData: { type: "secret", data: new Uint8Array(16) },
+  },
+  usageNotValidForAlgorithm: {
+    keyType: "secret",
+    extractable: true,
+    usages: ["encrypt"],
+    algorithm: hmacAlgorithm,
+    keyData: { type: "secret", data: new Uint8Array(32) },
+  },
+  unknownAlgorithm: {
+    keyType: "secret",
+    extractable: true,
+    usages: [],
+    algorithm: { name: "NOPE" },
+    keyData: { type: "secret", data: new Uint8Array(32) },
+  },
+};
+
+for (const [name, shape] of Object.entries(malformedKeyShapes)) {
+  Deno.test(`malformed CryptoKey clone data is rejected: ${name}`, () => {
+    for (const build of keysFromCloneData(shape)) {
+      assertThrows(build);
+    }
+  });
+}
+
+Deno.test(async function hmacSha3KeyStructuredCloneRoundTrip() {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA3-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const clone = structuredClone(key);
+  assert(clone instanceof CryptoKey);
+  const data = new Uint8Array(8);
+  assertEquals(
+    new Uint8Array(await crypto.subtle.sign("HMAC", clone, data)),
+    new Uint8Array(await crypto.subtle.sign("HMAC", key, data)),
+  );
+});
+
+Deno.test(async function cryptoKeyEchoedThroughWorkerThatNeverUsesSubtle() {
+  const key = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"],
+  );
+  const src = `self.onmessage = (e) => self.postMessage(e.data);`;
+  const url = URL.createObjectURL(new Blob([src]));
+  const worker = new Worker(url, { type: "module" });
+  try {
+    const echoed = await new Promise<CryptoKey>((resolve, reject) => {
+      worker.onmessage = (e) => resolve(e.data);
+      worker.onmessageerror = () => reject(new Error("messageerror"));
+      worker.onerror = (e) => reject(e);
+      worker.postMessage(key);
+    });
+    assert(echoed instanceof CryptoKey);
+    assertEquals(
+      new Uint8Array(await crypto.subtle.exportKey("raw", echoed)),
+      new Uint8Array(await crypto.subtle.exportKey("raw", key)),
+    );
+  } finally {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  }
+});

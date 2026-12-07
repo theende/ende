@@ -125,7 +125,7 @@ pub(crate) fn decrypt_aes_cbc(
         .decrypt_padded_vec_mut::<Pkcs7>(data)
         .map_err(|_| DecryptError::Failed)?
     }
-    _ => unreachable!(),
+    _ => return Err(DecryptError::InvalidLength),
   };
 
   // 6.
@@ -140,7 +140,8 @@ fn decrypt_aes_ctr_gen<B>(
 where
   B: KeyIvInit + StreamCipher,
 {
-  let mut cipher = B::new(key.into(), counter.into());
+  let mut cipher = B::new_from_slices(key, counter)
+    .map_err(|_| DecryptError::InvalidKeyOrIv)?;
 
   let mut plaintext = data.to_vec();
   cipher

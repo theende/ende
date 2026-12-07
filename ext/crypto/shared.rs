@@ -215,7 +215,9 @@ impl RawKeyData {
       | RawKeyData::Private(b)
       | RawKeyData::Public(b)
       | RawKeyData::Raw(b) => b,
-      RawKeyData::SeededPrivate { .. } => unreachable!(),
+      // Not expected for these key kinds; fall back to the expanded bytes
+      // so callers reject on length/format rather than aborting.
+      RawKeyData::SeededPrivate { private_key, .. } => private_key,
     }
   }
 
@@ -223,7 +225,12 @@ impl RawKeyData {
   pub fn expanded_private_key(&self) -> &[u8] {
     match self {
       RawKeyData::SeededPrivate { private_key, .. } => private_key,
-      _ => unreachable!(),
+      // Not expected for ML-KEM/ML-DSA/SLH-DSA private keys; callers reject
+      // the bytes on length/format.
+      RawKeyData::Secret(b)
+      | RawKeyData::Private(b)
+      | RawKeyData::Public(b)
+      | RawKeyData::Raw(b) => b,
     }
   }
 
@@ -280,7 +287,7 @@ impl RawKeyData {
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
         Ok(signing_key.public_key().to_encoded_point(false))
       }
-      _ => unreachable!(),
+      _ => Err(SharedError::ExpectedValidPublicECKey),
     }
   }
 
@@ -296,7 +303,7 @@ impl RawKeyData {
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
         Ok(signing_key.public_key().to_encoded_point(false))
       }
-      _ => unreachable!(),
+      _ => Err(SharedError::ExpectedValidPublicECKey),
     }
   }
 
@@ -312,7 +319,7 @@ impl RawKeyData {
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
         Ok(signing_key.public_key().to_encoded_point(false))
       }
-      _ => unreachable!(),
+      _ => Err(SharedError::ExpectedValidPublicECKey),
     }
   }
 

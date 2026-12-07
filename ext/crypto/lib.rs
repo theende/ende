@@ -266,8 +266,11 @@ impl From<&RawKeyData> for KeyData {
       RawKeyData::Private(d) => (KeyType::Private, d),
       RawKeyData::Public(d) => (KeyType::Public, d),
       RawKeyData::Raw(d) => (KeyType::Secret, d),
-      // Composite (ML-KEM/ML-DSA) keys are never handed to these ops.
-      RawKeyData::SeededPrivate { .. } => unreachable!(),
+      // Composite (ML-KEM/ML-DSA) keys are never handed to these ops; the
+      // expanded bytes are used as-is and rejected by the key parsers.
+      RawKeyData::SeededPrivate { private_key, .. } => {
+        (KeyType::Private, private_key)
+      }
     };
     KeyData {
       r#type,
@@ -791,7 +794,7 @@ pub(crate) fn derive_bits_sync(
                 return Err(CryptoError::DecodePrivateKey);
               }
             }
-            _ => unreachable!(),
+            KeyType::Secret => return Err(CryptoError::DecodePrivateKey),
           };
 
           let shared_secret = p256::elliptic_curve::ecdh::diffie_hellman(
@@ -824,7 +827,7 @@ pub(crate) fn derive_bits_sync(
                 return Err(CryptoError::DecodePrivateKey);
               }
             }
-            _ => unreachable!(),
+            KeyType::Secret => return Err(CryptoError::DecodePrivateKey),
           };
 
           let shared_secret = p384::elliptic_curve::ecdh::diffie_hellman(
@@ -857,7 +860,7 @@ pub(crate) fn derive_bits_sync(
                 return Err(CryptoError::DecodePrivateKey);
               }
             }
-            _ => unreachable!(),
+            KeyType::Secret => return Err(CryptoError::DecodePrivateKey),
           };
 
           let shared_secret = p521::elliptic_curve::ecdh::diffie_hellman(
@@ -904,7 +907,7 @@ fn read_rsa_public_key(key_data: KeyData) -> Result<RsaPublicKey, CryptoError> {
       RsaPrivateKey::from_pkcs1_der(&key_data.data)?.to_public_key()
     }
     KeyType::Public => RsaPublicKey::from_pkcs1_der(&key_data.data)?,
-    KeyType::Secret => unreachable!("unexpected KeyType::Secret"),
+    KeyType::Secret => return Err(CryptoError::InvalidKeyFormat),
   };
   Ok(public_key)
 }

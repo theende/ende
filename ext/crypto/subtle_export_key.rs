@@ -680,7 +680,9 @@ fn export_okp(
           OkpKind::Ed25519 => {
             jwk_x_ed25519(raw).map_err(|e| op_error(e.to_string()))?
           }
-          OkpKind::X25519 => x25519_public_key(raw),
+          OkpKind::X25519 => {
+            x25519_public_key(raw).map_err(|e| op_error(e.to_string()))?
+          }
           OkpKind::X448 => {
             x448_public_key(raw).map_err(|e| op_error(e.to_string()))?
           }

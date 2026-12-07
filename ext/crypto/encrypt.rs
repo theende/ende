@@ -347,7 +347,8 @@ fn encrypt_aes_ctr_gen<B>(
 where
   B: KeyIvInit + StreamCipher,
 {
-  let mut cipher = B::new(key.into(), counter.into());
+  let mut cipher = B::new_from_slices(key, counter)
+    .map_err(|_| EncryptError::InvalidKeyOrIv)?;
 
   let mut ciphertext = data.to_vec();
   cipher
