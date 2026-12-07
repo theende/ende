@@ -744,7 +744,7 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
   ) -> Option<bool> {
     if let Some(host_objects) = self.host_objects {
       for i in 0..host_objects.length() {
-        let value = host_objects.get_index(scope, i).unwrap();
+        let value = host_objects.get_index(scope, i)?;
         if value == object {
           value_serializer.write_uint32(i);
           return Some(true);
@@ -965,7 +965,19 @@ pub fn op_serialize<'s, 'i>(
       Vec::with_capacity(transferred_array_buffers.length() as usize);
     for index in 0..transferred_array_buffers.length() {
       let i = v8::Number::new(scope, index as f64).into();
-      let buf = transferred_array_buffers.get(scope, i).unwrap();
+      // The entry can be a getter that throws: keep its exception.
+      let buf = {
+        v8::tc_scope!(let tc_scope, scope);
+        let buf = transferred_array_buffers.get(tc_scope, i);
+        if buf.is_none() {
+          tc_scope.rethrow();
+        }
+        buf
+      };
+      let Some(buf) = buf else {
+        // Dummy value, discarded because an error was thrown.
+        return Ok(vec![].into());
+      };
       let buf = v8::Local::<v8::ArrayBuffer>::try_from(buf).map_err(|_| {
         JsErrorBox::type_error(
           "item in transferredArrayBuffers not an ArrayBuffer",

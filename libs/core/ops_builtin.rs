@@ -239,6 +239,10 @@ pub fn op_print(
   } else {
     Box::new(stdout())
   };
+  print_to(&mut *out, msg)
+}
+
+fn print_to(out: &mut dyn Write, msg: &str) -> Result<(), std::io::Error> {
   // Use a manual write loop instead of write_all because the fd may be
   // in non-blocking mode (e.g. when Node's process.stdout sets
   // O_NONBLOCK via uv_pipe_open/uv_tty_init). write_all does not
@@ -255,8 +259,78 @@ pub fn op_print(
       Err(e) => return Err(e),
     }
   }
-  out.flush().unwrap();
-  Ok(())
+  // `prompt()` and friends print without a newline, so the text may only
+  // reach the fd on flush: handle it like the writes above.
+  loop {
+    match out.flush() {
+      Ok(()) => return Ok(()),
+      Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+        std::thread::yield_now();
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+      Err(e) => return Err(e),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::io::ErrorKind;
+
+  use super::*;
+
+  /// A writer whose `flush` fails with each of `flush_errors` in turn, then
+  /// succeeds.
+  struct FlushFails {
+    flush_errors: Vec<ErrorKind>,
+    written: Vec<u8>,
+    flushed: bool,
+  }
+
+  impl Write for FlushFails {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.written.extend_from_slice(buf);
+      Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      if self.flush_errors.is_empty() {
+        self.flushed = true;
+        Ok(())
+      } else {
+        Err(self.flush_errors.remove(0).into())
+      }
+    }
+  }
+
+  fn writer(flush_errors: Vec<ErrorKind>) -> FlushFails {
+    FlushFails {
+      flush_errors,
+      written: Vec::new(),
+      flushed: false,
+    }
+  }
+
+  // `prompt()` prints without a newline, so the text is only written out by
+  // the flush, which fails when the reader of a pipe has gone away.
+  #[test]
+  fn print_reports_a_broken_pipe_on_flush() {
+    let mut out = writer(vec![ErrorKind::BrokenPipe]);
+    let err = print_to(&mut out, "Enter: ").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+  }
+
+  #[test]
+  fn print_retries_a_flush_that_would_block() {
+    let mut out = writer(vec![
+      ErrorKind::WouldBlock,
+      ErrorKind::Interrupted,
+      ErrorKind::WouldBlock,
+    ]);
+    print_to(&mut out, "Enter: ").unwrap();
+    assert!(out.flushed);
+    assert_eq!(out.written, b"Enter: ");
+  }
 }
 
 pub struct WasmStreamingResource(pub(crate) RefCell<v8::WasmStreaming<false>>);

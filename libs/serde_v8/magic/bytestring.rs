@@ -55,10 +55,17 @@ impl ToV8 for ByteString {
     &self,
     scope: &mut v8::PinScope<'scope, 'i>,
   ) -> Result<v8::Local<'scope, v8::Value>, crate::Error> {
-    let v =
-      v8::String::new_from_one_byte(scope, self, v8::NewStringType::Normal)
-        .unwrap();
-    Ok(v.into())
+    let maybe_v =
+      v8::String::new_from_one_byte(scope, self, v8::NewStringType::Normal);
+
+    // 'new_from_one_byte' can return 'None' if buffer length > kMaxLength.
+    if let Some(v) = maybe_v {
+      Ok(v.into())
+    } else {
+      Err(Error::Message(String::from(
+        "Cannot allocate String from Latin-1: buffer exceeds maximum length.",
+      )))
+    }
   }
 }
 

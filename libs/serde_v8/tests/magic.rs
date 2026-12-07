@@ -164,6 +164,23 @@ fn magic_byte_string() {
   })
 }
 
+// A string longer than V8's maximum length can't be built; that must be an
+// error, not a panic (`FileReader.readAsBinaryString` reaches this).
+#[test]
+fn magic_byte_string_too_long_for_v8() {
+  v8_do(|| {
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    v8::scope!(handle_scope, isolate);
+    let context = v8::Context::new(handle_scope, Default::default());
+    let scope = &mut v8::ContextScope::new(handle_scope, context);
+
+    // One past V8's maximum string length (2^29 - 24 on 64-bit). Zeroed, so
+    // the memory is never touched: V8 checks the length before reading.
+    let too_long = serde_v8::ByteString::from(vec![0u8; (1 << 29) - 23]);
+    assert!(serde_v8::to_v8(scope, too_long).is_err());
+  })
+}
+
 #[test]
 fn magic_value() {
   use serde_v8_utilities::js_exec;

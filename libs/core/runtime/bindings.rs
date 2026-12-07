@@ -1634,23 +1634,44 @@ fn catch_dynamic_import_promise_error<'s, 'i>(
 ) {
   let arg = args.get(0);
   if is_instance_of_error(scope, arg) {
-    let e: crate::error::NativeJsError =
-      serde_v8::from_v8(scope, arg).unwrap_or_default();
+    // A getter for `name` or `message` can throw: don't leave that exception
+    // pending while the rest runs.
+    let e: crate::error::NativeJsError = {
+      v8::tc_scope!(let tc_scope, scope);
+      serde_v8::from_v8(tc_scope, arg).unwrap_or_default()
+    };
     let name = e.name.unwrap_or_else(|| {
       deno_error::builtin_classes::GENERIC_ERROR.to_string()
     });
-    if !has_call_site(scope, arg) {
+    let has_call_site = {
+      v8::tc_scope!(let tc_scope, scope);
+      has_call_site(tc_scope, arg)
+    };
+    if !has_call_site {
       let msg = v8::Exception::create_message(scope, arg);
-      let arg: v8::Local<v8::Object> = arg.try_into().unwrap();
+      let arg_obj: v8::Local<v8::Object> = arg.try_into().unwrap();
       let message_key = MESSAGE.v8_string(scope).unwrap();
-      let message = arg.get(scope, message_key.into()).unwrap();
-      let mut message: v8::Local<v8::String> = message.try_into().unwrap();
+      // A thrown value that merely inherits from `Error.prototype` can have a
+      // `message` that isn't a string, or whose getter throws. Rethrow it
+      // unchanged then, rather than panicking inside a V8 callback.
+      let message = {
+        v8::tc_scope!(let tc_scope, scope);
+        arg_obj.get(tc_scope, message_key.into())
+      };
+      let Some(mut message) = message
+        .and_then(|message| v8::Local::<v8::String>::try_from(message).ok())
+      else {
+        scope.throw_exception(arg);
+        return;
+      };
       if let Some(stack_frame) = JsStackFrame::from_v8_message(scope, msg)
         && let Some(location) = stack_frame.maybe_format_location()
       {
         let str =
           format!("{} at {location}", message.to_rust_string_lossy(scope));
-        message = v8::String::new(scope, &str).unwrap();
+        if let Some(located) = v8::String::new(scope, &str) {
+          message = located;
+        }
       }
       let exception = match name.as_str() {
         deno_error::builtin_classes::RANGE_ERROR => {
@@ -1673,8 +1694,9 @@ fn catch_dynamic_import_promise_error<'s, 'i>(
       if name.as_str() != deno_error::builtin_classes::SYNTAX_ERROR {
         let code_key = CODE.v8_string(scope).unwrap();
         let code_value = ERR_MODULE_NOT_FOUND.v8_string(scope).unwrap();
-        let exception_obj = exception.to_object(scope).unwrap();
-        exception_obj.set(scope, code_key.into(), code_value.into());
+        if let Some(exception_obj) = exception.to_object(scope) {
+          exception_obj.set(scope, code_key.into(), code_value.into());
+        }
       }
       scope.throw_exception(exception);
       return;

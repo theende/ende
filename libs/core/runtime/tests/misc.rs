@@ -2454,3 +2454,113 @@ fn transfer_store_takes_all_tokens_or_none() {
   assert_eq!(store.take_transfers(&[second, first]), Some(vec![2, 1]));
   assert_eq!(store.take_transfers(&[first]), None);
 }
+
+// A dynamically imported module may throw an object that inherits from
+// `Error.prototype` without being a real error: its `message` can be anything
+// or throw. That must reach the importer as thrown, not abort the host.
+#[rstest]
+#[case::non_string_message("e.message = 1;", "caught.message === 1")]
+#[case::throwing_message(
+  "Object.defineProperty(e, 'message', { get() { throw new Error('boom'); } });",
+  "true"
+)]
+#[tokio::test]
+async fn test_dynamic_import_throws_error_like_object(
+  #[case] setup: &str,
+  #[case] extra_check: &str,
+) {
+  let loader = StaticModuleLoader::new([
+    (
+      Url::parse("file:///main.js").unwrap(),
+      "try { await import(\"file:///import.js\"); } catch (e) { globalThis.caught = e; }"
+        .to_string(),
+    ),
+    (
+      Url::parse("file:///import.js").unwrap(),
+      format!("const e = Object.create(Error.prototype); {setup} globalThis.thrown = e; throw e;"),
+    ),
+  ]);
+  let mut runtime = JsRuntime::new(RuntimeOptions {
+    module_loader: Some(Rc::new(loader)),
+    ..Default::default()
+  });
+  let module_id = runtime
+    .load_main_es_module(&crate::resolve_url("file:///main.js").unwrap())
+    .await
+    .unwrap();
+  let evaluate = runtime.mod_evaluate(module_id);
+  runtime.run_event_loop(Default::default()).await.unwrap();
+  evaluate.await.unwrap();
+  let result = runtime
+    .execute_script(
+      "check.js",
+      format!(
+        "const caught = globalThis.caught; \
+         caught !== undefined && caught === globalThis.thrown && {extra_check}"
+      ),
+    )
+    .unwrap();
+  ende_core::scope!(scope, runtime);
+  assert!(v8::Local::new(scope, &result).is_true());
+}
+
+// A throwing getter on `hostObjects` or on the transfer list fails the
+// serialization with that error.
+#[test]
+fn serialize_with_throwing_list_getters() {
+  let mut runtime = JsRuntime::new(Default::default());
+  let value_global = runtime
+    .execute_script(
+      "a.js",
+      r#"
+        const throwing = () => {
+          const list = [];
+          Object.defineProperty(list, 0, {
+            get() { throw new Error("boom"); },
+          });
+          return list;
+        };
+        const value = { [Ende.core.hostObjectBrand]: () => ({}) };
+        const results = [];
+        for (const options of [
+          { hostObjects: throwing() },
+          { transferredArrayBuffers: throwing() },
+        ]) {
+          try {
+            Ende.core.serialize(value, options);
+            results.push("serialized");
+          } catch (e) {
+            results.push(e.message);
+          }
+        }
+        results.join(",");
+      "#,
+    )
+    .unwrap();
+  ende_core::scope!(scope, runtime);
+  let value = v8::Local::new(scope, &value_global);
+  assert_eq!(
+    value.to_string(scope).unwrap().to_rust_string_lossy(scope),
+    "boom,boom",
+    "expected the getters' errors to be thrown"
+  );
+}
+
+// Formatting a stack whose message exceeds V8's maximum string length can't
+// build the stack string; reading `.stack` must still not abort.
+#[test]
+fn error_stack_with_message_over_max_string_length() {
+  let mut runtime = JsRuntime::new(Default::default());
+  let value_global = runtime
+    .execute_script(
+      "a.js",
+      r#"new Error("é".repeat(2 ** 28)).stack.includes("…\n    at ")"#,
+    )
+    .unwrap();
+  ende_core::scope!(scope, runtime);
+  let value = v8::Local::new(scope, &value_global);
+  assert_eq!(
+    value.to_string(scope).unwrap().to_rust_string_lossy(scope),
+    "true"
+  );
+}

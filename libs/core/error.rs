@@ -2260,7 +2260,8 @@ pub fn format_stack_trace<'s, 'i>(
     .try_borrow::<InitialCwd>()
     .map(|i| &i.0)
     .cloned();
-  let mut result = String::new();
+  // The error's name and message ("title"), and then the formatted frames.
+  let mut header = String::new();
 
   if let Ok(obj) = error.try_cast() {
     // Write out the error name + message, if any
@@ -2275,13 +2276,16 @@ pub fn format_stack_trace<'s, 'i>(
       .map(|s| v8_to_rust_string(&s, scope))
       .unwrap_or_else(|| GENERIC_ERROR.to_string());
 
-    match (!msg.is_empty(), !name.is_empty()) {
-      (true, true) => write!(result, "{}: {}", name, msg).unwrap(),
-      (true, false) => write!(result, "{}", msg).unwrap(),
-      (false, true) => write!(result, "{}", name).unwrap(),
+    // Built in place in `msg`: it can be huge.
+    header = msg;
+    match (!header.is_empty(), !name.is_empty()) {
+      (true, true) => header.insert_str(0, &format!("{name}: ")),
+      (true, false) => {}
+      (false, true) => header = name,
       (false, false) => {}
     }
   }
+  let title_len = header.len();
 
   // format each stack frame
   for i in 0..callsites.length() {
@@ -2300,20 +2304,33 @@ pub fn format_stack_trace<'s, 'i>(
       #[allow(clippy::print_stderr, reason = "intentional warning output")]
       {
         eprintln!(
-          "warning: Failed to create JsStackFrame from callsite object: {message}; Result so far: {result}. This is a bug in ende"
+          "warning: Failed to create JsStackFrame from callsite object: {message}; Result so far: {header}. This is a bug in ende"
         );
       }
       break;
     };
     write!(
-      result,
+      header,
       "\n    at {}",
       format_frame::<NoAnsiColors>(&frame, maybe_initial_cwd.as_deref())
     )
     .unwrap();
   }
 
-  let result = v8::String::new(scope, &result).unwrap();
+  let result = v8::String::new(scope, &header)
+    .or_else(|| {
+      // V8 can't build a string longer than its maximum length, and an
+      // error's message can be that long: cut the title (marked with an
+      // ellipsis) so that the frames still fit.
+      const MAX_TITLE_LEN: usize = 1 << 20;
+      let mut cut = MAX_TITLE_LEN.min(title_len);
+      while !header.is_char_boundary(cut) {
+        cut -= 1;
+      }
+      let cut_header = format!("{}…{}", &header[..cut], &header[title_len..]);
+      v8::String::new(scope, &cut_header)
+    })
+    .unwrap_or_else(|| v8::String::empty(scope));
   result.into()
 }
 
