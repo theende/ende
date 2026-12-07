@@ -141,9 +141,13 @@ impl GPUQueue {
   ) -> Result<(), JsErrorBox> {
     // Per the WebGPU spec, dataOffset and size are in elements (not bytes)
     // when data is a TypedArray, and in bytes otherwise.
+    // `data` is an `AllowSharedBufferSource`, which accepts neither resizable
+    // ArrayBuffers nor growable SharedArrayBuffers (no `[AllowResizable]`),
+    // whether passed directly or viewed through an ArrayBufferView.
     let (buf, bytes_per_element) = if let Ok(typed_array) =
       v8::Local::<v8::TypedArray>::try_from(data_arg)
     {
+      reject_resizable(typed_array.get_backing_store().as_deref())?;
       let len = typed_array.length();
       let bpe = (typed_array.byte_length()).checked_div(len).unwrap_or(1);
       let buf = view_bytes(
@@ -154,10 +158,30 @@ impl GPUQueue {
       );
       (buf, bpe)
     } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(data_arg) {
+      reject_resizable(Some(&ab.get_backing_store()))?;
       (buffer_bytes(ab, 0, ab.byte_length()), 1)
+    } else if let Ok(sab) =
+      v8::Local::<v8::SharedArrayBuffer>::try_from(data_arg)
+    {
+      let backing_store = sab.get_backing_store();
+      reject_resizable(Some(&backing_store))?;
+      // An empty buffer has no data pointer.
+      let buf = match backing_store.data() {
+        // SAFETY: the pointer is non-null and the backing store, kept alive
+        // by `sab`, holds `byte_length` bytes.
+        Some(ptr) => unsafe {
+          std::slice::from_raw_parts(
+            ptr.as_ptr() as *const u8,
+            backing_store.byte_length(),
+          )
+        },
+        None => &[],
+      };
+      (buf, 1)
     } else if let Ok(view) =
       v8::Local::<v8::ArrayBufferView>::try_from(data_arg)
     {
+      reject_resizable(view.get_backing_store().as_deref())?;
       let buf = view_bytes(scope, view, view.byte_offset(), view.byte_length());
       (buf, 1)
     } else {
@@ -185,6 +209,15 @@ impl GPUQueue {
       None => buf.get(data_offset_bytes..),
     }
     .ok_or_else(out_of_range)?;
+
+    // Checked here rather than left to wgpu, which would report it as an
+    // uncaptured error instead of throwing.
+    if data.len() % 4 != 0 {
+      return Err(JsErrorBox::new(
+        "DOMExceptionOperationError",
+        "Failed to execute 'writeBuffer' on 'GPUQueue': the write size is not a multiple of 4 bytes",
+      ));
+    }
 
     let err = self
       .instance
@@ -231,6 +264,19 @@ impl GPUQueue {
 
     self.error_handler.push_error(err);
   }
+}
+
+/// Rejects data backed by a resizable ArrayBuffer or growable
+/// SharedArrayBuffer, which WebIDL's `AllowSharedBufferSource` does not allow.
+fn reject_resizable(
+  backing_store: Option<&v8::BackingStore>,
+) -> Result<(), JsErrorBox> {
+  if backing_store.is_some_and(|bs| bs.is_resizable_by_user_javascript()) {
+    return Err(JsErrorBox::type_error(
+      "data must not be backed by a resizable ArrayBuffer or growable SharedArrayBuffer",
+    ));
+  }
+  Ok(())
 }
 
 /// The bytes of an ArrayBufferView's window into its buffer.

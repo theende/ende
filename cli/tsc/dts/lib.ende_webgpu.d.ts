@@ -1575,7 +1575,7 @@ declare class GPUQueue implements GPUObjectBase {
   writeBuffer(
     buffer: GPUBuffer,
     bufferOffset: number,
-    data: BufferSource,
+    data: AllowSharedBufferSource,
     dataOffset?: number,
     size?: number,
   ): undefined;

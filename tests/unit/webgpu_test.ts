@@ -1481,6 +1481,74 @@ Deno.test({
 
 Deno.test({
   ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuQueueWriteBufferSizeNotMultipleOfFour() {
+  const device = await createTestDevice();
+  const buffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST,
+  });
+
+  const expectOperationError = (fn: () => void) => {
+    const err = assertThrows(fn, DOMException);
+    assertEquals(err.name, "OperationError");
+  };
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint8Array(3))
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new ArrayBuffer(6))
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint8Array(8), 0, 2)
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint16Array(3))
+  );
+  // The size is in bytes written, so two Uint16 elements are fine.
+  device.queue.writeBuffer(buffer, 0, new Uint16Array(4), 0, 2);
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuQueueWriteBufferSharedAndResizableData() {
+  const device = await createTestDevice();
+  const buffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST,
+  });
+
+  // AllowSharedBufferSource accepts a SharedArrayBuffer directly or viewed.
+  const shared = new SharedArrayBuffer(8);
+  device.queue.writeBuffer(buffer, 0, shared);
+  device.queue.writeBuffer(buffer, 0, new Uint8Array(shared));
+  device.queue.writeBuffer(buffer, 0, new DataView(shared));
+  device.queue.writeBuffer(buffer, 0, new SharedArrayBuffer(0));
+
+  // It does not accept resizable or growable buffers, nor views on them.
+  const resizable = new ArrayBuffer(8, { maxByteLength: 16 });
+  const growable = new SharedArrayBuffer(8, { maxByteLength: 16 });
+  for (const source of [resizable, growable]) {
+    assertThrows(
+      () => device.queue.writeBuffer(buffer, 0, source),
+      TypeError,
+    );
+    assertThrows(
+      () => device.queue.writeBuffer(buffer, 0, new Uint8Array(source)),
+      TypeError,
+    );
+    assertThrows(
+      () => device.queue.writeBuffer(buffer, 0, new DataView(source)),
+      TypeError,
+    );
+  }
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
 }, async function webgpuSetBindGroupEmptyDynamicOffsets() {
   const device = await createTestDevice();
   const empty = new Uint32Array(0);
