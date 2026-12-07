@@ -35,6 +35,30 @@ Deno.test(function atobWithAsciiWhitespace() {
   }
 });
 
+Deno.test(function atobStackBufferBoundaries() {
+  // Decoded sizes around the 8192-byte native stack buffer, whose encoded
+  // length crosses from the stack path to the heap path.
+  for (
+    const size of [0, 1, 2, 3, 4, 6143, 6144, 6145, 8190, 8191, 8192, 8193]
+  ) {
+    let binary = "";
+    for (let i = 0; i < size; i++) binary += String.fromCharCode(i % 256);
+    const encoded = btoa(binary);
+    assertEquals(atob(encoded), binary, `size ${size}`);
+    // Forgiving decode: unpadded and whitespace-laden input.
+    assertEquals(atob(encoded.replace(/=+$/, "")), binary, `size ${size}`);
+    assertEquals(atob(encoded + " \n"), binary, `size ${size}`);
+  }
+});
+
+Deno.test(function atobInvalidAtStackBufferBoundaries() {
+  for (const len of [4, 8, 8188, 8192, 10924, 12000]) {
+    const bad = "A".repeat(len - 1) + "!";
+    const e = assertThrows(() => atob(bad), DOMException);
+    assertEquals(e.name, "InvalidCharacterError");
+  }
+});
+
 Deno.test(function atobThrows() {
   let threw = false;
   try {

@@ -285,17 +285,16 @@ fn simdutf_base64_decode_into(
   options: v8::simdutf::Base64Options,
   last_chunk: v8::simdutf::LastChunkHandling,
 ) -> Option<usize> {
-  use v8::simdutf;
-  // simdutf may write up to the maximal decoded length before detecting an
-  // error, so an undersized output is memory-unsafe, not just wrong.
-  assert!(output.len() >= simdutf::maximal_binary_length_from_base64(input));
-  // Safety: output capacity checked above.
-  let result =
-    unsafe { simdutf::base64_to_binary(input, output, options, last_chunk) };
-  if result.is_ok() {
-    Some(result.count)
-  } else {
-    None
+  // SAFETY: output is a valid &mut [u8] of output.len() bytes; capacity is
+  // checked by the callee.
+  unsafe {
+    simdutf_base64_decode_into_uninit(
+      input,
+      output.as_mut_ptr(),
+      output.len(),
+      options,
+      last_chunk,
+    )
   }
 }
 
@@ -324,6 +323,41 @@ unsafe extern "C" {
     options: u64,
     last_chunk_options: u64,
   ) -> SimdutfFfiResult;
+}
+
+/// Base64 decode into possibly-uninitialized memory using simdutf.
+/// Returns the number of bytes written, or None on invalid input.
+///
+/// # Safety
+/// `output` must point to `output_len` writable bytes, which may be
+/// uninitialized. Only the first returned-count bytes are initialized.
+#[inline]
+unsafe fn simdutf_base64_decode_into_uninit(
+  input: &[u8],
+  output: *mut u8,
+  output_len: usize,
+  options: v8::simdutf::Base64Options,
+  last_chunk: v8::simdutf::LastChunkHandling,
+) -> Option<usize> {
+  // simdutf may write up to the maximal decoded length before detecting an
+  // error, so an undersized output is memory-unsafe, not just wrong.
+  assert!(output_len >= v8::simdutf::maximal_binary_length_from_base64(input));
+  // SAFETY: output capacity checked above; the raw pointer is never turned
+  // into a reference, so uninitialized memory is not exposed.
+  let result = unsafe {
+    ffi_base64_to_binary(
+      input.as_ptr(),
+      input.len(),
+      output,
+      options as u64,
+      last_chunk as u64,
+    )
+  };
+  if result.error == 0 {
+    Some(result.count)
+  } else {
+    None
+  }
 }
 
 /// Encode binary to base64 using simdutf. Returns encoded length.
@@ -399,20 +433,19 @@ fn op_base64_atob(#[scoped] mut s: ByteString) -> Result<ByteString, WebError> {
   const STACK_BUF_SIZE: usize = 8192;
   if max_len <= STACK_BUF_SIZE {
     let mut buf = std::mem::MaybeUninit::<[u8; STACK_BUF_SIZE]>::uninit();
-    // Safety: simdutf writes into buf without reading uninitialized data.
-    let decoded_len = simdutf_base64_decode_into(
-      &s,
-      unsafe {
-        std::slice::from_raw_parts_mut(
-          buf.as_mut_ptr() as *mut u8,
-          STACK_BUF_SIZE,
-        )
-      },
-      v8::simdutf::Base64Options::Default,
-      v8::simdutf::LastChunkHandling::Loose,
-    )
+    // SAFETY: buf has STACK_BUF_SIZE >= max_len bytes; simdutf writes into
+    // it through a raw pointer without reading uninitialized data.
+    let decoded_len = unsafe {
+      simdutf_base64_decode_into_uninit(
+        &s,
+        buf.as_mut_ptr() as *mut u8,
+        STACK_BUF_SIZE,
+        v8::simdutf::Base64Options::Default,
+        v8::simdutf::LastChunkHandling::Loose,
+      )
+    }
     .ok_or(WebError::Base64Decode)?;
-    // Safety: decoded_len bytes were written by simdutf.
+    // SAFETY: decoded_len bytes were written by simdutf.
     s[..decoded_len].copy_from_slice(unsafe {
       std::slice::from_raw_parts(buf.as_ptr() as *const u8, decoded_len)
     });
@@ -570,23 +603,22 @@ fn base64_decode_into_slice(
   const STACK_BUF_SIZE: usize = 8192;
   if max_len <= STACK_BUF_SIZE {
     let mut buf = std::mem::MaybeUninit::<[u8; STACK_BUF_SIZE]>::uninit();
-    // Safety: simdutf writes into buf without reading uninitialized data.
-    let decoded_len = match simdutf_base64_decode_into(
-      input,
-      unsafe {
-        std::slice::from_raw_parts_mut(
-          buf.as_mut_ptr() as *mut u8,
-          STACK_BUF_SIZE,
-        )
-      },
-      options,
-      LastChunkHandling::Loose,
-    ) {
+    // SAFETY: buf has STACK_BUF_SIZE >= max_len bytes; simdutf writes into
+    // it through a raw pointer without reading uninitialized data.
+    let decoded_len = match unsafe {
+      simdutf_base64_decode_into_uninit(
+        input,
+        buf.as_mut_ptr() as *mut u8,
+        STACK_BUF_SIZE,
+        options,
+        LastChunkHandling::Loose,
+      )
+    } {
       Some(len) => len,
       None => return -1,
     };
     let bytes_to_write = decoded_len.min(target.len());
-    // Safety: decoded_len bytes were written by simdutf.
+    // SAFETY: decoded_len >= bytes_to_write bytes were written by simdutf.
     target[..bytes_to_write].copy_from_slice(unsafe {
       std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_to_write)
     });
@@ -1211,6 +1243,26 @@ mod tests {
         (size - 1) as i32
       );
       assert_eq!(&target[..], &data[..size - 1]);
+    }
+  }
+
+  #[test]
+  fn base64_std_decode_into_slice_scratch_boundary() {
+    // Standard alphabet, padded: 8192 bytes -> 10924 chars with one '='
+    // (max_len 8192, stack path); 8193 bytes -> 10924 chars with no padding
+    // (max_len 8193, Vec path). Truncating targets force the stack scratch
+    // path where it applies.
+    let std = Base64Options::Default;
+    for size in [1usize, 2, 3, 4, 8189, 8190, 8191, 8192, 8193] {
+      let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+      let encoded = encode_to_string(&data, std);
+      let mut target = vec![0u8; size - 1];
+      assert_eq!(
+        base64_decode_into_slice(encoded.as_bytes(), &mut target, std),
+        (size - 1) as i32,
+        "size {size}"
+      );
+      assert_eq!(&target[..], &data[..size - 1], "size {size}");
     }
   }
 
