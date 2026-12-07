@@ -278,18 +278,24 @@ impl GPURenderPassEncoder {
       };
 
       let ab = uint_32.buffer(scope).unwrap();
-      let ptr = ab.data().unwrap();
+      // An empty or detached buffer has no data pointer, and then view_len is
+      // 0 so only the empty range passed the check above.
+      let ptr = ab.data();
 
       // SAFETY: `ptr` is the start of the backing ArrayBuffer's data; the
       // Uint32Array constructor guarantees `byte_offset + view_len * 4`
       // fits within `byte_length`, so the resulting slice covers exactly
       // the view's window. `data` is dropped at the end of this call;
       // `ab` keeps the backing buffer alive for that duration.
-      let data = unsafe {
-        std::slice::from_raw_parts(
-          (ptr.as_ptr() as *const u8).add(view_byte_offset) as *const u32,
-          view_len,
-        )
+      let data = match ptr {
+        // SAFETY: the window is within the buffer, as described above.
+        Some(ptr) => unsafe {
+          std::slice::from_raw_parts(
+            (ptr.as_ptr() as *const u8).add(view_byte_offset) as *const u32,
+            view_len,
+          )
+        },
+        None => &[],
       };
 
       let offsets = &data[start..end];

@@ -1376,6 +1376,190 @@ Deno.test(function webgpuWGSLLanguageFeaturesIsExposed() {
   assertThrows(() => new WGSLLanguageFeatures(), TypeError);
 });
 
+// The tests below used to abort the process (panic=abort) when JS reached a
+// Rust panic.
+async function createTestDevice() {
+  const adapter = await navigator.gpu.requestAdapter();
+  assert(adapter);
+  const device = await adapter.requestDevice();
+  assert(device);
+  return device;
+}
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuQueueWriteBufferOutOfBounds() {
+  const device = await createTestDevice();
+  const buffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST,
+  });
+
+  const expectOperationError = (fn: () => void) => {
+    const err = assertThrows(fn, DOMException);
+    assertEquals(err.name, "OperationError");
+  };
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint8Array(4), 8)
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint8Array(4), 0, 8)
+  );
+  // Offsets and sizes are in elements for typed arrays.
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new Uint32Array(1), 2)
+  );
+  // Must not overflow the byte computation.
+  expectOperationError(() =>
+    device.queue.writeBuffer(
+      buffer,
+      0,
+      new Uint32Array(1),
+      Number.MAX_SAFE_INTEGER,
+    )
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(
+      buffer,
+      0,
+      new Uint32Array(1),
+      0,
+      Number.MAX_SAFE_INTEGER,
+    )
+  );
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, new ArrayBuffer(4), 5)
+  );
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuQueueWriteBufferEmptyAndDetachedData() {
+  const device = await createTestDevice();
+  const buffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST,
+  });
+
+  device.queue.writeBuffer(buffer, 0, new ArrayBuffer(0));
+  device.queue.writeBuffer(buffer, 0, new Uint8Array(0));
+  device.queue.writeBuffer(buffer, 0, new Uint32Array(0));
+  device.queue.writeBuffer(buffer, 0, new DataView(new ArrayBuffer(0)));
+
+  // A detached buffer counts as empty, so only a non-zero dataOffset or size
+  // is out of bounds.
+  const expectOperationError = (fn: () => void) => {
+    const err = assertThrows(fn, DOMException);
+    assertEquals(err.name, "OperationError");
+  };
+  const detached = new ArrayBuffer(8);
+  structuredClone(detached, { transfer: [detached] });
+  device.queue.writeBuffer(buffer, 0, detached);
+  expectOperationError(() => device.queue.writeBuffer(buffer, 0, detached, 1));
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, detached, 0, 1)
+  );
+  const detachedView = new Uint8Array(8);
+  structuredClone(detachedView.buffer, { transfer: [detachedView.buffer] });
+  device.queue.writeBuffer(buffer, 0, detachedView);
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, detachedView, 1)
+  );
+  const detachedDataView = new DataView(new ArrayBuffer(8));
+  structuredClone(detachedDataView.buffer, {
+    transfer: [detachedDataView.buffer],
+  });
+  device.queue.writeBuffer(buffer, 0, detachedDataView);
+  expectOperationError(() =>
+    device.queue.writeBuffer(buffer, 0, detachedDataView, 0, 1)
+  );
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuSetBindGroupEmptyDynamicOffsets() {
+  const device = await createTestDevice();
+  const empty = new Uint32Array(0);
+
+  const encoder = device.createCommandEncoder();
+  const computePass = encoder.beginComputePass();
+  computePass.setBindGroup(0, null, empty, 0, 0);
+  computePass.end();
+
+  const texture = device.createTexture({
+    size: [4, 4],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  const renderPass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: texture.createView(),
+      loadOp: "clear",
+      storeOp: "store",
+    }],
+  });
+  renderPass.setBindGroup(0, null, empty, 0, 0);
+  renderPass.end();
+
+  const bundleEncoder = device.createRenderBundleEncoder({
+    colorFormats: ["rgba8unorm"],
+  });
+  bundleEncoder.setBindGroup(0, null, empty, 0, 0);
+  bundleEncoder.finish({});
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuRenderBundleSetBindGroupReentrantConversion() {
+  const device = await createTestDevice();
+  const bundleEncoder = device.createRenderBundleEncoder({
+    colorFormats: ["rgba8unorm"],
+  });
+  // Converting the arguments runs user code, which finishes the encoder.
+  assertThrows(() =>
+    bundleEncoder.setBindGroup(0, null, new Uint32Array(0), {
+      valueOf() {
+        bundleEncoder.finish({});
+        return 0;
+      },
+    } as unknown as number, 0)
+  );
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuRenderBundleEncoderFinishTwice() {
+  const device = await createTestDevice();
+  const bundleEncoder = device.createRenderBundleEncoder({
+    colorFormats: ["rgba8unorm"],
+  });
+  bundleEncoder.finish({});
+  assertThrows(() => bundleEncoder.finish({}));
+
+  device.destroy();
+});
+
+Deno.test({
+  ignore: isWsl || isCIWithoutGPU,
+}, async function webgpuUncapturedErrorWithBrokenDispatchEvent() {
+  const device = await createTestDevice();
+  // @ts-ignore: replacing a method on purpose
+  device.dispatchEvent = 1;
+  // An invalid descriptor produces an uncaptured validation error.
+  device.createBuffer({ size: 4, usage: 0 });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  device.destroy();
+});
+
 async function checkIsWsl() {
   return Deno.build.os === "linux" && await hasMicrosoftProcVersion();
 

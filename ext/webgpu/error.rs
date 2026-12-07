@@ -129,10 +129,21 @@ impl DeviceErrorHandler {
           // anywhere to report the error.
           return;
         };
-        let key = v8::String::new(scope, "dispatchEvent").unwrap();
-        let val = device.get(scope, key.into()).unwrap();
-        let func =
-          v8::Global::new(scope, val.try_cast::<v8::Function>().unwrap());
+        // `dispatchEvent` and the error event class are reachable from JS (a
+        // user can replace `device.dispatchEvent`), and calling them can run
+        // user code. Bail out of the report on any failure rather than
+        // panicking, and keep exceptions from leaking into the event loop.
+        v8::tc_scope!(scope, scope);
+        let Some(key) = v8::String::new(scope, "dispatchEvent") else {
+          return;
+        };
+        let Some(val) = device.get(scope, key.into()) else {
+          return;
+        };
+        let Ok(func) = val.try_cast::<v8::Function>() else {
+          return;
+        };
+        let func = v8::Global::new(scope, func);
         let device = v8::Global::new(scope, device.cast::<v8::Value>());
         let error_event_class =
           state.borrow().borrow::<crate::ErrorEventClass>().0.clone();
@@ -141,17 +152,28 @@ impl DeviceErrorHandler {
 
         let error_event_class =
           v8::Local::new(scope, error_event_class.clone());
-        let constructor =
-          v8::Local::<v8::Function>::try_from(error_event_class).unwrap();
-        let kind = v8::String::new(scope, "uncapturederror").unwrap();
+        let Ok(constructor) =
+          v8::Local::<v8::Function>::try_from(error_event_class)
+        else {
+          return;
+        };
+        let Some(kind) = v8::String::new(scope, "uncapturederror") else {
+          return;
+        };
 
         let obj = v8::Object::new(scope);
-        let key = v8::String::new(scope, "error").unwrap();
-        obj.set(scope, key.into(), error);
+        let Some(key) = v8::String::new(scope, "error") else {
+          return;
+        };
+        if obj.set(scope, key.into(), error).is_none() {
+          return;
+        }
 
-        let event = constructor
-          .new_instance(scope, &[kind.into(), obj.into()])
-          .unwrap();
+        let Some(event) =
+          constructor.new_instance(scope, &[kind.into(), obj.into()])
+        else {
+          return;
+        };
 
         let recv = v8::Local::new(scope, device);
         v8::Local::new(scope, &func).call(scope, recv, &[event.into()]);

@@ -146,35 +146,19 @@ impl GPUQueue {
     {
       let len = typed_array.length();
       let bpe = (typed_array.byte_length()).checked_div(len).unwrap_or(1);
-      let byte_offset = typed_array.byte_offset();
-      let byte_len = typed_array.byte_length();
-      let ab = typed_array.buffer(scope).unwrap();
-      // SAFETY: Pointer is non-null, and V8 guarantees that the
-      // byte_offset is within the buffer backing store.
-      let ptr = unsafe { ab.data().unwrap().as_ptr().add(byte_offset) };
-      let buf =
-          // SAFETY: the slice is within the bounds of the backing store
-          unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+      let buf = view_bytes(
+        scope,
+        typed_array.into(),
+        typed_array.byte_offset(),
+        typed_array.byte_length(),
+      );
       (buf, bpe)
     } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(data_arg) {
-      let byte_len = ab.byte_length();
-      let ptr = ab.data().unwrap().as_ptr();
-      let buf =
-        // SAFETY: Pointer is non-null and byte_len is within the backing store.
-        unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
-      (buf, 1)
+      (buffer_bytes(ab, 0, ab.byte_length()), 1)
     } else if let Ok(view) =
       v8::Local::<v8::ArrayBufferView>::try_from(data_arg)
     {
-      let byte_offset = view.byte_offset();
-      let byte_len = view.byte_length();
-      let ab = view.buffer(scope).unwrap();
-      // SAFETY: Pointer is non-null, and V8 guarantees that the
-      // byte_offset is within the buffer backing store.
-      let ptr = unsafe { ab.data().unwrap().as_ptr().add(byte_offset) };
-      // SAFETY: the slice is within the bounds of the backing store
-      let buf =
-        unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+      let buf = view_bytes(scope, view, view.byte_offset(), view.byte_length());
       (buf, 1)
     } else {
       return Err(JsErrorBox::type_error(
@@ -182,14 +166,25 @@ impl GPUQueue {
       ));
     };
 
-    let data_offset_bytes = data_offset as usize * bytes_per_element;
-    let data = match size {
-      Some(size) => {
-        let size_bytes = size as usize * bytes_per_element;
-        &buf[data_offset_bytes..(data_offset_bytes + size_bytes)]
-      }
-      None => &buf[data_offset_bytes..],
+    let out_of_range = || {
+      JsErrorBox::new(
+        "DOMExceptionOperationError",
+        "Failed to execute 'writeBuffer' on 'GPUQueue': dataOffset and size are outside the bounds of data",
+      )
     };
+    let to_bytes = |elements: u64| {
+      usize::try_from(elements)
+        .ok()
+        .and_then(|elements| elements.checked_mul(bytes_per_element))
+    };
+    let data_offset_bytes = to_bytes(data_offset).ok_or_else(out_of_range)?;
+    let data = match size {
+      Some(size) => to_bytes(size)
+        .and_then(|size_bytes| data_offset_bytes.checked_add(size_bytes))
+        .and_then(|end| buf.get(data_offset_bytes..end)),
+      None => buf.get(data_offset_bytes..),
+    }
+    .ok_or_else(out_of_range)?;
 
     let err = self
       .instance
@@ -235,6 +230,40 @@ impl GPUQueue {
       .err();
 
     self.error_handler.push_error(err);
+  }
+}
+
+/// The bytes of an ArrayBufferView's window into its buffer.
+fn view_bytes<'a>(
+  scope: &mut v8::PinScope<'a, '_>,
+  view: v8::Local<'a, v8::ArrayBufferView>,
+  byte_offset: usize,
+  byte_len: usize,
+) -> &'a [u8] {
+  let Some(ab) = view.buffer(scope) else {
+    return &[];
+  };
+  buffer_bytes(ab, byte_offset, byte_len)
+}
+
+/// `byte_len` bytes of `ab` starting at `byte_offset`, which V8 guarantees
+/// are within the backing store.
+fn buffer_bytes<'a>(
+  ab: v8::Local<'a, v8::ArrayBuffer>,
+  byte_offset: usize,
+  byte_len: usize,
+) -> &'a [u8] {
+  // An empty or detached buffer (which counts as empty) has no data pointer.
+  let Some(ptr) = ab.data() else {
+    return &[];
+  };
+  // SAFETY: the pointer is non-null, and the window is within the backing
+  // store.
+  unsafe {
+    std::slice::from_raw_parts(
+      (ptr.as_ptr() as *const u8).add(byte_offset),
+      byte_len,
+    )
   }
 }
 

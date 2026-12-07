@@ -70,24 +70,28 @@ impl GPURenderBundleEncoder {
   fn finish(
     &self,
     #[webidl] descriptor: GPURenderBundleDescriptor,
-  ) -> GPURenderBundle {
+  ) -> Result<GPURenderBundle, JsErrorBox> {
+    let Some(encoder) = self.encoder.borrow_mut().take() else {
+      return Err(JsErrorBox::generic("Encoder has already been finished"));
+    };
+
     let wgpu_descriptor = wgpu_core::command::RenderBundleDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
     };
 
     let (id, err) = self.instance.render_bundle_encoder_finish(
-      self.encoder.borrow_mut().take().unwrap(),
+      encoder,
       &wgpu_descriptor,
       None,
     );
 
     self.error_handler.push_error(err);
 
-    GPURenderBundle {
+    Ok(GPURenderBundle {
       instance: self.instance.clone(),
       id,
       label: descriptor.label.clone(),
-    }
+    })
   }
 
   #[undefined]
@@ -147,6 +151,7 @@ impl GPURenderBundleEncoder {
   }
 
   #[undefined]
+  #[reentrant]
   fn set_bind_group<'a>(
     &self,
     scope: &mut v8::PinScope<'a, '_>,
@@ -156,11 +161,9 @@ impl GPURenderBundleEncoder {
     dynamic_offsets_data_start: v8::Local<'a, v8::Value>,
     dynamic_offsets_data_length: v8::Local<'a, v8::Value>,
   ) -> Result<(), SetBindGroupError> {
-    let mut encoder = self.encoder.borrow_mut();
-    let encoder = encoder.as_mut().ok_or_else(|| {
-      JsErrorBox::generic("Encoder has already been finished")
-    })?;
-
+    // The conversions below can run user code (valueOf, iterators) that
+    // re-enters this encoder, so the encoder is only borrowed once they are
+    // all done.
     const PREFIX: &str =
       "Failed to execute 'setBindGroup' on 'GPUComputePassEncoder'";
     if let Ok(uint_32) = dynamic_offsets.try_cast::<v8::Uint32Array>() {
@@ -200,21 +203,32 @@ impl GPURenderBundleEncoder {
       };
 
       let ab = uint_32.buffer(scope).unwrap();
-      let ptr = ab.data().unwrap();
+      // An empty or detached buffer has no data pointer, and then view_len is
+      // 0 so only the empty range passed the check above.
+      let ptr = ab.data();
 
       // SAFETY: `ptr` is the start of the backing ArrayBuffer's data; the
       // Uint32Array constructor guarantees `byte_offset + view_len * 4`
       // fits within `byte_length`, so the resulting slice covers exactly
       // the view's window. `data` is dropped at the end of this call;
       // `ab` keeps the backing buffer alive for that duration.
-      let data = unsafe {
-        std::slice::from_raw_parts(
-          (ptr.as_ptr() as *const u8).add(view_byte_offset) as *const u32,
-          view_len,
-        )
+      let data = match ptr {
+        // SAFETY: the window is within the buffer, as described above.
+        Some(ptr) => unsafe {
+          std::slice::from_raw_parts(
+            (ptr.as_ptr() as *const u8).add(view_byte_offset) as *const u32,
+            view_len,
+          )
+        },
+        None => &[],
       };
 
       let offsets = &data[start..end];
+
+      let mut encoder = self.encoder.borrow_mut();
+      let encoder = encoder.as_mut().ok_or_else(|| {
+        JsErrorBox::generic("Encoder has already been finished")
+      })?;
 
       // SAFETY: wgpu FFI call
       unsafe {
@@ -238,6 +252,11 @@ impl GPURenderBundleEncoder {
         },
       )?
       .unwrap_or_default();
+
+      let mut encoder = self.encoder.borrow_mut();
+      let encoder = encoder.as_mut().ok_or_else(|| {
+        JsErrorBox::generic("Encoder has already been finished")
+      })?;
 
       // SAFETY: wgpu FFI call
       unsafe {
