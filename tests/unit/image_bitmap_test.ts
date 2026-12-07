@@ -401,3 +401,80 @@ Deno.test("imageBitmapFromBlobInvalidtype", async () => {
   assertEquals(imageBitmap.width, 1);
   assertEquals(imageBitmap.height, 1);
 });
+
+Deno.test(async function imageBitmapNegativeSourceRectangle() {
+  const imageData = new ImageData(generateNumberedData(4 * 4), 4, 4);
+  // A negative sw/sh extends the rectangle to the left/up of sx/sy, so this
+  // is the 2x2 region starting at (1, 1).
+  const imageBitmap = await createImageBitmap(imageData, 3, 3, -2, -2);
+  assertEquals(imageBitmap.width, 2);
+  assertEquals(imageBitmap.height, 2);
+  assertEquals(
+    // @ts-ignore: Deno[Deno.internal].core allowed
+    Deno[Deno.internal].getBitmapData(imageBitmap),
+    new Uint8Array([
+      6,
+      0,
+      0,
+      1,
+      7,
+      0,
+      0,
+      1,
+      10,
+      0,
+      0,
+      1,
+      11,
+      0,
+      0,
+      1,
+    ]),
+  );
+});
+
+Deno.test(async function imageBitmapCropAtZeroOrigin() {
+  const imageData = new ImageData(generateNumberedData(4 * 4), 4, 4);
+  for (
+    const [sx, sy, expected] of [
+      [0, 0, [1, 2, 5, 6]],
+      [1, 0, [2, 3, 6, 7]],
+      [0, 1, [5, 6, 9, 10]],
+    ] as const
+  ) {
+    const imageBitmap = await createImageBitmap(imageData, sx, sy, 2, 2);
+    assertEquals(imageBitmap.width, 2);
+    assertEquals(imageBitmap.height, 2);
+    assertEquals(
+      // @ts-ignore: Deno[Deno.internal].core allowed
+      Deno[Deno.internal].getBitmapData(imageBitmap),
+      new Uint8Array(expected.flatMap((v) => [v, 0, 0, 1])),
+    );
+  }
+});
+
+Deno.test(async function imageBitmapHugeSourceRectangleRejects() {
+  const imageData = new ImageData(generateNumberedData(4 * 4), 4, 4);
+  const int32Min = -(2 ** 31);
+  const int32Max = 2 ** 31 - 1;
+  await assertRejects(
+    () => createImageBitmap(imageData, 1, 1, int32Min, int32Min),
+    RangeError,
+  );
+  await assertRejects(
+    () => createImageBitmap(imageData, 1, 1, int32Max, int32Max),
+    RangeError,
+  );
+  await assertRejects(
+    () => createImageBitmap(imageData, int32Max, int32Max, int32Max, int32Max),
+    RangeError,
+  );
+  await assertRejects(
+    () =>
+      createImageBitmap(imageData, {
+        resizeWidth: 0xFFFFFFFF,
+        resizeHeight: 0xFFFFFFFF,
+      }),
+    RangeError,
+  );
+});

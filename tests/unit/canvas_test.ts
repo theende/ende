@@ -418,6 +418,43 @@ Deno.test({
   device.destroy();
 });
 
+Deno.test(function offscreenCanvasHugeSizeThrows() {
+  assertThrows(
+    () => new OffscreenCanvas(0xFFFFFFFF, 0xFFFFFFFF),
+    RangeError,
+  );
+  // [EnforceRange] unsigned long long accepts this; allocating it eagerly and
+  // failing with a RangeError is (Ende only.)
+  assertThrows(() => new OffscreenCanvas(2 ** 32 + 1, 1), RangeError);
+
+  const canvas = new OffscreenCanvas(1, 1);
+  assertThrows(() => canvas.width = 0xFFFFFFFF, RangeError);
+  canvas.width = 1;
+  assertThrows(() => canvas.height = 0xFFFFFFFF, RangeError);
+  assertThrows(() => canvas.width = 2 ** 32 + 1, RangeError);
+  assertEquals(canvas.width, 1);
+  assertEquals(canvas.height, 1);
+});
+
+Deno.test(async function offscreenCanvasConvertToBlobPatchedArrayIterator() {
+  const canvas = new OffscreenCanvas(1, 1);
+  canvas.getContext("bitmaprenderer");
+  const original = Array.prototype[Symbol.iterator];
+  Array.prototype[Symbol.iterator] = function () {
+    throw new Error("patched iterator");
+  };
+  try {
+    await assertRejects(
+      () => canvas.convertToBlob(),
+      Error,
+      "patched iterator",
+    );
+  } finally {
+    Array.prototype[Symbol.iterator] = original;
+  }
+  assert(await canvas.convertToBlob());
+});
+
 async function checkIsWsl() {
   return Deno.build.os === "linux" && await hasMicrosoftProcVersion();
 

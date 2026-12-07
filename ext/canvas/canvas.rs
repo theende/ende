@@ -15,7 +15,9 @@ use ende_core::op2;
 use ende_core::v8;
 use ende_core::v8::cppgc::Visitor;
 use ende_core::webidl::UnrestrictedDouble;
+use ende_image::ImageError;
 use ende_image::bitmap::ImageBitmap;
+use ende_image::check_image_size;
 use ende_image::image;
 use ende_image::image::ColorType;
 use ende_image::image::DynamicImage;
@@ -134,9 +136,17 @@ impl OffscreenCanvas {
       return;
     }
     {
-      self.data.replace_with(|data| {
-        DynamicImage::new(value as u32, data.height(), ColorType::Rgba8)
-      });
+      let height = self.data.borrow().height().into();
+      // The op macro drops the error of a setter, so throw it here.
+      let image = match new_image(value, height) {
+        Ok(image) => image,
+        Err(err) => {
+          let exception = ende_core::error::to_v8_error(scope, &err);
+          scope.throw_exception(exception);
+          return;
+        }
+      };
+      self.data.replace(image);
     }
     if let Some((id, active_context)) = self.active_context.get() {
       let active_context = v8::Local::new(scope, active_context);
@@ -165,9 +175,17 @@ impl OffscreenCanvas {
       return;
     }
     {
-      self.data.replace_with(|data| {
-        DynamicImage::new(data.width(), value as u32, ColorType::Rgba8)
-      });
+      let width = self.data.borrow().width().into();
+      // The op macro drops the error of a setter, so throw it here.
+      let image = match new_image(width, value) {
+        Ok(image) => image,
+        Err(err) => {
+          let exception = ende_core::error::to_v8_error(scope, &err);
+          scope.throw_exception(exception);
+          return;
+        }
+      };
+      self.data.replace(image);
     }
     if let Some((id, active_context)) = self.active_context.get() {
       let active_context = v8::Local::new(scope, active_context);
@@ -184,16 +202,12 @@ impl OffscreenCanvas {
   fn new(
     #[webidl(options(enforce_range = true))] width: u64,
     #[webidl(options(enforce_range = true))] height: u64,
-  ) -> OffscreenCanvas {
-    OffscreenCanvas {
-      data: Rc::new(RefCell::new(DynamicImage::new(
-        width as _,
-        height as _,
-        ColorType::Rgba8,
-      ))),
+  ) -> Result<OffscreenCanvas, JsErrorBox> {
+    Ok(OffscreenCanvas {
+      data: Rc::new(RefCell::new(new_image(width, height)?)),
       detached: Cell::new(false),
       active_context: Default::default(),
-    }
+    })
   }
 
   fn get_context<'s>(
@@ -294,14 +308,51 @@ impl OffscreenCanvas {
     let promise = resolver.get_promise(scope);
     match self.convert_to_blob_inner(state, scope, options) {
       Ok(blob) => {
-        resolver.resolve(scope, blob.into()).unwrap();
+        resolver.resolve(scope, blob.into());
       }
+      // The worker is being terminated: leave the promise unsettled.
+      Err(ConvertToBlobError::Terminated) => {}
       Err(err) => {
-        let exception = ende_core::error::to_v8_error(scope, &err);
-        resolver.reject(scope, exception).unwrap();
+        let exception = match err {
+          ConvertToBlobError::Terminated => return promise,
+          ConvertToBlobError::Error(err) => {
+            ende_core::error::to_v8_error(scope, &err)
+          }
+          ConvertToBlobError::Thrown(exception) => {
+            v8::Local::new(scope, exception)
+          }
+        };
+        resolver.reject(scope, exception);
       }
     }
     promise
+  }
+}
+
+/// Allocates the pixel buffer of a canvas, failing with a RangeError instead
+/// of aborting when the size is too large to allocate.
+fn new_image(width: u64, height: u64) -> Result<DynamicImage, JsErrorBox> {
+  let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
+  else {
+    return Err(JsErrorBox::from_err(ImageError::TooLarge));
+  };
+  check_image_size(width, height, ColorType::Rgba8)
+    .map_err(JsErrorBox::from_err)?;
+  Ok(DynamicImage::new(width, height, ColorType::Rgba8))
+}
+
+/// Why `convert_to_blob_inner` failed.
+enum ConvertToBlobError {
+  Error(JsErrorBox),
+  /// The isolate is being terminated; there is nothing to reject with.
+  Terminated,
+  /// The Blob constructor threw this (user code can make it throw).
+  Thrown(v8::Global<v8::Value>),
+}
+
+impl From<JsErrorBox> for ConvertToBlobError {
+  fn from(err: JsErrorBox) -> Self {
+    Self::Error(err)
   }
 }
 
@@ -311,20 +362,26 @@ impl OffscreenCanvas {
     state: Rc<RefCell<OpState>>,
     scope: &mut v8::PinScope<'s, '_>,
     options: ImageEncodeOptions,
-  ) -> Result<v8::Local<'s, v8::Object>, JsErrorBox> {
+  ) -> Result<v8::Local<'s, v8::Object>, ConvertToBlobError> {
     if self.detached.get() {
-      return Err(JsErrorBox::new(
-        "DOMExceptionInvalidStateError",
-        "OffscreenCanvas is detached",
-      ));
+      return Err(
+        JsErrorBox::new(
+          "DOMExceptionInvalidStateError",
+          "OffscreenCanvas is detached",
+        )
+        .into(),
+      );
     }
     let state = state.borrow();
 
     let Some(active_context) = self.active_context.get() else {
-      return Err(JsErrorBox::new(
-        "DOMExceptionInvalidStateError",
-        "Canvas hasn't been initialized yet",
-      ));
+      return Err(
+        JsErrorBox::new(
+          "DOMExceptionInvalidStateError",
+          "Canvas hasn't been initialized yet",
+        )
+        .into(),
+      );
     };
 
     let active_context_local = v8::Local::new(scope, &active_context.1);
@@ -396,11 +453,21 @@ impl OffscreenCanvas {
 
     drop(state);
 
-    let blob = blob_constructor
-      .new_instance(scope, &[data.into(), options.into()])
-      .unwrap();
-
-    Ok(blob)
+    // Blob's constructor runs user code (e.g. a patched
+    // Array.prototype[Symbol.iterator]), so it can throw. The TryCatch clears
+    // that exception on drop instead of leaving it pending on the isolate;
+    // it is handed back so the promise rejects with it.
+    v8::tc_scope!(tc, scope);
+    match blob_constructor.new_instance(tc, &[data.into(), options.into()]) {
+      Some(blob) => Ok(blob),
+      None if tc.has_terminated() => Err(ConvertToBlobError::Terminated),
+      None => Err(match tc.exception() {
+        Some(exception) => {
+          ConvertToBlobError::Thrown(v8::Global::new(tc, exception))
+        }
+        None => JsErrorBox::generic("Failed to create the Blob").into(),
+      }),
+    }
   }
 }
 

@@ -30,6 +30,7 @@ use image::imageops::overlay;
 use image::metadata::Orientation;
 
 use crate::ImageError;
+use crate::check_image_size;
 use crate::image_ops::create_image_from_raw_bytes;
 use crate::image_ops::premultiply_alpha as process_premultiply_alpha;
 use crate::image_ops::to_srgb_from_icc_profile;
@@ -311,8 +312,10 @@ fn parse_args(
   } else {
     Some(resize_height)
   };
-  let sx = if sx == 0 { None } else { Some(sx) };
-  let sy = if sy == 0 { None } else { Some(sy) };
+  // Only sw and sh (which the JS side rejects when 0) tell whether there is a
+  // crop; sx and sy can legitimately be 0.
+  let sx = Some(sx);
+  let sy = Some(sy);
   let sw = if sw == 0 { None } else { Some(sw) };
   let sh = if sh == 0 { None } else { Some(sh) };
 
@@ -372,6 +375,18 @@ fn parse_args(
   }
 }
 
+/// Computes `ceil(size * numerator / denominator)`, which cannot be done in
+/// u32 without overflowing.
+fn scaled_dimension(
+  size: u32,
+  numerator: u32,
+  denominator: u32,
+) -> Result<u32, ImageError> {
+  let scaled =
+    (u64::from(size) * u64::from(numerator)).div_ceil(u64::from(denominator));
+  u32::try_from(scaled).map_err(|_| ImageError::TooLarge)
+}
+
 #[op2]
 #[cppgc]
 #[allow(clippy::too_many_arguments, reason = "all arguments are needed")]
@@ -426,23 +441,21 @@ pub(super) fn op_create_image_bitmap(
 
   // crop bitmap data
   // 2.
-  #[rustfmt::skip]
-  let source_rectangle: [[i32; 2]; 4] =
+  // A negative sw or sh makes the rectangle extend to the left of sx or above
+  // sy, so normalise it to its top-left corner and a positive size. The math
+  // is done in i64 because sx + sw overflows i32.
+  let (crop_x, crop_y, surface_width, surface_height) =
     if let (Some(sx), Some(sy), Some(sw), Some(sh)) = (sx, sy, sw, sh) {
-    [
-      [sx, sy],
-      [sx + sw, sy],
-      [sx + sw, sy + sh],
-      [sx, sy + sh]
-    ]
-  } else {
-    [
-      [0, 0],
-      [width as i32, 0],
-      [width as i32, height as i32],
-      [0, height as i32],
-    ]
-  };
+      let (sx, sy) = (i64::from(sx), i64::from(sy));
+      (
+        sx.min(sx + i64::from(sw)),
+        sy.min(sy + i64::from(sh)),
+        sw.unsigned_abs(),
+        sh.unsigned_abs(),
+      )
+    } else {
+      (0, 0, width, height)
+    };
 
   /*
    * The cropping works differently than the spec specifies:
@@ -453,17 +466,16 @@ pub(super) fn op_create_image_bitmap(
    * the image at the correct location, which is the inverse of the x & y of
    * sourceRectangle's top-left corner.
    */
-  let input_x = -(source_rectangle[0][0] as i64);
-  let input_y = -(source_rectangle[0][1] as i64);
+  let input_x = -crop_x;
+  let input_y = -crop_y;
 
-  let surface_width = (source_rectangle[1][0] - source_rectangle[0][0]) as u32;
-  let surface_height = (source_rectangle[3][1] - source_rectangle[0][1]) as u32;
+  check_image_size(surface_width, surface_height, image.color())?;
 
   // 3.
   let output_width = if let Some(resize_width) = resize_width {
     resize_width
   } else if let Some(resize_height) = resize_height {
-    (surface_width * resize_height).div_ceil(surface_height)
+    scaled_dimension(surface_width, resize_height, surface_height)?
   } else {
     surface_width
   };
@@ -472,10 +484,12 @@ pub(super) fn op_create_image_bitmap(
   let output_height = if let Some(resize_height) = resize_height {
     resize_height
   } else if let Some(resize_width) = resize_width {
-    (surface_height * resize_width).div_ceil(surface_width)
+    scaled_dimension(surface_height, resize_width, surface_width)?
   } else {
     surface_height
   };
+
+  check_image_size(output_width, output_height, image.color())?;
 
   // 5.
   let image = if !(width == surface_width
@@ -762,8 +776,8 @@ mod tests {
       ParsedArgs {
         resize_width: None,
         resize_height: None,
-        sx: None,
-        sy: None,
+        sx: Some(0),
+        sy: Some(0),
         sw: None,
         sh: None,
         image_orientation: ImageOrientation::FromImage,

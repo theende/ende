@@ -26,12 +26,34 @@ pub enum ImageError {
   #[class("DOMExceptionInvalidStateError")]
   #[error("The width: {0} or height: {1} could not be zero")]
   InvalidSizeZero(u32, u32),
+  #[class(range)]
+  #[error("The image is too large")]
+  TooLarge,
   #[class(generic)]
   #[error(transparent)]
   Lcms(#[from] lcms2::Error),
   #[class(generic)]
   #[error(transparent)]
   Image(#[from] image::ImageError),
+}
+
+/// The largest image, in bytes, that may be allocated for an ImageBitmap or an
+/// OffscreenCanvas. Allocating more would abort the process.
+const MAX_IMAGE_BYTES: u64 = 1 << 31;
+
+/// Fails with [`ImageError::TooLarge`] if an image of the given size would
+/// need more than [`MAX_IMAGE_BYTES`] (or overflow computing that).
+pub fn check_image_size(
+  width: u32,
+  height: u32,
+  color: ColorType,
+) -> Result<(), ImageError> {
+  u64::from(width)
+    .checked_mul(u64::from(height))
+    .and_then(|pixels| pixels.checked_mul(u64::from(color.bytes_per_pixel())))
+    .filter(|bytes| *bytes <= MAX_IMAGE_BYTES)
+    .map(|_| ())
+    .ok_or(ImageError::TooLarge)
 }
 
 impl ImageError {
