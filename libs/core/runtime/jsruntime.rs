@@ -1059,6 +1059,7 @@ impl JsRuntime {
     // ...once ops and isolate are set up, we can create a `ContextState`...
     let context_state = Rc::new(ContextState::new(
       op_driver.clone(),
+      &mut isolate,
       isolate_ptr,
       op_ctxs,
       op_method_decls,
@@ -1802,34 +1803,13 @@ impl JsRuntime {
         }
       }
 
-      // SAFETY: The backing memory lives on ContextState which outlives
-      // all JS. We pass a no-op destructor since ContextState owns
-      // the memory.
-      extern "C" fn _no_op_deleter(
-        _data: *mut std::ffi::c_void,
-        _len: usize,
-        _deleter_data: *mut std::ffi::c_void,
-      ) {
-      }
-
       // Create a shared Uint8Array backed by ContextState::tick_info and
       // pass it to JS via __setTickInfo so JS can read/write
       // hasTickScheduled without crossing the JS-to-Rust boundary.
       {
         let state_rc = realm.0.state();
-        let tick_info_ptr =
-          state_rc.tick_info.as_ptr() as *mut std::ffi::c_void;
-        let backing_store = unsafe {
-          v8::ArrayBuffer::new_backing_store_from_ptr(
-            tick_info_ptr,
-            2,
-            _no_op_deleter,
-            std::ptr::null_mut(),
-          )
-        };
-        let backing_store_shared = backing_store.make_shared();
         let ab =
-          v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+          v8::ArrayBuffer::with_backing_store(scope, &state_rc.tick_info);
         let tick_info_array = v8::Uint8Array::new(scope, ab, 0, 2).unwrap();
         let set_tick_info_fn: v8::Local<v8::Function> = bindings::get(
           scope,
@@ -1839,7 +1819,9 @@ impl JsRuntime {
         );
         let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
         set_tick_info_fn.call(scope, undefined, &[tick_info_array.into()]);
-        // Clean up the init-only setter from Ende.core
+        // Try to remove the init-only setter from Ende.core. This is a no-op:
+        // Ende.core is frozen, and the snapshot restore path relies on the
+        // setters surviving.
         let key = SET_TICK_INFO.v8_string(scope).unwrap();
         core_obj.delete(scope, key.into());
       }
@@ -1848,20 +1830,8 @@ impl JsRuntime {
       // and pass it to JS via __setImmediateInfo.
       {
         let state_rc = realm.0.state();
-        let imm_info_ptr =
-          state_rc.immediate_info.as_ptr() as *mut std::ffi::c_void;
-        let imm_byte_len = 3 * std::mem::size_of::<u32>();
-        let backing_store = unsafe {
-          v8::ArrayBuffer::new_backing_store_from_ptr(
-            imm_info_ptr,
-            imm_byte_len,
-            _no_op_deleter,
-            std::ptr::null_mut(),
-          )
-        };
-        let backing_store_shared = backing_store.make_shared();
         let ab =
-          v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+          v8::ArrayBuffer::with_backing_store(scope, &state_rc.immediate_info);
         let imm_info_array = v8::Uint32Array::new(scope, ab, 0, 3).unwrap();
         let set_imm_info_fn: v8::Local<v8::Function> = bindings::get(
           scope,
@@ -1871,6 +1841,7 @@ impl JsRuntime {
         );
         let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
         set_imm_info_fn.call(scope, undefined, &[imm_info_array.into()]);
+        // No-op: Ende.core is frozen (see the tick info setter above).
         let key = SET_IMMEDIATE_INFO.v8_string(scope).unwrap();
         core_obj.delete(scope, key.into());
       }
@@ -1879,20 +1850,8 @@ impl JsRuntime {
       // and pass it to JS via __setTimerInfo.
       {
         let state_rc = realm.0.state();
-        let timer_info_ptr =
-          state_rc.timer_info.as_ptr() as *mut std::ffi::c_void;
-        let timer_byte_len = std::mem::size_of::<i32>();
-        let backing_store = unsafe {
-          v8::ArrayBuffer::new_backing_store_from_ptr(
-            timer_info_ptr,
-            timer_byte_len,
-            _no_op_deleter,
-            std::ptr::null_mut(),
-          )
-        };
-        let backing_store_shared = backing_store.make_shared();
         let ab =
-          v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+          v8::ArrayBuffer::with_backing_store(scope, &state_rc.timer_info);
         let timer_info_array = v8::Int32Array::new(scope, ab, 0, 1).unwrap();
         let set_timer_info_fn: v8::Local<v8::Function> = bindings::get(
           scope,
@@ -1902,6 +1861,7 @@ impl JsRuntime {
         );
         let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
         set_timer_info_fn.call(scope, undefined, &[timer_info_array.into()]);
+        // No-op: Ende.core is frozen (see the tick info setter above).
         let key = SET_TIMER_INFO.v8_string(scope).unwrap();
         core_obj.delete(scope, key.into());
       }
@@ -2505,9 +2465,9 @@ impl JsRuntime {
     //   by other work, but don't start new iterations on their own.
     {
       let has_immediates =
-        context_state.immediate_info[IMM_IDX_HAS_OUTSTANDING] != 0
-          || context_state.immediate_info[IMM_IDX_COUNT] > 0;
-      let has_refed = context_state.immediate_info[IMM_IDX_REF_COUNT] > 0;
+        context_state.immediate_info_at(IMM_IDX_HAS_OUTSTANDING) != 0
+          || context_state.immediate_info_at(IMM_IDX_COUNT) > 0;
+      let has_refed = context_state.immediate_info_at(IMM_IDX_REF_COUNT) > 0;
       if has_immediates && (has_refed || did_work || dispatched_ops) {
         Self::do_js_run_immediate_callbacks(scope, context_state)?;
         // Drain ticks queued by immediate callbacks so they don't
@@ -2590,7 +2550,7 @@ impl JsRuntime {
       if pending_state.has_pending_background_tasks
         || pending_state.has_tick_scheduled
         || pending_state.has_outstanding_immediates
-        || context_state.immediate_info[IMM_IDX_REF_COUNT] > 0
+        || context_state.immediate_info_at(IMM_IDX_REF_COUNT) > 0
         || pending_state.has_pending_promise_events
       {
         self.inner.state.waker.wake();
@@ -2982,11 +2942,11 @@ impl EventLoopPendingState {
       || has_pending_refed_user_timers
       || num_pending_ops > num_unrefed_ops;
     let has_outstanding_immediates =
-      state.immediate_info[IMM_IDX_HAS_OUTSTANDING] != 0;
+      state.immediate_info_at(IMM_IDX_HAS_OUTSTANDING) != 0;
     // Refed immediates keep the event loop alive, including ones queued
     // from inside an immediate callback, which only run in the next
     // iteration's check phase.
-    let has_refed_immediates = state.immediate_info[IMM_IDX_REF_COUNT] > 0;
+    let has_refed_immediates = state.immediate_info_at(IMM_IDX_REF_COUNT) > 0;
     let has_pending_timers = !state.active_timers.borrow().is_empty();
     EventLoopPendingState {
       has_pending_ops: has_pending_refed_ops || (num_pending_ops > 0),

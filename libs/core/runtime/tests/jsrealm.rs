@@ -242,3 +242,51 @@ fn lazy() {
 
   assert!(CALLED.load(Ordering::Relaxed));
 }
+
+/// `tick_info` and `immediate_info` are backing stores shared with JS. Check
+/// that Rust sees JS writes and that the reject callback's write lands.
+#[test]
+fn test_shared_info_buffers_written_by_js_and_rust() {
+  let mut runtime = JsRuntime::new(RuntimeOptions::default());
+  let realm = runtime.main_realm();
+  let state = realm.0.state();
+  assert!(!state.has_tick_scheduled());
+  assert!(!state.has_rejection_to_warn());
+
+  // JS writes, Rust reads.
+  realm
+    .execute_script(
+      runtime.v8_isolate(),
+      "queue_tick.js",
+      r#"
+      Ende.core.queueNextTick({
+        callback: () => {},
+        args: undefined,
+        snapshot: undefined,
+      });
+      Ende.core.queueImmediate({
+        _idleNext: null,
+        _idlePrev: null,
+        _onImmediate: () => {},
+        _argv: null,
+        _destroyed: false,
+        _refed: true,
+        ref() { return this; },
+        unref() { return this; },
+      });
+      "#,
+    )
+    .unwrap();
+  assert!(state.has_tick_scheduled());
+  assert_eq!(state.immediate_info_at(0), 1);
+
+  // Rust writes: the promise reject callback sets tick_info[1].
+  realm
+    .execute_script(
+      runtime.v8_isolate(),
+      "unhandled_rejection.js",
+      "Promise.reject(new Error('unhandled'));",
+    )
+    .unwrap();
+  assert!(state.has_rejection_to_warn());
+}

@@ -668,3 +668,55 @@ fn will_snapshot_chained_with_extension_sources() {
   let value = v8::Local::new(scope, &value).to_rust_string_lossy(scope);
   assert_eq!(value, "86:eager-42:lazy-43");
 }
+
+/// The shared tick/immediate buffers are V8-owned. Snapshot after they were
+/// used (queues drained), then check the restored JS is wired to the buffers
+/// that the new `ContextState` holds.
+#[test]
+fn test_snapshot_after_tick_and_immediate() {
+  let _snapshot_lock = super::snapshot_test_lock();
+  const QUEUE: &str = r#"
+    Ende.core.queueNextTick({
+      callback: () => {},
+      args: undefined,
+      snapshot: undefined,
+    });
+    Ende.core.queueImmediate({
+      _idleNext: null,
+      _idlePrev: null,
+      _onImmediate: () => {},
+      _argv: null,
+      _destroyed: false,
+      _refed: true,
+      ref() { return this; },
+      unref() { return this; },
+    });
+  "#;
+  let snapshot = {
+    let mut runtime = JsRuntimeForSnapshot::new(Default::default());
+    runtime.execute_script("a.js", QUEUE).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(runtime.run_event_loop(Default::default()))
+      .unwrap();
+    runtime.execute_script("b.js", "a = 1;").unwrap();
+    runtime.snapshot()
+  };
+
+  let snapshot = Box::leak(snapshot);
+  let mut runtime2 = JsRuntime::new(RuntimeOptions {
+    startup_snapshot: Some(snapshot),
+    ..Default::default()
+  });
+  let realm = runtime2.main_realm();
+  let state = realm.0.state();
+  assert!(!state.has_tick_scheduled());
+  assert_eq!(state.immediate_info_at(0), 0);
+  realm
+    .execute_script(runtime2.v8_isolate(), "check.js", QUEUE)
+    .unwrap();
+  assert!(state.has_tick_scheduled());
+  assert_eq!(state.immediate_info_at(0), 1);
+}

@@ -123,16 +123,21 @@ pub struct ContextState {
     RefCell<Option<(v8::Global<v8::Object>, v8::Global<v8::Function>)>>,
   pub(crate) isolate: Option<v8::UnsafeRawIsolatePtr>,
   pub(crate) exception_state: Rc<ExceptionState>,
-  /// Shared tick info buffer exposed to JS as a Uint8Array.
+  /// Shared tick info buffer exposed to JS as a Uint8Array (2 bytes).
+  /// The backing store is allocated and owned by V8 (refcounted), so it stays
+  /// valid for as long as any JS ArrayBuffer or this state refers to it,
+  /// including while a snapshot is serialized. It derefs to `[Cell<u8>]`.
   /// Index 0: hasTickScheduled (1 = true, 0 = false)
   /// Index 1: hasRejectionToWarn (set by Rust in promise_reject_callback)
-  pub(crate) tick_info: Box<[u8; 2]>,
-  /// Shared immediate info buffer exposed to JS as a Uint32Array.
+  pub(crate) tick_info: v8::SharedRef<v8::BackingStore>,
+  /// Shared immediate info buffer exposed to JS as a Uint32Array (3 elements).
+  /// Read it with [`ContextState::immediate_info_at`].
   /// Indices: IMM_IDX_COUNT, IMM_IDX_REF_COUNT, IMM_IDX_HAS_OUTSTANDING
-  pub(crate) immediate_info: Box<[u32; 3]>,
-  /// Shared timer info buffer exposed to JS as an Int32Array.
+  pub(crate) immediate_info: v8::SharedRef<v8::BackingStore>,
+  /// Shared timer info buffer exposed to JS as an Int32Array (1 element).
+  /// Only JS reads and writes it.
   /// Index 0: refed timer count (managed by JS)
-  pub(crate) timer_info: Box<[i32; 1]>,
+  pub(crate) timer_info: v8::SharedRef<v8::BackingStore>,
   /// Active JS-managed timers tracked for the leak sanitizer.
   /// Maps timer ID → (is_repeat, is_system). System timers (e.g.
   /// AbortSignal.timeout) are excluded from sanitizer stats.
@@ -152,7 +157,20 @@ pub struct ContextState {
 
 impl ContextState {
   pub(crate) fn has_tick_scheduled(&self) -> bool {
-    self.tick_info[0] != 0
+    self.tick_info[0].get() != 0
+  }
+
+  /// Reads element `index` (one of the `IMM_IDX_*` constants) of the shared
+  /// immediate info buffer, which JS writes as a `Uint32Array` in native byte
+  /// order.
+  pub(crate) fn immediate_info_at(&self, index: usize) -> u32 {
+    let cells = &self.immediate_info[index * 4..index * 4 + 4];
+    u32::from_ne_bytes([
+      cells[0].get(),
+      cells[1].get(),
+      cells[2].get(),
+      cells[3].get(),
+    ])
   }
 
   /// Mirrors JS `hasRejectionToWarn()`. `tick_info[1]` is written from Rust in
@@ -160,11 +178,22 @@ impl ContextState {
   /// `processTicksAndRejections`; both run on the event loop thread so no
   /// synchronization is needed for this read.
   pub(crate) fn has_rejection_to_warn(&self) -> bool {
-    self.tick_info[1] != 0
+    self.tick_info[1].get() != 0
   }
 
+  /// Allocates a zeroed, V8-owned buffer of `byte_length` bytes to share with
+  /// JS as an ArrayBuffer.
+  fn new_shared_buffer(
+    isolate: &mut v8::Isolate,
+    byte_length: usize,
+  ) -> v8::SharedRef<v8::BackingStore> {
+    v8::ArrayBuffer::new_backing_store(isolate, byte_length).make_shared()
+  }
+
+  #[allow(clippy::too_many_arguments, reason = "all arguments are needed")]
   pub(crate) fn new(
     op_driver: Rc<OpDriverImpl>,
+    isolate: &mut v8::Isolate,
     isolate_ptr: v8::UnsafeRawIsolatePtr,
     op_ctxs: OpCtxs,
     op_method_decls: Vec<OpMethodDecl>,
@@ -175,8 +204,8 @@ impl ContextState {
     Self {
       isolate: Some(isolate_ptr),
       exception_state: Default::default(),
-      tick_info: Box::new([0u8; 2]),
-      immediate_info: Box::new([0u32; 3]),
+      tick_info: Self::new_shared_buffer(isolate, 2),
+      immediate_info: Self::new_shared_buffer(isolate, 3 * 4),
       js_event_loop_tick_cb: Default::default(),
       js_process_timers_cb: Default::default(),
       js_drain_next_tick_and_macrotasks_cb: Default::default(),
@@ -194,7 +223,7 @@ impl ContextState {
       pending_ops: op_driver,
       task_spawner_factory: Default::default(),
       user_timer: Default::default(),
-      timer_info: Box::new([0i32; 1]),
+      timer_info: Self::new_shared_buffer(isolate, 4),
       active_timers: Default::default(),
       unrefed_ops,
       external_ops_tracker,
