@@ -4588,13 +4588,26 @@ mod tests {
 
   #[test]
   fn dialog_time_does_not_count_toward_the_timeout() {
-    let (requests, fired) = close_requests(500);
+    const BUDGET: Duration = Duration::from_millis(1000);
+    let (requests, fired) = close_requests(BUDGET.as_millis() as u64);
+    let start = Instant::now();
     assert!(requests.begin(7));
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(50));
     let dialog = requests.dialog();
+    // At most this much of window 7's budget was used before the dialog
+    // opened (a slow machine may take longer than the sleep).
+    let used = start.elapsed();
+    if used >= BUDGET / 2 {
+      #[allow(clippy::print_stderr, reason = "tells why the test skipped")]
+      {
+        eprintln!("skipped: the machine took {used:?} to open the dialog");
+      }
+      return;
+    }
     // A request that arrives while the dialog is up waits too.
     assert!(requests.begin(8));
-    std::thread::sleep(Duration::from_millis(1000));
+    // Longer than the whole budget.
+    std::thread::sleep(BUDGET + Duration::from_millis(200));
     assert!(
       fired.lock().unwrap().is_empty(),
       "timed out inside a dialog"
@@ -4603,8 +4616,13 @@ mod tests {
     drop(dialog);
     let (window_id, at) = first_timeout(&fired).expect("no timeout");
     assert_eq!(window_id, 7);
-    // About 400 ms of window 7's budget was left when the dialog opened.
-    assert!(at - closed_at >= Duration::from_millis(250));
+    // The rest of window 7's budget runs only once the dialog closed.
+    assert!(
+      at - closed_at >= BUDGET - used,
+      "fired {:?} after the dialog closed, {:?} of the budget was left",
+      at - closed_at,
+      BUDGET - used
+    );
   }
 
   #[test]
