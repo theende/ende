@@ -1168,8 +1168,8 @@ Deno.test(
   async function connectTLSBadCertKey(): Promise<void> {
     await assertRejects(async () => {
       await Deno.connectTls({
-        hostname: "deno.land",
-        port: 443,
+        hostname: "localhost",
+        port: 4557,
         cert: "bad data",
         key: Deno.readTextFileSync(
           "tests/testdata/tls/localhost.key",
@@ -1184,8 +1184,8 @@ Deno.test(
   async function connectTLSBadKey(): Promise<void> {
     await assertRejects(async () => {
       await Deno.connectTls({
-        hostname: "deno.land",
-        port: 443,
+        hostname: "localhost",
+        port: 4557,
         cert: Deno.readTextFileSync(
           "tests/testdata/tls/localhost.crt",
         ),
@@ -1200,8 +1200,8 @@ Deno.test(
   async function connectTLSNotKey(): Promise<void> {
     await assertRejects(async () => {
       await Deno.connectTls({
-        hostname: "deno.land",
-        port: 443,
+        hostname: "localhost",
+        port: 4557,
         cert: Deno.readTextFileSync(
           "tests/testdata/tls/localhost.crt",
         ),

@@ -4,4 +4,4 @@ dependencies: 1 unique
 size: [WILDLINE]
 
 file:///[WILDCARD]/017_import_redirect.ts ([WILDCARD])
-└── https://docs.deno.com/examples/scripts/hello_world.ts ([WILDCARD])
+└── https://localhost:5545/run/002_hello.ts ([WILDCARD])

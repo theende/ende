@@ -1,4 +1,4 @@
 {
-  "args": "run --quiet --allow-import --reload --check 017_import_redirect.ts",
+  "args": "run --quiet --allow-import=localhost:4550,localhost:5545 --reload --cert ../../../testdata/tls/RootCA.pem --check 017_import_redirect.ts",
   "output": "017_import_redirect.ts.out"
 }

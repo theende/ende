@@ -111,10 +111,12 @@ fn typecheck_declarations_unstable() {
 
 #[test]
 fn ts_no_recheck_on_redirect() {
-  let test_context = TestContext::default();
+  let test_context = TestContext::with_http_server();
   let check_command = test_context.new_command().args_vec([
     "run",
-    "--allow-import",
+    "--allow-import=localhost:4550,localhost:5545",
+    "--cert",
+    "tls/RootCA.pem",
     "--check",
     "run/017_import_redirect.ts",
   ]);
@@ -125,7 +127,7 @@ fn ts_no_recheck_on_redirect() {
 
   // run again
   let output = check_command.run();
-  output.assert_matches_text("Hello, World!\n");
+  output.assert_matches_text("Hello World\n");
 }
 
 #[test]

@@ -1,6 +1,5 @@
 {
-  "flaky": true,
   "if": "notWindowsArm",
-  "args": "run --quiet --reload --allow-net --unsafely-ignore-certificate-errors=deno.land deno_land_unsafe_ssl.ts",
+  "args": "run --quiet --reload --allow-net --unsafely-ignore-certificate-errors=localhost deno_land_unsafe_ssl.ts",
   "output": "deno_land_unsafe_ssl.ts.out"
 }

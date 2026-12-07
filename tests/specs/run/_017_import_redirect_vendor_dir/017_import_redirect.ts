@@ -1,2 +1,2 @@
-// http -> https redirect would happen:
-import "http://docs.deno.com/examples/scripts/hello_world.ts";
+// http -> https redirect (local test server, port 4550, redirects to the https server):
+import "http://localhost:4550/REDIRECThttps://localhost:5545/run/002_hello.ts";

@@ -1,1 +1,1 @@
-await fetch("https://nonexistent.deno.land/");
+await fetch("http://localhost:4599/");
