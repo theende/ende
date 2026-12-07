@@ -88,9 +88,8 @@ impl OpenDocument {
     notebook_uri: Option<Arc<Uri>>,
   ) -> Self {
     let line_index = Arc::new(LineIndex::new(&text));
-    let fs_version_on_open = uri_to_file_path(&uri)
-      .ok()
-      .and_then(calculate_fs_version_at_path);
+    let fs_version_on_open =
+      uri_to_file_path(&uri).and_then(calculate_fs_version_at_path);
     OpenDocument {
       uri: Arc::new(uri),
       text,
@@ -115,8 +114,10 @@ impl OpenDocument {
         if !index_valid.covers(range.start.line) {
           line_index = Arc::new(LineIndex::new(&text));
         }
-        index_valid = IndexValid::UpTo(range.start.line);
-        let range = line_index.get_text_range(range)?;
+        // A start past the end of the document is clamped to the last line.
+        let last_line = line_index.lines_count().saturating_sub(1) as u32;
+        index_valid = IndexValid::UpTo(range.start.line.min(last_line));
+        let range = line_index.get_text_range(&text, range)?;
         text.replace_range(Range::<usize>::from(range), &change.text);
       } else {
         text = change.text;
@@ -291,7 +292,7 @@ pub struct ServerDocument {
 impl ServerDocument {
   fn load(uri: &Uri) -> Option<Self> {
     if uri.scheme().as_str().eq_ignore_ascii_case("file") {
-      let url = uri_to_url(uri);
+      let url = uri_to_url(uri)?;
       let path = url_to_file_path(&url).ok()?;
       let bytes = fs::read(&path).ok()?;
       let media_type = MediaType::from_specifier(&url);
@@ -623,11 +624,11 @@ impl Documents {
       notebook_uri,
     ));
     self.open.insert(uri, doc.clone());
-    if !doc.uri.scheme().as_str().eq_ignore_ascii_case("file") {
-      let url = uri_to_url(&doc.uri);
-      if url.scheme() == "file" {
-        self.file_like_uris_by_url.insert(url, doc.uri.clone());
-      }
+    if !doc.uri.scheme().as_str().eq_ignore_ascii_case("file")
+      && let Some(url) = uri_to_url(&doc.uri)
+      && url.scheme() == "file"
+    {
+      self.file_like_uris_by_url.insert(url, doc.uri.clone());
     }
     doc
   }
@@ -651,9 +652,16 @@ impl Documents {
         .into(),
       );
     };
-    let doc = Arc::new(doc.with_change(version, changes)?);
-    self.open.insert(uri, doc.clone());
-    Ok(doc)
+    // Keep the document open if the change is invalid.
+    let new_doc = match doc.with_change(version, changes) {
+      Ok(new_doc) => Arc::new(new_doc),
+      Err(err) => {
+        self.open.insert(uri, doc);
+        return Err(err);
+      }
+    };
+    self.open.insert(uri, new_doc.clone());
+    Ok(new_doc)
   }
 
   fn close(&mut self, uri: &Uri) -> Result<Arc<OpenDocument>, AnyError> {
@@ -713,18 +721,34 @@ impl Documents {
   ) -> Vec<(Arc<OpenDocument>, ChangeKind)> {
     let uri = Arc::new(normalize_uri(uri));
     let mut documents_with_change_kinds = Vec::new();
-    if let Some(structure) = structure {
+    if let Some(mut structure) = structure {
       if let Some(cells) = self.cells_by_notebook_uri.get_mut(&uri) {
-        cells.splice(
-          structure.array.start as usize
-            ..(structure.array.start + structure.array.delete_count) as usize,
-          structure
-            .array
-            .cells
-            .into_iter()
-            .flatten()
-            .map(|c| Arc::new(normalize_uri(&c.document))),
-        );
+        let start = structure.array.start as usize;
+        match start.checked_add(structure.array.delete_count as usize) {
+          Some(end) if end <= cells.len() => {
+            cells.splice(
+              start..end,
+              structure
+                .array
+                .cells
+                .into_iter()
+                .flatten()
+                .map(|c| Arc::new(normalize_uri(&c.document))),
+            );
+          }
+          _ => {
+            lsp_warn!(
+              "Ignoring cell structure change of notebook \"{}\": cannot delete {} cells at index {} of {} cells.",
+              uri.as_str(),
+              structure.array.delete_count,
+              structure.array.start,
+              cells.len()
+            );
+            // The cell lists would be out of sync with the client's.
+            structure.did_close = None;
+            structure.did_open = None;
+          }
+        }
       }
       for closed in structure.did_close.into_iter().flatten() {
         let document = match self.close(&closed.uri) {
@@ -1401,7 +1425,7 @@ impl DocumentModules {
       }
     }
     let uri = document.uri();
-    let url = uri_to_url(uri);
+    let url = uri_to_url(uri)?;
     if url.scheme() != "file" {
       return None;
     }
@@ -1592,7 +1616,9 @@ impl DocumentModules {
       if open_document.is_some_and(|d| d.notebook_uri.is_some()) {
         continue;
       }
-      let url = uri_to_url(uri);
+      let Some(url) = uri_to_url(uri) else {
+        continue;
+      };
       if open_document.is_none()
         && (url.scheme() != "file"
           || !self.config.specifier_enabled(&url)
@@ -1678,7 +1704,7 @@ impl DocumentModules {
   }
 
   pub fn primary_scope(&self, uri: &Uri) -> Option<Option<&Arc<Url>>> {
-    let url = uri_to_url(uri);
+    let url = uri_to_url(uri)?;
     if url.scheme() == "file" && !self.cache.in_global_cache_directory(&url) {
       let mut scope = self.config.tree.scope_for_specifier(&url);
       // In-memory documents (untitled files and unsaved notebook cells) convert
@@ -2387,6 +2413,185 @@ console.log(b);
       r#"import * as b from "./b.ts";
 console.log(b, "hello deno");
 "#
+    );
+  }
+
+  fn text_change(
+    sl: u32,
+    sc: u32,
+    el: u32,
+    ec: u32,
+    text: &str,
+  ) -> lsp::TextDocumentContentChangeEvent {
+    lsp::TextDocumentContentChangeEvent {
+      range: Some(lsp::Range::new(
+        lsp::Position::new(sl, sc),
+        lsp::Position::new(el, ec),
+      )),
+      range_length: None,
+      text: text.to_string(),
+    }
+  }
+
+  fn open_text(document_modules: &DocumentModules, uri: &Uri) -> String {
+    document_modules
+      .documents
+      .get(uri)
+      .unwrap()
+      .text()
+      .to_string()
+  }
+
+  #[tokio::test]
+  async fn test_documents_change_column_past_line_end_is_clamped() {
+    let (mut document_modules, _, _) = setup();
+    let uri = Uri::from_str("file:///a.ts").unwrap();
+    document_modules.open_document(
+      uri.clone(),
+      1,
+      "typescript".parse().unwrap(),
+      "abc\ndef\n".into(),
+      None,
+    );
+    document_modules
+      .change_document(&uri, 2, vec![text_change(0, 50, 0, 50, "X")])
+      .unwrap();
+    assert_eq!(open_text(&document_modules, &uri), "abcX\ndef\n");
+  }
+
+  #[tokio::test]
+  async fn test_documents_change_clamped_start_then_earlier_line() {
+    let (mut document_modules, _, _) = setup();
+    let uri = Uri::from_str("file:///a.ts").unwrap();
+    document_modules.open_document(
+      uri.clone(),
+      1,
+      "typescript".parse().unwrap(),
+      "aa\nbb\ncc".into(),
+      None,
+    );
+    // The first change starts past the end of the document, so the line index
+    // must not be considered valid for the lines the second change addresses.
+    document_modules
+      .change_document(
+        &uri,
+        2,
+        vec![
+          text_change(50, 0, 50, 0, "\u{1F600}y"),
+          text_change(2, 4, 2, 5, "Y"),
+        ],
+      )
+      .unwrap();
+    assert_eq!(open_text(&document_modules, &uri), "aa\nbb\ncc\u{1F600}Y");
+  }
+
+  #[tokio::test]
+  async fn test_documents_change_inside_surrogate_pair_does_not_panic() {
+    let (mut document_modules, _, _) = setup();
+    let uri = Uri::from_str("file:///a.ts").unwrap();
+    document_modules.open_document(
+      uri.clone(),
+      1,
+      "typescript".parse().unwrap(),
+      "a\u{1F600}b".into(),
+      None,
+    );
+    document_modules
+      .change_document(&uri, 2, vec![text_change(0, 2, 0, 2, "X")])
+      .unwrap();
+    assert_eq!(open_text(&document_modules, &uri), "aX\u{1F600}b");
+  }
+
+  #[tokio::test]
+  async fn test_documents_change_inverted_range_keeps_document() {
+    let (mut document_modules, _, _) = setup();
+    let uri = Uri::from_str("file:///a.ts").unwrap();
+    document_modules.open_document(
+      uri.clone(),
+      1,
+      "typescript".parse().unwrap(),
+      "abc\ndef\n".into(),
+      None,
+    );
+    assert!(
+      document_modules
+        .change_document(&uri, 2, vec![text_change(1, 2, 0, 1, "X")])
+        .is_err()
+    );
+    assert_eq!(open_text(&document_modules, &uri), "abc\ndef\n");
+  }
+
+  #[tokio::test]
+  async fn test_documents_rejected_notebook_structure_does_not_open_cells() {
+    let (mut document_modules, _, _) = setup();
+    let notebook = Uri::from_str("file:///nb.ipynb").unwrap();
+    let cell = |n: u32| lsp::TextDocumentItem {
+      uri: Uri::from_str(&format!("vscode-notebook-cell:/nb.ipynb#{n}"))
+        .unwrap(),
+      language_id: "typescript".to_string(),
+      version: 1,
+      text: String::new(),
+    };
+    document_modules.open_notebook_document(notebook.clone(), vec![cell(1)]);
+    let changes = document_modules.change_notebook_document(
+      &notebook,
+      Some(lsp::NotebookDocumentCellChangeStructure {
+        array: lsp::NotebookCellArrayChange {
+          start: 5,
+          delete_count: 0,
+          cells: None,
+        },
+        did_open: Some(vec![cell(2)]),
+        did_close: Some(vec![lsp::TextDocumentIdentifier { uri: cell(1).uri }]),
+      }),
+      None,
+    );
+    assert!(changes.is_empty());
+    assert!(document_modules.documents.get(&cell(2).uri).is_none());
+    assert!(
+      document_modules
+        .documents
+        .get(&cell(1).uri)
+        .is_some_and(|d| d.open().is_some())
+    );
+  }
+
+  #[tokio::test]
+  async fn test_documents_change_notebook_out_of_range_splice() {
+    let (mut document_modules, _, _) = setup();
+    let notebook = Uri::from_str("file:///nb.ipynb").unwrap();
+    let cell = |n: u32| lsp::TextDocumentItem {
+      uri: Uri::from_str(&format!("vscode-notebook-cell:/nb.ipynb#{n}"))
+        .unwrap(),
+      language_id: "typescript".to_string(),
+      version: 1,
+      text: String::new(),
+    };
+    document_modules
+      .open_notebook_document(notebook.clone(), vec![cell(1), cell(2)]);
+    for (start, delete_count) in [(1, 5), (5, 0), (u32::MAX, u32::MAX)] {
+      document_modules.change_notebook_document(
+        &notebook,
+        Some(lsp::NotebookDocumentCellChangeStructure {
+          array: lsp::NotebookCellArrayChange {
+            start,
+            delete_count,
+            cells: None,
+          },
+          did_open: None,
+          did_close: None,
+        }),
+        None,
+      );
+    }
+    assert_eq!(
+      document_modules
+        .documents
+        .cells_by_notebook_uri()
+        .get(&Arc::new(normalize_uri(&notebook)))
+        .unwrap()
+        .len(),
+      2
     );
   }
 

@@ -1,5 +1,6 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+use deno_error::JsErrorBox;
 use ende_core::error::AnyError;
 use imara_diff::Algorithm;
 use imara_diff::Diff;
@@ -24,14 +25,82 @@ impl LineIndex {
     }
   }
 
-  /// Convert a u16 based range to a u8 TextRange.
+  /// Convert a u16 based range to a u8 TextRange over `text`, which must be
+  /// the text this index was built from.
+  ///
+  /// Per the LSP spec, a line past the end of the document and a character
+  /// past the end of a line are clamped to the document end and the line end
+  /// respectively. A character inside a surrogate pair is moved back to the
+  /// start of the pair. A range whose end is before its start is an error.
   pub fn get_text_range(
     &self,
+    text: &str,
     range: lsp::Range,
   ) -> Result<TextRange, AnyError> {
-    let start = self.offset(range.start)?;
-    let end = self.offset(range.end)?;
-    Ok(TextRange::new(start, end))
+    let start = self.clamped_offset(text, range.start);
+    let end = self.clamped_offset(text, range.end);
+    if end < start {
+      return Err(
+        JsErrorBox::new(
+          "InvalidData",
+          format!(
+            "The range {}:{}-{}:{} ends before it starts.",
+            range.start.line,
+            range.start.character,
+            range.end.line,
+            range.end.character
+          ),
+        )
+        .into(),
+      );
+    }
+    Ok(TextRange::new(
+      TextSize::from(start as u32),
+      TextSize::from(end as u32),
+    ))
+  }
+
+  /// Returns a u8 offset into `text` for `position` that is always on a char
+  /// boundary and never past the end of the position's line.
+  fn clamped_offset(&self, text: &str, position: lsp::Position) -> usize {
+    if position.line as usize >= self.lines_count() {
+      return text.len();
+    }
+    let line_start = match self.offset(lsp::Position::new(position.line, 0)) {
+      Ok(offset) => usize::from(offset).min(text.len()),
+      Err(_) => return text.len(),
+    };
+    let line_end = match text[line_start..].find('\n') {
+      Some(i) => {
+        let end = line_start + i;
+        if text[..end].ends_with('\r') {
+          end - 1
+        } else {
+          end
+        }
+      }
+      None => text.len(),
+    };
+    // Past the end of the line; also avoids overflow for huge columns.
+    let mut offset = if position.character
+      >= u32::from(self.line_length_utf16(position.line))
+    {
+      line_end
+    } else {
+      match self.offset(position) {
+        Ok(offset) => usize::from(offset).min(line_end),
+        Err(_) => line_end,
+      }
+    };
+    while !text.is_char_boundary(offset) {
+      offset -= 1;
+    }
+    offset
+  }
+
+  /// The number of lines, counting the empty one after a trailing newline.
+  pub fn lines_count(&self) -> usize {
+    self.inner.utf8_offsets_len() - 1
   }
 
   /// Return a u8 offset based on a u16 position.
@@ -209,5 +278,64 @@ mod tests {
         new_text: "line2\n".to_string()
       }]
     );
+  }
+
+  fn range(sl: u32, sc: u32, el: u32, ec: u32) -> lsp::Range {
+    lsp::Range::new(lsp::Position::new(sl, sc), lsp::Position::new(el, ec))
+  }
+
+  fn byte_range(text: &str, r: lsp::Range) -> Option<(usize, usize)> {
+    let r = LineIndex::new(text).get_text_range(text, r).ok()?;
+    Some((usize::from(r.start()), usize::from(r.end())))
+  }
+
+  #[test]
+  fn test_get_text_range_end_before_start_is_error() {
+    assert!(byte_range("abc\ndef\n", range(1, 2, 0, 1)).is_none());
+    assert!(byte_range("abc\ndef\n", range(0, 2, 0, 1)).is_none());
+  }
+
+  #[test]
+  fn test_get_text_range_clamps_column_to_line_end() {
+    assert_eq!(byte_range("abc\ndef\n", range(0, 1, 0, 99)), Some((1, 3)));
+    assert_eq!(byte_range("abc\r\ndef\n", range(0, 1, 0, 99)), Some((1, 3)));
+    // a start column past the line end must not run into the next line
+    assert_eq!(byte_range("abc\ndef", range(0, 99, 1, 1)), Some((3, 5)));
+  }
+
+  #[test]
+  fn test_get_text_range_clamps_line_to_document_end() {
+    assert_eq!(byte_range("abc\ndef", range(0, 1, 50, 0)), Some((1, 7)));
+  }
+
+  #[test]
+  fn test_get_text_range_surrogate_pair_midpoint() {
+    // U+1F600 is two UTF-16 units and four UTF-8 bytes.
+    assert_eq!(byte_range("a\u{1F600}b", range(0, 2, 0, 2)), Some((1, 1)));
+    assert_eq!(byte_range("a\u{1F600}b", range(0, 1, 0, 3)), Some((1, 5)));
+  }
+
+  #[test]
+  fn test_get_text_range_huge_columns_do_not_overflow() {
+    let text = "abc\ndef";
+    assert_eq!(
+      byte_range(text, range(0, u32::MAX, 1, u32::MAX)),
+      Some((3, 7))
+    );
+    assert_eq!(
+      byte_range("a\u{1F600}b", range(0, 1, 0, u32::MAX - 1)),
+      Some((1, 6))
+    );
+    assert_eq!(
+      byte_range(text, range(u32::MAX, 0, u32::MAX, 0)),
+      Some((7, 7))
+    );
+  }
+
+  #[test]
+  fn test_offset_tsc_huge_column_is_error() {
+    let index = LineIndex::new("abc\ndef");
+    assert!(index.offset_tsc(lsp::Position::new(1, u32::MAX)).is_err());
+    assert!(index.offset(lsp::Position::new(1, u32::MAX)).is_err());
   }
 }

@@ -135,8 +135,9 @@ impl TestModule {
     if self.defs.contains_key(&id) {
       return (id, false);
     }
-    if let Some(parent_id) = &parent_id {
-      let parent = self.defs.get_mut(parent_id).unwrap();
+    if let Some(parent_id) = &parent_id
+      && let Some(parent) = self.defs.get_mut(parent_id)
+    {
       parent.step_ids.insert(id.clone());
     }
     self.defs.insert(
@@ -163,20 +164,25 @@ impl TestModule {
     self.register_with_index(desc.name.clone(), name_index, None, true, None)
   }
 
-  /// Returns `(id, was_newly_registered)`.
+  /// Returns `(id, was_newly_registered)`, or `None` if the parent test is not
+  /// in this module (for example because the module was replaced by a newer
+  /// collection of its tests while the run was in progress).
   pub fn register_step_dynamic(
     &mut self,
     desc: &TestStepDescription,
     parent_static_id: &str,
     name_index: u32,
-  ) -> (String, bool) {
-    self.register_with_index(
+  ) -> Option<(String, bool)> {
+    if !self.defs.contains_key(parent_static_id) {
+      return None;
+    }
+    Some(self.register_with_index(
       desc.name.clone(),
       name_index,
       None,
       true,
       Some(parent_static_id.to_string()),
-    )
+    ))
   }
 
   pub fn get(&self, id: &str) -> Option<&TestDefinition> {
@@ -250,5 +256,53 @@ impl TestModule {
 
   pub fn is_empty(&self) -> bool {
     self.defs.is_empty()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::tools::test::TestLocation;
+
+  fn step_description(name: &str) -> TestStepDescription {
+    TestStepDescription {
+      id: 2,
+      name: name.to_string(),
+      origin: "file:///a/test.ts".to_string(),
+      location: TestLocation {
+        file_name: "file:///a/test.ts".to_string(),
+        line_number: 1,
+        column_number: 1,
+      },
+      level: 1,
+      parent_id: 1,
+      root_id: 1,
+      root_name: "parent".to_string(),
+    }
+  }
+
+  #[test]
+  fn test_register_step_dynamic_missing_parent_returns_none() {
+    // The module was replaced while the run was in progress, so the parent
+    // test the reporter knows about is not in it anymore.
+    let mut module =
+      TestModule::new(ModuleSpecifier::parse("file:///a/test.ts").unwrap());
+    assert_eq!(
+      module.register_step_dynamic(&step_description("step"), "gone", 0),
+      None
+    );
+  }
+
+  #[test]
+  fn test_register_step_dynamic_registers_under_parent() {
+    let mut module =
+      TestModule::new(ModuleSpecifier::parse("file:///a/test.ts").unwrap());
+    let (parent_id, _) =
+      module.register("parent".to_string(), None, false, None);
+    let (id, is_new) = module
+      .register_step_dynamic(&step_description("step"), &parent_id, 0)
+      .unwrap();
+    assert!(is_new);
+    assert!(module.get(&parent_id).unwrap().step_ids.contains(&id));
   }
 }

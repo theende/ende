@@ -287,46 +287,54 @@ pub fn get_deno_lint_code_actions(
     })
     .unwrap();
   let text_info = module.text_info();
+  // A stale or malformed diagnostic can point past the end of the document.
+  if (diagnostic.range.start.line as usize) < text_info.lines_count() {
+    let line_content = text_info
+      .line_text(diagnostic.range.start.line as usize)
+      .to_string();
 
-  let line_content = text_info
-    .line_text(diagnostic.range.start.line as usize)
-    .to_string();
-
-  let mut changes = HashMap::new();
-  changes.insert(
-    uri.clone(),
-    vec![lsp::TextEdit {
-      new_text: prepend_whitespace(
-        format!("// ende-lint-ignore {code}\n"),
-        Some(line_content),
-      ),
-      range: lsp::Range {
-        start: lsp::Position {
-          line: diagnostic.range.start.line,
-          character: 0,
+    let mut changes = HashMap::new();
+    changes.insert(
+      uri.clone(),
+      vec![lsp::TextEdit {
+        new_text: prepend_whitespace(
+          format!("// ende-lint-ignore {code}\n"),
+          Some(line_content),
+        ),
+        range: lsp::Range {
+          start: lsp::Position {
+            line: diagnostic.range.start.line,
+            character: 0,
+          },
+          end: lsp::Position {
+            line: diagnostic.range.start.line,
+            character: 0,
+          },
         },
-        end: lsp::Position {
-          line: diagnostic.range.start.line,
-          character: 0,
-        },
-      },
-    }],
-  );
-  let ignore_error_action = lsp::CodeAction {
-    title: format!("Disable {code} for this line"),
-    kind: Some(lsp::CodeActionKind::QUICKFIX),
-    diagnostics: Some(vec![diagnostic.clone()]),
-    command: None,
-    is_preferred: None,
-    disabled: None,
-    data: None,
-    edit: Some(lsp::WorkspaceEdit {
-      changes: Some(changes),
-      change_annotations: None,
-      document_changes: None,
-    }),
-  };
-  actions.push(ignore_error_action);
+      }],
+    );
+    let ignore_error_action = lsp::CodeAction {
+      title: format!("Disable {code} for this line"),
+      kind: Some(lsp::CodeActionKind::QUICKFIX),
+      diagnostics: Some(vec![diagnostic.clone()]),
+      command: None,
+      is_preferred: None,
+      disabled: None,
+      data: None,
+      edit: Some(lsp::WorkspaceEdit {
+        changes: Some(changes),
+        change_annotations: None,
+        document_changes: None,
+      }),
+    };
+    actions.push(ignore_error_action);
+  } else {
+    lsp_warn!(
+      "Not disabling {code} for line {} past the end of \"{}\".",
+      diagnostic.range.start.line,
+      uri.as_str()
+    );
+  }
 
   let parsed_source = module
     .open_data

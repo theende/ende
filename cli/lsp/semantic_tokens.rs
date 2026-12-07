@@ -277,7 +277,7 @@ pub fn tokens_within_range(
       break;
     }
   }
-  if keep_end_idx == keep_start_idx {
+  if keep_end_idx <= keep_start_idx {
     return SemanticTokens {
       result_id: None,
       data: Vec::new(),
@@ -526,5 +526,25 @@ mod tests {
       tokens_within_range(&SemanticTokens::default(), range).data,
       vec![]
     );
+  }
+
+  #[test]
+  fn test_tokens_within_range_end_before_start() {
+    let mut builder = SemanticTokensBuilder::new();
+    builder.push(0, 0, 1, 0, 0);
+    builder.push(1, 5, 2, 1, 0);
+    builder.push(2, 0, 3, 2, 0);
+    let tokens = builder.build(None);
+    let range = lsp::Range {
+      start: lsp::Position {
+        line: 2,
+        character: 0,
+      },
+      end: lsp::Position {
+        line: 1,
+        character: 0,
+      },
+    };
+    assert_eq!(tokens_within_range(&tokens, range).data, vec![]);
   }
 }

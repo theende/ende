@@ -905,7 +905,10 @@ impl Settings {
     &self,
     uri: &Uri,
   ) -> (&WorkspaceSettings, Option<&Arc<Url>>) {
-    self.get_for_specifier(&uri_to_url(uri))
+    match uri_to_url(uri) {
+      Some(url) => self.get_for_specifier(&url),
+      None => (&self.unscoped, self.first_folder.as_ref()),
+    }
   }
 
   pub fn get_for_specifier(
@@ -1100,7 +1103,7 @@ impl Config {
     if is_virtual_document_scheme(uri.scheme().as_str()) {
       return true;
     }
-    self.specifier_enabled(&uri_to_url(uri))
+    uri_to_url(uri).is_some_and(|url| self.specifier_enabled(&url))
   }
 
   pub fn specifier_enabled(&self, specifier: &ModuleSpecifier) -> bool {

@@ -228,6 +228,31 @@ impl DidChangeBatchQueue {
   }
 }
 
+/// Applies the queued changes in order and returns the resulting document, if
+/// any change was applied. A rejected change is logged and skipped, so the
+/// changes applied before and after it are still kept.
+fn apply_batched_changes(
+  document_modules: &mut DocumentModules,
+  batch_queue: &DidChangeBatchQueue,
+) -> Option<Arc<crate::lsp::documents::OpenDocument>> {
+  let mut document = None;
+  while let Some(entry) = batch_queue.dequeue() {
+    match document_modules.change_document(
+      &batch_queue.uri,
+      entry.version,
+      entry.content_changes,
+    ) {
+      Ok(doc) => {
+        document = Some(doc);
+      }
+      Err(err) => {
+        error!("{:#}", err);
+      }
+    }
+  }
+  document
+}
+
 #[derive(Debug, Clone)]
 pub struct LanguageServer {
   client: Client,
@@ -783,7 +808,9 @@ impl Inner {
     document: &Document,
   ) -> LspResult<Option<Arc<DocumentModule>>> {
     let Some(module) = self.document_modules.primary_module(document) else {
-      let url = uri_to_url(document.uri());
+      let Some(url) = uri_to_url(document.uri()) else {
+        return Ok(None);
+      };
       if url.scheme() != "file"
         || self.resolver.in_node_modules(&url)
         || self.cache.in_cache_directory(&url)
@@ -1022,14 +1049,14 @@ impl Inner {
       if let Some(folders) = params.workspace_folders {
         workspace_folders = folders
           .into_iter()
-          .map(|folder| {
-            let mut url = uri_to_url(&folder.uri);
+          .filter_map(|folder| {
+            let mut url = uri_to_url(&folder.uri)?;
             if !url.path().ends_with('/')
               && let Ok(mut path_segments) = url.path_segments_mut()
             {
               path_segments.push("");
             }
-            (Arc::new(url), folder)
+            Some((Arc::new(url), folder))
           })
           .collect();
       }
@@ -1040,8 +1067,8 @@ impl Inner {
       )]
       if let Some(root_uri) = params.root_uri
         && !workspace_folders.iter().any(|(_, f)| f.uri == root_uri)
+        && let Some(mut root_url) = uri_to_url(&root_uri)
       {
-        let mut root_url = uri_to_url(&root_uri);
         let name = root_url
           .path_segments()
           .and_then(|mut s| s.next_back())
@@ -1123,7 +1150,7 @@ impl Inner {
     let mut roots = config
       .workspace_folders
       .iter()
-      .filter_map(|(_, f)| uri_to_file_path(&f.uri).ok())
+      .filter_map(|(_, f)| uri_to_file_path(&f.uri))
       .collect::<Vec<_>>();
     roots.sort();
     let roots = roots
@@ -1474,7 +1501,9 @@ impl Inner {
   /// it is closed) for its importers' stubs, and resolves them again, so
   /// unsaved edits reach them.
   fn sync_sandbox_text(&mut self, uri: &Uri, text: Option<Arc<str>>) {
-    let specifier = uri_to_url(uri);
+    let Some(specifier) = uri_to_url(uri) else {
+      return;
+    };
     if !self.is_sandboxed_module(&specifier) {
       return;
     }
@@ -1575,22 +1604,8 @@ impl Inner {
       batch_queue.clear();
       return;
     }
-    let mut document = None;
-    while let Some(entry) = batch_queue.dequeue() {
-      match self.document_modules.change_document(
-        &batch_queue.uri,
-        entry.version,
-        entry.content_changes,
-      ) {
-        Ok(doc) => {
-          document = Some(doc);
-        }
-        Err(err) => {
-          error!("{:#}", err);
-          return;
-        }
-      }
-    }
+    let document =
+      apply_batched_changes(&mut self.document_modules, &batch_queue);
     if let Some(document) = &document {
       self.sync_sandbox_text(&batch_queue.uri, Some(document.text.clone()));
     }
@@ -1884,7 +1899,7 @@ impl Inner {
     let changes = params
       .changes
       .into_iter()
-      .map(|e| (uri_to_url(&e.uri), e))
+      .filter_map(|e| Some((uri_to_url(&e.uri)?, e)))
       .collect::<Vec<_>>();
     // Evict cached on-disk documents whose source files were changed or
     // deleted on disk. Without this, modules importing them would see the
@@ -2095,9 +2110,10 @@ impl Inner {
       return Ok(None);
     }
     let file_path = url_to_file_path(&module.specifier)
-      .or_else(|_| uri_to_file_path(document.uri()))
-      .map_err(|err| {
-        lsp_warn!("{:#}", err);
+      .ok()
+      .or_else(|| uri_to_file_path(document.uri()))
+      .ok_or_else(|| {
+        lsp_warn!("Couldn't convert \"{}\" to a file path.", module.specifier);
         LspError::invalid_request()
       })?;
 
@@ -2380,7 +2396,9 @@ impl Inner {
     else {
       return Ok(None);
     };
-    let url = uri_to_url(document.uri());
+    let Some(url) = uri_to_url(document.uri()) else {
+      return Ok(None);
+    };
     if matches!(
       self.config.tree.watched_file_type(&url),
       Some((_, ConfigWatchedFileType::ImportMap))
@@ -3158,20 +3176,19 @@ impl Inner {
       Diagnosable::Ignore,
     )? && let Some(open_doc) = document.open()
       && matches!(open_doc.language_id, LanguageId::Json | LanguageId::JsonC)
+      && let Some(url) = uri_to_url(uri)
+      && completions::is_ende_config_url(&url)
     {
-      let url = uri_to_url(uri);
-      if completions::is_ende_config_url(&url) {
-        let response = completions::get_ende_json_import_completions(
-          &url,
-          &open_doc.text,
-          &open_doc.line_index,
-          &params.text_document_position.position,
-          &self.completion_context(),
-        )
-        .await;
-        self.performance.measure(mark);
-        return Ok(response);
-      }
+      let response = completions::get_ende_json_import_completions(
+        &url,
+        &open_doc.text,
+        &open_doc.line_index,
+        &params.text_document_position.position,
+        &self.completion_context(),
+      )
+      .await;
+      self.performance.measure(mark);
+      return Ok(response);
     }
     let Some(document) = self.get_document(
       uri,
@@ -3336,7 +3353,9 @@ impl Inner {
     else {
       return Ok(empty_result());
     };
-    let url = uri_to_url(document.uri());
+    let Some(url) = uri_to_url(document.uri()) else {
+      return Ok(empty_result());
+    };
     // An invalid `isolate` section of an ende.json (Ende only).
     let config_diagnostics = document
       .open()
@@ -3376,7 +3395,9 @@ impl Inner {
     let module = match self.get_primary_module(&document)? {
       Some(module) => module,
       None => {
-        let url = uri_to_url(document.uri());
+        let Some(url) = uri_to_url(document.uri()) else {
+          return Ok(empty_result());
+        };
         if url.scheme() == "file"
           && !self.resolver.in_node_modules(&url)
           && !self.cache.in_cache_directory(&url)
@@ -4699,14 +4720,14 @@ impl Inner {
       .event
       .added
       .into_iter()
-      .map(|folder| {
-        let mut url = uri_to_url(&folder.uri);
+      .filter_map(|folder| {
+        let mut url = uri_to_url(&folder.uri)?;
         if !url.path().ends_with('/')
           && let Ok(mut path_segments) = url.path_segments_mut()
         {
           path_segments.push("");
         }
-        (Arc::new(url), folder)
+        Some((Arc::new(url), folder))
       })
       .collect::<Vec<_>>();
     for (specifier, folder) in self.config.workspace_folders.as_ref() {
@@ -5008,10 +5029,56 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+  use std::str::FromStr;
+
   use pretty_assertions::assert_eq;
   use test_util::TempDir;
+  use tower_lsp::lsp_types as lsp;
 
   use super::*;
+
+  #[test]
+  fn test_apply_batched_changes_keeps_changes_around_a_rejected_one() {
+    let uri = Uri::from_str("file:///a.ts").unwrap();
+    let mut document_modules = DocumentModules::default();
+    document_modules.open_document(
+      uri.clone(),
+      1,
+      "typescript".parse().unwrap(),
+      "aa\n".into(),
+      None,
+    );
+    let change = |sl, sc, el, ec, text: &str| TextDocumentContentChangeEvent {
+      range: Some(lsp::Range::new(
+        lsp::Position::new(sl, sc),
+        lsp::Position::new(el, ec),
+      )),
+      range_length: None,
+      text: text.to_string(),
+    };
+    let queue = DidChangeBatchQueue::new(uri.clone());
+    for (version, change) in [
+      (2, change(1, 0, 1, 0, "bb\n")),
+      // End before start: rejected.
+      (3, change(1, 0, 0, 0, "x")),
+      (4, change(2, 0, 2, 0, "cc\n")),
+    ] {
+      queue.enqueue(DidChangeBatchQueueEntry {
+        version,
+        content_changes: vec![change],
+      });
+    }
+    let document =
+      apply_batched_changes(&mut document_modules, &queue).unwrap();
+    assert_eq!(document.version, 4);
+    assert_eq!(&*document.text, "aa\nbb\ncc\n");
+    // Only a rejected change: nothing to propagate.
+    queue.enqueue(DidChangeBatchQueueEntry {
+      version: 5,
+      content_changes: vec![change(1, 0, 0, 0, "x")],
+    });
+    assert!(apply_batched_changes(&mut document_modules, &queue).is_none());
+  }
 
   #[test]
   fn test_walk_workspace() {

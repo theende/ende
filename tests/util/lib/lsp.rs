@@ -1501,6 +1501,20 @@ impl LspClient {
     self.write(value);
   }
 
+  /// Sends a notification as is, without the bookkeeping of
+  /// `write_notification`, so that invalid ones can be sent.
+  pub fn write_raw_notification(
+    &mut self,
+    method: impl AsRef<str>,
+    params: impl Serialize,
+  ) {
+    self.write(json!({
+      "jsonrpc": "2.0",
+      "method": method.as_ref(),
+      "params": params,
+    }));
+  }
+
   pub fn write_notification<S, V>(&mut self, method: S, params: V)
   where
     S: AsRef<str>,

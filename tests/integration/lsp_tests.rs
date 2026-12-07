@@ -19884,3 +19884,434 @@ fn lsp_code_actions_accept_ende_diagnostic_source() {
   );
   client.shutdown();
 }
+
+// Requests and notifications with invalid input must not crash the server.
+// Each test ends by checking that a valid request is still answered.
+
+fn lsp_assert_alive(client: &mut LspClient, uri: &str) {
+  let res = client.write_request(
+    "textDocument/documentSymbol",
+    json!({ "textDocument": { "uri": uri } }),
+  );
+  assert!(res.is_array(), "unexpected response {res}");
+}
+
+#[test(timeout = 300)]
+fn lsp_testing_api_invalid_test_location() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let contents = r#"
+const bad = () => {};
+(bad as any)[Symbol.for("Deno.test.location")] = "not a url:1:1";
+Deno.test({ name: "bad location", fn: bad });
+Deno.test({ name: "good location", fn() {} });
+"#;
+  temp_dir.write("./test.ts", contents);
+  temp_dir.write("./ende.jsonc", "{}");
+  let uri = url_to_uri(&temp_dir.url().join("test.ts").unwrap()).unwrap();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": uri,
+      "languageId": "typescript",
+      "version": 1,
+      "text": contents,
+    }
+  }));
+  client.read_notification_with_method::<Value>("ende/testModule");
+  let res = client.write_request_with_res_as::<TestRunResponseParams>(
+    "ende/testRun",
+    json!({ "id": 1, "kind": "run" }),
+  );
+  assert_eq!(res.enqueued.len(), 1);
+  // The run must complete and report the test with a valid location.
+  let mut passed = 0;
+  loop {
+    let notification = client
+      .read_notification_with_method::<Value>("ende/testRunProgress")
+      .unwrap();
+    match notification["message"]["type"].as_str() {
+      Some("passed") => passed += 1,
+      Some("end") => break,
+      _ => {}
+    }
+  }
+  assert_eq!(passed, 1);
+  lsp_assert_alive(&mut client, uri.as_str());
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_code_action_unknown_trigger_kind() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = 1;\n",
+    }
+  }));
+  let res = client.write_request(
+    "textDocument/codeAction",
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts" },
+      "range": {
+        "start": { "line": 0, "character": 0 },
+        "end": { "line": 0, "character": 5 },
+      },
+      "context": { "diagnostics": [], "triggerKind": 3 },
+    }),
+  );
+  assert!(res.is_array() || res.is_null(), "unexpected response {res}");
+  lsp_assert_alive(&mut client, "file:///a/file.ts");
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_will_rename_files_invalid_uri() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = 1;\n",
+    }
+  }));
+  let res = client.write_request(
+    "workspace/willRenameFiles",
+    json!({
+      "files": [
+        { "oldUri": "not a uri", "newUri": "file:///a/b.ts" },
+        { "oldUri": "file:///a/file.ts", "newUri": "also not a uri" },
+      ],
+    }),
+  );
+  assert!(
+    res.is_null() || res.get("documentChanges") == Some(&json!([])),
+    "unexpected response {res}"
+  );
+  lsp_assert_alive(&mut client, "file:///a/file.ts");
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_uris_that_are_not_urls() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  for uri in ["file://h:99999/x.ts", "https://"] {
+    client.did_open_raw(json!({
+      "textDocument": {
+        "uri": uri,
+        "languageId": "typescript",
+        "version": 1,
+        "text": "export const a = 1;\n",
+      }
+    }));
+    for (method, params) in [
+      (
+        "textDocument/hover",
+        json!({
+          "textDocument": { "uri": uri },
+          "position": { "line": 0, "character": 14 },
+        }),
+      ),
+      (
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": uri } }),
+      ),
+    ] {
+      let res = client.write_request(method, params);
+      assert!(
+        res.is_null() || res.as_array().is_some_and(|a| a.is_empty()),
+        "{method} on {uri}: unexpected response {res}"
+      );
+    }
+    client.write_notification(
+      "textDocument/didClose",
+      json!({ "textDocument": { "uri": uri } }),
+    );
+  }
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = 1;\n",
+    }
+  }));
+  lsp_assert_alive(&mut client, "file:///a/file.ts");
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_did_change_invalid_ranges() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = \"\u{1F600}\";\n",
+    }
+  }));
+  let change = |version: i32, range: Value, text: &str| {
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts", "version": version },
+      "contentChanges": [{ "range": range, "text": text }],
+    })
+  };
+  // End before start: rejected, the document stays as it was.
+  client.write_notification(
+    "textDocument/didChange",
+    change(
+      2,
+      json!({
+        "start": { "line": 1, "character": 0 },
+        "end": { "line": 0, "character": 0 },
+      }),
+      "x",
+    ),
+  );
+  // Inside the surrogate pair of the emoji (columns 18 and 19).
+  client.write_notification(
+    "textDocument/didChange",
+    change(
+      3,
+      json!({
+        "start": { "line": 0, "character": 19 },
+        "end": { "line": 0, "character": 19 },
+      }),
+      "",
+    ),
+  );
+  // Column past the end of the line: clamped to the line end.
+  client.write_notification(
+    "textDocument/didChange",
+    change(
+      4,
+      json!({
+        "start": { "line": 0, "character": 500 },
+        "end": { "line": 0, "character": 500 },
+      }),
+      "\nexport const b = 2;",
+    ),
+  );
+  let res = client.write_request(
+    "textDocument/documentSymbol",
+    json!({ "textDocument": { "uri": "file:///a/file.ts" } }),
+  );
+  let names = res
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|s| s["name"].as_str().unwrap().to_string())
+    .collect::<Vec<_>>();
+  assert_eq!(names, ["a", "b"]);
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_notebook_did_change_out_of_range_structure() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let temp_dir = context.temp_dir();
+  let notebook =
+    url_to_uri(&temp_dir.url().join("file.ipynb").unwrap()).unwrap();
+  let cell =
+    url_to_notebook_cell_uri(&temp_dir.url().join("file.ipynb#a").unwrap());
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.notebook_did_open(
+    notebook.clone(),
+    1,
+    vec![json!({
+      "uri": cell,
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = 1;\n",
+    })],
+  );
+  for (start, delete_count) in
+    [(0u64, 5u64), (7, 0), (u32::MAX as u64, u32::MAX as u64)]
+  {
+    // `write_notification` mirrors the change in the client and would panic
+    // on these ranges, so send it as is.
+    client.write_raw_notification(
+      "notebookDocument/didChange",
+      json!({
+        "notebookDocument": { "version": 2, "uri": notebook },
+        "change": {
+          "cells": {
+            "structure": {
+              "array": { "start": start, "deleteCount": delete_count },
+            },
+          },
+        },
+      }),
+    );
+  }
+  lsp_assert_alive(&mut client, cell.as_str());
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_semantic_tokens_range_end_before_start() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "enum Values { value1, value2 }\n\nclass Bar {}\n",
+    }
+  }));
+  let inverted_range = || {
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts" },
+      "range": {
+        "start": { "line": 2, "character": 0 },
+        "end": { "line": 0, "character": 0 },
+      },
+    })
+  };
+  // Before the full tokens are cached the range is sent to TypeScript.
+  let res =
+    client.write_request("textDocument/semanticTokens/range", inverted_range());
+  assert_eq!(res, json!(null));
+  client.write_request(
+    "textDocument/semanticTokens/full",
+    json!({ "textDocument": { "uri": "file:///a/file.ts" } }),
+  );
+  // Afterwards they are sliced from the cached tokens.
+  let res =
+    client.write_request("textDocument/semanticTokens/range", inverted_range());
+  assert_eq!(res, json!(null));
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_code_action_lint_diagnostic_past_end_of_file() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "const foo_bar = 1;\n",
+    }
+  }));
+  let diagnostic = json!({
+    "range": {
+      "start": { "line": 100, "character": 6 },
+      "end": { "line": 100, "character": 13 },
+    },
+    "severity": 2,
+    "code": "camelcase",
+    "source": "ende-lint",
+    "message": "Identifier 'foo_bar' is not in camel case.",
+  });
+  let res = client.write_request(
+    "textDocument/codeAction",
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts" },
+      "range": {
+        "start": { "line": 0, "character": 6 },
+        "end": { "line": 0, "character": 13 },
+      },
+      "context": { "diagnostics": [diagnostic], "only": ["quickfix"] },
+    }),
+  );
+  // No "disable for this line" action for a line that does not exist.
+  let titles = res
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|a| a["title"].as_str().unwrap().to_string())
+    .collect::<Vec<_>>();
+  assert!(
+    !titles.iter().any(|t| t.ends_with("for this line")),
+    "unexpected actions {titles:?}"
+  );
+  lsp_assert_alive(&mut client, "file:///a/file.ts");
+  client.shutdown();
+}
+
+#[test(timeout = 300)]
+fn lsp_did_change_rejected_change_keeps_earlier_ones() {
+  let context = TestContextBuilder::new().use_temp_cwd().build();
+  let mut client = context.new_lsp_command().build();
+  client.initialize_default();
+  client.did_open(json!({
+    "textDocument": {
+      "uri": "file:///a/file.ts",
+      "languageId": "typescript",
+      "version": 1,
+      "text": "export const a = 1;\n",
+    }
+  }));
+  let change = |version: i32, range: Value, text: &str| {
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts", "version": version },
+      "contentChanges": [{ "range": range, "text": text }],
+    })
+  };
+  client.write_notification(
+    "textDocument/didChange",
+    change(
+      2,
+      json!({
+        "start": { "line": 1, "character": 0 },
+        "end": { "line": 1, "character": 0 },
+      }),
+      "export const b = 2;\n",
+    ),
+  );
+  // End before start: rejected.
+  client.write_notification(
+    "textDocument/didChange",
+    change(
+      3,
+      json!({
+        "start": { "line": 1, "character": 0 },
+        "end": { "line": 0, "character": 0 },
+      }),
+      "x",
+    ),
+  );
+  let res = client.write_request(
+    "textDocument/documentSymbol",
+    json!({ "textDocument": { "uri": "file:///a/file.ts" } }),
+  );
+  let names = res
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|s| s["name"].as_str().unwrap().to_string())
+    .collect::<Vec<_>>();
+  assert_eq!(names, ["a", "b"]);
+  // The valid change reached the TypeScript project as well. (Whether the
+  // changes share a batch is timing dependent; the batch itself is covered by
+  // the `apply_batched_changes` unit test.)
+  let res = client.write_request(
+    "textDocument/hover",
+    json!({
+      "textDocument": { "uri": "file:///a/file.ts" },
+      "position": { "line": 1, "character": 13 },
+    }),
+  );
+  assert!(res.to_string().contains("const b: 2"), "unexpected {res}");
+  client.shutdown();
+}

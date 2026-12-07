@@ -37,6 +37,7 @@ use crate::lsp::client::Client;
 use crate::lsp::client::TestingNotification;
 use crate::lsp::config;
 use crate::lsp::logging::lsp_log;
+use crate::lsp::logging::lsp_warn;
 use crate::lsp::urls::uri_parse_unencoded;
 use crate::lsp::urls::uri_to_url;
 use crate::lsp::urls::url_to_uri;
@@ -62,7 +63,9 @@ fn as_queue_and_filters(
 
   if let Some(include) = &params.include {
     for item in include {
-      let url = uri_to_url(&item.text_document.uri);
+      let Some(url) = uri_to_url(&item.text_document.uri) else {
+        continue;
+      };
       if let Some((test_definitions, _)) = tests.get(&url) {
         queue.insert(url.clone());
         if let Some(id) = &item.id
@@ -84,7 +87,9 @@ fn as_queue_and_filters(
   }
 
   for item in &params.exclude {
-    let url = uri_to_url(&item.text_document.uri);
+    let Some(url) = uri_to_url(&item.text_document.uri) else {
+      continue;
+    };
     if let Some((test_definitions, _)) = tests.get(&url) {
       if let Some(id) = &item.id {
         // there is no way to exclude a test step
@@ -722,15 +727,15 @@ impl LspTestDescription {
   fn as_test_identifier(
     &self,
     tests: &IndexMap<usize, LspTestDescription>,
-  ) -> lsp_custom::TestIdentifier {
+  ) -> Option<lsp_custom::TestIdentifier> {
     let mut root_desc = self;
     while let Some(parent_id) = root_desc.parent_id() {
-      root_desc = tests.get(&parent_id).unwrap();
+      root_desc = tests.get(&parent_id)?;
     }
-    let uri = uri_parse_unencoded(&root_desc.location().file_name).unwrap();
+    let uri = uri_parse_unencoded(&root_desc.location().file_name).ok()?;
     let static_id = self.static_id();
     let root_static_id = root_desc.static_id();
-    lsp_custom::TestIdentifier {
+    Some(lsp_custom::TestIdentifier {
       text_document: lsp::TextDocumentIdentifier { uri },
       id: Some(root_static_id.to_string()),
       step_id: if static_id == root_static_id {
@@ -738,7 +743,7 @@ impl LspTestDescription {
       } else {
         Some(static_id.to_string())
       },
-    }
+    })
   }
 }
 
@@ -802,7 +807,14 @@ impl LspTestReporter {
   async fn report_register(&mut self, desc: &test::TestDescription) {
     let name_index = self.next_dynamic_name_index(None, &desc.name);
     let mut files = self.files.lock().await;
-    let specifier = ModuleSpecifier::parse(&desc.location.file_name).unwrap();
+    let Ok(specifier) = ModuleSpecifier::parse(&desc.location.file_name) else {
+      lsp_warn!(
+        "Ignoring test \"{}\" with invalid location \"{}\".",
+        desc.name,
+        desc.location.file_name
+      );
+      return;
+    };
     let (test_module, _) = files
       .entry(specifier.clone())
       .or_insert_with(|| (TestModule::new(specifier), "1".to_string()));
@@ -830,8 +842,13 @@ impl LspTestReporter {
 
   fn report_wait(&mut self, desc: &test::TestDescription) {
     self.current_test = Some(desc.id);
-    let desc = self.tests.get(&desc.id).unwrap();
-    let test = desc.as_test_identifier(&self.tests);
+    let Some(test) = self
+      .tests
+      .get(&desc.id)
+      .and_then(|desc| desc.as_test_identifier(&self.tests))
+    else {
+      return;
+    };
     self.progress(lsp_custom::TestRunProgressMessage::Started { test });
   }
 
@@ -842,7 +859,7 @@ impl LspTestReporter {
     let test = self
       .current_test
       .as_ref()
-      .map(|id| self.tests.get(id).unwrap().as_test_identifier(&self.tests));
+      .and_then(|id| self.tests.get(id)?.as_test_identifier(&self.tests));
     let value = String::from_utf8_lossy(output).replace('\n', "\r\n");
     self.progress(lsp_custom::TestRunProgressMessage::Output {
       value,
@@ -860,32 +877,33 @@ impl LspTestReporter {
   ) {
     self.current_test = None;
     let elapsed = elapsed.as_millis() as u32;
+    let Some(test) = self
+      .tests
+      .get(&desc.id)
+      .and_then(|desc| desc.as_test_identifier(&self.tests))
+    else {
+      return;
+    };
     match result {
       test::TestResult::Ok => {
-        let desc = self.tests.get(&desc.id).unwrap();
         self.progress(lsp_custom::TestRunProgressMessage::Passed {
-          test: desc.as_test_identifier(&self.tests),
+          test,
           duration: Some(elapsed),
         })
       }
       test::TestResult::Ignored => {
-        let desc = self.tests.get(&desc.id).unwrap();
-        self.progress(lsp_custom::TestRunProgressMessage::Skipped {
-          test: desc.as_test_identifier(&self.tests),
-        })
+        self.progress(lsp_custom::TestRunProgressMessage::Skipped { test })
       }
       test::TestResult::Failed(failure) => {
-        let desc = self.tests.get(&desc.id).unwrap();
         self.progress(lsp_custom::TestRunProgressMessage::Failed {
-          test: desc.as_test_identifier(&self.tests),
+          test,
           messages: vec![failure_to_test_message(failure)],
           duration: Some(elapsed),
         })
       }
       test::TestResult::Cancelled => {
-        let desc = self.tests.get(&desc.id).unwrap();
         self.progress(lsp_custom::TestRunProgressMessage::Failed {
-          test: desc.as_test_identifier(&self.tests),
+          test,
           messages: vec![],
           duration: Some(elapsed),
         })
@@ -911,8 +929,11 @@ impl LspTestReporter {
     }];
     let mut reported = false;
     for desc in self.tests.values().filter(|d| d.origin() == origin) {
+      let Some(test) = desc.as_test_identifier(&self.tests) else {
+        continue;
+      };
       self.progress(lsp_custom::TestRunProgressMessage::Failed {
-        test: desc.as_test_identifier(&self.tests),
+        test,
         messages: messages.clone(),
         duration: None,
       });
@@ -987,15 +1008,31 @@ impl LspTestReporter {
     let name_index =
       self.next_dynamic_name_index(Some(&parent_static_id), &desc.name);
     let mut files = self.files.lock().await;
-    let specifier = ModuleSpecifier::parse(&file_name).unwrap();
+    let Ok(specifier) = ModuleSpecifier::parse(&file_name) else {
+      lsp_warn!(
+        "Ignoring test step \"{}\" with invalid location \"{}\".",
+        desc.name,
+        file_name
+      );
+      return;
+    };
     let (test_module, _) = files
       .entry(specifier.clone())
       .or_insert_with(|| (TestModule::new(specifier), "1".to_string()));
     let Ok(uri) = url_to_uri(&test_module.specifier) else {
       return;
     };
-    let (static_id, is_new) =
-      test_module.register_step_dynamic(desc, &parent_static_id, name_index);
+    let Some((static_id, is_new)) =
+      test_module.register_step_dynamic(desc, &parent_static_id, name_index)
+    else {
+      lsp_warn!(
+        "Ignoring test step \"{}\": its parent test \"{}\" is no longer in \"{}\".",
+        desc.name,
+        parent_static_id,
+        test_module.specifier
+      );
+      return;
+    };
     self.tests.insert(
       desc.id,
       LspTestDescription::TestStepDescription(desc.clone(), static_id.clone()),
@@ -1018,8 +1055,13 @@ impl LspTestReporter {
     if self.current_test == Some(desc.parent_id) {
       self.current_test = Some(desc.id);
     }
-    let desc = self.tests.get(&desc.id).unwrap();
-    let test = desc.as_test_identifier(&self.tests);
+    let Some(test) = self
+      .tests
+      .get(&desc.id)
+      .and_then(|desc| desc.as_test_identifier(&self.tests))
+    else {
+      return;
+    };
     self.progress(lsp_custom::TestRunProgressMessage::Started { test });
   }
 
@@ -1033,22 +1075,26 @@ impl LspTestReporter {
     if self.current_test == Some(desc.id) {
       self.current_test = Some(desc.parent_id);
     }
-    let desc = self.tests.get(&desc.id).unwrap();
+    let Some(test) = self
+      .tests
+      .get(&desc.id)
+      .and_then(|desc| desc.as_test_identifier(&self.tests))
+    else {
+      return;
+    };
     match result {
       test::TestStepResult::Ok => {
         self.progress(lsp_custom::TestRunProgressMessage::Passed {
-          test: desc.as_test_identifier(&self.tests),
+          test,
           duration: Some(elapsed),
         })
       }
       test::TestStepResult::Ignored => {
-        self.progress(lsp_custom::TestRunProgressMessage::Skipped {
-          test: desc.as_test_identifier(&self.tests),
-        })
+        self.progress(lsp_custom::TestRunProgressMessage::Skipped { test })
       }
       test::TestStepResult::Failed(failure) => {
         self.progress(lsp_custom::TestRunProgressMessage::Failed {
-          test: desc.as_test_identifier(&self.tests),
+          test,
           messages: vec![failure_to_test_message(failure)],
           duration: Some(elapsed),
         })

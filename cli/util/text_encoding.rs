@@ -186,7 +186,7 @@ impl Utf16Map {
     if let Some(utf16_chars) = self.utf16_lines.get(&line) {
       for c in utf16_chars {
         if col > u32::from(c.start) {
-          col += u32::from(c.len()) - c.len_utf16() as u32;
+          col = col.saturating_add(u32::from(c.len()) - c.len_utf16() as u32);
         } else {
           break;
         }
@@ -200,7 +200,12 @@ impl Utf16Map {
   pub fn offset(&self, line: u32, col: u32) -> Result<TextSize, AnyError> {
     let col = self.utf16_to_utf8_col(line, col);
     if let Some(line_offset) = self.utf8_offsets.get(line as usize) {
-      Ok(line_offset + col)
+      u32::from(*line_offset)
+        .checked_add(col.into())
+        .map(TextSize::from)
+        .ok_or_else(|| {
+          JsErrorBox::new("OutOfRange", "The position is out of range.").into()
+        })
     } else {
       Err(JsErrorBox::new("OutOfRange", "The position is out of range.").into())
     }
@@ -212,7 +217,12 @@ impl Utf16Map {
     col: u32,
   ) -> Result<TextSize, AnyError> {
     if let Some(line_offset) = self.utf16_offsets.get(line as usize) {
-      Ok(line_offset + TextSize::from(col))
+      u32::from(*line_offset)
+        .checked_add(col)
+        .map(TextSize::from)
+        .ok_or_else(|| {
+          JsErrorBox::new("OutOfRange", "The position is out of range.").into()
+        })
     } else {
       Err(JsErrorBox::new("OutOfRange", "The position is out of range.").into())
     }

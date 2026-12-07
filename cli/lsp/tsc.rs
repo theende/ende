@@ -796,7 +796,8 @@ impl TsJsServer {
     let trigger_kind = trigger_kind.map(|reason| match reason {
       lsp::CodeActionTriggerKind::INVOKED => "invoked",
       lsp::CodeActionTriggerKind::AUTOMATIC => "implicit",
-      _ => unreachable!(),
+      // Unknown trigger kinds are treated as explicitly invoked.
+      _ => "invoked",
     });
     let req = TscRequest::GetApplicableRefactors(Box::new((
       self
@@ -1403,7 +1404,7 @@ impl TsJsServer {
         .denormalize(&module.specifier, module.media_type),
       TextSpan {
         start: range.start,
-        length: range.end - range.start,
+        length: range.end.saturating_sub(range.start),
       },
       "2020",
     ));
@@ -2262,7 +2263,7 @@ impl DocumentSpan {
       Some(&module.compiler_options_key),
     )?;
     let range = self.text_span.to_range(&target_module.line_index);
-    let mut target = uri_to_url(&target_module.uri);
+    let mut target = uri_to_url(&target_module.uri)?;
     target.set_fragment(Some(&format!(
       "{},{}-{},{}",
       range.start.line + 1,
@@ -5671,10 +5672,13 @@ fn op_script_names(state: &mut OpState) -> ScriptNames {
       .document_modules
       .primary_scope(notebook_uri)
       .flatten();
+    let Some(notebook_url) = uri_to_url(notebook_uri) else {
+      continue;
+    };
     let compiler_options_key = state
       .state_snapshot
       .compiler_options_resolver
-      .entry_for_specifier(&uri_to_url(notebook_uri))
+      .entry_for_specifier(&notebook_url)
       .0;
 
     // Copy over the globals from the containing regular scopes.

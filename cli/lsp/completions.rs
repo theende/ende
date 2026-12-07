@@ -497,10 +497,13 @@ fn parse_bare_specifier_version_index(bare_specifier: &str) -> Option<usize> {
           .map(|idx2| idx + idx2)
       })
   } else {
+    // Skip the first char, which may be multi-byte.
+    let first_char_len =
+      bare_specifier.chars().next().map_or(0, char::len_utf8);
     bare_specifier
       .find('@')
-      .filter(|idx| !bare_specifier[1..*idx].is_empty())
-      .filter(|idx| !bare_specifier[1..*idx].contains('/'))
+      .filter(|idx| !bare_specifier[first_char_len..*idx].is_empty())
+      .filter(|idx| !bare_specifier[first_char_len..*idx].contains('/'))
   }
 }
 
@@ -1070,6 +1073,13 @@ mod tests {
       ),
       Some(39)
     );
+  }
+
+  #[test]
+  fn test_parse_bare_specifier_version_index_multibyte_first_char() {
+    assert_eq!(parse_bare_specifier_version_index("é@1"), None);
+    assert_eq!(parse_bare_specifier_version_index("éa@1"), Some(3));
+    assert_eq!(parse_bare_specifier_version_index("\u{1F600}ab@"), Some(6));
   }
 
   #[tokio::test]

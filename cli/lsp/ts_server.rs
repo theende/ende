@@ -71,12 +71,12 @@ impl TsServer {
             .documents
             .cells_by_notebook_uri()
             .keys()
-            .map(|u| {
+            .filter_map(|u| {
               let compiler_options_key = snapshot
                 .compiler_options_resolver
-                .entry_for_specifier(&uri_to_url(u))
+                .entry_for_specifier(&uri_to_url(u)?)
                 .0;
-              (u.clone(), compiler_options_key.clone())
+              Some((u.clone(), compiler_options_key.clone()))
             })
             .collect()
         });
@@ -1068,13 +1068,17 @@ impl TsServer {
       };
       return Ok(result);
     }
+    let start = module.line_index.offset_tsc(range.start)?;
+    let end = module.line_index.offset_tsc(range.end)?;
+    if end < start {
+      return Ok(None);
+    }
     let semantic_tokens = match self {
       Self::Js(ts_server) => ts_server
         .get_encoded_semantic_classifications(
           snapshot,
           module,
-          module.line_index.offset_tsc(range.start)?
-            ..module.line_index.offset_tsc(range.end)?,
+          start..end,
           token,
         )
         .await?
@@ -1143,10 +1147,22 @@ impl TsServer {
       Self::Js(ts_server) => {
         let mut changes_with_modules = IndexMap::new();
         for rename in file_renames {
-          let Some(document) = snapshot
-            .document_modules
-            .documents
-            .get(&Uri::from_str(&rename.old_uri).unwrap())
+          let (Ok(old_uri), Ok(new_uri)) = (
+            Uri::from_str(&rename.old_uri),
+            Uri::from_str(&rename.new_uri),
+          ) else {
+            lsp_warn!(
+              "Ignoring file rename from \"{}\" to \"{}\": invalid URI.",
+              rename.old_uri,
+              rename.new_uri
+            );
+            continue;
+          };
+          let Some(new_url) = uri_to_url(&new_uri) else {
+            continue;
+          };
+          let Some(document) =
+            snapshot.document_modules.documents.get(&old_uri)
           else {
             continue;
           };
@@ -1172,7 +1188,7 @@ impl TsServer {
               .get_edits_for_file_rename(
                 snapshot.clone(),
                 &module,
-                &uri_to_url(&Uri::from_str(&rename.new_uri).unwrap()),
+                &new_url,
                 token,
               )
               .await?;

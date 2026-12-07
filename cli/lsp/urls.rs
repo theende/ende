@@ -7,7 +7,6 @@ use std::path::Prefix;
 use std::str::FromStr;
 
 use deno_path_util::url_to_file_path;
-use ende_config::UrlToFilePathError;
 use ende_core::error::AnyError;
 use ende_core::url::Position;
 use ende_core::url::Url;
@@ -150,7 +149,31 @@ pub fn url_to_uri(url: &Url) -> Result<Uri, AnyError> {
   Ok(normalize_uri(&uri))
 }
 
-pub fn uri_to_url(uri: &Uri) -> Url {
+/// Warns about a URI that isn't a URL, once per URI, since it is hit on every
+/// request that refers to it.
+fn warn_invalid_uri_once(uri: &Uri, err: &ende_core::url::ParseError) {
+  use std::collections::HashSet;
+  use std::sync::Mutex;
+  use std::sync::OnceLock;
+
+  // Bounded so a client sending many distinct bad URIs can't grow it forever.
+  const MAX_REMEMBERED: usize = 256;
+  static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+  let mut warned = WARNED.get_or_init(Default::default).lock().unwrap();
+  // When full, new URIs are still logged, just not remembered.
+  let is_new = if warned.len() < MAX_REMEMBERED {
+    warned.insert(uri.as_str().to_string())
+  } else {
+    !warned.contains(uri.as_str())
+  };
+  if is_new {
+    lsp_warn!("Couldn't parse uri \"{}\" as url: {err}", uri.as_str());
+  }
+}
+
+/// Converts a URI to a URL. Returns `None` (after logging) for URIs that are
+/// valid per RFC 3986 but not valid URLs, such as `file://h:99999/x`.
+pub fn uri_to_url(uri: &Uri) -> Option<Url> {
   (|| {
     let scheme = uri.scheme();
     if !scheme.as_str().eq_ignore_ascii_case("untitled")
@@ -174,19 +197,16 @@ pub fn uri_to_url(uri: &Uri) -> Url {
     }
     Url::parse(&s).ok().map(normalize_url)
   })()
-  .unwrap_or_else(|| {
-    normalize_url(
-      Url::parse(uri.as_str())
-        .inspect_err(|err| {
-          lsp_warn!("Couldn't parse uri \"{}\" as url: {err}", uri.as_str());
-        })
-        .unwrap(),
-    )
+  .or_else(|| {
+    Url::parse(uri.as_str())
+      .inspect_err(|err| warn_invalid_uri_once(uri, err))
+      .ok()
+      .map(normalize_url)
   })
 }
 
-pub fn uri_to_file_path(uri: &Uri) -> Result<PathBuf, UrlToFilePathError> {
-  url_to_file_path(&uri_to_url(uri))
+pub fn uri_to_file_path(uri: &Uri) -> Option<PathBuf> {
+  url_to_file_path(&uri_to_url(uri)?).ok()
 }
 
 pub fn uri_is_file_like(uri: &Uri) -> bool {

@@ -624,7 +624,10 @@ pub fn fix_ts_import_changes_for_file_rename(
   if !new_uri.scheme().as_str().eq_ignore_ascii_case("file") {
     return Ok(Vec::new());
   }
-  let new_file_hints = [uri_to_url(&new_uri)];
+  let Some(new_url) = uri_to_url(&new_uri) else {
+    return Ok(Vec::new());
+  };
+  let new_file_hints = [new_url];
   let mut r = Vec::with_capacity(changes.len());
   for mut change in changes {
     if token.is_cancelled() {

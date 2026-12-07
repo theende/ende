@@ -1569,7 +1569,9 @@ pub(crate) fn generate_config_file_diagnostics(
   document: &Arc<OpenDocument>,
   snapshot: &StateSnapshot,
 ) -> Vec<lsp::Diagnostic> {
-  let specifier = uri_to_url(&document.uri);
+  let Some(specifier) = uri_to_url(&document.uri) else {
+    return Vec::new();
+  };
   let Some((scope, ConfigWatchedFileType::EndeJson)) =
     snapshot.config.tree.watched_file_type(&specifier)
   else {
@@ -1656,7 +1658,9 @@ pub(crate) fn generate_import_map_diagnostics(
   document: &Arc<OpenDocument>,
   snapshot: &StateSnapshot,
 ) -> Vec<lsp::Diagnostic> {
-  let specifier = uri_to_url(&document.uri);
+  let Some(specifier) = uri_to_url(&document.uri) else {
+    return Vec::new();
+  };
   let Some((scope, ConfigWatchedFileType::ImportMap)) =
     snapshot.config.tree.watched_file_type(&specifier)
   else {
@@ -1751,7 +1755,9 @@ async fn generate_document_diagnostics(
   let module = match snapshot.document_modules.primary_module(&document_) {
     Some(module) => module,
     None => {
-      let url = uri_to_url(document_.uri());
+      let Some(url) = uri_to_url(document_.uri()) else {
+        return Ok(Vec::new());
+      };
       if url.scheme() == "file"
         && !snapshot.resolver.in_node_modules(&url)
         && !snapshot.cache.in_cache_directory(&url)
