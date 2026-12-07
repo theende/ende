@@ -957,6 +957,13 @@ impl OtelGlobals {
   }
 }
 
+/// Converts JS epoch milliseconds to a `SystemTime`, or `None` when the value
+/// is negative, infinite or too large to represent.
+fn system_time_from_millis(millis: f64) -> Option<SystemTime> {
+  let duration = Duration::try_from_secs_f64(millis / 1000.0).ok()?;
+  SystemTime::UNIX_EPOCH.checked_add(duration)
+}
+
 /// Default maximum number of events per span, per the OpenTelemetry SDK spec
 /// for `OTEL_SPAN_EVENT_COUNT_LIMIT`.
 const DEFAULT_SPAN_EVENT_COUNT_LIMIT: usize = 128;
@@ -2060,8 +2067,7 @@ impl OtelTracer {
     };
     let start_time = start_time
       .map(|start_time| {
-        SystemTime::UNIX_EPOCH
-          .checked_add(std::time::Duration::from_secs_f64(start_time / 1000.0))
+        system_time_from_millis(start_time)
           .ok_or_else(|| JsErrorBox::generic("invalid start time"))
       })
       .unwrap_or_else(|| Ok(SystemTime::now()))?;
@@ -2154,8 +2160,7 @@ impl OtelTracer {
     };
     let start_time = start_time
       .map(|start_time| {
-        SystemTime::UNIX_EPOCH
-          .checked_add(std::time::Duration::from_secs_f64(start_time / 1000.0))
+        system_time_from_millis(start_time)
           .ok_or_else(|| JsErrorBox::generic("invalid start time"))
       })
       .unwrap_or_else(|| Ok(SystemTime::now()))?;
@@ -2266,9 +2271,7 @@ impl OtelSpan {
     let start_time = if start_time.is_nan() {
       SystemTime::now()
     } else {
-      SystemTime::UNIX_EPOCH
-        .checked_add(Duration::from_secs_f64(start_time / 1000.0))
-        .unwrap()
+      system_time_from_millis(start_time).unwrap_or_else(SystemTime::now)
     };
     let limit = span_event_count_limit();
     let mut state = self.0.borrow_mut();
@@ -2304,9 +2307,7 @@ impl OtelSpan {
     let end_time = if end_time.is_nan() {
       SystemTime::now()
     } else {
-      SystemTime::UNIX_EPOCH
-        .checked_add(Duration::from_secs_f64(end_time / 1000.0))
-        .unwrap()
+      system_time_from_millis(end_time).unwrap_or_else(SystemTime::now)
     };
 
     let mut state = self.0.borrow_mut();
