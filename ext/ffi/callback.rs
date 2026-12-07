@@ -27,6 +27,7 @@ use serde::Deserialize;
 
 use crate::ForeignFunction;
 use crate::symbol::NativeType;
+use crate::symbol::check_parameter_types;
 
 static THREAD_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -58,6 +59,7 @@ impl PtrSymbol {
     fn_ptr: *mut c_void,
     def: &ForeignFunction,
   ) -> Result<Self, CallbackError> {
+    check_parameter_types(&def.parameters)?;
     let ptr = libffi::middle::CodePtr::from_ptr(fn_ptr as _);
     let cif = libffi::middle::Cif::new(
       def
@@ -150,16 +152,28 @@ impl TaskArgs {
   }
 }
 
+/// Entry point libffi calls when native code calls the closure created by
+/// `op_ffi_unsafe_callback_create`.
+///
+/// # Safety
+///
+/// This is only meant to be called by libffi, as the closure function for the
+/// `cif` the closure was prepared with. `result` must point to writable memory
+/// for that `cif`'s result type, `args` must point to one valid pointer per
+/// parameter of that `cif`, each pointing to a value of the parameter's type,
+/// and `info` must be the `CallbackInfo` the closure was created with, which
+/// stays alive until `op_ffi_unsafe_callback_close` is called.
 unsafe extern "C" fn ende_ffi_callback(
   cif: &libffi::low::ffi_cif,
   result: &mut c_void,
   args: *const *const c_void,
   info: &CallbackInfo,
 ) {
-  #[allow(
-    clippy::undocumented_unsafe_blocks,
-    reason = "safety comment on the containing block"
-  )]
+  // SAFETY: `info.context` is a leaked `v8::Global` that stays alive until the
+  // callback is closed, and when `info.thread_id` matches this thread we are on
+  // the isolate's own thread, so a callback scope can be entered for it. The
+  // remaining arguments are forwarded unchanged to `do_ffi_callback`, whose
+  // requirements are the ones documented for this function.
   unsafe {
     LOCAL_THREAD_ID.with(|s| {
       if *s.borrow() == info.thread_id {
@@ -209,6 +223,74 @@ unsafe extern "C" fn ende_ffi_callback(
   }
 }
 
+/// Writes a zero value of the callback's result type into `result`.
+///
+/// # Safety
+///
+/// `result` must point to writable memory that is at least as large as the
+/// result type of `info` (for a struct result, `(*cif.rtype).size` bytes).
+unsafe fn zero_callback_result(
+  info: &CallbackInfo,
+  cif: &libffi::low::ffi_cif,
+  result: *mut c_void,
+) {
+  // SAFETY: the caller guarantees `result` is valid for the result type, and
+  // each arm writes no more than the size of that type.
+  unsafe {
+    match info.result {
+      NativeType::Bool => {
+        *(result as *mut bool) = false;
+      }
+      NativeType::U32 | NativeType::I32 => {
+        // zero is equal for signed and unsigned alike
+        *(result as *mut u32) = 0;
+      }
+      NativeType::F32 => {
+        *(result as *mut f32) = 0.0;
+      }
+      NativeType::F64 => {
+        *(result as *mut f64) = 0.0;
+      }
+      NativeType::U8 | NativeType::I8 => {
+        // zero is equal for signed and unsigned alike
+        *(result as *mut u8) = 0;
+      }
+      NativeType::U16 | NativeType::I16 => {
+        // zero is equal for signed and unsigned alike
+        *(result as *mut u16) = 0;
+      }
+      NativeType::U64 | NativeType::I64 => {
+        *(result as *mut u64) = 0;
+      }
+      NativeType::Pointer
+      | NativeType::Buffer
+      | NativeType::Function
+      | NativeType::USize
+      | NativeType::ISize => {
+        *(result as *mut usize) = 0;
+      }
+      NativeType::Struct(_) => {
+        std::ptr::write_bytes(result as *mut u8, 0, (*cif.rtype).size);
+      }
+      NativeType::Void => {
+        // nop
+      }
+    }
+  }
+}
+
+/// Calls the JS function of a callback and writes its converted return value
+/// into `result`. If the call throws, or the return value cannot be converted,
+/// `result` is zeroed and the JS exception stays pending.
+///
+/// # Safety
+///
+/// `scope` must belong to the isolate that owns `info.callback`. `cif` and
+/// `info` must describe the same signature. `args` must point to
+/// `info.parameters.len()` pointers, each to a valid value of the matching
+/// parameter type (a `cif.arg_types[i].size` byte struct for struct
+/// parameters), and `result` must point to writable memory of at least the
+/// size of the result type (`(*cif.rtype).size` bytes for structs).
 unsafe fn do_ffi_callback(
   scope: &mut v8::PinScope<'_, '_>,
   cif: &libffi::low::ffi_cif,
@@ -216,10 +298,11 @@ unsafe fn do_ffi_callback(
   result: &mut c_void,
   args: *const *const c_void,
 ) {
-  #[allow(
-    clippy::undocumented_unsafe_blocks,
-    reason = "safety comment on the containing block"
-  )]
+  // SAFETY: `info.callback` is a leaked `v8::Global` that stays alive until the
+  // callback is closed. The reads of `args`, `cif.arg_types` and the writes to
+  // `result` stay within the bounds the caller guarantees (see `# Safety`);
+  // `Void` parameters are rejected when the callback is created, so every
+  // parameter has a readable value.
   unsafe {
     let callback: NonNull<v8::Function> = info.callback;
     let func = std::mem::transmute::<
@@ -316,42 +399,7 @@ unsafe fn do_ffi_callback(
       // JS function threw an exception. Set the return value to zero and return.
       // The exception continue propagating up the call chain when the event loop
       // resumes.
-      match info.result {
-        NativeType::Bool => {
-          *(result as *mut bool) = false;
-        }
-        NativeType::U32 | NativeType::I32 => {
-          // zero is equal for signed and unsigned alike
-          *(result as *mut u32) = 0;
-        }
-        NativeType::F32 => {
-          *(result as *mut f32) = 0.0;
-        }
-        NativeType::F64 => {
-          *(result as *mut f64) = 0.0;
-        }
-        NativeType::U8 | NativeType::I8 => {
-          // zero is equal for signed and unsigned alike
-          *(result as *mut u8) = 0;
-        }
-        NativeType::U16 | NativeType::I16 => {
-          // zero is equal for signed and unsigned alike
-          *(result as *mut u16) = 0;
-        }
-        NativeType::Pointer
-        | NativeType::Buffer
-        | NativeType::Function
-        | NativeType::U64
-        | NativeType::I64 => {
-          *(result as *mut usize) = 0;
-        }
-        NativeType::Void => {
-          // nop
-        }
-        _ => {
-          unreachable!();
-        }
-      };
+      zero_callback_result(info, cif, result);
 
       return;
     }
@@ -373,9 +421,11 @@ unsafe fn do_ffi_callback(
           value.value() as f32
         } else {
           // Fallthrough, probably UB.
-          value
-            .number_value(scope)
-            .expect("Unable to deserialize result parameter.") as f32
+          let Some(value) = value.number_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          value as f32
         };
         *(result as *mut f32) = value;
       }
@@ -385,9 +435,11 @@ unsafe fn do_ffi_callback(
           value.value()
         } else {
           // Fallthrough, probably UB.
+          let Some(value) = value.number_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
           value
-            .number_value(scope)
-            .expect("Unable to deserialize result parameter.")
         };
         *(result as *mut f64) = value;
       }
@@ -396,10 +448,11 @@ unsafe fn do_ffi_callback(
           v8::Local::<v8::ArrayBufferView>::try_from(value)
         {
           let byte_offset = value.byte_offset();
-          let pointer = value
-            .buffer(scope)
-            .expect("Unable to deserialize result parameter.")
-            .data();
+          let Some(buffer) = value.buffer(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          let pointer = buffer.data();
           if let Some(non_null) = pointer {
             // SAFETY: Pointer is non-null, and V8 guarantees that the byte_offset
             // is within the buffer backing store.
@@ -435,9 +488,11 @@ unsafe fn do_ffi_callback(
           value.value() as i8
         } else {
           // Fallthrough, essentially UB.
-          value
-            .int32_value(scope)
-            .expect("Unable to deserialize result parameter.") as i8
+          let Some(value) = value.int32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          value as i8
         };
         *(result as *mut i8) = value;
       }
@@ -447,9 +502,11 @@ unsafe fn do_ffi_callback(
           value.value() as u8
         } else {
           // Fallthrough, essentially UB.
-          value
-            .uint32_value(scope)
-            .expect("Unable to deserialize result parameter.") as u8
+          let Some(value) = value.uint32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          value as u8
         };
         *(result as *mut u8) = value;
       }
@@ -458,9 +515,11 @@ unsafe fn do_ffi_callback(
           value.value() as i16
         } else {
           // Fallthrough, essentially UB.
-          value
-            .int32_value(scope)
-            .expect("Unable to deserialize result parameter.") as i16
+          let Some(value) = value.int32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          value as i16
         };
         *(result as *mut i16) = value;
       }
@@ -470,9 +529,11 @@ unsafe fn do_ffi_callback(
           value.value() as u16
         } else {
           // Fallthrough, essentially UB.
-          value
-            .uint32_value(scope)
-            .expect("Unable to deserialize result parameter.") as u16
+          let Some(value) = value.uint32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          value as u16
         };
         *(result as *mut u16) = value;
       }
@@ -481,9 +542,11 @@ unsafe fn do_ffi_callback(
           value.value()
         } else {
           // Fallthrough, essentially UB.
+          let Some(value) = value.int32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
           value
-            .int32_value(scope)
-            .expect("Unable to deserialize result parameter.")
         };
         *(result as *mut i32) = value;
       }
@@ -493,9 +556,11 @@ unsafe fn do_ffi_callback(
           value.value()
         } else {
           // Fallthrough, essentially UB.
+          let Some(value) = value.uint32_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
           value
-            .uint32_value(scope)
-            .expect("Unable to deserialize result parameter.")
         };
         *(result as *mut u32) = value;
       }
@@ -507,9 +572,11 @@ unsafe fn do_ffi_callback(
         } else if let Ok(value) = v8::Local::<v8::Number>::try_from(value) {
           *(result as *mut i64) = value.value() as i64;
         } else {
-          *(result as *mut i64) = value
-            .integer_value(scope)
-            .expect("Unable to deserialize result parameter.");
+          let Some(value) = value.integer_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          *(result as *mut i64) = value;
         }
       }
       NativeType::U64 | NativeType::USize => {
@@ -520,41 +587,51 @@ unsafe fn do_ffi_callback(
         } else if let Ok(value) = v8::Local::<v8::Number>::try_from(value) {
           *(result as *mut u64) = value.value() as u64;
         } else {
-          *(result as *mut u64) = value
-            .integer_value(scope)
-            .expect("Unable to deserialize result parameter.")
-            as u64;
+          let Some(value) = value.integer_value(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          *(result as *mut u64) = value as u64;
         }
       }
       NativeType::Struct(_) => {
-        let size;
-        let pointer = if let Ok(value) =
+        let (pointer, size) = if let Ok(value) =
           v8::Local::<v8::ArrayBufferView>::try_from(value)
         {
           let byte_offset = value.byte_offset();
-          let ab = value
-            .buffer(scope)
-            .expect("Unable to deserialize result parameter.");
-          size = value.byte_length();
-          ab.data()
-            .expect("Unable to deserialize result parameter.")
-            .as_ptr()
-            .add(byte_offset)
+          let Some(buffer) = value.buffer(scope) else {
+            zero_callback_result(info, cif, result);
+            return;
+          };
+          (
+            // SAFETY: V8 guarantees that the byte_offset is within the
+            // buffer backing store.
+            buffer.data().map(|data| data.as_ptr().add(byte_offset)),
+            value.byte_length(),
+          )
         } else if let Ok(value) = v8::Local::<v8::ArrayBuffer>::try_from(value)
         {
-          size = value.byte_length();
-          value
-            .data()
-            .expect("Unable to deserialize result parameter.")
-            .as_ptr()
+          (value.data().map(|data| data.as_ptr()), value.byte_length())
         } else {
-          panic!("Unable to deserialize result parameter.");
+          zero_callback_result(info, cif, result);
+          if let Some(message) = v8::String::new(
+            scope,
+            "Invalid FFI struct result, expected ArrayBuffer, or ArrayBufferView",
+          ) {
+            let error = v8::Exception::type_error(scope, message);
+            scope.throw_exception(error);
+          }
+          return;
         };
-        std::ptr::copy_nonoverlapping(
-          pointer as *mut u8,
-          result as *mut u8,
-          std::cmp::min(size, (*cif.rtype).size),
-        );
+        // A short (or empty, so without data) buffer leaves the rest zeroed.
+        zero_callback_result(info, cif, result);
+        if let Some(pointer) = pointer {
+          std::ptr::copy_nonoverlapping(
+            pointer as *mut u8,
+            result as *mut u8,
+            std::cmp::min(size, (*cif.rtype).size),
+          );
+        }
       }
       NativeType::Void => {
         // nop
@@ -614,6 +691,8 @@ pub fn op_ffi_unsafe_callback_create<'scope>(
   if thread_id == 0 {
     panic!("Isolate ID counter overflowed u32");
   }
+
+  check_parameter_types(&args.parameters)?;
 
   let async_work_sender = state.borrow::<V8CrossThreadTaskSpawner>().clone();
 

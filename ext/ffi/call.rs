@@ -26,7 +26,7 @@ use crate::symbol::Symbol;
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
 pub enum CallError {
-  #[class(type)]
+  #[class(inherit)]
   #[error(transparent)]
   IR(#[from] IRError),
   #[class(generic)]

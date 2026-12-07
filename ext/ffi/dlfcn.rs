@@ -22,6 +22,7 @@ use serde::Deserialize;
 use crate::ir::out_buffer_as_ptr;
 use crate::symbol::NativeType;
 use crate::symbol::Symbol;
+use crate::symbol::check_parameter_types;
 use crate::turbocall;
 use crate::turbocall::Turbocall;
 
@@ -208,6 +209,7 @@ pub fn op_ffi_load<'scope>(
             },
           }?;
 
+        check_parameter_types(&foreign_fn.parameters)?;
         let ptr = libffi::middle::CodePtr::from_ptr(fn_ptr as _);
         let cif = libffi::middle::Cif::new(
           foreign_fn

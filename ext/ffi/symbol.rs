@@ -27,6 +27,29 @@ pub enum NativeType {
   Struct(Box<[NativeType]>),
 }
 
+/// `void` is only a valid result type. Every place that builds a signature
+/// from user-supplied parameter types must call this first, since later code
+/// treats a `void` parameter as unreachable.
+pub fn check_parameter_types(
+  parameters: &[NativeType],
+) -> Result<(), JsErrorBox> {
+  if parameters.iter().any(contains_void) {
+    return Err(JsErrorBox::type_error(
+      "FFI parameter type cannot be void, void is only valid as a result type",
+    ));
+  }
+  Ok(())
+}
+
+/// Whether `native_type` is `void` or a struct with a `void` field at any depth.
+fn contains_void(native_type: &NativeType) -> bool {
+  match native_type {
+    NativeType::Void => true,
+    NativeType::Struct(fields) => fields.iter().any(contains_void),
+    _ => false,
+  }
+}
+
 impl TryFrom<NativeType> for libffi::middle::Type {
   type Error = JsErrorBox;
 
@@ -49,6 +72,11 @@ impl TryFrom<NativeType> for libffi::middle::Type {
         libffi::middle::Type::pointer()
       }
       NativeType::Struct(fields) => {
+        if fields.iter().any(contains_void) {
+          return Err(JsErrorBox::type_error(
+            "FFI struct field type cannot be void",
+          ));
+        }
         libffi::middle::Type::structure(match !fields.is_empty() {
           true => fields
             .iter()

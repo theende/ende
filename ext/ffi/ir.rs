@@ -89,6 +89,30 @@ pub enum IRError {
   MissingStructReturnBuffer,
   #[error("Invalid FFI function type, expected null, or External")]
   InvalidFunctionType,
+  #[class(generic)]
+  #[error("{0}")]
+  ArgumentAccess(String),
+}
+
+/// Reads `args[index]`. A getter on the array (or its prototype) may throw;
+/// an op can only report an error by returning one, which replaces any
+/// pending exception, so the thrown error's text is carried into the error.
+fn get_arg<'scope>(
+  scope: &mut v8::PinScope<'scope, '_>,
+  args: v8::Local<v8::Array>,
+  index: usize,
+) -> Result<v8::Local<'scope, v8::Value>, IRError> {
+  v8::tc_scope!(tc_scope, scope);
+  match args.get_index(tc_scope, index as u32) {
+    Some(value) => Ok(value),
+    None => Err(IRError::ArgumentAccess(
+      tc_scope
+        .exception()
+        .map(|exception| exception.to_rust_string_lossy(tc_scope))
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "Unable to read FFI argument".to_string()),
+    )),
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -597,7 +621,7 @@ where
     Vec::with_capacity(parameter_types.len());
 
   for (index, native_type) in parameter_types.iter().enumerate() {
-    let value = args.get_index(scope, index as u32).unwrap();
+    let value = get_arg(scope, args, index)?;
     match native_type {
       NativeType::Bool => {
         ffi_args.push(ffi_parse_bool_arg(value)?);
@@ -679,7 +703,7 @@ where
     Vec::with_capacity(parameter_types.len());
 
   for (index, native_type) in parameter_types.iter().enumerate() {
-    let value = args.get_index(scope, index as u32).unwrap();
+    let value = get_arg(scope, args, index)?;
     match native_type {
       NativeType::Bool => {
         ffi_args.push(ffi_parse_bool_arg(value)?);

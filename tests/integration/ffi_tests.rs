@@ -335,6 +335,51 @@ fn ffi_callback_errors() {
   );
 }
 
+fn run_ffi_abort_case(case: &str) -> std::process::Output {
+  ende_cmd()
+    .current_dir(ffi_tests_path())
+    .arg("run")
+    .arg("--config")
+    .arg(ende_config_path())
+    .arg("--no-lock")
+    .arg("--allow-ffi")
+    .arg("--allow-read")
+    .arg("--unstable-ffi")
+    .arg("--quiet")
+    .arg("testdata/ffi_js_triggered_aborts.js")
+    .arg(case)
+    .env("NO_COLOR", "1")
+    .output()
+    .unwrap()
+}
+
+// Each case used to abort the process (Ende builds with panic=abort). One
+// process per case, so a failure names the case.
+#[test_util::test]
+fn ffi_js_triggered_aborts() {
+  build();
+
+  let list = run_ffi_abort_case("--list");
+  assert!(list.status.success());
+  let list = String::from_utf8(list.stdout).unwrap();
+  let cases: Vec<&str> = list.lines().collect();
+  assert!(!cases.is_empty());
+
+  let mut failures = Vec::new();
+  for case in cases {
+    let output = run_ffi_abort_case(case);
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    if !output.status.success() || stdout != format!("ok {case}\n") {
+      failures.push(format!(
+        "{case}: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+      ));
+    }
+  }
+  assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 #[test_util::test]
 fn ffi_library_a_sandbox_wrote_never_loads() {
   // A sandbox granted write on ./data copies a real native library there
