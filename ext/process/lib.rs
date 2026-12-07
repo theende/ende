@@ -2275,4 +2275,21 @@ mod run_env_tests {
     assert_eq!(env.envs.get(&EnvVarKey::from_str(key)).unwrap(), "explicit");
     ende_os::ProcessEnvGuard::lock().remove_var(key);
   }
+
+  #[test]
+  fn child_env_includes_process_local_vars_meant_for_children() {
+    let key = "ENDE_PROCESS_TEST_LOCAL_FOR_CHILDREN_KEY";
+    ende_os::set_process_local_env_var_inherited_by_children(key, "local");
+    assert!(std::env::var_os(key).is_none());
+    let env = compute_run_env(None, &[], false, true).unwrap();
+    assert_eq!(env.envs.get(&EnvVarKey::from_str(key)).unwrap(), "local");
+    // An explicit value for the child still wins.
+    let explicit = [(key.to_string(), "explicit".to_string())];
+    let env = compute_run_env(None, &explicit, false, true).unwrap();
+    assert_eq!(env.envs.get(&EnvVarKey::from_str(key)).unwrap(), "explicit");
+    // And with a cleared environment the child gets only its own.
+    let env = compute_run_env(None, &[], true, true).unwrap();
+    assert!(!env.envs.contains_key(&EnvVarKey::from_str(key)));
+    ende_os::ProcessEnvGuard::lock().remove_var(key);
+  }
 }

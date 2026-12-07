@@ -1,0 +1,6 @@
+{
+  "tempDir": true,
+  "args": "test -A --coverage=cov main_test.ts",
+  "output": "[WILDCARD]ok | 1 passed | 0 failed ([WILDCARD])\n[WILDCARD]",
+  "exitCode": 0
+}

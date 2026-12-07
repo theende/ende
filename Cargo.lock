@@ -3406,6 +3406,7 @@ dependencies = [
  "async-trait",
  "deno_error",
  "ende_core",
+ "ende_os",
  "ende_permissions",
  "ende_subprocess_windows",
  "filetime",

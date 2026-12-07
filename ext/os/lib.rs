@@ -191,6 +191,7 @@ fn process_local_env_get(key: &std::ffi::OsStr) -> Option<OsString> {
 }
 
 fn process_local_env_remove(key: &std::ffi::OsStr) {
+  local_inherited_by_children().retain(|k| !env_key_eq(k, key));
   process_local_env().retain(|(k, _)| !env_key_eq(k, key));
 }
 
@@ -220,9 +221,38 @@ pub fn set_process_local_env_var(
 ) {
   let key = key.into();
   let value = value.into();
+  local_inherited_by_children().retain(|k| !env_key_eq(k, &key));
   let mut env = process_local_env();
   env.retain(|(k, _)| !env_key_eq(k, &key));
   env.push((key, value));
+}
+
+/// Names of process-local variables that child processes inherit. See
+/// [`set_process_local_env_var_inherited_by_children`].
+static LOCAL_INHERITED_BY_CHILDREN: LazyLock<Mutex<Vec<OsString>>> =
+  LazyLock::new(Mutex::default);
+
+fn local_inherited_by_children() -> MutexGuard<'static, Vec<OsString>> {
+  LOCAL_INHERITED_BY_CHILDREN
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Like [`set_process_local_env_var`], except that a child process that
+/// inherits the environment gets the variable too.
+///
+/// For a value the runtime decides after threads exist (V8's, a telemetry
+/// exporter's) and that only child processes read, such as the coverage
+/// directory `ende test` hands to the programs the tests start: the runtime
+/// and the children see it, and `setenv` never runs. Native code in this
+/// process that calls `getenv` doesn't see it.
+pub fn set_process_local_env_var_inherited_by_children(
+  key: impl Into<OsString>,
+  value: impl Into<OsString>,
+) {
+  let key = key.into();
+  set_process_local_env_var(key.clone(), value);
+  local_inherited_by_children().push(key);
 }
 
 /// Names in the process environment that child processes don't inherit. See
@@ -256,13 +286,23 @@ pub fn keep_env_var_from_child_processes(key: impl Into<OsString>) {
 
 /// What a child process that inherits the environment receives: the process
 /// environment without the names set with [`set_process_local_env_var`] or
-/// kept with [`keep_env_var_from_child_processes`].
+/// kept with [`keep_env_var_from_child_processes`], plus the process-local
+/// variables set with [`set_process_local_env_var_inherited_by_children`].
 pub fn env_vars_os_for_child_process() -> Vec<(OsString, OsString)> {
   let kept = kept_from_children();
-  process_env_without(&process_local_env())
+  let local = process_local_env();
+  let inherited = local_inherited_by_children();
+  let mut vars = process_env_without(&local)
     .into_iter()
     .filter(|(k, _)| !kept.iter().any(|kept| env_key_eq(kept, k)))
-    .collect()
+    .collect::<Vec<_>>();
+  vars.extend(
+    local
+      .iter()
+      .filter(|(k, _)| inherited.iter().any(|name| env_key_eq(name, k)))
+      .cloned(),
+  );
+  vars
 }
 
 fn process_env_without(
@@ -661,6 +701,43 @@ mod tests {
     env.remove_var(key);
     assert!(env.var_os(key).is_none());
     assert!(std::env::var_os(key).is_none());
+  }
+
+  #[test]
+  fn process_local_env_var_inherited_by_children_is_not_in_the_process() {
+    let key = "ENDE_OS_TEST_LOCAL_FOR_CHILDREN_KEY";
+    let inherited = |value: &str| {
+      super::env_vars_os_for_child_process()
+        .iter()
+        .any(|(k, v)| k == key && v == value)
+    };
+    super::set_process_local_env_var_inherited_by_children(key, "local");
+    // Not written to the process environment, but the runtime sees it...
+    assert!(std::env::var_os(key).is_none());
+    let env = ProcessEnvGuard::lock();
+    assert_eq!(env.var(key).unwrap(), "local");
+    // ...and a child process that inherits the environment gets it once.
+    assert!(inherited("local"));
+    assert_eq!(
+      super::env_vars_os_for_child_process()
+        .iter()
+        .filter(|(k, _)| k == key)
+        .count(),
+      1
+    );
+    // A plain process-local value of the same name ends the inheritance.
+    super::set_process_local_env_var(key, "hidden");
+    assert!(!inherited("hidden"));
+    super::set_process_local_env_var_inherited_by_children(key, "again");
+    assert!(inherited("again"));
+    // `Ende.env.delete` removes it for the runtime and for children.
+    env.remove_var(key);
+    assert!(env.var_os(key).is_none());
+    assert!(
+      !super::env_vars_os_for_child_process()
+        .iter()
+        .any(|(k, _)| k == key)
+    );
   }
 
   #[test]

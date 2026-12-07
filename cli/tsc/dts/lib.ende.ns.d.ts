@@ -1823,6 +1823,12 @@ declare namespace Ende {
      * Ende.env.get("SOME_VAR");  // outputs "Value"
      * ```
      *
+     * This changes the environment of the whole process, so native code and
+     * child processes see the new value too. Native code reading the
+     * environment on another thread at the same moment isn't synchronized
+     * with the change; set variables early, before starting workers or FFI
+     * code that reads them.
+     *
      * Requires `allow-env` permission.
      *
      * @tags allow-env
@@ -1835,6 +1841,10 @@ declare namespace Ende {
      * Ende.env.set("SOME_VAR", "Value");
      * Ende.env.delete("SOME_VAR");  // outputs "undefined"
      * ```
+     *
+     * Like `Ende.env.set()`, this changes the environment of the whole
+     * process and isn't synchronized with native code reading it on another
+     * thread.
      *
      * Requires `allow-env` permission.
      *

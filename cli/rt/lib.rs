@@ -54,7 +54,15 @@ fn unwrap_or_exit<T>(result: Result<T, AnyError>) -> T {
   }
 }
 
-pub fn load_env_vars(env_vars: &IndexMap<String, String>) {
+/// Puts the env file's variables, embedded in the program, into the process
+/// environment.
+///
+/// # Safety
+///
+/// No other thread may read or write the environment while this runs
+/// (`setenv` races with `getenv`, including inside libc, V8 and TLS
+/// libraries).
+pub unsafe fn load_env_vars(env_vars: &IndexMap<String, String>) {
   use ende_cache_dir::file_fetcher::ENV_FILE_AUTH_TOKENS;
   use ende_cache_dir::file_fetcher::auth_tokens_name_rank;
   use ende_cache_dir::file_fetcher::join_env_file_auth_tokens;
@@ -80,7 +88,7 @@ pub fn load_env_vars(env_vars: &IndexMap<String, String>) {
     }
   });
   for env_var in to_set {
-    // SAFETY: called during single-threaded startup before tokio runtime
+    // SAFETY: the caller guarantees no other thread uses the environment.
     unsafe { std::env::set_var(env_var.0, env_var.1) };
   }
   // (Ende only.) What this program's parent passed down comes first.
@@ -89,7 +97,7 @@ pub fn load_env_vars(env_vars: &IndexMap<String, String>) {
     inherited.as_deref(),
     auth_tokens.into_iter().flatten(),
   ) {
-    // SAFETY: called during single-threaded startup before tokio runtime
+    // SAFETY: the caller guarantees no other thread uses the environment.
     unsafe { std::env::set_var(ENV_FILE_AUTH_TOKENS, value) };
   }
 }
@@ -117,6 +125,14 @@ pub fn main() {
 
   let args: Vec<_> = env::args_os().collect();
   let standalone = extract_standalone(Cow::Owned(args));
+  // (Ende only.) Before the runtime and telemetry, which start threads: this
+  // is the last point at which this process has only one. Telemetry then
+  // reads the env file's variables too, as `ende run --env-file` does.
+  if let Ok(data) = &standalone {
+    // SAFETY: this process has only one thread so far. The tokio runtime
+    // and telemetry, which start threads, come after.
+    unsafe { load_env_vars(&data.metadata.env_vars_from_env_file) };
+  }
   let future = async move {
     match standalone {
       Ok(data) => {
@@ -135,7 +151,6 @@ pub fn main() {
           data.metadata.log_level,
           Some(data.metadata.otel_config.clone()),
         );
-        load_env_vars(&data.metadata.env_vars_from_env_file);
         let exit_code = run::run(Arc::new(sys.clone()), sys, data).await?;
         ende_runtime::exit(exit_code);
       }
@@ -187,7 +202,8 @@ mod tests {
         "project".to_string(),
       ),
     ]);
-    load_env_vars(&env_vars);
+    // SAFETY: names no other test reads or writes.
+    unsafe { load_env_vars(&env_vars) };
     assert_eq!(std::env::var_os("ENDE_TESTONLY_RT_A"), None);
     assert_eq!(std::env::var_os("DENO_TESTONLY_RT_B"), None);
     assert_eq!(

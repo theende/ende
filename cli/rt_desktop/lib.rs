@@ -1445,9 +1445,15 @@ fn replace_dylib_with(src: &Path, dylib_path: &Path, tmp_suffix: &str) -> bool {
 }
 
 /// Set on the host that [`restart_host`] starts, to [`REEXEC_AFTER_SWAP`] or
-/// [`REEXEC_AFTER_ROLLBACK`]. That process removes it at startup, so the app
-/// and its child processes never see it. The name says "re-exec", as the docs
-/// here do, but a macOS app bundle is restarted through LaunchServices
+/// [`REEXEC_AFTER_ROLLBACK`]. That process leaves it set (removing it would
+/// be a `setenv` race with the backend's threads) but keeps it from child
+/// processes started through `ext/process`. `Ende.env.get` still sees it.
+/// A process the backend or native code starts, such as `xdg-open` launching
+/// a second copy for a deep link, inherits it, and that copy treats itself as
+/// a re-exec: it postpones a staged update by one launch, or reports a
+/// spurious `RolledBack` when the value is `rolled-back`. It never loops,
+/// because a re-exec'd run never re-execs. The name says "re-exec", as the
+/// docs here do, but a macOS app bundle is restarted through LaunchServices
 /// instead ([`restart_plan`]). The name can't change: the old version's code
 /// sets it and the new version's code reads it.
 #[cfg(unix)]
@@ -2444,8 +2450,13 @@ fn runtime_main() {
   let (update_launch, _update_trial_lock) = {
     let reexec_reason = env::var_os(UPDATE_REEXEC_ENV);
     if reexec_reason.is_some() {
-      // SAFETY: none of our threads exist yet; see the setenv comment below.
-      unsafe { env::remove_var(UPDATE_REEXEC_ENV) };
+      // Not `remove_var`: the backend's UI thread (and CEF's) already run
+      // and may read the environment. The variable stays in it, and no
+      // child process the app starts inherits it. A re-exec'd run never
+      // re-execs (see `after_update_check`), so it can't be passed on twice.
+      ende_runtime::ende_os::keep_env_var_from_child_processes(
+        UPDATE_REEXEC_ENV,
+      );
     }
     let (launch, trial_lock) = match std::panic::catch_unwind(|| {
       if let Some(ref dylib_path) = get_dylib_path() {
@@ -2582,10 +2593,11 @@ fn runtime_main() {
   };
   transport.publish_env();
 
-  // Everything above must stay on this (still effectively single-threaded)
-  // loader thread: `set_default_webview2_user_data_folder` calls `setenv`,
-  // which is only safe before the runtime spins up its IO thread (and,
-  // optionally, the inspector server thread). The init calls above
+  // Everything above must stay on this loader thread, before the runtime
+  // spins up its IO thread (and, optionally, the inspector server thread):
+  // `set_default_webview2_user_data_folder` calls `setenv`. That is sound
+  // only on Windows, where Rust documents `set_var` as thread-safe; the
+  // backend's own threads already run here. The init calls above
   // (init_logging, mark_desktop, rustls install_default,
   // set_js_namespace) don't spawn threads. The runtime itself moves to a
   // dedicated thread with a real stack; the loader thread just parks in
@@ -2794,7 +2806,12 @@ async fn run_desktop(
     data.metadata.log_level,
     Some(data.metadata.otel_config.clone()),
   );
-  endert::load_env_vars(&data.metadata.env_vars_from_env_file);
+  // SAFETY: not sound in the strict sense. The backend's threads (UI, CEF)
+  // and this process's own already run, so on Unix this `setenv` can race
+  // with a `getenv` on one of them. The variables must reach libc, children
+  // and the runtime's Rust readers alike, which only the process
+  // environment does.
+  unsafe { endert::load_env_vars(&data.metadata.env_vars_from_env_file) };
 
   // Wire up the Ende-side inspector when launched under
   // `ende desktop --inspect[-brk|-wait]`. The parent process binds the

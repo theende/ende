@@ -424,15 +424,13 @@ async fn run_subcommand(
           std::fs::create_dir_all(coverage_dir)
             .with_context(|| format!("Failed creating: {coverage_dir}"))?;
           // this is set in order to ensure spawned processes use the same
-          // coverage directory
-
-          // SAFETY: called during single-threaded CLI startup
-          unsafe {
-            env::set_var(
-              "ENDE_COVERAGE_DIR",
-              canonicalize_path(&PathBuf::from(coverage_dir))?,
-            )
-          };
+          // coverage directory. Not `setenv`: V8 and telemetry threads are
+          // running by now, so it goes to the runtime's process-local
+          // environment, which child processes inherit.
+          ende_runtime::ende_os::set_process_local_env_var_inherited_by_children(
+            "ENDE_COVERAGE_DIR",
+            canonicalize_path(&PathBuf::from(coverage_dir))?,
+          );
         }
 
         if flags.watch.is_some() {
@@ -1228,7 +1226,9 @@ fn wait_for_start(
   let startup_snapshot = ende_snapshots::CLI_SNAPSHOT?;
   let addr = ende_env::var("ENDE_UNSTABLE_CONTROL_SOCK").ok()?;
 
-  // SAFETY: single-threaded at this point in startup
+  // SAFETY: this runs synchronously at the start of `main`'s future, before
+  // `init_v8` and before anything else in this process starts a thread
+  // (logging started here has no OTel exporter yet).
   unsafe {
     std::env::remove_var("ENDE_UNSTABLE_CONTROL_SOCK");
     std::env::remove_var("DENO_UNSTABLE_CONTROL_SOCK");
@@ -1344,7 +1344,12 @@ fn wait_for_start(
     std::env::set_current_dir(&cmd.cwd)?;
 
     for (k, v) in cmd.env {
-      // SAFETY: We're doing this before any threads are created.
+      // SAFETY: not sound in the strict sense. `init_v8` above started V8's
+      // platform worker threads, which sit idle but are not ours to rule out
+      // as readers of the environment (`getenv` in libc), and the control
+      // socket is the point of having V8 ready before the environment is
+      // known. The variables must reach the CLI's own readers and children
+      // as well as libc, which only the process environment does.
       unsafe { std::env::set_var(k, v) };
     }
 

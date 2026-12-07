@@ -231,20 +231,24 @@ fn inherited_extra_stdio_fd(fd: i32) -> Option<StdFile> {
 
 #[cfg(unix)]
 fn register_inherited_extra_stdio_fds(fd_table: &mut FdTable) {
+  // Only the first extension init (the main isolate's) takes the fds. The
+  // variable stays set, so later inits (workers) must not take them again.
+  static TAKEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
   let Ok(fds) = std::env::var(ENDE_EXTRA_STDIO_FDS_ENV_VAR) else {
     return;
   };
-  // Consume the marker so it does not leak into the child's own environment
-  // (`Ende.env.toObject()`) and get inherited by grandchildren spawned through
-  // paths that bypass `create_command` (FFI exec, embedders, native modules),
-  // where the stale fd numbers would no longer be valid.
-  // SAFETY: this runs synchronously on the main thread during extension init,
-  // before any user JS (or worker/FFI/native code) that could read or write the
-  // environment runs, so there is no concurrent access to race with. This is
-  // the same startup env-mutation invariant Ende relies on elsewhere.
-  unsafe {
-    std::env::remove_var(ENDE_EXTRA_STDIO_FDS_ENV_VAR);
+  if TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    return;
   }
+  // Keep the marker from child processes that inherit the environment
+  // (`op_run`; `create_command` already sets or removes it on every spawn).
+  // Paths that bypass `ext/process` (FFI exec, native code) now inherit the
+  // stale marker, and `Ende.env.toObject()` shows it: a grandchild Ende would
+  // dup its own fd 3 (nothing closed, low impact). Not `remove_var`: this
+  // runs at extension init, after V8 and other threads have started, and
+  // `unsetenv` can race with a `getenv` on one of them.
+  ende_os::keep_env_var_from_child_processes(ENDE_EXTRA_STDIO_FDS_ENV_VAR);
   for fd in fds.split(',').filter_map(|fd| fd.parse::<i32>().ok()) {
     if fd_table.contains(fd) {
       continue;
