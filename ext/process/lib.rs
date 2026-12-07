@@ -371,6 +371,17 @@ impl Drop for ChildResource {
   }
 }
 
+/// Copies the JS buffer once into an `Rc<[u8]>`: `JsBuffer` is deliberately
+/// not `Clone`, and `SpawnArgs` is cloned for retries.
+fn deserialize_input<'de, D>(
+  deserializer: D,
+) -> Result<Option<Rc<[u8]>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  Ok(Option::<JsBuffer>::deserialize(deserializer)?.map(|buf| Rc::from(&*buf)))
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnArgs {
@@ -392,7 +403,8 @@ pub struct SpawnArgs {
   #[serde(flatten)]
   stdio: ChildStdio,
 
-  input: Option<JsBuffer>,
+  #[serde(default, deserialize_with = "deserialize_input")]
+  input: Option<Rc<[u8]>>,
 
   extra_stdio: Vec<StdioOrFd>,
   detached: bool,

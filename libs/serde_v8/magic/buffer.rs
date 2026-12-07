@@ -31,12 +31,6 @@ impl Debug for JsBuffer {
   }
 }
 
-impl Clone for JsBuffer {
-  fn clone(&self) -> Self {
-    Self(self.0.clone())
-  }
-}
-
 impl AsRef<[u8]> for JsBuffer {
   fn as_ref(&self) -> &[u8] {
     &self.0

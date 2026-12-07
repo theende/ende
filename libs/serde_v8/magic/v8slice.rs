@@ -74,12 +74,29 @@ impl V8Sliceable for f64 {
 /// behaves much like an Arc<[u8]>.
 ///
 /// # Cloning
-/// Cloning a V8Slice does not clone the contents of the buffer,
-/// it creates a new reference to that buffer.
+/// A V8Slice is deliberately not `Clone`: it implements `DerefMut`, and a
+/// cloned handle would let safe code hold two `&mut [T]` to the same bytes.
+/// [`V8Slice::split_to`] and [`V8Slice::split_off`] return handles over
+/// disjoint ranges of the same store.
 ///
-/// To actually clone the contents of the buffer do
+/// To copy the contents of the buffer do
 /// `let copy = Vec::from(&*zero_copy_buf);`
-#[derive(Clone)]
+///
+/// # Limits
+/// Removing `Clone` only closes the easiest route to aliased `&mut` access; it
+/// does not make `DerefMut` sound in general. Known remaining ways to get two
+/// handles over the same bytes:
+/// - `serde_v8::from_v8` called twice on the same value: it neither detaches
+///   the buffer nor checks exclusivity.
+/// - `DetachedBuffer::to_v8(&self)` hands the same store back to JS while the
+///   `DetachedBuffer` keeps `DerefMut`; `from_v8` then yields a second handle.
+/// - `split_to`/`split_off`, then `into_v8_unsliced_arraybuffer_local()` on
+///   one half exposes the whole store, and `from_v8` turns it into a handle
+///   overlapping the other half.
+/// - JavaScript passing the same ArrayBuffer twice to one op, or mutating it
+///   while Rust holds a borrow (for example across an `await`).
+///
+/// These are known and not addressed here.
 pub struct V8Slice<T>
 where
   T: V8Sliceable,
@@ -103,7 +120,11 @@ where
   }
 }
 
-// SAFETY: unsafe trait must have unsafe implementation
+// SAFETY: a V8Slice only holds a `v8::SharedRef<v8::BackingStore>`, a
+// reference-counted allocation that may be moved to and dropped on another
+// thread, plus a plain range. This does not rule out data races on the bytes
+// themselves: JS, or another handle over the same store (see "Limits" on
+// `V8Slice`), may access them concurrently. We rely on callers not doing so.
 unsafe impl<T> Send for V8Slice<T> where T: V8Sliceable {}
 
 impl<T> V8Slice<T>
@@ -168,12 +189,19 @@ where
     // it points to a fixed continuous slice of bytes on the heap.
     // We assume it's initialized and thus safe to read (though may not contain
     // meaningful data).
-    // Note that we are likely violating Rust's safety rules here by assuming
-    // nobody is mutating this buffer elsewhere, however in practice V8Slices
-    // do not have overlapping read/write phases.
+    // We assume nobody mutates these bytes while the returned borrow lives.
+    // Nothing enforces that: see "Limits" on `V8Slice`.
     unsafe {
       let ptr = ptr.add(self.range.start);
       std::slice::from_raw_parts(ptr, clamped_len)
+    }
+  }
+
+  fn dup(&self) -> Self {
+    Self {
+      store: self.store.clone(),
+      range: self.range.clone(),
+      _phantom: PhantomData,
     }
   }
 
@@ -193,9 +221,11 @@ where
     // it points to a fixed continuous slice of bytes on the heap.
     // We assume it's initialized and thus safe to read (though may not contain
     // meaningful data).
-    // Note that we are likely violating Rust's safety rules here by assuming
-    // nobody is mutating this buffer elsewhere, however in practice V8Slices
-    // do not have overlapping read/write phases.
+    // `&mut self` and the lack of `Clone` rule out an overlapping handle made
+    // by cloning; `split_to`/`split_off` produce disjoint ranges. We assume
+    // nobody else touches these bytes while the borrow lives (JS, or a second
+    // handle obtained by one of the routes listed under "Limits" on
+    // `V8Slice`). Nothing enforces that.
     unsafe {
       let ptr = ptr.add(self.range.start);
       std::slice::from_raw_parts_mut(ptr, clamped_len)
@@ -272,7 +302,7 @@ where
     let len = self.len();
     assert!(at <= len);
     let offset = self.range.start;
-    let mut other = self.clone();
+    let mut other = self.dup();
     self.range = offset + at..offset + len;
     other.range = offset..offset + at;
     other
@@ -289,7 +319,7 @@ where
     let len = self.len();
     assert!(at <= len);
     let offset = self.range.start;
-    let mut other = self.clone();
+    let mut other = self.dup();
     self.range = offset..offset + at;
     other.range = offset + at..offset + len;
     other
@@ -451,5 +481,26 @@ mod tests {
     assert_eq!(16..1024, slice.range);
     slice.truncate(16);
     assert_eq!(16..32, slice.range);
+  }
+
+  #[test]
+  fn test_split_halves_mutate_independently() {
+    let mut slice = make_slice::<u8>(8);
+    slice.copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut head = slice.split_to(4);
+    assert_eq!(&*head, &[0, 1, 2, 3]);
+    assert_eq!(&*slice, &[4, 5, 6, 7]);
+    head[0] = 10;
+    slice[0] = 20;
+    assert_eq!(&*head, &[10, 1, 2, 3]);
+    assert_eq!(&*slice, &[20, 5, 6, 7]);
+    // Consume both halves first, so no other handle is live when we read back.
+    let (store, range) = head.into_parts();
+    assert_eq!(range, 0..4);
+    drop(slice);
+    // SAFETY: the range lies within the backing store it came from, and
+    // `head` and `slice` are gone, so this is the only live handle.
+    let whole = unsafe { V8Slice::<u8>::from_parts(store, 0..8) };
+    assert_eq!(&*whole, &[10, 1, 2, 3, 20, 5, 6, 7]);
   }
 }
