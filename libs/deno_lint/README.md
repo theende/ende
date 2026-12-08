@@ -21,6 +21,9 @@ It's vendored so `ende lint` can accept `ende-lint-ignore` and
 - `src/ignore_directives.rs`, `src/context.rs`: directive parsing takes a list
   of accepted directives.
 - `src/rules/ban_untagged_ignore.rs`: the hint suggests `// ende-lint-ignore`.
+- `src/rules.rs`: the `no-node-globals` and `no-process-global` rules are
+  removed. Their fixes add `node:buffer`, `node:timers` and `node:process`
+  imports, and Ende has no Node built-ins.
 - `src/lib.rs`: tests for the custom directives.
 - `Cargo.toml`: the `dlint` example and the dev-dependencies it alone used are
   dropped (`examples/` isn't vendored), and `publish = false` is set.
