@@ -2,6 +2,7 @@
 
 use base64::Engine;
 use elliptic_curve::pkcs8::PrivateKeyInfo;
+use elliptic_curve::sec1::ToEncodedPoint;
 use ende_core::JsBuffer;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
@@ -71,6 +72,8 @@ pub enum ImportKeyError {
   InvalidKeyData,
   #[error("invalid JWK private key")]
   InvalidJWKPrivateKey,
+  #[error("public key does not match private key")]
+  KeyPairMismatch,
   #[error(transparent)]
   EllipticCurve(#[from] elliptic_curve::Error),
   #[error("expected valid PKCS#8 data")]
@@ -116,9 +119,7 @@ pub enum KeyData {
     y: String,
   },
   JwkPrivateEc {
-    #[allow(dead_code, reason = "deserialized but not directly read")]
     x: String,
-    #[allow(dead_code, reason = "deserialized but not directly read")]
     y: String,
     d: String,
   },
@@ -277,6 +278,39 @@ macro_rules! jwt_b64_int_or_err {
   };
 }
 
+/// (Ende only.) WebCrypto RSA "import key": "If privateKey is not a valid
+/// RSA private key according to [RFC3447], then throw a DataError." Upstream
+/// only checked that the components parse, so a key whose components don't
+/// belong together imported and failed later in sign/decrypt. Checks that
+/// n = p * q, that d is a private exponent for e (`RsaPrivateKey::validate`),
+/// and that the CRT values match p, q and d. Multi-prime keys are refused,
+/// as aws-lc and the sign/decrypt paths don't support them.
+fn validate_rsa_private_key(
+  key: &rsa::pkcs1::RsaPrivateKey,
+) -> Result<(), ImportKeyError> {
+  use rsa::BigUint;
+  use rsa::traits::PrivateKeyParts;
+
+  if key.other_prime_infos.is_some() {
+    return Err(ImportKeyError::InvalidRSAPrivateKey);
+  }
+  let int = |value: UintRef| BigUint::from_bytes_be(value.as_bytes());
+  let private_key = rsa::RsaPrivateKey::from_components(
+    int(key.modulus),
+    int(key.public_exponent),
+    int(key.private_exponent),
+    vec![int(key.prime1), int(key.prime2)],
+  )
+  .map_err(|_| ImportKeyError::InvalidRSAPrivateKey)?;
+  if private_key.dp() != Some(&int(key.exponent1))
+    || private_key.dq() != Some(&int(key.exponent2))
+    || private_key.crt_coefficient() != Some(int(key.coefficient))
+  {
+    return Err(ImportKeyError::InvalidRSAPrivateKey);
+  }
+  Ok(())
+}
+
 fn import_key_rsa_jwk(
   key_data: KeyData,
 ) -> Result<ImportKeyResult, ImportKeyError> {
@@ -335,6 +369,7 @@ fn import_key_rsa_jwk(
         coefficient,
         other_prime_infos: None,
       };
+      validate_rsa_private_key(&private_key)?;
 
       let mut data = Vec::new();
       private_key
@@ -412,6 +447,7 @@ fn import_key_rsassa(
       // 8-9.
       let private_key =
         rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+      validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
@@ -496,6 +532,7 @@ fn import_key_rsapss(
       // 8-9.
       let private_key =
         rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+      validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
@@ -580,6 +617,7 @@ fn import_key_rsaoaep(
       // 8-9.
       let private_key =
         rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+      validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
@@ -610,22 +648,19 @@ fn import_key_rsaoaep(
 fn decode_b64url_to_field_bytes<C: elliptic_curve::Curve>(
   b64: &str,
 ) -> Result<elliptic_curve::FieldBytes<C>, ImportKeyError> {
-  jwt_b64_int_or_err!(val, b64, InvalidB64Coordinate);
+  // (Ende only.) JWA 6.2.1.2, 6.2.1.3 and 6.2.2.1: the octet string MUST be
+  // the full size of a coordinate (or of the order, for "d"). Upstream reads
+  // the value as an integer, so short values and values with extra leading
+  // zero bytes were accepted.
+  let val = BASE64_URL_SAFE_FORGIVING
+    .decode(b64)
+    .map_err(|_| ImportKeyError::InvalidB64Coordinate)?;
 
   let mut bytes = elliptic_curve::FieldBytes::<C>::default();
-  let original_bytes = val.as_bytes();
-  let mut new_bytes: Vec<u8> = vec![];
-  if original_bytes.len() < bytes.len() {
-    new_bytes = vec![0; bytes.len() - original_bytes.len()];
-  }
-  new_bytes.extend_from_slice(original_bytes);
-
-  let val = new_bytes.as_slice();
-
   if val.len() != bytes.len() {
     return Err(ImportKeyError::InvalidB64Coordinate);
   }
-  bytes.copy_from_slice(val);
+  bytes.copy_from_slice(&val);
 
   Ok(bytes)
 }
@@ -693,11 +728,20 @@ fn import_key_ec_jwk(
         raw_data: RustRawKeyData::Public(point_bytes.into()),
       })
     }
-    KeyData::JwkPrivateEc { d, .. } => {
+    KeyData::JwkPrivateEc { x, y, d } => {
+      // (Ende only.) Upstream ignores "x" and "y" of a private key. Check
+      // them like a public key's and require them to be the public key of
+      // "d", so a malformed or mismatched JWK is rejected.
+      let point_bytes = import_key_ec_jwk_to_point(x, y, named_curve)?;
       let pkcs8_der = match named_curve {
         EcNamedCurve::P256 => {
           let d = decode_b64url_to_field_bytes::<p256::NistP256>(&d)?;
           let pk = p256::SecretKey::from_bytes(&d)?;
+          if pk.public_key().to_encoded_point(false).as_bytes()
+            != point_bytes.as_slice()
+          {
+            return Err(ImportKeyError::KeyPairMismatch);
+          }
 
           pk.to_pkcs8_der()
             .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -705,6 +749,11 @@ fn import_key_ec_jwk(
         EcNamedCurve::P384 => {
           let d = decode_b64url_to_field_bytes::<p384::NistP384>(&d)?;
           let pk = p384::SecretKey::from_bytes(&d)?;
+          if pk.public_key().to_encoded_point(false).as_bytes()
+            != point_bytes.as_slice()
+          {
+            return Err(ImportKeyError::KeyPairMismatch);
+          }
 
           pk.to_pkcs8_der()
             .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -712,6 +761,11 @@ fn import_key_ec_jwk(
         EcNamedCurve::P521 => {
           let d = decode_b64url_to_field_bytes::<p521::NistP521>(&d)?;
           let pk = p521::SecretKey::from_bytes(&d)?;
+          if pk.public_key().to_encoded_point(false).as_bytes()
+            != point_bytes.as_slice()
+          {
+            return Err(ImportKeyError::KeyPairMismatch);
+          }
 
           pk.to_pkcs8_der()
             .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -723,6 +777,97 @@ fn import_key_ec_jwk(
       })
     }
     _ => unreachable!(),
+  }
+}
+
+/// (Ende only.) WebCrypto EC "import key", pkcs8: parse the privateKey field
+/// as an RFC 5915 ECPrivateKey, and "If the parameters field of ecPrivateKey
+/// is present, and ... does not contain the same object identifier as the
+/// parameters field of the privateKeyAlgorithm ..., then throw a DataError."
+/// Upstream stored the DER without parsing it, so an invalid scalar or a
+/// foreign embedded public key imported, and the latter was exported again
+/// as is. The scalar must be valid for the curve, and an embedded public key
+/// must be the key of the scalar.
+fn validate_ec_private_key(
+  sec1_der: &[u8],
+  named_curve: EcNamedCurve,
+  curve_oid: spki::der::asn1::ObjectIdentifier,
+) -> Result<(), ImportKeyError> {
+  let fields = EcPrivateKeyFields::decode(sec1_der)
+    .map_err(|_| ImportKeyError::InvalidKeyData)?;
+  if fields.parameters.is_some_and(|oid| oid != curve_oid) {
+    return Err(ImportKeyError::CurveMismatch);
+  }
+  let public_key = fields.public_key.as_deref();
+  let matches = match named_curve {
+    EcNamedCurve::P256 => {
+      let secret = p256::SecretKey::from_slice(&fields.private_key)
+        .map_err(|_| ImportKeyError::InvalidKeyData)?;
+      public_key.is_none_or(|pk| {
+        p256::PublicKey::from_sec1_bytes(pk)
+          .is_ok_and(|pk| pk == secret.public_key())
+      })
+    }
+    EcNamedCurve::P384 => {
+      let secret = p384::SecretKey::from_slice(&fields.private_key)
+        .map_err(|_| ImportKeyError::InvalidKeyData)?;
+      public_key.is_none_or(|pk| {
+        p384::PublicKey::from_sec1_bytes(pk)
+          .is_ok_and(|pk| pk == secret.public_key())
+      })
+    }
+    EcNamedCurve::P521 => {
+      let secret = p521::SecretKey::from_slice(&fields.private_key)
+        .map_err(|_| ImportKeyError::InvalidKeyData)?;
+      public_key.is_none_or(|pk| {
+        p521::PublicKey::from_sec1_bytes(pk)
+          .is_ok_and(|pk| pk == secret.public_key())
+      })
+    }
+  };
+  if !matches {
+    return Err(ImportKeyError::KeyPairMismatch);
+  }
+  Ok(())
+}
+
+/// The fields of an RFC 5915 ECPrivateKey.
+struct EcPrivateKeyFields {
+  private_key: Vec<u8>,
+  parameters: Option<spki::der::asn1::ObjectIdentifier>,
+  public_key: Option<Vec<u8>>,
+}
+
+impl EcPrivateKeyFields {
+  fn decode(der: &[u8]) -> spki::der::Result<Self> {
+    use spki::der::Reader;
+    use spki::der::SliceReader;
+    use spki::der::TagNumber;
+    use spki::der::asn1::BitStringRef;
+    use spki::der::asn1::ContextSpecific;
+    use spki::der::asn1::ObjectIdentifier;
+    use spki::der::asn1::OctetStringRef;
+
+    let mut reader = SliceReader::new(der)?;
+    let fields = reader.sequence(|r| {
+      // ecPrivkeyVer1
+      if u8::decode(r)? != 1 {
+        return Err(spki::der::Tag::Integer.value_error());
+      }
+      let private_key = OctetStringRef::decode(r)?.as_bytes().to_vec();
+      let parameters =
+        ContextSpecific::<ObjectIdentifier>::decode_explicit(r, TagNumber::N0)?
+          .map(|field| field.value);
+      let public_key =
+        ContextSpecific::<BitStringRef<'_>>::decode_explicit(r, TagNumber::N1)?
+          .map(|field| field.value.raw_bytes().to_vec());
+      Ok(Self {
+        private_key,
+        parameters,
+        public_key,
+      })
+    })?;
+    reader.finish(fields)
   }
 }
 
@@ -809,6 +954,7 @@ fn import_key_ec(
       if pk_named_curve != Some(named_curve) {
         return Err(ImportKeyError::CurveMismatch);
       }
+      validate_ec_private_key(pk.private_key, named_curve, named_curve_alg)?;
 
       Ok(ImportKeyResult::Ec {
         raw_data: RustRawKeyData::Private(data.to_vec().into()),

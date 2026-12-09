@@ -677,6 +677,11 @@ fn export_okp(
         crv: Some(okp_crv(kind).to_string()),
         ..Default::default()
       };
+      // (Ende only.) Ed25519 "export key", jwk: "Set the alg attribute of
+      // jwk to "Ed25519"" (w3c/webcrypto#401). X25519 and X448 set none.
+      if matches!(kind, OkpKind::Ed25519) {
+        jwk.alg = Some("Ed25519".to_string());
+      }
       if key.key_type == CryptoKeyType::Private {
         let x = match kind {
           OkpKind::Ed25519 => {

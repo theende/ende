@@ -240,7 +240,15 @@ pub(crate) fn import_pkcs8(
   if private_key.len() != params(expected).private_key_len {
     return Err(SlhDsaError::InvalidKeyData);
   }
-  public_from_private(expected, private_key)?;
+  let public_key = public_from_private(expected, private_key)?;
+  // (Ende only.) A OneAsymmetricKey v2 (RFC 5958) may carry the public key;
+  // upstream ignored it. It must be the key of the private key.
+  if info
+    .public_key
+    .is_some_and(|embedded| embedded != public_key.as_slice())
+  {
+    return Err(SlhDsaError::InvalidKeyData);
+  }
   Ok(private_key.to_vec())
 }
 

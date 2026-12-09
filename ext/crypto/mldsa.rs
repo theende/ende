@@ -274,6 +274,19 @@ pub fn from_pkcs8_native(
     .as_raw_bytes_vec()
     .map_err(|_| MlDsaError::FailedExport)?;
   let public_key = key_pair.public_key().as_ref().to_vec();
+  // (Ende only.) A OneAsymmetricKey v2 (RFC 5958) may carry the public key;
+  // upstream ignored it. It must be the key of the private key.
+  {
+    use rsa::pkcs1::der::Decode;
+    let pk_info = rsa::pkcs8::PrivateKeyInfo::from_der(pkcs8)
+      .map_err(|_| MlDsaError::InvalidKeyData)?;
+    if pk_info
+      .public_key
+      .is_some_and(|embedded| embedded != public_key.as_slice())
+    {
+      return Err(MlDsaError::InvalidKeyData);
+    }
+  }
   let seed = extract_seed_from_pkcs8(pkcs8);
   Ok(MlDsaPkcs8Bytes {
     private_key,

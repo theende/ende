@@ -1228,6 +1228,16 @@ fn import_key_ec<'s>(
             .into(),
         ));
       }
+      // (Ende only.) "If namedCurve [the crv field of jwk] is not equal to
+      // the namedCurve member of normalizedAlgorithm, throw a DataError."
+      // Upstream never reads "crv", so a missing or wrong one was accepted.
+      if read_string_member(scope, jwk, b"crv").as_deref()
+        != Some(named_curve.as_str())
+      {
+        return Err(data_error(
+          "'crv' property of JsonWebKey must match 'namedCurve'".into(),
+        ));
+      }
       if name == "ECDSA"
         && let Some(alg_s) = read_string_member(scope, jwk, b"alg")
       {
@@ -1358,6 +1368,14 @@ impl OkpKind {
     out.copy_from_slice(bytes);
     true
   }
+  /// Base64url public key ("x") for the private key `d`.
+  fn jwk_x_from_d(self, d: &[u8]) -> Option<String> {
+    match self {
+      Self::Ed25519 => crate::ed25519::jwk_x_ed25519(d).ok(),
+      Self::X25519 => crate::x25519::x25519_public_key(d).ok(),
+      Self::X448 => crate::x448::x448_public_key(d).ok(),
+    }
+  }
   fn import_pkcs8(self, key_data: &[u8], out: &mut [u8]) -> bool {
     use elliptic_curve::pkcs8::PrivateKeyInfo;
     use elliptic_curve::pkcs8::der::Decode;
@@ -1379,7 +1397,20 @@ impl OkpKind {
     if pk_info.private_key.len() != want_total {
       return false;
     }
+    // (Ende only.) Upstream skipped the two header bytes without reading
+    // them; require the OCTET STRING tag and length.
+    if pk_info.private_key[..2] != [0x04, want_inner as u8] {
+      return false;
+    }
     out.copy_from_slice(&pk_info.private_key[2..]);
+    // (Ende only.) A OneAsymmetricKey v2 (RFC 5958) may carry the public key;
+    // upstream ignored it. It must be the key of the private key.
+    if let Some(public_key) = pk_info.public_key
+      && self.jwk_x_from_d(out)
+        != Some(BASE64_URL_SAFE_NO_PAD.encode(public_key))
+    {
+      return false;
+    }
     true
   }
 }
@@ -1451,6 +1482,16 @@ fn import_key_okp<'s>(
       if crv.as_deref() != Some(kind.name()) {
         return Err(data_error("Invalid curve".into()));
       }
+      // (Ende only.) Ed25519: "If the alg field of jwk is present and is not
+      // "Ed25519" or "EdDSA", then throw a DataError." X25519 and X448
+      // ignore "alg".
+      if matches!(kind, OkpKind::Ed25519)
+        && let Some(alg) = read_string_member(scope, jwk, b"alg")
+        && alg != "Ed25519"
+        && alg != "EdDSA"
+      {
+        return Err(data_error("Invalid key algorithm".into()));
+      }
       if !usages.is_empty()
         && let Some(use_) = read_string_member(scope, jwk, b"use")
         && use_ != kind.jwk_use()
@@ -1483,6 +1524,21 @@ fn import_key_okp<'s>(
           .map_err(|_| data_error("Invalid private key data".into()))?;
         if bytes.len() != kind.key_len() {
           return Err(data_error("Invalid private key data".into()));
+        }
+        // (Ende only.) RFC 8037 section 2: "x" MUST be present in a private
+        // key too. Require it to be the public key of "d"; upstream ignored
+        // it.
+        let x = read_string_member(scope, jwk, b"x")
+          .ok_or_else(|| data_error("Invalid public key data".into()))?;
+        let x_bytes = BASE64_URL_SAFE_NO_PAD
+          .decode(x.trim_end_matches('='))
+          .map_err(|_| data_error("Invalid public key data".into()))?;
+        if kind.jwk_x_from_d(&bytes)
+          != Some(BASE64_URL_SAFE_NO_PAD.encode(&x_bytes))
+        {
+          return Err(data_error(
+            "Public key does not match private key".into(),
+          ));
         }
         Ok(make_crypto_key(
           scope,

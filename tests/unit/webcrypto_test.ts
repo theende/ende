@@ -5823,3 +5823,476 @@ Deno.test("a JWK with a huge sparse key_ops is rejected quickly", async () => {
   );
   assert(performance.now() - start < 5000);
 });
+
+// P-256 key pair from WPT import_export/ec_importKey_failures_fixtures.js.
+const p256PrivateJwk = {
+  kty: "EC",
+  crv: "P-256",
+  x: "0hCwpvnZ8BKGgFi0P6T0cQGFQ7ugDJJQ35JXwqyuXdE",
+  y: "zgN1UtSBRQzjm00QlXAbF1v6s0uObAmeGPHBmDWDYeg",
+  d: "E9M6LVq_nPnrsh_4YNSu_m5W53eQ9N7ptAiE69M1ROo",
+};
+
+async function assertImportDataError(
+  jwk: JsonWebKey,
+  algorithm: AlgorithmIdentifier | EcKeyImportParams,
+  usages: KeyUsage[],
+) {
+  const err = await assertRejects(
+    () => crypto.subtle.importKey("jwk", jwk, algorithm, true, usages),
+    DOMException,
+  );
+  assertEquals(err.name, "DataError");
+}
+
+// (Ende only.) JWA 6.2.1.2: "The length of this octet string MUST be the
+// full size of a coordinate for the curve". Short coordinates, and long ones
+// padded with leading zeros, are rejected for public and private keys.
+Deno.test(async function ecJwkImportRejectsWrongCoordinateLength() {
+  const x = base64UrlToBytes(p256PrivateJwk.x);
+  const d = base64UrlToBytes(p256PrivateJwk.d);
+  const cases: Record<string, string>[] = [
+    { x: p256PrivateJwk.x.slice(0, -1) },
+    { x: btoaUrlSafe(new Uint8Array([0, ...x])) },
+    { y: p256PrivateJwk.y.slice(0, -1) },
+    { d: btoaUrlSafe(new Uint8Array([0, ...d])) },
+  ];
+  for (const change of cases) {
+    for (const name of ["ECDSA", "ECDH"]) {
+      const usages: KeyUsage[] = name === "ECDSA" ? ["sign"] : ["deriveBits"];
+      await assertImportDataError(
+        { ...p256PrivateJwk, ...change },
+        { name, namedCurve: "P-256" },
+        usages,
+      );
+      if ("d" in change) continue;
+      const { d: _, ...publicJwk } = { ...p256PrivateJwk, ...change };
+      await assertImportDataError(
+        publicJwk,
+        { name, namedCurve: "P-256" },
+        name === "ECDSA" ? ["verify"] : [],
+      );
+    }
+  }
+});
+
+// (Ende only.) WebCrypto EC "import key", jwk: "If namedCurve is not equal
+// to the namedCurve member of normalizedAlgorithm, throw a DataError."
+Deno.test(async function ecJwkImportRejectsMissingOrWrongCrv() {
+  const { crv: _, ...noCrv } = p256PrivateJwk;
+  for (const name of ["ECDSA", "ECDH"]) {
+    const usages: KeyUsage[] = name === "ECDSA" ? ["sign"] : ["deriveBits"];
+    await assertImportDataError(noCrv, { name, namedCurve: "P-256" }, usages);
+    await assertImportDataError(
+      { ...p256PrivateJwk, crv: "P-384" },
+      { name, namedCurve: "P-256" },
+      usages,
+    );
+  }
+});
+
+// (Ende only.) A private EC JWK whose x/y are not the public key of d is
+// rejected rather than silently ignoring x/y.
+Deno.test(async function ecJwkImportRejectsMismatchedKeyPair() {
+  const other = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const otherJwk = await crypto.subtle.exportKey("jwk", other.publicKey);
+  await assertImportDataError(
+    { ...p256PrivateJwk, x: otherJwk.x, y: otherJwk.y },
+    { name: "ECDSA", namedCurve: "P-256" },
+    ["sign"],
+  );
+});
+
+const okpPrivateUsages: Record<string, KeyUsage[]> = {
+  Ed25519: ["sign"],
+  X25519: ["deriveBits"],
+  X448: ["deriveBits"],
+};
+
+async function generateOkpPrivateJwk(name: string): Promise<JsonWebKey> {
+  const usages: KeyUsage[] = name === "Ed25519"
+    ? ["sign", "verify"]
+    : ["deriveBits"];
+  const pair = await crypto.subtle.generateKey(
+    { name },
+    true,
+    usages,
+  ) as CryptoKeyPair;
+  return await crypto.subtle.exportKey("jwk", pair.privateKey);
+}
+
+// (Ende only.) RFC 8037 section 2: "x" MUST be present in a private OKP JWK.
+Deno.test(async function okpJwkImportRejectsMissingX() {
+  for (const [name, usages] of Object.entries(okpPrivateUsages)) {
+    const { kty, crv, d } = await generateOkpPrivateJwk(name);
+    await assertImportDataError({ kty, crv, d }, name, usages);
+  }
+});
+
+// (Ende only.) A private OKP JWK whose x is not the public key of d is
+// rejected (WPT okp_importKey_failures "Invalid key pair").
+Deno.test(async function okpJwkImportRejectsMismatchedX() {
+  for (const [name, usages] of Object.entries(okpPrivateUsages)) {
+    const jwk = await generateOkpPrivateJwk(name);
+    const other = await generateOkpPrivateJwk(name);
+    await assertImportDataError({ ...jwk, x: other.x }, name, usages);
+    // A well-formed pair still imports.
+    await crypto.subtle.importKey("jwk", jwk, name, true, usages);
+  }
+});
+
+// (Ende only.) WebCrypto Ed25519 "import key", jwk: "If the alg field of jwk
+// is present and is not "Ed25519" or "EdDSA", then throw a DataError."
+Deno.test(async function ed25519JwkImportChecksAlg() {
+  const jwk = await generateOkpPrivateJwk("Ed25519");
+  for (const alg of ["Ed25519", "EdDSA"]) {
+    await crypto.subtle.importKey(
+      "jwk",
+      { ...jwk, alg },
+      "Ed25519",
+      true,
+      ["sign"],
+    );
+  }
+  for (const alg of ["ed25519", "ED25519", "ES256"]) {
+    await assertImportDataError({ ...jwk, alg }, "Ed25519", ["sign"]);
+  }
+  // X25519 import ignores alg.
+  const x25519 = await generateOkpPrivateJwk("X25519");
+  await crypto.subtle.importKey(
+    "jwk",
+    { ...x25519, alg: "this is ignored" },
+    "X25519",
+    true,
+    ["deriveBits"],
+  );
+});
+
+// (Ende only.) WebCrypto Ed25519 "export key", jwk: "Set the alg attribute
+// of jwk to "Ed25519"." X25519 and X448 exports carry no alg.
+Deno.test(async function okpJwkExportAlg() {
+  const pair = await crypto.subtle.generateKey(
+    { name: "Ed25519" },
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  assertEquals(publicJwk.alg, "Ed25519");
+  assertEquals(Object.keys(publicJwk).length, 6);
+  const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  assertEquals(privateJwk.alg, "Ed25519");
+  assertEquals(Object.keys(privateJwk).length, 7);
+  for (const name of ["X25519", "X448"]) {
+    const jwk = await generateOkpPrivateJwk(name);
+    assertEquals(jwk.alg, undefined);
+  }
+});
+
+// Minimal DER helpers for building malformed PKCS#8 test inputs.
+function derTlv(
+  tag: number,
+  ...parts: Uint8Array[]
+): Uint8Array<ArrayBuffer> {
+  const length = parts.reduce((sum, part) => sum + part.length, 0);
+  const lengthBytes = [];
+  for (let n = length; n > 0; n >>= 8) lengthBytes.unshift(n & 0xff);
+  const header = length < 0x80
+    ? [tag, length]
+    : [tag, 0x80 | lengthBytes.length, ...lengthBytes];
+  const out = new Uint8Array(header.length + length);
+  out.set(header);
+  let offset = header.length;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+// The elements (with their tag and length) inside a DER SEQUENCE or
+// OCTET STRING.
+function derChildren(der: Uint8Array): Uint8Array<ArrayBuffer>[] {
+  const readLength = (at: number): [number, number] => {
+    const first = der[at];
+    if (first < 0x80) return [first, at + 1];
+    let length = 0;
+    for (let i = 0; i < (first & 0x7f); i++) {
+      length = length * 256 + der[at + 1 + i];
+    }
+    return [length, at + 1 + (first & 0x7f)];
+  };
+  const [length, start] = readLength(1);
+  const out = [];
+  for (let at = start; at < start + length;) {
+    const [childLength, body] = readLength(at + 1);
+    out.push(der.slice(at, body + childLength));
+    at = body + childLength;
+  }
+  return out;
+}
+
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+// A OneAsymmetricKey v2 (RFC 5958) built from a v1 PKCS#8 key, carrying
+// `publicKey` as its [1] field.
+function pkcs8WithPublicKey(pkcs8: Uint8Array, publicKey: Uint8Array) {
+  const [, algorithm, privateKey] = derChildren(pkcs8);
+  return derTlv(
+    0x30,
+    new Uint8Array([2, 1, 1]),
+    algorithm,
+    privateKey,
+    derTlv(0x81, new Uint8Array([0]), publicKey),
+  );
+}
+
+async function assertImportFormatDataError(
+  format: "pkcs8" | "jwk",
+  keyData: BufferSource | JsonWebKey,
+  algorithm: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams,
+  usages: string[],
+) {
+  const err = await assertRejects(
+    () => subtleAny.importKey(format, keyData, algorithm, true, usages),
+    DOMException,
+  );
+  assertEquals(err.name, "DataError");
+}
+
+const rsaPssGenParams = {
+  name: "RSA-PSS",
+  modulusLength: 2048,
+  publicExponent: new Uint8Array([1, 0, 1]),
+  hash: "SHA-256",
+};
+
+// (Ende only.) WebCrypto RSA "import key": "If privateKey is not a valid RSA
+// private key according to [RFC3447], then throw a DataError." (jwk), and
+// "if rsaPrivateKey is not a valid RSA private key according to [RFC3447],
+// then throw a DataError." (pkcs8). Components from another key are rejected.
+Deno.test(async function rsaPrivateKeyImportRejectsInconsistentKey() {
+  const [a, b] = await Promise.all([
+    crypto.subtle.generateKey(rsaPssGenParams, true, ["sign", "verify"]),
+    crypto.subtle.generateKey(rsaPssGenParams, true, ["sign", "verify"]),
+  ]) as CryptoKeyPair[];
+  const jwkA = await crypto.subtle.exportKey("jwk", a.privateKey);
+  const jwkB = await crypto.subtle.exportKey("jwk", b.privateKey);
+  const algorithm = { name: "RSA-PSS", hash: "SHA-256" };
+  for (const field of ["n", "d", "p", "q", "dp", "dq", "qi"] as const) {
+    await assertImportFormatDataError(
+      "jwk",
+      { ...jwkA, [field]: jwkB[field] },
+      algorithm,
+      ["sign"],
+    );
+  }
+  await assertImportFormatDataError(
+    "jwk",
+    { ...jwkA, e: "Aw" },
+    algorithm,
+    ["sign"],
+  );
+
+  const pkcs8 = new Uint8Array(
+    await crypto.subtle.exportKey("pkcs8", a.privateKey),
+  );
+  let patched = 0;
+  for (const field of ["d", "q", "dp"] as const) {
+    const own = base64UrlToBytes(jwkA[field]!);
+    const other = base64UrlToBytes(jwkB[field]!);
+    const at = indexOfBytes(pkcs8, own);
+    if (at < 0 || own.length !== other.length) continue;
+    const bad = pkcs8.slice();
+    bad.set(other, at);
+    await assertImportFormatDataError("pkcs8", bad, algorithm, ["sign"]);
+    patched++;
+  }
+  assert(patched > 0);
+  // The untouched key still imports both ways.
+  await crypto.subtle.importKey("jwk", jwkA, algorithm, true, ["sign"]);
+  await crypto.subtle.importKey("pkcs8", pkcs8, algorithm, true, ["sign"]);
+});
+
+const ecCurveOids: Record<string, Uint8Array> = {
+  "P-256": new Uint8Array([6, 8, 42, 134, 72, 206, 61, 3, 1, 7]),
+  "P-384": new Uint8Array([6, 5, 43, 129, 4, 0, 34]),
+  "P-521": new Uint8Array([6, 5, 43, 129, 4, 0, 35]),
+};
+
+// (Ende only.) EC pkcs8 import parses the inner ECPrivateKey (RFC 5915): the
+// scalar must be valid for the curve, its parameters (if any) must name the
+// same curve, and an embedded public key must be the key of the scalar.
+Deno.test(async function ecPkcs8ImportValidatesEcPrivateKey() {
+  for (
+    const [namedCurve, size] of [["P-256", 32], ["P-384", 48], [
+      "P-521",
+      66,
+    ]] as const
+  ) {
+    const algorithm = { name: "ECDSA", namedCurve };
+    const [a, b] = await Promise.all([
+      crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]),
+      crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]),
+    ]) as CryptoKeyPair[];
+    const pkcs8 = new Uint8Array(
+      await crypto.subtle.exportKey("pkcs8", a.privateKey),
+    );
+    const publicA = new Uint8Array(
+      await crypto.subtle.exportKey("raw", a.publicKey),
+    );
+    const publicB = new Uint8Array(
+      await crypto.subtle.exportKey("raw", b.publicKey),
+    );
+
+    const foreignPublic = pkcs8.slice();
+    const publicAt = indexOfBytes(pkcs8, publicA);
+    assert(publicAt >= 0);
+    foreignPublic.set(publicB, publicAt);
+    await assertImportFormatDataError("pkcs8", foreignPublic, algorithm, [
+      "sign",
+    ]);
+
+    const d = base64UrlToBytes(
+      (await crypto.subtle.exportKey("jwk", a.privateKey)).d!,
+    );
+    const dAt = indexOfBytes(pkcs8, d);
+    for (const fill of [0x00, 0xff]) {
+      const bad = pkcs8.slice();
+      bad.fill(fill, dAt, dAt + size);
+      await assertImportFormatDataError("pkcs8", bad, algorithm, ["sign"]);
+    }
+
+    const [version, algorithmId, privateKey] = derChildren(pkcs8);
+    const [innerVersion, scalar, ...rest] = derChildren(
+      derChildren(privateKey)[0],
+    );
+    const withParams = (oid: Uint8Array, ...tail: Uint8Array[]) =>
+      derTlv(
+        0x30,
+        version,
+        algorithmId,
+        derTlv(
+          0x04,
+          derTlv(0x30, innerVersion, scalar, derTlv(0xa0, oid), ...tail),
+        ),
+      );
+    const otherCurve = namedCurve === "P-256" ? "P-384" : "P-256";
+    await assertImportFormatDataError(
+      "pkcs8",
+      withParams(ecCurveOids[otherCurve], ...rest),
+      algorithm,
+      ["sign"],
+    );
+    // Matching parameters, and no public key at all, still import.
+    await crypto.subtle.importKey(
+      "pkcs8",
+      withParams(ecCurveOids[namedCurve], ...rest),
+      algorithm,
+      true,
+      ["sign"],
+    );
+    await crypto.subtle.importKey(
+      "pkcs8",
+      derTlv(
+        0x30,
+        version,
+        algorithmId,
+        derTlv(0x04, derTlv(0x30, innerVersion, scalar)),
+      ),
+      algorithm,
+      true,
+      ["sign"],
+    );
+  }
+});
+
+// (Ende only.) OKP pkcs8 import requires the CurvePrivateKey OCTET STRING
+// (RFC 8410 section 7) and, in a OneAsymmetricKey v2, a publicKey that is the
+// key of the private key.
+Deno.test(async function okpPkcs8ImportValidatesPrivateKey() {
+  for (const name of ["Ed25519", "X25519", "X448"]) {
+    const usages: KeyUsage[] = name === "Ed25519" ? ["sign"] : ["deriveBits"];
+    const generateUsages: KeyUsage[] = name === "Ed25519"
+      ? ["sign", "verify"]
+      : ["deriveBits"];
+    const [a, b] = await Promise.all([
+      crypto.subtle.generateKey({ name }, true, generateUsages),
+      crypto.subtle.generateKey({ name }, true, generateUsages),
+    ]) as CryptoKeyPair[];
+    const pkcs8 = new Uint8Array(
+      await crypto.subtle.exportKey("pkcs8", a.privateKey),
+    );
+    const publicA = new Uint8Array(
+      await crypto.subtle.exportKey("raw", a.publicKey),
+    );
+    const publicB = new Uint8Array(
+      await crypto.subtle.exportKey("raw", b.publicKey),
+    );
+    await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8WithPublicKey(pkcs8, publicA),
+      name,
+      true,
+      usages,
+    );
+    await assertImportFormatDataError(
+      "pkcs8",
+      pkcs8WithPublicKey(pkcs8, publicB),
+      name,
+      usages,
+    );
+    const wrongTag = pkcs8.slice();
+    wrongTag[wrongTag.length - publicA.length - 2] = 0x05;
+    await assertImportFormatDataError("pkcs8", wrongTag, name, usages);
+  }
+});
+
+// (Ende only.) A OneAsymmetricKey v2 ML-DSA, ML-KEM or SLH-DSA key whose
+// publicKey is not the key of its private key is rejected.
+Deno.test(async function pqcPkcs8ImportRejectsForeignPublicKey() {
+  const cases: [string, string[], string[]][] = [
+    ["ML-DSA-44", ["sign"], ["sign", "verify"]],
+    ["ML-KEM-512", ["decapsulateBits"], ["encapsulateBits", "decapsulateBits"]],
+    ["SLH-DSA-SHA2-128f", ["sign"], ["sign", "verify"]],
+  ];
+  for (const [name, usages, generateUsages] of cases) {
+    const [a, b] = await Promise.all([
+      subtleAny.generateKey({ name }, true, generateUsages),
+      subtleAny.generateKey({ name }, true, generateUsages),
+    ]) as CryptoKeyPair[];
+    const pkcs8 = new Uint8Array(
+      await crypto.subtle.exportKey("pkcs8", a.privateKey),
+    );
+    const publicA = new Uint8Array(
+      await subtleAny.exportKey("raw-public", a.publicKey),
+    );
+    const publicB = new Uint8Array(
+      await subtleAny.exportKey("raw-public", b.publicKey),
+    );
+    await subtleAny.importKey(
+      "pkcs8",
+      pkcs8WithPublicKey(pkcs8, publicA),
+      name,
+      true,
+      usages,
+    );
+    await assertImportFormatDataError(
+      "pkcs8",
+      pkcs8WithPublicKey(pkcs8, publicB),
+      name,
+      usages,
+    );
+  }
+});

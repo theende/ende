@@ -275,6 +275,14 @@ fn import_pkcs8(data: &[u8]) -> Result<MlKemPkcs8Import, MlKemError> {
   };
 
   let (private_key, public_key) = variant.expand_seed(&seed)?;
+  // (Ende only.) A OneAsymmetricKey v2 (RFC 5958) may carry the public key;
+  // upstream ignored it. It must be the key of the private key.
+  if info
+    .public_key
+    .is_some_and(|embedded| embedded != public_key.as_slice())
+  {
+    return Err(MlKemError::InvalidKeyData);
+  }
   Ok(MlKemPkcs8Import {
     variant,
     seed: seed.into(),
