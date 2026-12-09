@@ -3007,7 +3007,7 @@ Deno.test(async function x448DerivesCorrectPublicKey() {
   assertEquals(await rawPublicKey(jwkKey), expected);
 });
 
-function decodeHex(s: string): Uint8Array {
+function decodeHex(s: string): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(s.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
@@ -6297,6 +6297,260 @@ Deno.test(async function pqcPkcs8ImportRejectsForeignPublicKey() {
   }
 });
 
+// (Ende only.) ECDSA P-384 signs and verifies with SHA-1, whose digest is
+// shorter than half the P-384 field. The signature is from OpenSSL 3.5.
+Deno.test(async function ecdsaP384Sha1SignVerify() {
+  const algorithm = { name: "ECDSA", namedCurve: "P-384" };
+  const params = { name: "ECDSA", hash: "SHA-1" };
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    decodeHex(
+      "3081b6020100301006072a8648ce3d020106052b8104002204819e30819b0201010430" +
+        "8545d000b69a3b9c31796b215d100da112af65ef74636a59b9e4f0808397f9ad962c" +
+        "a82557ec35e2a194fb60764b8224a16403620004cc849ebe0e1a534f4d59978c4ffb" +
+        "054b315ac81233a6fcadbf0e0a2beee43353419561dbfa42c593e626b5d8b788271c" +
+        "326ea06f6a9603fe29ca9c9fcc47d49142c5426979d3cd49edcefb4b6dc40ba7dfe1" +
+        "9e07468ea95aea4cc16f2e829710",
+    ),
+    algorithm,
+    false,
+    ["sign"],
+  );
+  const publicKey = await crypto.subtle.importKey(
+    "spki",
+    decodeHex(
+      "3076301006072a8648ce3d020106052b8104002203620004cc849ebe0e1a534f4d5997" +
+        "8c4ffb054b315ac81233a6fcadbf0e0a2beee43353419561dbfa42c593e626b5d8b7" +
+        "88271c326ea06f6a9603fe29ca9c9fcc47d49142c5426979d3cd49edcefb4b6dc40b" +
+        "a7dfe19e07468ea95aea4cc16f2e829710",
+    ),
+    algorithm,
+    false,
+    ["verify"],
+  );
+  const data = new TextEncoder().encode("Ende P-384 SHA-1");
+  const opensslSignature = decodeHex(
+    "a80ace677ac23981967a2f6a2154e11f375436e99472be4a3ea417aeb1a147a44c8da39c" +
+      "cc8b27b912f2f0c763d979e2221249110c2d72c2bdbf4e0c1c0c1263230d31572aa247" +
+      "a4102a364e739e60b8f2622df98f991f67cd14a17c10585946",
+  );
+  assert(await crypto.subtle.verify(params, publicKey, opensslSignature, data));
+  assert(
+    !await crypto.subtle.verify(
+      params,
+      publicKey,
+      opensslSignature,
+      new TextEncoder().encode("Ende P-384 SHA-2"),
+    ),
+  );
+  const signature = await crypto.subtle.sign(params, privateKey, data);
+  assertEquals(signature.byteLength, 96);
+  assert(await crypto.subtle.verify(params, publicKey, signature, data));
+});
+
+// (Ende only.) Ed25519 verify returns false when the public key or R (the
+// first half of the signature) is a small-order point, even though the
+// signature equation holds. Vectors 1, 2, 3 and 12 of WPT's
+// sign_verify/eddsa_vectors.js; vector 3 has mixed-order points and verifies.
+Deno.test(async function ed25519VerifyRejectsSmallOrderPoints() {
+  const cases: [string, string, string, boolean][] = [
+    [
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+      "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43" +
+      "a5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+      false,
+    ],
+    [
+      "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+      "aebf3f2601a0c8c5d39cc7d8911642f740b78168218da8471772b35f9d35b9ab",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa" +
+      "8c4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e",
+      false,
+    ],
+    [
+      "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+      "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+      "9046a64750444938de19f227bb80485e92b83fdb4b6506c160484c016cc1852f" +
+      "87909e14428a7a1d62e9f22f3d3ad7802db02eb2e688b6c52fcd6648a98bd009",
+      true,
+    ],
+    [
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "53656e64203130302055534420746f20416c696365",
+      "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dc" +
+      "a5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+      false,
+    ],
+  ];
+  for (const [key, message, signature, verified] of cases) {
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeHex(key),
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+    assertEquals(
+      await crypto.subtle.verify(
+        "Ed25519",
+        publicKey,
+        decodeHex(signature),
+        decodeHex(message),
+      ),
+      verified,
+      key,
+    );
+  }
+});
+
+// Ed25519 still verifies RFC 8032 section 7.1 TEST 1.
+Deno.test(async function ed25519VerifyRfc8032Test1() {
+  const publicKey = await crypto.subtle.importKey(
+    "raw",
+    decodeHex(
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ),
+    "Ed25519",
+    false,
+    ["verify"],
+  );
+  const signature = decodeHex(
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  );
+  assert(
+    await crypto.subtle.verify(
+      "Ed25519",
+      publicKey,
+      signature,
+      new Uint8Array(),
+    ),
+  );
+});
+
+// (Ende only.) ECDH, X25519 and X448 deriveBits return the first `length`
+// bits of the secret when `length` isn't a multiple of 8: the unused low bits
+// of the last byte are zero. ECDH and X25519 vectors are from WPT's
+// derive_bits_keys/derived_bits_length_vectors.js, X448 from OpenSSL 3.5.
+Deno.test(async function deriveBitsLengthNotMultipleOf8() {
+  const cases: [
+    AlgorithmIdentifier | EcKeyImportParams,
+    string,
+    string,
+    string,
+  ][] = [
+    [
+      { name: "ECDH", namedCurve: "P-256" },
+      "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420" +
+      "0ff74fe8f1caaf615ccef11dd935725762d9d841ecbab95eaa26447b3464f571a14403" +
+      "4200048c600b2c66192d619e27d2256b3b9776b28d1e05f60deabd62ae7b9ad39de0d9" +
+      "3b04666dc7770e7ecf0dd3cbcbd36edd6b5edc99510737a1ed682ecd70f40a2f",
+      "3059301306072a8648ce3d020106082a8648ce3d030107034200049a7420787e5f4d69" +
+      "d3e8227273016d38e0478185df7fee9c8e673ccad34f7e80fe318db6dd6b77da6320a5" +
+      "f69759094417b134ef8a8b74c1650439c673005a3d",
+      "0e8f3c4db1b2a283735a00dc571f1ae8971ce323fa118389cb5f41c438",
+    ],
+    [
+      "X25519",
+      "302e020100300506032b656e04220420c8838e76d057dfb7d8c95a69e138160add6373" +
+      "fd71a4d276bb56e3a81b64ff61",
+      "302a300506032b656e0321001cf2b1e6022ec537371ed7f53e54fa1154d83e98eb64ea" +
+      "51fae5b3307cfe9706",
+      "2768409dfab99ec23b8c89b93ff5880295f76176088f89e43dfebe7ea0",
+    ],
+    [
+      "X448",
+      "3046020100300506032b656f043a0438602d3a395fc5bb2c4cb975afab0154d746ec38" +
+      "a60a386119111817275eabd642b932b771e98c141db3c81f3ff99782552f91e4d5cd4b" +
+      "89b3",
+      "3042300506032b656f033900936367d2f1964a64e5b6bf223c01718cbd0ab6c3b0a695" +
+      "a4ff366d7ddb9252d8715a060ec291ceb5d1b74b94c48177746b8fe88615bdc7e9",
+      "068aca26d52e4a4bc0f494ec5a97d749fae6f60377f6c2e20b9dfa9bd0",
+    ],
+  ];
+  for (const [algorithm, pkcs8, spki, expected] of cases) {
+    const privateKey = await crypto.subtle.importKey(
+      "pkcs8",
+      decodeHex(pkcs8),
+      algorithm,
+      false,
+      ["deriveBits"],
+    );
+    const publicKey = await crypto.subtle.importKey(
+      "spki",
+      decodeHex(spki),
+      algorithm,
+      false,
+      [],
+    );
+    const name = typeof algorithm === "string" ? algorithm : algorithm.name;
+    const bits = await crypto.subtle.deriveBits(
+      { name, public: publicKey },
+      privateKey,
+      230,
+    );
+    assertEquals(encodeHex(new Uint8Array(bits)), expected, name);
+  }
+});
+
+// (Ende only.) supports() reports false for a deriveKey or deriveBits whose
+// length is longer than the secret ECDH, X25519 or X448 derive: an HMAC key
+// without a length takes the hash's block size (512 or 1024 bits).
+Deno.test(async function subtleCryptoSupportsDeriveLengthLimit() {
+  const x25519 = await crypto.subtle.generateKey("X25519", false, [
+    "deriveBits",
+  ]) as CryptoKeyPair;
+  const x448 = await crypto.subtle.generateKey("X448", false, [
+    "deriveBits",
+  ]) as CryptoKeyPair;
+  const p256 = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveBits"],
+  ) as CryptoKeyPair;
+  const p521 = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-521" },
+    false,
+    ["deriveBits"],
+  ) as CryptoKeyPair;
+  const x25519Alg = { name: "X25519", public: x25519.publicKey };
+  const x448Alg = { name: "X448", public: x448.publicKey };
+  const p256Alg = { name: "ECDH", public: p256.publicKey };
+  const p521Alg = { name: "ECDH", public: p521.publicKey };
+  const hmac256 = { name: "HMAC", hash: "SHA-256" };
+  const hmac512 = { name: "HMAC", hash: "SHA-512" };
+
+  assertEquals(supports("deriveKey", x25519Alg, hmac256), false);
+  assertEquals(
+    supports("deriveKey", x25519Alg, { ...hmac256, length: 256 }),
+    true,
+  );
+  assertEquals(
+    supports("deriveKey", x25519Alg, { name: "AES-GCM", length: 256 }),
+    true,
+  );
+  assertEquals(supports("deriveKey", x448Alg, hmac256), false);
+  assertEquals(
+    supports("deriveKey", x448Alg, { ...hmac256, length: 448 }),
+    true,
+  );
+  assertEquals(supports("deriveKey", p256Alg, hmac256), false);
+  // A P-521 secret is 66 bytes, 528 bits.
+  assertEquals(supports("deriveKey", p521Alg, hmac256), true);
+  assertEquals(supports("deriveKey", p521Alg, hmac512), false);
+
+  assertEquals(supports("deriveBits", x25519Alg, 256), true);
+  assertEquals(supports("deriveBits", x25519Alg, 257), false);
+  assertEquals(supports("deriveBits", x448Alg, 448), true);
+  assertEquals(supports("deriveBits", x448Alg, 449), false);
+  assertEquals(supports("deriveBits", p256Alg, 257), false);
+  assertEquals(supports("deriveBits", p521Alg, 528), true);
+  assertEquals(supports("deriveBits", p521Alg, 529), false);
+});
+
+// (Ende only.) The `crypto` attribute of the global object has a getter
+// named "get crypto" and no setter, as Web IDL defines for a readonly
+// attribute.
 Deno.test(function cryptoGlobalAttributeDescriptor() {
   const desc = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
   assertEquals(desc.get?.name, "get crypto");

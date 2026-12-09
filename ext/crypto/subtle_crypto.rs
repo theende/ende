@@ -29,6 +29,7 @@ use crate::CryptoError;
 use crate::algorithm::check_support_for_algorithm;
 use crate::algorithm::compute_key_length;
 use crate::algorithm::registered_algorithm;
+use crate::crypto_key::CryptoKey;
 use crate::digest::BufferSource;
 use crate::digest::DigestAlgorithm;
 use crate::digest::run as run_digest;
@@ -669,6 +670,32 @@ fn supports_params_valid<'s>(
     }
   }
 
+  // (Ende only.) ECDH, X25519 and X448 derive a secret of a fixed size and
+  // throw an `OperationError` for a longer `length`, so such a length isn't
+  // supported. For `deriveKey` this is the derived key's length, e.g. the
+  // hash's block size for an HMAC key without a `length`. The ECDH secret
+  // size comes from the curve of the `public` key, when one is given.
+  if registered_op == "deriveBits"
+    && let Some(l) = length
+  {
+    let secret_bits = match upper.as_str() {
+      "X25519" => Some(256),
+      "X448" => Some(448),
+      "ECDH" => algorithm_obj
+        .and_then(|obj| read_public_named_curve(scope, obj))
+        .and_then(|curve| match curve.as_str() {
+          "P-256" => Some(256),
+          "P-384" => Some(384),
+          "P-521" => Some(528),
+          _ => None,
+        }),
+      _ => None,
+    };
+    if secret_bits.is_some_and(|bits| l > bits) {
+      return false;
+    }
+  }
+
   // A bare string identifier carries no further parameters to validate.
   let Some(obj) = algorithm_obj else {
     return true;
@@ -848,6 +875,20 @@ fn read_string_member<'s>(
     return None;
   }
   Some(val.to_string(scope)?.to_rust_string_lossy(scope))
+}
+
+/// The named curve of the `public` `CryptoKey` of an ECDH algorithm, or
+/// `None` if `public` isn't a `CryptoKey` with one. Reads the key's internal
+/// slots, not its JS `algorithm` getter, which would re-enter an op.
+fn read_public_named_curve<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  obj: v8::Local<'s, v8::Object>,
+) -> Option<String> {
+  let public_key = v8_str(scope, "public");
+  let public = obj.get(scope, public_key.into())?;
+  let key =
+    ende_core::cppgc::try_unwrap_cppgc_object::<CryptoKey>(scope, public)?;
+  key.algorithm_dict().named_curve.clone()
 }
 
 fn read_optional_hash_name<'s>(

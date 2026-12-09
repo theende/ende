@@ -606,7 +606,13 @@ fn truncate_to_length(
     return Err(op_error("Invalid length".to_string()));
   }
   let n = length.div_ceil(8) as usize;
-  Ok(bytes[..n].to_vec())
+  let mut bits = bytes[..n].to_vec();
+  // (Ende only.) Return the first `length` bits: when `length` isn't a
+  // multiple of 8, zero the unused low bits of the last byte.
+  if !length.is_multiple_of(8) {
+    bits[n - 1] &= 0xff << (8 - length % 8);
+  }
+  Ok(bits)
 }
 
 /// Map a `HashAlgorithmIdentifier.name` string onto the digest-registry

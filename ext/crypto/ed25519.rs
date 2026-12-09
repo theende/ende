@@ -4,6 +4,7 @@ use aws_lc_rs::signature::Ed25519KeyPair;
 use aws_lc_rs::signature::KeyPair;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use curve25519_dalek::edwards::CompressedEdwardsY;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use spki::der::Encode;
@@ -59,12 +60,31 @@ pub(crate) fn ed25519_verify(
   data: &[u8],
   signature: &[u8],
 ) -> bool {
+  // (Ende only.) Per the Ed25519 verify operation of WebCrypto, return false
+  // if the public key or the point R (the first half of the signature) is an
+  // invalid point or a small-order element.
+  if is_invalid_or_small_order(pubkey)
+    || is_invalid_or_small_order(signature.get(..32).unwrap_or_default())
+  {
+    return false;
+  }
   aws_lc_rs::signature::UnparsedPublicKey::new(
     &aws_lc_rs::signature::ED25519,
     pubkey,
   )
   .verify(data, signature)
   .is_ok()
+}
+
+/// Whether `point` doesn't decode to a point of the Ed25519 curve, or decodes
+/// to one of its eight small-order points.
+fn is_invalid_or_small_order(point: &[u8]) -> bool {
+  let Ok(compressed) = CompressedEdwardsY::from_slice(point) else {
+    return true;
+  };
+  compressed
+    .decompress()
+    .is_none_or(|point| point.is_small_order())
 }
 
 // id-Ed25519 OBJECT IDENTIFIER ::= { 1 3 101 112 }

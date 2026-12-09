@@ -32,18 +32,8 @@
     "pbkdf2.https.any.worker.html?6001-7000": true,
     "pbkdf2.https.any.worker.html?7001-8000": true,
     "pbkdf2.https.any.worker.html?8001-last": true,
-    "derived_bits_length.https.any.html": {
-      "expectedFailures": [
-        "ECDH derivation with 230 as 'length' parameter",
-        "X25519 derivation with 230 as 'length' parameter"
-      ]
-    },
-    "derived_bits_length.https.any.worker.html": {
-      "expectedFailures": [
-        "ECDH derivation with 230 as 'length' parameter",
-        "X25519 derivation with 230 as 'length' parameter"
-      ]
-    },
+    "derived_bits_length.https.any.html": true,
+    "derived_bits_length.https.any.worker.html": true,
     "cfrg_curves_bits_curve25519.https.any.html": true,
     "cfrg_curves_bits_curve25519.https.any.worker.html": true,
     "cfrg_curves_keys_curve25519.https.any.html": true,
@@ -2470,54 +2460,16 @@
   "randomUUID.https.any.html": true,
   "randomUUID.https.any.worker.html": true,
   "sign_verify": {
-    "ecdsa.https.any.html": {
-      "expectedFailures": [
-        "ECDSA P-384 with SHA-1 verification",
-        "ECDSA P-384 with SHA-1 verification with altered signature during call",
-        "ECDSA P-384 with SHA-1 verification with altered signature after call",
-        "ECDSA P-384 with SHA-1 verification with transferred signature after call",
-        "ECDSA P-384 with SHA-1 with altered plaintext during call",
-        "ECDSA P-384 with SHA-1 with altered plaintext after call",
-        "ECDSA P-384 with SHA-1 with transferred plaintext after call",
-        "ECDSA P-384 with SHA-1 round trip"
-      ]
-    },
-    "ecdsa.https.any.worker.html": {
-      "expectedFailures": [
-        "ECDSA P-384 with SHA-1 verification",
-        "ECDSA P-384 with SHA-1 verification with altered signature during call",
-        "ECDSA P-384 with SHA-1 verification with altered signature after call",
-        "ECDSA P-384 with SHA-1 verification with transferred signature after call",
-        "ECDSA P-384 with SHA-1 with altered plaintext during call",
-        "ECDSA P-384 with SHA-1 with altered plaintext after call",
-        "ECDSA P-384 with SHA-1 with transferred plaintext after call",
-        "ECDSA P-384 with SHA-1 round trip"
-      ]
-    },
+    "ecdsa.https.any.html": true,
+    "ecdsa.https.any.worker.html": true,
     "hmac.https.any.html": true,
     "hmac.https.any.worker.html": true,
     "rsa_pkcs.https.any.html": true,
     "rsa_pkcs.https.any.worker.html": true,
     "rsa_pss.https.any.html": true,
     "rsa_pss.https.any.worker.html": true,
-    "eddsa_small_order_points.https.any.html": {
-      "expectedFailures": [
-        "Ed25519 Verification checks with small-order key of order - Test 0",
-        "Ed25519 Verification checks with small-order key of order - Test 1",
-        "Ed25519 Verification checks with small-order key of order - Test 2",
-        "Ed25519 Verification checks with small-order key of order - Test 12",
-        "Ed25519 Verification checks with small-order key of order - Test 13"
-      ]
-    },
-    "eddsa_small_order_points.https.any.worker.html": {
-      "expectedFailures": [
-        "Ed25519 Verification checks with small-order key of order - Test 0",
-        "Ed25519 Verification checks with small-order key of order - Test 1",
-        "Ed25519 Verification checks with small-order key of order - Test 2",
-        "Ed25519 Verification checks with small-order key of order - Test 12",
-        "Ed25519 Verification checks with small-order key of order - Test 13"
-      ]
-    },
+    "eddsa_small_order_points.https.any.html": true,
+    "eddsa_small_order_points.https.any.worker.html": true,
     "eddsa_curve25519.https.any.html": true,
     "eddsa_curve25519.https.any.worker.html": true,
     "eddsa_curve448.tentative.https.any.html": {
@@ -2641,14 +2593,6 @@
   },
   "supports-modern.tentative.https.any.html": true,
   "supports-modern.tentative.https.any.worker.html": true,
-  "supports.tentative.https.any.html": {
-    "expectedFailures": [
-      "deriveKey promise tests"
-    ]
-  },
-  "supports.tentative.https.any.worker.html": {
-    "expectedFailures": [
-      "deriveKey promise tests"
-    ]
-  }
+  "supports.tentative.https.any.html": true,
+  "supports.tentative.https.any.worker.html": true
 }

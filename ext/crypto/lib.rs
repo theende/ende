@@ -410,6 +410,16 @@ pub(crate) fn sign_key_sync(
               CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
               _ => return Err(CryptoError::UnsupportedAlgorithm),
             };
+            // (Ende only.) P-384 field size is 48 bytes; bits2field requires
+            // at least half that (24 bytes), so a SHA-1 digest is left-padded
+            // like the P-521 case below.
+            let prehash = if prehash.len() < 24 {
+              let mut padded = vec![0u8; 24 - prehash.len()];
+              padded.extend_from_slice(&prehash);
+              padded
+            } else {
+              prehash
+            };
             let signature: P384Signature =
               signing_key.sign_prehash(&prehash)?;
             signature.to_bytes().to_vec()
@@ -669,6 +679,16 @@ pub(crate) fn verify_key_sync(
                   CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
                   CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
                   _ => return Err(CryptoError::UnsupportedAlgorithm),
+                };
+                // (Ende only.) P-384 field size is 48 bytes; bits2field
+                // requires at least half that (24 bytes). Left-pad shorter
+                // hashes (SHA-1) to meet the minimum.
+                let prehash = if prehash.len() < 24 {
+                  let mut padded = vec![0u8; 24 - prehash.len()];
+                  padded.extend_from_slice(&prehash);
+                  padded
+                } else {
+                  prehash
                 };
                 verifying_key.verify_prehash(&prehash, &signature).is_ok()
               }
