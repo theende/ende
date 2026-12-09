@@ -46,6 +46,7 @@ use sha3::Sha3_512;
 use signature::hazmat::PrehashSigner;
 use signature::hazmat::PrehashVerifier;
 
+mod aes_ctr;
 mod algorithm;
 mod crypto;
 mod crypto_key;
@@ -54,6 +55,7 @@ mod digest;
 mod ed25519;
 mod encrypt;
 mod export_key;
+mod gcm;
 mod generate_key;
 mod import_key;
 mod key;

@@ -33,6 +33,7 @@ ende_crypto_provider.workspace = true
 fips203 = { workspace = true, features = ["ml-kem-512", "ml-kem-768", "ml-kem-1024"] }
 fips204.workspace = true
 fips205.workspace = true
+ghash.workspace = true
 hmac.workspace = true
 num-traits.workspace = true
 ocb3.workspace = true

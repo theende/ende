@@ -8,7 +8,6 @@ use aes_gcm::KeyInit;
 use aes_gcm::Nonce;
 use aes_gcm::aead::generic_array::ArrayLength;
 use aes_gcm::aead::generic_array::typenum::U12;
-use aes_gcm::aead::generic_array::typenum::U16;
 use aes_gcm::aes::Aes128;
 use aes_gcm::aes::Aes192;
 use aes_gcm::aes::Aes256;
@@ -23,6 +22,8 @@ use ctr::Ctr128BE;
 use ctr::cipher::StreamCipher;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 
+use crate::aes_ctr;
+use crate::gcm;
 use crate::shared::*;
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
@@ -44,9 +45,6 @@ pub enum DecryptError {
   #[error("invalid length")]
   InvalidLength,
   #[class(type)]
-  #[error("invalid counter length. Currently supported 32/64/128 bits")]
-  InvalidCounterLength,
-  #[class(type)]
   #[error("invalid tag length")]
   InvalidTagLength,
   #[class("DOMExceptionOperationError")]
@@ -67,6 +65,12 @@ pub enum DecryptError {
   #[class("DOMExceptionOperationError")]
   #[error("{0}")]
   Rsa(rsa::Error),
+  #[class("DOMExceptionOperationError")]
+  #[error(transparent)]
+  Gcm(#[from] gcm::GcmError),
+  #[class("DOMExceptionOperationError")]
+  #[error(transparent)]
+  Ctr(#[from] aes_ctr::CtrError),
 }
 
 pub(crate) fn decrypt_rsa_oaep(
@@ -211,6 +215,10 @@ pub(crate) fn decrypt_aes_ctr(
   data: &[u8],
 ) -> Result<Vec<u8>, DecryptError> {
   let key = key.as_secret_key()?;
+  // (Ende only.) Data that would repeat a counter block is rejected (NIST
+  // SP 800-38A Appendix B), and counter lengths other than 32, 64 and 128
+  // bits use `crate::aes_ctr`.
+  aes_ctr::check_lengths(ctr_length, data.len())?;
 
   match ctr_length {
     32 => match key_length {
@@ -231,7 +239,34 @@ pub(crate) fn decrypt_aes_ctr(
       256 => decrypt_aes_ctr_gen::<Ctr128BE<aes::Aes256>>(key, counter, data),
       _ => Err(DecryptError::InvalidLength),
     },
-    _ => Err(DecryptError::InvalidCounterLength),
+    _ => {
+      let counter: &[u8; 16] = counter
+        .try_into()
+        .map_err(|_| DecryptError::InvalidKeyOrIv)?;
+      let mut plaintext = data.to_vec();
+      match key_length {
+        128 => aes_ctr::apply_keystream(
+          &aes_key::<Aes128>(key)?,
+          counter,
+          ctr_length,
+          &mut plaintext,
+        )?,
+        192 => aes_ctr::apply_keystream(
+          &aes_key::<Aes192>(key)?,
+          counter,
+          ctr_length,
+          &mut plaintext,
+        )?,
+        256 => aes_ctr::apply_keystream(
+          &aes_key::<Aes256>(key)?,
+          counter,
+          ctr_length,
+          &mut plaintext,
+        )?,
+        _ => return Err(DecryptError::InvalidLength),
+      }
+      Ok(plaintext)
+    }
   }
 }
 
@@ -246,42 +281,45 @@ pub(crate) fn decrypt_aes_gcm(
   let key = key.as_secret_key()?;
   let additional_data = additional_data.unwrap_or_default();
 
-  // The `aes_gcm` crate only supports 128 bits tag length.
-  //
-  // Note that encryption won't fail, it instead truncates the tag
-  // to the specified tag length as specified in the spec.
-  if tag_length != 128 {
-    return Err(DecryptError::InvalidTagLength);
-  }
-
   let sep = data.len() - (tag_length / 8);
   let tag = &data[sep..];
 
   // The actual ciphertext, called plaintext because it is reused in place.
   let mut plaintext = data[..sep].to_vec();
 
-  // Fixed 96-bit or 128-bit nonce
-  match iv.len() {
-    12 => decrypt_aes_gcm_gen::<U12>(
+  // (Ende only.) The `aes-gcm` crate takes the common 96-bit IV and 128-bit
+  // tag; `crate::gcm` takes every other IV length and truncated tags, which
+  // upstream Deno rejects.
+  if iv.len() == 12 && tag_length == 128 {
+    decrypt_aes_gcm_gen::<U12>(
       key,
       tag.into(),
       &iv,
       length,
       additional_data,
       &mut plaintext,
-    )?,
-    16 => decrypt_aes_gcm_gen::<U16>(
-      key,
-      tag.into(),
-      &iv,
-      length,
-      additional_data,
-      &mut plaintext,
-    )?,
-    _ => return Err(DecryptError::InvalidIvLength),
+    )?;
+  } else {
+    let aad = additional_data.as_slice();
+    match length {
+      128 => {
+        gcm::open(&aes_key::<Aes128>(key)?, &iv, aad, &mut plaintext, tag)?
+      }
+      192 => {
+        gcm::open(&aes_key::<Aes192>(key)?, &iv, aad, &mut plaintext, tag)?
+      }
+      256 => {
+        gcm::open(&aes_key::<Aes256>(key)?, &iv, aad, &mut plaintext, tag)?
+      }
+      _ => return Err(DecryptError::InvalidLength),
+    }
   }
 
   Ok(plaintext)
+}
+
+fn aes_key<B: KeyInit>(key: &[u8]) -> Result<B, DecryptError> {
+  B::new_from_slice(key).map_err(|_| DecryptError::Failed)
 }
 
 pub(crate) fn decrypt_chacha20_poly1305(

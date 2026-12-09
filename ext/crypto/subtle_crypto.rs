@@ -741,15 +741,31 @@ fn supports_params_valid<'s>(
         }
         true
       }
-      "AES-GCM" | "AES-OCB" => {
+      // (Ende only.) AES-GCM takes any non-empty IV and only the NIST SP
+      // 800-38D general-use tag lengths; see `subtle_encrypt::run`.
+      "AES-GCM" => {
         if let Some(n) = read_buffer_source_byte_length(scope, obj, b"iv")
-          && n != 12
-          && n != 16
+          && n == 0
         {
           return false;
         }
         if let Some(l) = read_u32_member(scope, obj, b"tagLength")
-          && !matches!(l, 32 | 64 | 96 | 104 | 112 | 120 | 128)
+          && !matches!(l, 96 | 104 | 112 | 120 | 128)
+        {
+          return false;
+        }
+        true
+      }
+      // Mirrors the AES-OCB encrypt checks: a 6- to 15-byte nonce (the
+      // `ocb3` crate's range) and a 64-, 96- or 128-bit tag.
+      "AES-OCB" => {
+        if let Some(n) = read_buffer_source_byte_length(scope, obj, b"iv")
+          && !(6..=15).contains(&n)
+        {
+          return false;
+        }
+        if let Some(l) = read_u32_member(scope, obj, b"tagLength")
+          && !matches!(l, 64 | 96 | 128)
         {
           return false;
         }

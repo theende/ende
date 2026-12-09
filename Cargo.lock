@@ -3163,6 +3163,7 @@ dependencies = [
  "fips203",
  "fips204",
  "fips205",
+ "ghash",
  "hmac",
  "num-traits",
  "ocb3",

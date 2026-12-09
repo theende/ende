@@ -9,7 +9,6 @@ use aes_gcm::KeyInit;
 use aes_gcm::Nonce;
 use aes_gcm::aead::generic_array::ArrayLength;
 use aes_gcm::aead::generic_array::typenum::U12;
-use aes_gcm::aead::generic_array::typenum::U16;
 use aes_gcm::aes::Aes128;
 use aes_gcm::aes::Aes192;
 use aes_gcm::aes::Aes256;
@@ -24,6 +23,8 @@ use ctr::Ctr128BE;
 use rand::rngs::OsRng;
 use rsa::pkcs1::DecodeRsaPublicKey;
 
+use crate::aes_ctr;
+use crate::gcm;
 use crate::shared::*;
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
@@ -53,15 +54,18 @@ pub enum EncryptError {
   #[class(type)]
   #[error("invalid ChaCha20-Poly1305 key length: expected 32 bytes")]
   InvalidChaChaKeyLength,
-  #[class(type)]
-  #[error("invalid counter length. Currently supported 32/64/128 bits")]
-  InvalidCounterLength,
   #[class("DOMExceptionOperationError")]
   #[error("tried to encrypt too much data")]
   TooMuchData,
   #[class("DOMExceptionOperationError")]
   #[error("Encryption failed")]
   Failed,
+  #[class("DOMExceptionOperationError")]
+  #[error(transparent)]
+  Gcm(#[from] gcm::GcmError),
+  #[class("DOMExceptionOperationError")]
+  #[error(transparent)]
+  Ctr(#[from] aes_ctr::CtrError),
 }
 
 pub(crate) fn encrypt_rsa_oaep(
@@ -166,23 +170,24 @@ pub(crate) fn encrypt_aes_gcm(
   let additional_data = additional_data.unwrap_or_default();
 
   let mut ciphertext = data.to_vec();
-  // Fixed 96-bit OR 128-bit nonce
-  let tag = match iv.len() {
-    12 => encrypt_aes_gcm_general::<U12>(
+  // (Ende only.) The `aes-gcm` crate takes the common 96-bit IV and 128-bit
+  // tag; `crate::gcm` takes every other IV and tag length.
+  let tag = if iv.len() == 12 && tag_length == 128 {
+    encrypt_aes_gcm_general::<U12>(
       key,
       iv,
       length,
       &mut ciphertext,
       additional_data,
-    )?,
-    16 => encrypt_aes_gcm_general::<U16>(
-      key,
-      iv,
-      length,
-      &mut ciphertext,
-      additional_data,
-    )?,
-    _ => return Err(EncryptError::InvalidIvLength),
+    )?
+  } else {
+    let (iv, aad) = (iv.as_slice(), additional_data.as_slice());
+    match length {
+      128 => gcm::seal(&aes_key::<Aes128>(key)?, iv, aad, &mut ciphertext)?,
+      192 => gcm::seal(&aes_key::<Aes192>(key)?, iv, aad, &mut ciphertext)?,
+      256 => gcm::seal(&aes_key::<Aes256>(key)?, iv, aad, &mut ciphertext)?,
+      _ => return Err(EncryptError::InvalidLength),
+    }
   };
 
   // Truncated tag to the specified tag length.
@@ -193,6 +198,10 @@ pub(crate) fn encrypt_aes_gcm(
   ciphertext.extend_from_slice(tag);
 
   Ok(ciphertext)
+}
+
+fn aes_key<B: KeyInit>(key: &[u8]) -> Result<B, EncryptError> {
+  B::new_from_slice(key).map_err(|_| EncryptError::Failed)
 }
 
 pub(crate) fn encrypt_aes_ocb(
@@ -366,6 +375,10 @@ pub(crate) fn encrypt_aes_ctr(
   data: &[u8],
 ) -> Result<Vec<u8>, EncryptError> {
   let key = key.as_secret_key()?;
+  // (Ende only.) Data that would repeat a counter block is rejected (NIST
+  // SP 800-38A Appendix B), and counter lengths other than 32, 64 and 128
+  // bits use `crate::aes_ctr`.
+  aes_ctr::check_lengths(ctr_length, data.len())?;
 
   match ctr_length {
     32 => match key_length {
@@ -386,6 +399,33 @@ pub(crate) fn encrypt_aes_ctr(
       256 => encrypt_aes_ctr_gen::<Ctr128BE<aes::Aes256>>(key, counter, data),
       _ => Err(EncryptError::InvalidLength),
     },
-    _ => Err(EncryptError::InvalidCounterLength),
+    _ => {
+      let counter: &[u8; 16] = counter
+        .try_into()
+        .map_err(|_| EncryptError::InvalidKeyOrIv)?;
+      let mut ciphertext = data.to_vec();
+      match key_length {
+        128 => aes_ctr::apply_keystream(
+          &aes_key::<Aes128>(key)?,
+          counter,
+          ctr_length,
+          &mut ciphertext,
+        )?,
+        192 => aes_ctr::apply_keystream(
+          &aes_key::<Aes192>(key)?,
+          counter,
+          ctr_length,
+          &mut ciphertext,
+        )?,
+        256 => aes_ctr::apply_keystream(
+          &aes_key::<Aes256>(key)?,
+          counter,
+          ctr_length,
+          &mut ciphertext,
+        )?,
+        _ => return Err(EncryptError::InvalidLength),
+      }
+      Ok(ciphertext)
+    }
   }
 }

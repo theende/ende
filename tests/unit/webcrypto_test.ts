@@ -924,6 +924,119 @@ Deno.test(async function testAesCtrEncryptDecrypt() {
   }
 });
 
+// AES-CTR with counter lengths other than 32, 64 and 128 bits. Expected
+// values: counter blocks built independently (BigInt, rightmost `length`
+// bits incremented mod 2^length per NIST SP 800-38A B.1), each block
+// AES-128-ECB-encrypted with OpenSSL 3 (Node.js), XORed with the plaintext.
+// Every vector wraps the counter within the data.
+const aesCtrKey = "2b7e151628aed2a6abf7158809cf4f3c";
+const aesCtrVectors = [
+  {
+    length: 4,
+    counter: "f0f1f2f3f4f5f6f7f8f9fafbfcfdfefe",
+    ciphertext:
+      "688510645b6ac71931cde70126ac1307fc9dcd608c756aa7eacb0c6ef683bffb" +
+      "c0e63d0d18efcab68073d3f970942d2584ebdde2549481fe7debbb10ab52d44c" +
+      "1c9c7d54f0ea1c1b37f0d3",
+  },
+  {
+    length: 9,
+    counter: "f0f1f2f3f4f5f6f7f8f9fafbfcfda7fe",
+    ciphertext:
+      "a9796e90bcff5d80184e46df1c2292076f5c6d789647fb51c3a7f4a0ab0d6ea9" +
+      "09ed6525195511c17a6069869c456b8c2d5891b777f7f17676e014d8539da097" +
+      "dbee8872c6d402068d60e2",
+  },
+  {
+    length: 64,
+    counter: "f0f1f2f3f4f5f6f7ffffffffffffffff",
+    ciphertext:
+      "712f93100e0bc0dfa474b89c0cec28961c3ea9a54ecc713d01e7e72e87ee551d" +
+      "8f8ebed1cefc4b14c88cebfd65ac9ee11311923fa03e776ece5afeedb35478dd" +
+      "9956eb37d05ff6d3731aee",
+  },
+  {
+    length: 127,
+    counter: "ffffffffffffffffffffffffffffffff",
+    ciphertext:
+      "8af3840246f280f3013976113373a4a3e6d60cfed7cc8da69bd241960975f819" +
+      "13f5b7323e6e1b10e45fd8b71fb5a7607137ee72ae33ed23a5eb11c06402c0d1" +
+      "a2861dee570a245ada6a95",
+  },
+];
+
+async function importAesCtrKey(): Promise<CryptoKey> {
+  return await crypto.subtle.importKey(
+    "raw",
+    decodeHex(aesCtrKey),
+    "AES-CTR",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+// (Ende only.) Upstream Deno supports only 32-, 64- and 128-bit counters.
+Deno.test(async function aesCtrKnownAnswerAnyCounterLength() {
+  const key = await importAesCtrKey();
+  const plaintext = new Uint8Array(75).map((_, i) => i);
+  for (const vector of aesCtrVectors) {
+    const params = {
+      name: "AES-CTR",
+      counter: decodeHex(vector.counter),
+      length: vector.length,
+    };
+    const expected = decodeHex(vector.ciphertext);
+    const encrypted = await crypto.subtle.encrypt(params, key, plaintext);
+    assertEquals(new Uint8Array(encrypted), expected);
+    const decrypted = await crypto.subtle.decrypt(params, key, expected);
+    assertEquals(new Uint8Array(decrypted), plaintext);
+  }
+});
+
+// (Ende only.) NIST SP 800-38A Appendix B: counter blocks must not repeat
+// within a message, which the standard incrementing function guarantees
+// only for at most 2^length blocks.
+Deno.test(async function aesCtrRejectsRepeatedCounterBlocks() {
+  const key = await importAesCtrKey();
+  const counter = decodeHex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfefe");
+  for (const [length, blocks] of [[1, 2], [4, 16], [9, 512]]) {
+    const params = { name: "AES-CTR", counter, length };
+    // Exactly 2^length blocks, the last one partial, is allowed.
+    const fits = new Uint8Array(blocks * 16 - 1);
+    await crypto.subtle.encrypt(params, key, fits);
+    await crypto.subtle.decrypt(params, key, fits);
+    const tooLong = new Uint8Array(blocks * 16 + 1);
+    const encryptErr = await assertRejects(
+      () => crypto.subtle.encrypt(params, key, tooLong),
+      DOMException,
+    );
+    assertEquals(encryptErr.name, "OperationError");
+    const decryptErr = await assertRejects(
+      () => crypto.subtle.decrypt(params, key, tooLong),
+      DOMException,
+    );
+    assertEquals(decryptErr.name, "OperationError");
+  }
+});
+
+Deno.test(async function aesCtrRejectsZeroAndOverlongCounterLength() {
+  const key = await importAesCtrKey();
+  const counter = new Uint8Array(16);
+  for (const length of [0, 129]) {
+    const params = { name: "AES-CTR", counter, length };
+    const encryptErr = await assertRejects(
+      () => crypto.subtle.encrypt(params, key, new Uint8Array(16)),
+      DOMException,
+    );
+    assertEquals(encryptErr.name, "OperationError");
+    const decryptErr = await assertRejects(
+      () => crypto.subtle.decrypt(params, key, new Uint8Array(16)),
+      DOMException,
+    );
+    assertEquals(decryptErr.name, "OperationError");
+  }
+});
+
 Deno.test(async function testECDH() {
   for (const keySize of [256, 384]) {
     const keyPair = await crypto.subtle.generateKey(
@@ -2058,21 +2171,203 @@ Deno.test(async function testAesGcmTagLength() {
 
   const iv = crypto.getRandomValues(new Uint8Array(12));
 
-  // encrypt won't fail, it will simply truncate the tag
-  // as expected.
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, tagLength: 96 },
     key,
     new Uint8Array(32),
   );
+  assertEquals(encrypted.byteLength, 32 + 12);
 
-  await assertRejects(async () => {
-    await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv, tagLength: 96 },
-      key,
-      encrypted,
+  // (Ende only.) Upstream Deno rejects any tag shorter than 128 bits on
+  // decrypt; Ende verifies the truncated tag.
+  const decrypted = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, tagLength: 96 },
+    key,
+    encrypted,
+  );
+  assertEquals(new Uint8Array(decrypted), new Uint8Array(32));
+});
+
+// McGrew & Viega, "The Galois/Counter Mode of Operation (GCM)", Test Cases
+// 4-6 (AES-128): the same key, plaintext and AAD under a 96-bit, 64-bit and
+// 480-bit IV. Cross-checked against OpenSSL 3 (Node.js `createCipheriv`).
+const gcmSpecKey = "feffe9928665731c6d6a8f9467308308";
+const gcmSpecPlaintext =
+  "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72" +
+  "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39";
+const gcmSpecAad = "feedfacedeadbeeffeedfacedeadbeefabaddad2";
+const gcmSpecVectors = [
+  {
+    iv: "cafebabefacedbaddecaf888",
+    ciphertext:
+      "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" +
+      "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+    tag: "5bc94fbc3221a5db94fae95ae7121a47",
+  },
+  {
+    iv: "cafebabefacedbad",
+    ciphertext:
+      "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423" +
+      "73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598",
+    tag: "3612d2e79e3b0785561be14aaca2fccb",
+  },
+  {
+    iv: "9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728" +
+      "c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b",
+    ciphertext:
+      "8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca7" +
+      "01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5",
+    tag: "619cc5aefffe0bfa462af43c1699d050",
+  },
+];
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+}
+
+async function importGcmSpecKey(): Promise<CryptoKey> {
+  return await crypto.subtle.importKey(
+    "raw",
+    decodeHex(gcmSpecKey),
+    "AES-GCM",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+// (Ende only.) Upstream Deno supports only 96- and 128-bit IVs; any other
+// length uses GHASH to derive the pre-counter block (NIST SP 800-38D 7.1).
+Deno.test(async function aesGcmKnownAnswerAnyIvLength() {
+  const key = await importGcmSpecKey();
+  const plaintext = decodeHex(gcmSpecPlaintext);
+  for (const vector of gcmSpecVectors) {
+    for (const tagLength of [128, 120, 112, 104, 96]) {
+      const params = {
+        name: "AES-GCM",
+        iv: decodeHex(vector.iv),
+        additionalData: decodeHex(gcmSpecAad),
+        tagLength,
+      };
+      const expected = concatBytes(
+        decodeHex(vector.ciphertext),
+        decodeHex(vector.tag).subarray(0, tagLength / 8),
+      );
+      const encrypted = await crypto.subtle.encrypt(params, key, plaintext);
+      assertEquals(new Uint8Array(encrypted), expected);
+      const decrypted = await crypto.subtle.decrypt(params, key, expected);
+      assertEquals(new Uint8Array(decrypted), plaintext);
+    }
+  }
+});
+
+Deno.test(async function aesGcmRejectsAlteredTruncatedTag() {
+  const key = await importGcmSpecKey();
+  for (const vector of gcmSpecVectors) {
+    for (const tagLength of [128, 96]) {
+      const data = concatBytes(
+        decodeHex(vector.ciphertext),
+        decodeHex(vector.tag).subarray(0, tagLength / 8),
+      );
+      data[data.length - 1] ^= 1;
+      const err = await assertRejects(
+        () =>
+          crypto.subtle.decrypt(
+            {
+              name: "AES-GCM",
+              iv: decodeHex(vector.iv),
+              additionalData: decodeHex(gcmSpecAad),
+              tagLength,
+            },
+            key,
+            data,
+          ),
+        DOMException,
+      );
+      assertEquals(err.name, "OperationError");
+    }
+  }
+});
+
+// (Ende only.) WebCrypto allows 32- and 64-bit GCM tags; Ende follows NIST
+// SP 800-38D 5.2.1.2 and Appendix C, which reserve them for applications
+// that bound the input length and the number of failed tag checks.
+Deno.test(async function aesGcmRejectsShortAndInvalidTagLengths() {
+  const key = await importGcmSpecKey();
+  const iv = decodeHex(gcmSpecVectors[0].iv);
+  for (const tagLength of [32, 64, 0, 17, 136]) {
+    const params = { name: "AES-GCM", iv, tagLength };
+    const encryptErr = await assertRejects(
+      () => crypto.subtle.encrypt(params, key, new Uint8Array(16)),
+      DOMException,
     );
-  });
+    assertEquals(encryptErr.name, "OperationError");
+    const decryptErr = await assertRejects(
+      () => crypto.subtle.decrypt(params, key, new Uint8Array(32)),
+      DOMException,
+    );
+    assertEquals(decryptErr.name, "OperationError");
+  }
+});
+
+// NIST SP 800-38D 5.2.1.1 requires 1 <= len(IV).
+Deno.test(async function aesGcmRejectsEmptyIv() {
+  const key = await importGcmSpecKey();
+  const params = { name: "AES-GCM", iv: new Uint8Array(0) };
+  const encryptErr = await assertRejects(
+    () => crypto.subtle.encrypt(params, key, new Uint8Array(16)),
+    DOMException,
+  );
+  assertEquals(encryptErr.name, "OperationError");
+  const decryptErr = await assertRejects(
+    () => crypto.subtle.decrypt(params, key, new Uint8Array(32)),
+    DOMException,
+  );
+  assertEquals(decryptErr.name, "OperationError");
+});
+
+Deno.test(async function aesGcmWrapKeyAnyIvAndTagLength() {
+  const wrappingKey = await crypto.subtle.importKey(
+    "raw",
+    decodeHex(gcmSpecKey),
+    "AES-GCM",
+    false,
+    ["wrapKey", "unwrapKey"],
+  );
+  const keyBytes = decodeHex("000102030405060708090a0b0c0d0e0f");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    "AES-CBC",
+    true,
+    ["encrypt"],
+  );
+  const params = {
+    name: "AES-GCM",
+    iv: decodeHex("cafebabefacedbad"),
+    tagLength: 112,
+  };
+  // OpenSSL 3 (Node.js `createCipheriv`) with the same key, IV and tag size.
+  const expected = decodeHex(
+    "b8050b6ad48793a8da2ff6d101d26fc0e18442d908307afc033a354f6235",
+  );
+  const wrapped = await crypto.subtle.wrapKey("raw", key, wrappingKey, params);
+  assertEquals(new Uint8Array(wrapped), expected);
+  const unwrapped = await crypto.subtle.unwrapKey(
+    "raw",
+    expected,
+    wrappingKey,
+    params,
+    "AES-CBC",
+    true,
+    ["encrypt"],
+  );
+  assertEquals(
+    new Uint8Array(await crypto.subtle.exportKey("raw", unwrapped)),
+    keyBytes,
+  );
 });
 
 Deno.test(async function ecPrivateKeyMaterialExportSpki() {
@@ -4392,6 +4687,74 @@ Deno.test(function subtleCryptoSupportsCaseInsensitive() {
   assert(supports("digest", "sha-256"));
   assert(supports("generateKey", "ml-dsa-65"));
   assert(supports("encapsulateBits", "ml-kem-768"));
+});
+
+// (Ende only.) `supports` mirrors the AES-GCM encrypt checks: any non-empty
+// IV, and only the NIST SP 800-38D general-use tag lengths (96-128 bits).
+Deno.test(function subtleCryptoSupportsAesGcmIvAndTagLength() {
+  for (const ivLength of [1, 8, 12, 16, 32, 60]) {
+    assert(
+      supports("encrypt", { name: "AES-GCM", iv: new Uint8Array(ivLength) }),
+    );
+  }
+  assertEquals(
+    supports("encrypt", { name: "AES-GCM", iv: new Uint8Array(0) }),
+    false,
+  );
+  for (const tagLength of [96, 104, 112, 120, 128]) {
+    assert(
+      supports("decrypt", {
+        name: "AES-GCM",
+        iv: new Uint8Array(12),
+        tagLength,
+      }),
+    );
+  }
+  for (const tagLength of [32, 64, 17]) {
+    assertEquals(
+      supports("decrypt", {
+        name: "AES-GCM",
+        iv: new Uint8Array(12),
+        tagLength,
+      }),
+      false,
+    );
+  }
+});
+
+// `supports` reports exactly what the AES-OCB operation accepts: a 6- to
+// 15-byte nonce and a 64-, 96- or 128-bit tag.
+Deno.test(function subtleCryptoSupportsAesOcbIvAndTagLength() {
+  for (const ivLength of [6, 12, 15]) {
+    assert(
+      supports("encrypt", { name: "AES-OCB", iv: new Uint8Array(ivLength) }),
+    );
+  }
+  for (const ivLength of [0, 5, 16]) {
+    assertEquals(
+      supports("encrypt", { name: "AES-OCB", iv: new Uint8Array(ivLength) }),
+      false,
+    );
+  }
+  for (const tagLength of [64, 96, 128]) {
+    assert(
+      supports("decrypt", {
+        name: "AES-OCB",
+        iv: new Uint8Array(12),
+        tagLength,
+      }),
+    );
+  }
+  for (const tagLength of [32, 104, 120]) {
+    assertEquals(
+      supports("decrypt", {
+        name: "AES-OCB",
+        iv: new Uint8Array(12),
+        tagLength,
+      }),
+      false,
+    );
+  }
 });
 
 Deno.test(function subtleCryptoSupportsWrapUnwrap() {

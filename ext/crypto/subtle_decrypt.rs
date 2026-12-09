@@ -491,9 +491,11 @@ pub fn run(
       additional_data,
       tag_length,
     } => {
+      // (Ende only.) 32- and 64-bit tags are rejected per NIST SP 800-38D
+      // 5.2.1.2 and Appendix C; see `subtle_encrypt::run`.
       let tag_length = match tag_length {
         None => 128u32,
-        Some(t) if [32, 64, 96, 104, 112, 120, 128].contains(&t) => t,
+        Some(t) if [96, 104, 112, 120, 128].contains(&t) => t,
         Some(t) => {
           return Err(op_error(format!("Invalid tag length: {t}")));
         }
@@ -501,12 +503,8 @@ pub fn run(
       if data.len() < (tag_length / 8) as usize {
         return Err(op_error("The provided data is too small".to_string()));
       }
-      let iv_len = iv.len();
-      if iv_len != 12 && iv_len != 16 {
-        return Err(not_supported(
-          "Initialization vector length not supported".to_string(),
-        ));
-      }
+      // The IV length (1 to 2^64 - 1 bits, SP 800-38D 5.2.1.1) is checked
+      // in `crate::gcm`, which takes any length in range.
       let key_length = key.algorithm_length.ok_or_else(|| {
         op_error("AES-GCM key is missing 'length'".to_string())
       })?;
@@ -597,10 +595,6 @@ fn invalid_access(msg: String) -> CryptoError {
 
 fn op_error(msg: String) -> CryptoError {
   CryptoError::Other(JsErrorBox::new("DOMExceptionOperationError", msg))
-}
-
-fn not_supported(msg: String) -> CryptoError {
-  CryptoError::Other(JsErrorBox::new("DOMExceptionNotSupportedError", msg))
 }
 
 fn decrypt_error_to_crypto(e: decrypt::DecryptError) -> CryptoError {

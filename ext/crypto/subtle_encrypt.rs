@@ -551,24 +551,20 @@ pub fn run(
       if data.len() > ((1u64 << 39) - 256) as usize {
         return Err(op_error("Plaintext too large".to_string()));
       }
-      // Spec order: validate `tagLength` before `iv` length so a bad
-      // tag length combined with an unsupported IV length rejects with
-      // the `OperationError` WebCrypto requires (WPT
-      // `aes_gcm_256_iv` "illegal tag length" subtests). Mirrors the
-      // decrypt path.
+      // (Ende only.) WebCrypto also allows 32- and 64-bit tags. NIST SP
+      // 800-38D 5.2.1.2 and Appendix C allow them only where the
+      // application bounds the input length and the number of failed tag
+      // checks per key, which a general API can't enforce, so Ende rejects
+      // them like any other invalid length.
       let tag_length = match tag_length {
         None => 128u32,
-        Some(t) if [32, 64, 96, 104, 112, 120, 128].contains(&t) => t,
+        Some(t) if [96, 104, 112, 120, 128].contains(&t) => t,
         Some(t) => {
           return Err(op_error(format!("Invalid tag length: {t}")));
         }
       };
-      let iv_len = iv.len();
-      if iv_len != 12 && iv_len != 16 {
-        return Err(not_supported(
-          "Initialization vector length not supported".to_string(),
-        ));
-      }
+      // The IV length (1 to 2^64 - 1 bits, SP 800-38D 5.2.1.1) is checked
+      // in `crate::gcm`, which takes any length in range.
       let key_length = key.algorithm_length.ok_or_else(|| {
         op_error("AES-GCM key is missing 'length'".to_string())
       })?;
@@ -664,10 +660,6 @@ fn invalid_access(msg: String) -> CryptoError {
 
 fn op_error(msg: String) -> CryptoError {
   CryptoError::Other(JsErrorBox::new("DOMExceptionOperationError", msg))
-}
-
-fn not_supported(msg: String) -> CryptoError {
-  CryptoError::Other(JsErrorBox::new("DOMExceptionNotSupportedError", msg))
 }
 
 fn encrypt_error_to_crypto(e: encrypt::EncryptError) -> CryptoError {
