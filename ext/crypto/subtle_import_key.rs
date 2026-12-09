@@ -252,15 +252,63 @@ impl ImportKeyData {
   }
 }
 
-/// Dispatcher entry point for `SubtleCrypto.importKey()`.
-pub fn run<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+/// A secret key that passed the import step, before it becomes a
+/// `CryptoKey`. Building the key can't fail, so an async op (`deriveKey`)
+/// can run the import step in its op body, where errors keep their class,
+/// and build the key when it converts its result.
+pub struct SecretKeyParts {
+  extractable: bool,
+  usages: Vec<String>,
+  algorithm: AlgorithmDict,
+  data: RawKeyData,
+}
+
+impl SecretKeyParts {
+  pub fn into_crypto_key<'s>(
+    self,
+    scope: &mut v8::PinScope<'s, '_>,
+  ) -> v8::Local<'s, v8::Object> {
+    let usages: Vec<&str> = self.usages.iter().map(String::as_str).collect();
+    make_crypto_key(
+      scope,
+      CryptoKeyType::Secret,
+      self.extractable,
+      &usages,
+      self.algorithm,
+      self.data,
+    )
+  }
+}
+
+/// The import step for "raw-secret" key bytes, with no JS scope. Used by
+/// `deriveKey`, whose derived key type always names a secret-key algorithm
+/// (one with "get key length").
+pub fn import_raw_secret(
+  algorithm: &ImportAlgorithm,
+  data: Vec<u8>,
+  extractable: bool,
+  usages: &[String],
+) -> Result<SecretKeyParts, CryptoError> {
+  import_secret(
+    None,
+    KeyFormat::RawSecret,
+    algorithm,
+    ImportKeyData::Buffer(data),
+    extractable,
+    usages,
+  )
+}
+
+/// The import step of the secret-key algorithms. `scope` is only needed to
+/// read a JWK.
+fn import_secret(
+  scope: Option<&mut v8::PinScope<'_, '_>>,
   format: KeyFormat,
   algorithm: &ImportAlgorithm,
   key_data: ImportKeyData,
   extractable: bool,
   usages: &[String],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+) -> Result<SecretKeyParts, CryptoError> {
   let name = algorithm.name.as_str();
   match name {
     "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-OCB" => import_key_aes(
@@ -303,7 +351,45 @@ pub fn run<'s>(
       usages,
     ),
     "HKDF" | "PBKDF2" | "Argon2i" | "Argon2d" | "Argon2id" => {
-      import_key_kdf(scope, name, format, key_data, extractable, usages)
+      import_key_kdf(name, format, key_data, extractable, usages)
+    }
+    other => Err(not_supported(format!(
+      "Unrecognized secret key algorithm: {other}"
+    ))),
+  }
+}
+
+/// The scope to read a JWK with. Only `import_raw_secret` passes no scope,
+/// and it never passes a JWK.
+fn jwk_scope<'a, 's, 'i>(
+  scope: Option<&'a mut v8::PinScope<'s, 'i>>,
+) -> Result<&'a mut v8::PinScope<'s, 'i>, CryptoError> {
+  scope.ok_or_else(|| not_supported("JWK import needs a scope".into()))
+}
+
+/// Dispatcher entry point for `SubtleCrypto.importKey()`.
+pub fn run<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  format: KeyFormat,
+  algorithm: &ImportAlgorithm,
+  key_data: ImportKeyData,
+  extractable: bool,
+  usages: &[String],
+) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+  let name = algorithm.name.as_str();
+  match name {
+    "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-OCB" | "AES-KW"
+    | "ChaCha20-Poly1305" | "HMAC" | "KMAC128" | "KMAC256" | "HKDF"
+    | "PBKDF2" | "Argon2i" | "Argon2d" | "Argon2id" => {
+      let parts = import_secret(
+        Some(&mut *scope),
+        format,
+        algorithm,
+        key_data,
+        extractable,
+        usages,
+      )?;
+      Ok(parts.into_crypto_key(scope))
     }
     "Ed25519" => import_key_okp(
       scope,
@@ -1630,16 +1716,22 @@ fn import_key_okp<'s>(
   }
 }
 
-fn import_key_aes<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+fn import_key_aes(
+  scope: Option<&mut v8::PinScope<'_, '_>>,
   algorithm_name: &str,
   format: KeyFormat,
   key_data: ImportKeyData,
   extractable: bool,
   usages: &[String],
   supported_usages: &[&str],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+) -> Result<SecretKeyParts, CryptoError> {
   check_usages_subset(usages, supported_usages)?;
+  // (Ende only.) Modern-algos draft 3.1.1 makes "raw" an alias of
+  // "raw-secret" only for the algorithms in WebCrypto itself; AES-OCB
+  // (10.4.4) lists "raw-secret" and "jwk".
+  if algorithm_name == "AES-OCB" && matches!(format, KeyFormat::Raw) {
+    return Err(not_supported("AES-OCB has no \"raw\" format".into()));
+  }
   let data = match (format, key_data) {
     (KeyFormat::Raw, ImportKeyData::Buffer(b))
     | (KeyFormat::RawSecret, ImportKeyData::Buffer(b)) => {
@@ -1650,6 +1742,7 @@ fn import_key_aes<'s>(
       b
     }
     (KeyFormat::Jwk, ImportKeyData::Jwk(jwk_g)) => {
+      let scope = jwk_scope(scope)?;
       let jwk_l = v8::Local::new(scope, &jwk_g);
       validate_jwk_oct(scope, jwk_l, "enc", usages, extractable)?;
       let bytes = read_jwk_b64_field(scope, jwk_l, b"k").ok_or_else(|| {
@@ -1669,23 +1762,21 @@ fn import_key_aes<'s>(
   };
   let bits = (data.len() * 8) as u32;
   let allowed_usages: Vec<&str> = filter_usages(usages, ALL_USAGES);
-  Ok(make_crypto_key(
-    scope,
-    CryptoKeyType::Secret,
+  Ok(SecretKeyParts {
     extractable,
-    &allowed_usages,
-    AlgorithmDict::new(algorithm_name).with_length(bits),
-    RawKeyData::Secret(data.into_boxed_slice()),
-  ))
+    usages: allowed_usages.into_iter().map(str::to_string).collect(),
+    algorithm: AlgorithmDict::new(algorithm_name).with_length(bits),
+    data: RawKeyData::Secret(data.into_boxed_slice()),
+  })
 }
 
-fn import_key_chacha20<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+fn import_key_chacha20(
+  scope: Option<&mut v8::PinScope<'_, '_>>,
   format: KeyFormat,
   key_data: ImportKeyData,
   extractable: bool,
   usages: &[String],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+) -> Result<SecretKeyParts, CryptoError> {
   let supported = &["encrypt", "decrypt", "wrapKey", "unwrapKey"];
   check_usages_subset(usages, supported)?;
   let data = match (format, key_data) {
@@ -1698,6 +1789,7 @@ fn import_key_chacha20<'s>(
       b
     }
     (KeyFormat::Jwk, ImportKeyData::Jwk(jwk_g)) => {
+      let scope = jwk_scope(scope)?;
       let jwk_l = v8::Local::new(scope, &jwk_g);
       validate_jwk_oct(scope, jwk_l, "enc", usages, extractable)?;
       let bytes = read_jwk_b64_field(scope, jwk_l, b"k").ok_or_else(|| {
@@ -1718,25 +1810,23 @@ fn import_key_chacha20<'s>(
     _ => return Err(not_supported("Not implemented".into())),
   };
   let allowed_usages: Vec<&str> = filter_usages(usages, ALL_USAGES);
-  Ok(make_crypto_key(
-    scope,
-    CryptoKeyType::Secret,
+  Ok(SecretKeyParts {
     extractable,
-    &allowed_usages,
-    AlgorithmDict::new("ChaCha20-Poly1305"),
-    RawKeyData::Secret(data.into_boxed_slice()),
-  ))
+    usages: allowed_usages.into_iter().map(str::to_string).collect(),
+    algorithm: AlgorithmDict::new("ChaCha20-Poly1305"),
+    data: RawKeyData::Secret(data.into_boxed_slice()),
+  })
 }
 
-fn import_key_hmac<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+fn import_key_hmac(
+  scope: Option<&mut v8::PinScope<'_, '_>>,
   hash_name: Option<&str>,
   length_override: Option<u32>,
   format: KeyFormat,
   key_data: ImportKeyData,
   extractable: bool,
   usages: &[String],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+) -> Result<SecretKeyParts, CryptoError> {
   check_usages_subset(usages, &["sign", "verify"])?;
   let hash_name = hash_name
     .map(str::to_string)
@@ -1746,6 +1836,7 @@ fn import_key_hmac<'s>(
     (KeyFormat::Raw, ImportKeyData::Buffer(b))
     | (KeyFormat::RawSecret, ImportKeyData::Buffer(b)) => b,
     (KeyFormat::Jwk, ImportKeyData::Jwk(jwk_g)) => {
+      let scope = jwk_scope(scope)?;
       let jwk_l = v8::Local::new(scope, &jwk_g);
       validate_jwk_oct(scope, jwk_l, "sig", usages, extractable)?;
       let bytes = read_jwk_b64_field(scope, jwk_l, b"k").ok_or_else(|| {
@@ -1782,31 +1873,32 @@ fn import_key_hmac<'s>(
     length = override_;
   }
   let allowed_usages: Vec<&str> = filter_usages(usages, ALL_USAGES);
-  Ok(make_crypto_key(
-    scope,
-    CryptoKeyType::Secret,
+  Ok(SecretKeyParts {
     extractable,
-    &allowed_usages,
-    AlgorithmDict::new("HMAC")
+    usages: allowed_usages.into_iter().map(str::to_string).collect(),
+    algorithm: AlgorithmDict::new("HMAC")
       .with_length(length)
       .with_hash(hash_name),
-    RawKeyData::Secret(data.into_boxed_slice()),
-  ))
+    data: RawKeyData::Secret(data.into_boxed_slice()),
+  })
 }
 
-fn import_key_kmac<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+fn import_key_kmac(
+  scope: Option<&mut v8::PinScope<'_, '_>>,
   name: &str,
   length: Option<u32>,
   format: KeyFormat,
   key_data: ImportKeyData,
   extractable: bool,
   usages: &[String],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
+) -> Result<SecretKeyParts, CryptoError> {
   check_usages_subset(usages, &["sign", "verify"])?;
+  // (Ende only.) Draft 16.7.4 lists "raw-secret" and "jwk"; "raw" is a
+  // NotSupportedError.
   let data = match (format, key_data) {
-    (KeyFormat::RawSecret | KeyFormat::Raw, ImportKeyData::Buffer(b)) => b,
+    (KeyFormat::RawSecret, ImportKeyData::Buffer(b)) => b,
     (KeyFormat::Jwk, ImportKeyData::Jwk(jwk_g)) => {
+      let scope = jwk_scope(scope)?;
       let jwk = v8::Local::new(scope, &jwk_g);
       if read_string_member(scope, jwk, b"kty").as_deref() != Some("oct") {
         return Err(data_error("Invalid key type".into()));
@@ -1846,60 +1938,70 @@ fn import_key_kmac<'s>(
     }
     _ => return Err(not_supported("Unsupported key format for KMAC".into())),
   };
+  // Draft 16.7.4: a `length` above the data's length, or at or below the
+  // data's length minus eight, is a DataError. Nothing rejects a length of
+  // 0. (Ende only.) Keys are whole bytes, so a length that isn't a multiple
+  // of 8 is the NotSupportedError the 16.4 note asks of byte-oriented
+  // implementations.
   let data_len_bits = (data.len() * 8) as u32;
   let length = if let Some(length) = length {
-    if length > data_len_bits || length <= data_len_bits.saturating_sub(8) {
+    if length > data_len_bits
+      || i64::from(length) <= i64::from(data_len_bits) - 8
+    {
       return Err(data_error("Invalid KMAC key length".into()));
     }
     length
   } else {
     data_len_bits
   };
-  if length == 0 || !length.is_multiple_of(8) {
-    return Err(data_error("Invalid KMAC key length".into()));
+  if !length.is_multiple_of(8) {
+    return Err(not_supported(
+      "KMAC key length must be a multiple of 8".into(),
+    ));
   }
   let bytes = data[..(length / 8) as usize].to_vec();
   let allowed_usages: Vec<&str> = filter_usages(usages, ALL_USAGES);
-  Ok(make_crypto_key(
-    scope,
-    CryptoKeyType::Secret,
+  Ok(SecretKeyParts {
     extractable,
-    &allowed_usages,
-    AlgorithmDict::new(name).with_length(length),
-    RawKeyData::Secret(bytes.into_boxed_slice()),
-  ))
+    usages: allowed_usages.into_iter().map(str::to_string).collect(),
+    algorithm: AlgorithmDict::new(name).with_length(length),
+    data: RawKeyData::Secret(bytes.into_boxed_slice()),
+  })
 }
 
-fn import_key_kdf<'s>(
-  scope: &mut v8::PinScope<'s, '_>,
+fn import_key_kdf(
   name: &str,
   format: KeyFormat,
   key_data: ImportKeyData,
-  _extractable: bool,
+  extractable: bool,
   usages: &[String],
-) -> Result<v8::Local<'s, v8::Object>, CryptoError> {
-  // 17.4 / 19.4: HKDF and PBKDF2 only accept "raw" / "raw-secret"; "jwk" is
-  // not in the recognized formats.
+) -> Result<SecretKeyParts, CryptoError> {
+  // WebCrypto 33.4.2 / 34.4.2: HKDF and PBKDF2 accept "raw" (and its alias
+  // "raw-secret"); "jwk" is not in the recognized formats. (Ende only.)
+  // Modern-algos 17.4.2: "If format is not "raw-secret", throw a
+  // NotSupportedError" for Argon2, so "raw" is not an alias there.
+  let raw_alias_allowed = matches!(name, "HKDF" | "PBKDF2");
   let data = match (format, key_data) {
-    (KeyFormat::Raw, ImportKeyData::Buffer(b))
-    | (KeyFormat::RawSecret, ImportKeyData::Buffer(b)) => b,
+    (KeyFormat::Raw, ImportKeyData::Buffer(b)) if raw_alias_allowed => b,
+    (KeyFormat::RawSecret, ImportKeyData::Buffer(b)) => b,
     _ => return Err(not_supported("Not implemented".into())),
   };
   check_usages_subset(usages, &["deriveKey", "deriveBits"])?;
+  // (Ende only.) "If extractable is not false, then throw a SyntaxError."
+  // (33.4.2, 34.4.2, 17.4.2). Upstream ignored `extractable`.
+  if extractable {
+    return Err(syntax_error(format!("{name} keys can't be extractable")));
+  }
   if usages.is_empty() {
     return Err(syntax_error("Invalid key usage".into()));
   }
   let allowed_usages: Vec<&str> = filter_usages(usages, ALL_USAGES);
-  // Per spec, HKDF/PBKDF2 imported keys must not be extractable. The JS
-  // caller's `extractable` argument is ignored.
-  Ok(make_crypto_key(
-    scope,
-    CryptoKeyType::Secret,
-    false,
-    &allowed_usages,
-    AlgorithmDict::new(name),
-    RawKeyData::Secret(data.into_boxed_slice()),
-  ))
+  Ok(SecretKeyParts {
+    extractable: false,
+    usages: allowed_usages.into_iter().map(str::to_string).collect(),
+    algorithm: AlgorithmDict::new(name),
+    data: RawKeyData::Secret(data.into_boxed_slice()),
+  })
 }
 
 fn aes_jwk_alg(algorithm_name: &str, bits: usize) -> Option<&'static str> {

@@ -29,6 +29,7 @@ use crate::key::CryptoHash;
 use crate::key::CryptoNamedCurve;
 use crate::shared::ShaHash;
 use crate::subtle_encrypt::extract_name_and_obj;
+use crate::subtle_encrypt::read_optional_u8;
 use crate::subtle_encrypt::v8_str;
 use crate::subtle_key::SubtleKey;
 use crate::subtle_sign::read_optional_buffer_source;
@@ -53,6 +54,7 @@ pub enum SubtleDeriveBitsParams {
     passes: u32,
     parallelism: u32,
     nonce: Vec<u8>,
+    version: Option<u8>,
     secret_value: Option<Vec<u8>>,
     associated_data: Option<Vec<u8>>,
   },
@@ -176,6 +178,8 @@ impl<'a> WebIdlConverter<'a> for SubtleDeriveBitsParams {
           prefix.clone(),
           &context,
         )?;
+        let version =
+          read_optional_u8(scope, obj, "version", prefix.clone(), &context)?;
         let secret_value = read_optional_buffer_source(
           scope,
           obj,
@@ -196,6 +200,7 @@ impl<'a> WebIdlConverter<'a> for SubtleDeriveBitsParams {
           passes,
           parallelism,
           nonce,
+          version,
           secret_value,
           associated_data,
         })
@@ -470,13 +475,24 @@ pub fn run(
       passes,
       parallelism,
       nonce,
+      version,
       secret_value,
       associated_data,
     } => {
+      // Modern-algos 17.4.1: "If length is null, or is less than 32 (4*8),
+      // or is not a multiple of 8, then throw an OperationError. If the
+      // version member of normalizedAlgorithm is present and is not 19
+      // (0x13), then throw an OperationError." The `argon2` crate's
+      // parameter checks below cover the parallelism, memory and passes
+      // steps, which are OperationErrors too.
       let length =
         length_u32.ok_or_else(|| op_error("Invalid length".to_string()))?;
-      if length == 0 || length % 8 != 0 {
+      if length < 32 || !length.is_multiple_of(8) {
         return Err(op_error("Invalid length".to_string()));
+      }
+      // (Ende only.) Upstream ignored `version`.
+      if version.is_some_and(|v| v != 0x13) {
+        return Err(op_error("Argon2 version must be 19 (0x13)".to_string()));
       }
       let mut builder = ParamsBuilder::new();
       builder

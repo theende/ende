@@ -476,7 +476,7 @@ Deno.test("structuredClone CryptoKey", async () => {
     { name: "ECDSA", namedCurve: "P-256" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const ecPrivateClone = structuredClone(ecKeyPair.privateKey);
   const ecPublicClone = structuredClone(ecKeyPair.publicKey);
   assertEquals(ecPrivateClone.type, "private");
@@ -487,7 +487,7 @@ Deno.test("structuredClone CryptoKey", async () => {
     "Ed25519",
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const edClone = structuredClone(edKeyPair.privateKey);
   assertEquals(edClone.type, "private");
   assertEquals(edClone.algorithm.name, "Ed25519");
@@ -497,7 +497,7 @@ Deno.test("structuredClone CryptoKey", async () => {
     "Ed448",
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const ed448Clone = structuredClone(ed448KeyPair.privateKey);
   assertEquals(ed448Clone.type, "private");
   assertEquals(ed448Clone.algorithm.name, "Ed448");

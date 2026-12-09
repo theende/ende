@@ -7,36 +7,6 @@ import {
   assertRejects,
 } from "./test_util.ts";
 
-// deno-lint-ignore no-explicit-any
-type AnyAlg = any;
-// deno-lint-ignore no-explicit-any
-type AnyKey = any;
-
-// Cast over the static `KeyFormat` overloads so we can pass the extended
-// ML-DSA formats (`raw-seed`, `raw-public`).
-const exportKey = (
-  format: string,
-  key: CryptoKey,
-): Promise<ArrayBuffer> =>
-  // deno-lint-ignore no-explicit-any
-  (crypto.subtle.exportKey as any)(format, key);
-
-const importKey = (
-  format: string,
-  data: BufferSource,
-  algorithm: AnyAlg,
-  extractable: boolean,
-  usages: KeyUsage[],
-): Promise<CryptoKey> =>
-  // deno-lint-ignore no-explicit-any
-  (crypto.subtle.importKey as any)(
-    format,
-    data,
-    algorithm,
-    extractable,
-    usages,
-  );
-
 const variants = [
   ["ML-DSA-44", 1312, 2560, 2420],
   ["ML-DSA-65", 1952, 4032, 3309],
@@ -46,10 +16,10 @@ const variants = [
 for (const [name, pubLen, _privLen, sigLen] of variants) {
   Deno.test(`webcrypto ${name} generate/sign/verify`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
     assertEquals(privateKey.type, "private");
     assertEquals(publicKey.type, "public");
@@ -59,11 +29,11 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     assertEquals(publicKey.usages, ["verify"]);
 
     const data = new TextEncoder().encode("hello world");
-    const sig = await crypto.subtle.sign({ name } as AnyAlg, privateKey, data);
+    const sig = await crypto.subtle.sign({ name }, privateKey, data);
     assertEquals(sig.byteLength, sigLen);
 
     const ok = await crypto.subtle.verify(
-      { name } as AnyAlg,
+      { name },
       publicKey,
       sig,
       data,
@@ -73,7 +43,7 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     // Bad signature.
     const bad = new Uint8Array(sig.byteLength);
     const badOk = await crypto.subtle.verify(
-      { name } as AnyAlg,
+      { name },
       publicKey,
       bad,
       data,
@@ -84,7 +54,7 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     const mutated = new Uint8Array(data);
     mutated[0] ^= 1;
     const ok2 = await crypto.subtle.verify(
-      { name } as AnyAlg,
+      { name },
       publicKey,
       sig,
       mutated,
@@ -94,10 +64,10 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
   Deno.test(`webcrypto ${name} sign with empty context`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
     const data = new TextEncoder().encode("ctx payload");
     const sig = await crypto.subtle.sign(
@@ -116,10 +86,10 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
   Deno.test(`webcrypto ${name} sign/verify with context`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     const data = new TextEncoder().encode("payload");
     const context = new Uint8Array([1, 2, 3]);
     const sig = await crypto.subtle.sign(
@@ -139,7 +109,7 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     // The context is bound into the signature: a missing or different
     // context must not verify.
     assert(
-      !await crypto.subtle.verify({ name } as AnyAlg, publicKey, sig, data),
+      !await crypto.subtle.verify({ name }, publicKey, sig, data),
     );
     assert(
       !await crypto.subtle.verify(
@@ -153,10 +123,10 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
   Deno.test(`webcrypto ${name} context longer than 255 bytes`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     const data = new TextEncoder().encode("payload");
     const context = new Uint8Array(256);
     const err = await assertRejects(
@@ -164,28 +134,32 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
       DOMException,
     );
     assertEquals(err.name, "OperationError");
-    const sig = await crypto.subtle.sign({ name } as AnyAlg, privateKey, data);
-    assert(
-      !await crypto.subtle.verify(
-        { name, context },
-        publicKey,
-        sig,
-        data,
-      ),
+    // Draft 8.4.2 Verify: "If the context member of normalizedAlgorithm is
+    // present and has a length greater than 255 bytes, then throw an
+    // OperationError."
+    const sig = await crypto.subtle.sign({ name }, privateKey, data);
+    const verifyErr = await assertRejects(
+      () => crypto.subtle.verify({ name, context }, publicKey, sig, data),
+      DOMException,
     );
+    assertEquals(verifyErr.name, "OperationError");
   });
 
   Deno.test(`webcrypto ${name} export raw-public / raw-seed`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
-    const rawPub = new Uint8Array(await exportKey("raw-public", publicKey));
+    const rawPub = new Uint8Array(
+      await crypto.subtle.exportKey("raw-public", publicKey),
+    );
     assertEquals(rawPub.byteLength, pubLen);
 
-    const rawSeed = new Uint8Array(await exportKey("raw-seed", privateKey));
+    const rawSeed = new Uint8Array(
+      await crypto.subtle.exportKey("raw-seed", privateKey),
+    );
     assertEquals(rawSeed.byteLength, 32);
   });
 
@@ -193,14 +167,14 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     const seed = new Uint8Array(32);
     crypto.getRandomValues(seed);
 
-    const priv1 = await importKey(
+    const priv1 = await crypto.subtle.importKey(
       "raw-seed",
       seed,
       { name },
       true,
       ["sign"],
     );
-    const priv2 = await importKey(
+    const priv2 = await crypto.subtle.importKey(
       "raw-seed",
       seed,
       { name },
@@ -209,40 +183,51 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     );
 
     // Both keys derived from the same seed must export the same seed.
-    const seed1 = new Uint8Array(await exportKey("raw-seed", priv1));
-    const seed2 = new Uint8Array(await exportKey("raw-seed", priv2));
+    const seed1 = new Uint8Array(
+      await crypto.subtle.exportKey("raw-seed", priv1),
+    );
+    const seed2 = new Uint8Array(
+      await crypto.subtle.exportKey("raw-seed", priv2),
+    );
     assertEquals(seed1, seed2);
     assertEquals(seed1, seed);
   });
 
   Deno.test(`webcrypto ${name} pkcs8/spki round-trip + sign/verify`, async () => {
     const orig = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
-    const pkcs8 = new Uint8Array(await exportKey("pkcs8", orig.privateKey));
-    const spki = new Uint8Array(await exportKey("spki", orig.publicKey));
+    const pkcs8 = new Uint8Array(
+      await crypto.subtle.exportKey("pkcs8", orig.privateKey),
+    );
+    const spki = new Uint8Array(
+      await crypto.subtle.exportKey("spki", orig.publicKey),
+    );
 
-    const priv = await importKey("pkcs8", pkcs8, { name }, true, ["sign"]);
-    const pub = await importKey("spki", spki, { name }, true, ["verify"]);
+    const priv = await crypto.subtle.importKey("pkcs8", pkcs8, { name }, true, [
+      "sign",
+    ]);
+    const pub = await crypto.subtle.importKey("spki", spki, { name }, true, [
+      "verify",
+    ]);
 
     const msg = new TextEncoder().encode("via der");
-    const sig = await crypto.subtle.sign({ name } as AnyAlg, priv, msg);
-    const ok = await crypto.subtle.verify({ name } as AnyAlg, pub, sig, msg);
+    const sig = await crypto.subtle.sign({ name }, priv, msg);
+    const ok = await crypto.subtle.verify({ name }, pub, sig, msg);
     assert(ok);
   });
 
   Deno.test(`webcrypto ${name} jwk round-trip + sign/verify`, async () => {
     const orig = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
-    // deno-lint-ignore no-explicit-any
-    const privJwk: any = await (crypto.subtle.exportKey as AnyAlg)(
+    const privJwk = await crypto.subtle.exportKey(
       "jwk",
       orig.privateKey,
     );
@@ -253,8 +238,7 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     assertEquals(privJwk.key_ops, ["sign"]);
     assertEquals(privJwk.ext, true);
 
-    // deno-lint-ignore no-explicit-any
-    const pubJwk: any = await (crypto.subtle.exportKey as AnyAlg)(
+    const pubJwk = await crypto.subtle.exportKey(
       "jwk",
       orig.publicKey,
     );
@@ -266,18 +250,21 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     // The public key embedded in the private JWK matches the public JWK.
     assertEquals(privJwk.pub, pubJwk.pub);
 
-    const priv = await importKey("jwk", privJwk, { name }, true, ["sign"]);
-    const pub = await importKey("jwk", pubJwk, { name }, true, ["verify"]);
+    const priv = await crypto.subtle.importKey("jwk", privJwk, { name }, true, [
+      "sign",
+    ]);
+    const pub = await crypto.subtle.importKey("jwk", pubJwk, { name }, true, [
+      "verify",
+    ]);
     assertEquals(priv.type, "private");
     assertEquals(pub.type, "public");
 
     const msg = new TextEncoder().encode("via jwk");
-    const sig = await crypto.subtle.sign({ name } as AnyAlg, priv, msg);
-    assert(await crypto.subtle.verify({ name } as AnyAlg, pub, sig, msg));
+    const sig = await crypto.subtle.sign({ name }, priv, msg);
+    assert(await crypto.subtle.verify({ name }, pub, sig, msg));
 
     // Re-export the re-imported private key and confirm the seed survives.
-    // deno-lint-ignore no-explicit-any
-    const privJwk2: any = await (crypto.subtle.exportKey as AnyAlg)(
+    const privJwk2 = await crypto.subtle.exportKey(
       "jwk",
       priv,
     );
@@ -287,29 +274,27 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
   Deno.test(`webcrypto ${name} jwk import rejects mismatched pub`, async () => {
     const orig = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
-    // deno-lint-ignore no-explicit-any
-    const privJwk: any = await (crypto.subtle.exportKey as AnyAlg)(
+    );
+    const privJwk = await crypto.subtle.exportKey(
       "jwk",
       orig.privateKey,
     );
     const other = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
-    // deno-lint-ignore no-explicit-any
-    const otherJwk: any = await (crypto.subtle.exportKey as AnyAlg)(
+    );
+    const otherJwk = await crypto.subtle.exportKey(
       "jwk",
       other.publicKey,
     );
     privJwk.pub = otherJwk.pub;
     await assertRejects(
       async () => {
-        await importKey("jwk", privJwk, { name }, true, ["sign"]);
+        await crypto.subtle.importKey("jwk", privJwk, { name }, true, ["sign"]);
       },
       DOMException,
     );
@@ -317,15 +302,18 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
   Deno.test(`webcrypto ${name} getPublicKey() returns matching public key`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
 
     // getPublicKey lives on SubtleCrypto.prototype, not CryptoKey.prototype.
-    assertEquals(typeof (privateKey as AnyKey).getPublicKey, "undefined");
+    assertEquals(
+      typeof (privateKey as unknown as Record<string, unknown>).getPublicKey,
+      "undefined",
+    );
 
-    const derived = await (crypto.subtle as AnyKey).getPublicKey(
+    const derived = await crypto.subtle.getPublicKey(
       privateKey,
       ["verify"],
     );
@@ -334,47 +322,51 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     assertEquals(derived.algorithm.name, name);
     assertEquals(derived.usages, ["verify"]);
 
-    const rawPub = new Uint8Array(await exportKey("raw-public", publicKey));
-    const rawDerived = new Uint8Array(await exportKey("raw-public", derived));
+    const rawPub = new Uint8Array(
+      await crypto.subtle.exportKey("raw-public", publicKey),
+    );
+    const rawDerived = new Uint8Array(
+      await crypto.subtle.exportKey("raw-public", derived),
+    );
     assertEquals(rawDerived, rawPub);
 
     const data = new TextEncoder().encode("hi");
-    const sig = await crypto.subtle.sign({ name } as AnyAlg, privateKey, data);
+    const sig = await crypto.subtle.sign({ name }, privateKey, data);
     assert(
-      await crypto.subtle.verify({ name } as AnyAlg, derived, sig, data),
+      await crypto.subtle.verify({ name }, derived, sig, data),
     );
   });
 
   Deno.test(`webcrypto ${name} getPublicKey() rejects invalid input`, async () => {
     const { publicKey, privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     // Public keys are not valid input.
     await assertRejects(
-      () => (crypto.subtle as AnyKey).getPublicKey(publicKey, ["verify"]),
+      () => crypto.subtle.getPublicKey(publicKey, ["verify"]),
       DOMException,
     );
     // Invalid public-key usages for the algorithm reject with SyntaxError.
     await assertRejects(
-      () => (crypto.subtle as AnyKey).getPublicKey(privateKey, ["sign"]),
+      () => crypto.subtle.getPublicKey(privateKey, ["sign"]),
       DOMException,
     );
   });
 
   Deno.test(`webcrypto ${name} signatures are non-deterministic`, async () => {
     const { privateKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     const data = new TextEncoder().encode("nondeterministic");
     const sig1 = new Uint8Array(
-      await crypto.subtle.sign({ name } as AnyAlg, privateKey, data),
+      await crypto.subtle.sign({ name }, privateKey, data),
     );
     const sig2 = new Uint8Array(
-      await crypto.subtle.sign({ name } as AnyAlg, privateKey, data),
+      await crypto.subtle.sign({ name }, privateKey, data),
     );
     // ML-DSA "hedged" signing uses fresh randomness, so two signatures of
     // the same message must (with overwhelming probability) differ.
@@ -386,7 +378,7 @@ Deno.test("webcrypto ML-DSA rejects invalid key usages", async () => {
   await assertRejects(
     async () => {
       await crypto.subtle.generateKey(
-        { name: "ML-DSA-44" } as AnyAlg,
+        { name: "ML-DSA-44" },
         true,
         ["encrypt"],
       );
@@ -398,7 +390,7 @@ Deno.test("webcrypto ML-DSA rejects invalid key usages", async () => {
 Deno.test("webcrypto ML-DSA import raw-seed rejects wrong length", async () => {
   await assertRejects(
     async () => {
-      await importKey(
+      await crypto.subtle.importKey(
         "raw-seed",
         new Uint8Array(31),
         { name: "ML-DSA-44" },
@@ -413,7 +405,7 @@ Deno.test("webcrypto ML-DSA import raw-seed rejects wrong length", async () => {
 Deno.test("webcrypto ML-DSA import raw-public rejects wrong length", async () => {
   await assertRejects(
     async () => {
-      await importKey(
+      await crypto.subtle.importKey(
         "raw-public",
         new Uint8Array(64),
         { name: "ML-DSA-65" },
@@ -426,30 +418,35 @@ Deno.test("webcrypto ML-DSA import raw-public rejects wrong length", async () =>
 });
 
 Deno.test("webcrypto ML-DSA spki round-trips for all variants", async () => {
-  for (const name of ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]) {
+  for (const name of ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const) {
     const { publicKey } = await crypto.subtle.generateKey(
-      { name } as AnyAlg,
+      { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
-    const spki = new Uint8Array(await exportKey("spki", publicKey));
-    const re = await importKey("spki", spki, { name }, true, ["verify"]);
+    );
+    const spki = new Uint8Array(
+      await crypto.subtle.exportKey("spki", publicKey),
+    );
+    const re = await crypto.subtle.importKey("spki", spki, { name }, true, [
+      "verify",
+    ]);
     assertEquals(re.algorithm.name, name);
   }
 });
 
 Deno.test("webcrypto ML-DSA jwk import rejects wrong kty", async () => {
   const { publicKey } = await crypto.subtle.generateKey(
-    { name: "ML-DSA-65" } as AnyAlg,
+    { name: "ML-DSA-65" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
-  // deno-lint-ignore no-explicit-any
-  const jwk: any = await (crypto.subtle.exportKey as AnyAlg)("jwk", publicKey);
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", publicKey);
   jwk.kty = "OKP";
   await assertRejects(
     async () => {
-      await importKey("jwk", jwk, { name: "ML-DSA-65" }, true, ["verify"]);
+      await crypto.subtle.importKey("jwk", jwk, { name: "ML-DSA-65" }, true, [
+        "verify",
+      ]);
     },
     DOMException,
   );
@@ -457,16 +454,17 @@ Deno.test("webcrypto ML-DSA jwk import rejects wrong kty", async () => {
 
 Deno.test("webcrypto ML-DSA jwk import rejects mismatched alg", async () => {
   const { publicKey } = await crypto.subtle.generateKey(
-    { name: "ML-DSA-65" } as AnyAlg,
+    { name: "ML-DSA-65" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
-  // deno-lint-ignore no-explicit-any
-  const jwk: any = await (crypto.subtle.exportKey as AnyAlg)("jwk", publicKey);
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", publicKey);
   jwk.alg = "ML-DSA-87";
   await assertRejects(
     async () => {
-      await importKey("jwk", jwk, { name: "ML-DSA-65" }, true, ["verify"]);
+      await crypto.subtle.importKey("jwk", jwk, { name: "ML-DSA-65" }, true, [
+        "verify",
+      ]);
     },
     DOMException,
   );
@@ -474,19 +472,20 @@ Deno.test("webcrypto ML-DSA jwk import rejects mismatched alg", async () => {
 
 Deno.test("webcrypto ML-DSA jwk import rejects bad private usage", async () => {
   const orig = await crypto.subtle.generateKey(
-    { name: "ML-DSA-65" } as AnyAlg,
+    { name: "ML-DSA-65" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
-  // deno-lint-ignore no-explicit-any
-  const jwk: any = await (crypto.subtle.exportKey as AnyAlg)(
+  );
+  const jwk = await crypto.subtle.exportKey(
     "jwk",
     orig.privateKey,
   );
   // A private (priv present) JWK may only be imported for "sign".
   await assertRejects(
     async () => {
-      await importKey("jwk", jwk, { name: "ML-DSA-65" }, true, ["verify"]);
+      await crypto.subtle.importKey("jwk", jwk, { name: "ML-DSA-65" }, true, [
+        "verify",
+      ]);
     },
     DOMException,
   );
@@ -546,14 +545,14 @@ const OPENSSL_ML_DSA_44_CONTEXT_SIG = [
 
 Deno.test("webcrypto ML-DSA-44 verifies an OpenSSL signature with context", async () => {
   const seed = Uint8Array.from({ length: 32 }, (_, i) => i);
-  const privateKey = await importKey(
+  const privateKey = await crypto.subtle.importKey(
     "raw-seed",
     seed,
     { name: "ML-DSA-44" },
     true,
     ["sign"],
   );
-  const publicKey = await (crypto.subtle as AnyKey).getPublicKey(
+  const publicKey = await crypto.subtle.getPublicKey(
     privateKey,
     ["verify"],
   );
@@ -573,7 +572,7 @@ Deno.test("webcrypto ML-DSA-44 verifies an OpenSSL signature with context", asyn
   );
   assert(
     !await crypto.subtle.verify(
-      { name: "ML-DSA-44" } as AnyAlg,
+      { name: "ML-DSA-44" },
       publicKey,
       sig,
       data,

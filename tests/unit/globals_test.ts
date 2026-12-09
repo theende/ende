@@ -189,7 +189,8 @@ Deno.test(function globalAttributeAccessorsAreNamed() {
       self: ["get self", "set self"],
     },
   );
-  // `localStorage = x` is still silently ignored (webstorage_test.ts).
+  // localStorage and sessionStorage are readonly too, so `localStorage = x`
+  // throws a TypeError in strict code (webstorage_test.ts).
   assertEquals(
     globalAttributeDescriptor("localStorage").get?.name,
     "get localStorage",

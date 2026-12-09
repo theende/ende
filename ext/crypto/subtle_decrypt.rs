@@ -20,6 +20,8 @@ use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
 use crate::decrypt;
 use crate::subtle_encrypt::extract_name_and_obj;
+use crate::subtle_encrypt::read_optional_u8;
+use crate::subtle_encrypt::read_required_u8;
 use crate::subtle_encrypt::v8_str;
 use crate::subtle_key::SubtleKey;
 
@@ -51,7 +53,7 @@ pub enum SubtleDecryptParams {
     tag_length: Option<u32>,
   },
   ChaCha20Poly1305 {
-    iv: Option<Vec<u8>>,
+    iv: Vec<u8>,
     additional_data: Option<Vec<u8>>,
     tag_length: Option<u32>,
   },
@@ -124,7 +126,8 @@ impl<'a> WebIdlConverter<'a> for SubtleDecryptParams {
           &context,
         )?;
         let length =
-          read_required_u32(scope, obj, "length", prefix.clone(), &context)?;
+          read_required_u8(scope, obj, "length", prefix.clone(), &context)?
+            .into();
         Ok(Self::AesCtr { counter, length })
       }
       "AES-GCM" => {
@@ -145,7 +148,8 @@ impl<'a> WebIdlConverter<'a> for SubtleDecryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::AesGcm {
           iv,
           additional_data,
@@ -170,7 +174,8 @@ impl<'a> WebIdlConverter<'a> for SubtleDecryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::AesOcb {
           iv,
           additional_data,
@@ -180,7 +185,10 @@ impl<'a> WebIdlConverter<'a> for SubtleDecryptParams {
       "ChaCha20-Poly1305" => {
         let obj =
           maybe_obj.ok_or_else(|| missing_dict(prefix.clone(), &context))?;
-        let iv = read_optional_buffer_source(
+        // (Ende only.) AeadParams (modern-algos 10.3) has `required
+        // BufferSource iv`, so a missing iv fails dictionary conversion with
+        // a TypeError, before any key check.
+        let iv = read_required_buffer_source(
           scope,
           obj,
           "iv",
@@ -195,7 +203,8 @@ impl<'a> WebIdlConverter<'a> for SubtleDecryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::ChaCha20Poly1305 {
           iv,
           additional_data,
@@ -344,80 +353,6 @@ fn arraybuffer_to_bytes(ab: v8::Local<v8::ArrayBuffer>) -> Vec<u8> {
   }
 }
 
-/// `[EnforceRange] unsigned long`: NaN/Infinity, negative, and
-/// `> 2**32-1` all reject; otherwise truncate toward zero. See
-/// [`crate::subtle_encrypt::to_enforce_range_u32`] for the matching
-/// encrypt-side helper.
-fn to_enforce_range_u32<'a>(
-  scope: &mut v8::PinScope<'a, '_>,
-  val: v8::Local<'a, v8::Value>,
-) -> Option<u32> {
-  let n = val.number_value(scope)?;
-  if !n.is_finite() {
-    return None;
-  }
-  let trunc = n.trunc();
-  if trunc < 0.0 || trunc > u32::MAX as f64 {
-    return None;
-  }
-  Some(trunc as u32)
-}
-
-fn read_required_u32<'a, 'b>(
-  scope: &mut v8::PinScope<'a, '_>,
-  obj: v8::Local<'a, v8::Object>,
-  field: &'static str,
-  prefix: Cow<'static, str>,
-  context: &ContextFn<'b>,
-) -> Result<u32, WebIdlError> {
-  let key = v8_str(scope, field);
-  let val = obj
-    .get(scope, key.into())
-    .unwrap_or_else(|| v8::undefined(scope).into());
-  if val.is_undefined() {
-    return Err(WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!("required dictionary member '{field}'")),
-    ));
-  }
-  to_enforce_range_u32(scope, val).ok_or_else(|| {
-    WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!(
-        "'{field}' is outside the [0, 2**32-1] range"
-      )),
-    )
-  })
-}
-
-fn read_optional_u32<'a, 'b>(
-  scope: &mut v8::PinScope<'a, '_>,
-  obj: v8::Local<'a, v8::Object>,
-  field: &'static str,
-  prefix: Cow<'static, str>,
-  context: &ContextFn<'b>,
-) -> Result<Option<u32>, WebIdlError> {
-  let key = v8_str(scope, field);
-  let val = obj
-    .get(scope, key.into())
-    .unwrap_or_else(|| v8::undefined(scope).into());
-  if val.is_undefined() || val.is_null() {
-    return Ok(None);
-  }
-  match to_enforce_range_u32(scope, val) {
-    Some(v) => Ok(Some(v)),
-    None => Err(WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!(
-        "'{field}' is outside the [0, 2**32-1] range"
-      )),
-    )),
-  }
-}
-
 /// Validate the per-algorithm prerequisites and dispatch to the existing
 /// [`crate::decrypt`] backend helpers.
 pub fn run(
@@ -557,11 +492,6 @@ pub fn run(
       additional_data,
       tag_length,
     } => {
-      let Some(iv) = iv else {
-        return Err(CryptoError::Other(JsErrorBox::type_error(
-          "iv is required",
-        )));
-      };
       if iv.len() != 12 {
         return Err(op_error(
           "ChaCha20-Poly1305 iv must be 12 bytes".to_string(),

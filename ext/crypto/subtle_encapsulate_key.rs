@@ -114,6 +114,11 @@ pub fn run_encapsulate_key<'s>(
     extractable,
     &usages,
   )?;
+  // Modern-algos 3.2.1: "If usages is empty, then throw a SyntaxError."
+  // (Ende only.) Upstream skipped this step.
+  if usages.is_empty() {
+    return Err(syntax_error("Invalid key usage".into()));
+  }
   Ok(EncapsulateKeyOutput {
     ciphertext: out.ciphertext,
     shared_key,

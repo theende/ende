@@ -695,7 +695,6 @@ Deno.test(async function testEcdhDeriveBitsWithNullLength() {
       public: keypair.publicKey,
     },
     keypair.privateKey,
-    // @ts-ignore: necessary until .d.ts file allows passing null (see https://github.com/microsoft/TypeScript-DOM-lib-generator/pull/1416)
     null,
   );
   assertEquals(result.byteLength * 8, 384);
@@ -738,8 +737,7 @@ Deno.test(async function testDeriveKey() {
 });
 
 Deno.test(async function testDeriveKeyAesOcb() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const rawKey = crypto.getRandomValues(new Uint8Array(16));
   const key = await subtle.importKey(
     "raw",
@@ -2601,7 +2599,7 @@ Deno.test(async function x25519SharedSecret() {
     },
     false,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
 
   const bobsKeyPair = await crypto.subtle.generateKey(
     {
@@ -2609,7 +2607,7 @@ Deno.test(async function x25519SharedSecret() {
     },
     false,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
 
   const sharedSecret1 = await crypto.subtle.deriveBits(
     {
@@ -2676,7 +2674,7 @@ Deno.test(async function p521ExportJwkPrivateKeyRoundTrip() {
     { name: "ECDSA", namedCurve: "P-521" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
 
   const jwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
   assertEquals(jwk.kty, "EC");
@@ -2707,7 +2705,7 @@ Deno.test(async function x25519ExportJwk() {
     },
     true,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
 
   const jwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
 
@@ -2915,20 +2913,13 @@ Deno.test("crypto constructors throw ERR_ILLEGAL_CONSTRUCTOR", () => {
 
 // Tests for WICG "Modern Algorithms in the Web Cryptography API"
 // https://wicg.github.io/webcrypto-modern-algos/
-//
-// The lib.dom.d.ts shipped in Deno reflects the current Web Crypto IDL,
-// which does not yet include the WICG modern-algorithms additions. Until
-// those land upstream, parameter dictionaries for the new algorithms are
-// cast to AlgorithmIdentifier here.
-// deno-lint-ignore no-explicit-any
-type AnyAlg = any;
 
 Deno.test(async function chaCha20Poly1305RoundTrip() {
   const key = await crypto.subtle.generateKey(
-    { name: "ChaCha20-Poly1305" } as AnyAlg,
+    { name: "ChaCha20-Poly1305" },
     true,
     ["encrypt", "decrypt"],
-  ) as unknown as CryptoKey;
+  ) as CryptoKey;
   assertEquals(key.algorithm.name, "ChaCha20-Poly1305");
   assertEquals(key.type, "secret");
 
@@ -2938,7 +2929,7 @@ Deno.test(async function chaCha20Poly1305RoundTrip() {
   const aad = new TextEncoder().encode("authentic-aad");
 
   const ciphertext = await crypto.subtle.encrypt(
-    { name: "ChaCha20-Poly1305", iv, additionalData: aad } as AnyAlg,
+    { name: "ChaCha20-Poly1305", iv, additionalData: aad },
     key,
     plaintext,
   );
@@ -2946,7 +2937,7 @@ Deno.test(async function chaCha20Poly1305RoundTrip() {
   assertEquals(ciphertext.byteLength, plaintext.byteLength + 16);
 
   const decrypted = await crypto.subtle.decrypt(
-    { name: "ChaCha20-Poly1305", iv, additionalData: aad } as AnyAlg,
+    { name: "ChaCha20-Poly1305", iv, additionalData: aad },
     key,
     ciphertext,
   );
@@ -2955,15 +2946,15 @@ Deno.test(async function chaCha20Poly1305RoundTrip() {
 
 Deno.test(async function chaCha20Poly1305TamperDetected() {
   const key = await crypto.subtle.generateKey(
-    { name: "ChaCha20-Poly1305" } as AnyAlg,
+    { name: "ChaCha20-Poly1305" },
     true,
     ["encrypt", "decrypt"],
-  ) as unknown as CryptoKey;
+  ) as CryptoKey;
   const iv = new Uint8Array(12);
   const plaintext = new Uint8Array([1, 2, 3, 4]);
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: "ChaCha20-Poly1305", iv } as AnyAlg,
+      { name: "ChaCha20-Poly1305", iv },
       key,
       plaintext,
     ),
@@ -2972,7 +2963,7 @@ Deno.test(async function chaCha20Poly1305TamperDetected() {
   ciphertext[ciphertext.length - 1] ^= 1;
   await assertRejects(() =>
     crypto.subtle.decrypt(
-      { name: "ChaCha20-Poly1305", iv } as AnyAlg,
+      { name: "ChaCha20-Poly1305", iv },
       key,
       ciphertext,
     ), DOMException);
@@ -2980,22 +2971,21 @@ Deno.test(async function chaCha20Poly1305TamperDetected() {
 
 Deno.test(async function chaCha20Poly1305RejectsBadIvLength() {
   const key = await crypto.subtle.generateKey(
-    { name: "ChaCha20-Poly1305" } as AnyAlg,
+    { name: "ChaCha20-Poly1305" },
     true,
     ["encrypt", "decrypt"],
-  ) as unknown as CryptoKey;
+  ) as CryptoKey;
   const badIv = new Uint8Array(11); // not 12
   await assertRejects(() =>
     crypto.subtle.encrypt(
-      { name: "ChaCha20-Poly1305", iv: badIv } as AnyAlg,
+      { name: "ChaCha20-Poly1305", iv: badIv },
       key,
       new Uint8Array(1),
     ), DOMException);
 });
 
 Deno.test(async function chaCha20Poly1305ImportRawSecretKey() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const raw = new Uint8Array(32).fill(0x42);
   const key = await subtle.importKey(
     "raw-secret",
@@ -3009,8 +2999,7 @@ Deno.test(async function chaCha20Poly1305ImportRawSecretKey() {
 });
 
 Deno.test(async function chaCha20Poly1305ImportExportJwk() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const raw = new Uint8Array(32).fill(0x42);
   const imported = await subtle.importKey(
     "raw-secret",
@@ -3037,8 +3026,7 @@ Deno.test(async function chaCha20Poly1305ImportExportJwk() {
 // deriveKey() must work for modern symmetric algorithms: its internal import
 // step uses "raw-secret", which ChaCha20-Poly1305 accepts.
 Deno.test(async function chaCha20Poly1305DeriveKey() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const baseKey = await subtle.importKey(
     "raw",
     new Uint8Array(16),
@@ -3077,8 +3065,7 @@ Deno.test(async function chaCha20Poly1305DeriveKey() {
 
 // New symmetric algorithms only recognize "raw-secret", not the legacy "raw".
 Deno.test(async function chaCha20Poly1305RejectsRawFormat() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const raw = new Uint8Array(32).fill(0x42);
   await assertRejects(() =>
     subtle.importKey(
@@ -3101,8 +3088,7 @@ Deno.test(async function chaCha20Poly1305RejectsRawFormat() {
 
 // For existing symmetric algorithms "raw" is an alias of "raw-secret".
 Deno.test(async function rawSecretAliasForExistingSymmetricAlgorithms() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
   const raw = new Uint8Array(16).fill(0x11);
 
   // AES-GCM round-trips through both "raw" and "raw-secret".
@@ -3145,8 +3131,7 @@ Deno.test(async function rawSecretAliasForExistingSymmetricAlgorithms() {
 // For existing asymmetric algorithms "raw-public" is an alias of "raw".
 // https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat
 Deno.test(async function rawPublicAliasForExistingAsymmetricAlgorithms() {
-  // deno-lint-ignore no-explicit-any
-  const subtle = crypto.subtle as any;
+  const subtle = crypto.subtle;
 
   // deno-lint-ignore no-explicit-any
   const cases: [any, KeyUsage[], KeyUsage[]][] = [
@@ -3201,7 +3186,7 @@ Deno.test(async function x448JwkExportImportRoundtrip() {
     { name: "X448" },
     true,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
 
   // Public JWK export: only x.
   const pubJwk = await crypto.subtle.exportKey("jwk", publicKey);
@@ -3260,12 +3245,8 @@ Deno.test(async function x448DerivesCorrectPublicKey() {
   const expected =
     "145d083ea7a6379dbb32dcbd8aff4c206ea5d069b75e96c6dd2a3e38f441471ac97adca641fdad66685a96f32b7c3e064635fab3cc89234e";
 
-  const subtleAny = crypto.subtle as unknown as {
-    getPublicKey(key: CryptoKey, usages: KeyUsage[]): Promise<CryptoKey>;
-  };
-
   async function rawPublicKey(privateKey: CryptoKey): Promise<string> {
-    const publicKey = await subtleAny.getPublicKey(privateKey, []);
+    const publicKey = await crypto.subtle.getPublicKey(privateKey, []);
     return encodeHex(
       new Uint8Array(await crypto.subtle.exportKey("raw", publicKey)),
     );
@@ -3349,7 +3330,7 @@ Deno.test(async function cshakeDigest() {
         outputLength: 128,
         functionName: new Uint8Array(0),
         customization: new Uint8Array(0),
-      } as AnyAlg,
+      },
       data,
     ),
   );
@@ -3365,7 +3346,7 @@ Deno.test(async function cshakeDigest() {
         name: "cSHAKE128",
         outputLength: 128,
         customization: new TextEncoder().encode("Email Signature"),
-      } as AnyAlg,
+      },
       data,
     ),
   );
@@ -3381,7 +3362,7 @@ Deno.test(async function turboShakeDigest() {
   const data = new TextEncoder().encode("hello");
   const ts128 = new Uint8Array(
     await crypto.subtle.digest(
-      { name: "TurboSHAKE128", outputLength: 256 } as AnyAlg,
+      { name: "TurboSHAKE128", outputLength: 256 },
       data,
     ),
   );
@@ -3394,7 +3375,7 @@ Deno.test(async function turboShakeDigest() {
         name: "TurboSHAKE128",
         outputLength: 256,
         domainSeparation: 0x06,
-      } as AnyAlg,
+      },
       data,
     ),
   );
@@ -3413,7 +3394,7 @@ Deno.test(async function kangarooTwelveDigest() {
   const data = new TextEncoder().encode("hello");
   const kt = new Uint8Array(
     await crypto.subtle.digest(
-      { name: "KT128", outputLength: 256 } as AnyAlg,
+      { name: "KT128", outputLength: 256 },
       data,
     ),
   );
@@ -3421,7 +3402,7 @@ Deno.test(async function kangarooTwelveDigest() {
 
   const alias = new Uint8Array(
     await crypto.subtle.digest(
-      { name: "KangarooTwelve", outputLength: 256 } as AnyAlg,
+      { name: "KangarooTwelve", outputLength: 256 },
       data,
     ),
   );
@@ -3433,7 +3414,7 @@ Deno.test(async function kangarooTwelveDigest() {
         name: "KT128",
         outputLength: 256,
         customization: new TextEncoder().encode("Deno"),
-      } as AnyAlg,
+      },
       data,
     ),
   );
@@ -3442,7 +3423,7 @@ Deno.test(async function kangarooTwelveDigest() {
 
   const kt256 = new Uint8Array(
     await crypto.subtle.digest(
-      { name: "KT256", outputLength: 512 } as AnyAlg,
+      { name: "KT256", outputLength: 512 },
       new Uint8Array(),
     ),
   );
@@ -3519,17 +3500,20 @@ Deno.test(async function kangarooTwelveDigest() {
 
 Deno.test(async function kmacSignVerifyAndJwkRoundTrip() {
   const data = new TextEncoder().encode("modern algorithms");
-  const params = {
+  const params: KmacParams = {
     name: "KMAC128",
     outputLength: 256,
     customization: new TextEncoder().encode("Deno"),
-  } as AnyAlg;
+  };
   const key = await crypto.subtle.generateKey(
-    { name: "KMAC128", length: 128 } as AnyAlg,
+    { name: "KMAC128", length: 128 },
     true,
     ["sign", "verify"],
-  ) as unknown as CryptoKey;
-  assertEquals(key.algorithm as AnyAlg, { name: "KMAC128", length: 128 });
+  ) as CryptoKey;
+  assertEquals(key.algorithm as KmacKeyAlgorithm, {
+    name: "KMAC128",
+    length: 128,
+  });
 
   const sig = await crypto.subtle.sign(params, key, data);
   assertEquals(sig.byteLength, 32);
@@ -3551,11 +3535,47 @@ Deno.test(async function kmacSignVerifyAndJwkRoundTrip() {
   const imported = await crypto.subtle.importKey(
     "jwk",
     jwk,
-    { name: "KMAC128", length: 128 } as AnyAlg,
+    { name: "KMAC128", length: 128 },
     true,
     ["sign", "verify"],
   );
   assert(await crypto.subtle.verify(params, imported, sig, data));
+});
+
+// All twelve SLH-DSA parameter sets are registered and import their public
+// keys. Signing with the "s" sets takes minutes in a debug build, so only
+// SLH-DSA-SHA2-128f signs here; the SHAKE sets sign in the tests below.
+Deno.test(async function slhDsaAllParameterSets() {
+  for (const hash of ["SHA2", "SHAKE"]) {
+    for (const [level, publicKeyLength] of [[128, 32], [192, 48], [256, 64]]) {
+      for (const tradeoff of ["s", "f"]) {
+        const name = `SLH-DSA-${hash}-${level}${tradeoff}`;
+        for (
+          const op of ["generateKey", "sign", "verify", "getPublicKey"] as const
+        ) {
+          assert(SubtleCrypto.supports(op, name), `${op} ${name}`);
+        }
+        const key = await crypto.subtle.importKey(
+          "raw-public",
+          new Uint8Array(publicKeyLength),
+          name,
+          true,
+          ["verify"],
+        );
+        assertEquals(key.algorithm.name, name);
+      }
+    }
+  }
+  const name = "SLH-DSA-SHA2-128f";
+  const pair = await crypto.subtle.generateKey(
+    name,
+    false,
+    ["sign", "verify"],
+  );
+  const data = new Uint8Array([1, 2, 3]);
+  const signature = await crypto.subtle.sign(name, pair.privateKey, data);
+  assertEquals(signature.byteLength, 17088);
+  assert(await crypto.subtle.verify(name, pair.publicKey, signature, data));
 });
 
 Deno.test(async function slhDsaContextLongerThan255BytesIsOperationError() {
@@ -3564,7 +3584,7 @@ Deno.test(async function slhDsaContextLongerThan255BytesIsOperationError() {
     algorithm,
     false,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const data = new TextEncoder().encode("payload");
   const params: ContextParams = {
     name: algorithm,
@@ -3575,6 +3595,13 @@ Deno.test(async function slhDsaContextLongerThan255BytesIsOperationError() {
     DOMException,
   );
   assertEquals(err.name, "OperationError");
+  // Verify (draft 9.4.2) has no context step: it returns what FIPS 205
+  // slh_verify returns, which is false for a context over 255 bytes.
+  const signature = await crypto.subtle.sign(algorithm, pair.privateKey, data);
+  assertEquals(
+    await crypto.subtle.verify(params, pair.publicKey, signature, data),
+    false,
+  );
 });
 
 Deno.test(async function slhDsaSignVerifyAndExportRoundTrips() {
@@ -3583,8 +3610,8 @@ Deno.test(async function slhDsaSignVerifyAndExportRoundTrips() {
     algorithm,
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
-  const subtle = crypto.subtle as AnyAlg;
+  );
+  const subtle = crypto.subtle;
   const data = new TextEncoder().encode("stateless hash signatures");
   const params: ContextParams = {
     name: algorithm,
@@ -3648,7 +3675,7 @@ Deno.test(async function slhDsaSignVerifyAndExportRoundTrips() {
   assert(await crypto.subtle.verify(params, spkiPublic, signature, data));
   assertEquals(pkcs8Private.type, "private");
 
-  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey) as AnyAlg;
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
   assertEquals(jwk.kty, "AKP");
   assertEquals(jwk.alg, algorithm);
   assert(jwk.pub);
@@ -3703,7 +3730,7 @@ Deno.test(async function webcryptoRawKeyFormatVariants() {
     slhDsa,
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const rawPublic = await crypto.subtle.exportKey(
     "raw-public",
     slhPair.publicKey,
@@ -3737,7 +3764,7 @@ Deno.test(async function webcryptoRawKeyFormatVariants() {
     mlDsa,
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const rawSeed = await crypto.subtle.exportKey("raw-seed", mlPair.privateKey);
   assertEquals(rawSeed.byteLength, 32);
   const importedSeed = await crypto.subtle.importKey(
@@ -3874,7 +3901,7 @@ Deno.test(async function argon2DeriveBitsRfcVectors() {
   ];
 
   for (const vector of vectors) {
-    const key = await subtleAny.importKey(
+    const key = await crypto.subtle.importKey(
       "raw-secret",
       password,
       vector.name,
@@ -3915,7 +3942,7 @@ Deno.test(async function shakeFamilyRequiresOutputLength() {
   ];
   for (const name of names) {
     await assertRejects(
-      () => crypto.subtle.digest({ name, length: 256 } as AnyAlg, data),
+      () => crypto.subtle.digest({ name, length: 256 } as Algorithm, data),
       TypeError,
       "outputLength",
     );
@@ -3924,18 +3951,59 @@ Deno.test(async function shakeFamilyRequiresOutputLength() {
   // `outputLength` succeeds.
   const out = new Uint8Array(
     await crypto.subtle.digest(
-      { name: "cSHAKE128", outputLength: 256 } as AnyAlg,
+      { name: "cSHAKE128", outputLength: 256 },
       data,
     ),
   );
   assertEquals(out.length, 32);
 });
 
+// Ende hashes whole bytes, so every XOF rejects an `outputLength` that isn't a
+// multiple of 8. TurboSHAKE and KangarooTwelve also reject 0, and TurboSHAKE's
+// `domainSeparation` must be 0x01 to 0x7F.
+Deno.test(async function xofParameterLimits() {
+  const data = new Uint8Array(4);
+  for (const name of ["cSHAKE128", "TurboSHAKE256", "KT128"]) {
+    await assertRejectsDom(
+      () => crypto.subtle.digest({ name, outputLength: 12 }, data),
+      "OperationError",
+      name,
+    );
+  }
+  for (const name of ["TurboSHAKE128", "KT256"]) {
+    await assertRejectsDom(
+      () => crypto.subtle.digest({ name, outputLength: 0 }, data),
+      "OperationError",
+      name,
+    );
+  }
+  const empty = await crypto.subtle.digest(
+    { name: "cSHAKE256", outputLength: 0 },
+    data,
+  );
+  assertEquals(empty.byteLength, 0);
+  for (const domainSeparation of [0x00, 0x80]) {
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.digest(
+          { name: "TurboSHAKE128", outputLength: 256, domainSeparation },
+          data,
+        ),
+      "OperationError",
+      `domainSeparation ${domainSeparation}`,
+    );
+  }
+  for (const domainSeparation of [0x01, 0x7f]) {
+    const out = await crypto.subtle.digest(
+      { name: "TurboSHAKE128", outputLength: 256, domainSeparation },
+      data,
+    );
+    assertEquals(out.byteLength, 32);
+  }
+});
+
 // ML-KEM (FIPS 203) — post-quantum key encapsulation.
 // https://wicg.github.io/webcrypto-modern-algos/#ml-kem
-
-// deno-lint-ignore no-explicit-any
-const subtleAny = crypto.subtle as any;
 
 const ML_KEM_VARIANTS = [
   { name: "ML-KEM-512", pubLen: 800, privLen: 1632, ctLen: 768 },
@@ -3945,7 +4013,7 @@ const ML_KEM_VARIANTS = [
 
 for (const variant of ML_KEM_VARIANTS) {
   Deno.test(`mlKemGenerateAndRoundTrip:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       [
@@ -3954,21 +4022,21 @@ for (const variant of ML_KEM_VARIANTS) {
         "decapsulateKey",
         "decapsulateBits",
       ],
-    ) as CryptoKeyPair;
+    );
     assertEquals(kp.publicKey.algorithm.name, variant.name);
     assertEquals(kp.privateKey.algorithm.name, variant.name);
     assertEquals(kp.publicKey.type, "public");
     assertEquals(kp.privateKey.type, "private");
 
     // encapsulateBits / decapsulateBits round trip.
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       kp.publicKey,
     );
     assertEquals(enc.ciphertext.byteLength, variant.ctLen);
     assertEquals(enc.sharedKey.byteLength, 32);
 
-    const decBits = await subtleAny.decapsulateBits(
+    const decBits = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       kp.privateKey,
       enc.ciphertext,
@@ -3978,24 +4046,25 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemEncapsulateKeyDecapsulateKey:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       [
         "encapsulateKey",
         "decapsulateKey",
       ],
-    ) as CryptoKeyPair;
-
-    const { ciphertext, sharedKey: senderKey } = await subtleAny.encapsulateKey(
-      { name: variant.name },
-      kp.publicKey,
-      { name: "HMAC", hash: "SHA-256" },
-      true,
-      ["sign", "verify"],
     );
 
-    const receiverKey = await subtleAny.decapsulateKey(
+    const { ciphertext, sharedKey: senderKey } = await crypto.subtle
+      .encapsulateKey(
+        { name: variant.name },
+        kp.publicKey,
+        { name: "HMAC", hash: "SHA-256" },
+        true,
+        ["sign", "verify"],
+      );
+
+    const receiverKey = await crypto.subtle.decapsulateKey(
       { name: variant.name },
       kp.privateKey,
       ciphertext,
@@ -4012,18 +4081,18 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemImportExportRawPublic:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
     const exported = new Uint8Array(
-      await subtleAny.exportKey("raw-public", kp.publicKey),
+      await crypto.subtle.exportKey("raw-public", kp.publicKey),
     );
     assertEquals(exported.length, variant.pubLen);
 
-    const reimported = await subtleAny.importKey(
+    const reimported = await crypto.subtle.importKey(
       "raw-public",
       exported,
       { name: variant.name },
@@ -4033,11 +4102,11 @@ for (const variant of ML_KEM_VARIANTS) {
     assertEquals(reimported.algorithm.name, variant.name);
     assertEquals(reimported.type, "public");
 
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       reimported,
     );
-    const dec = await subtleAny.decapsulateBits(
+    const dec = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       kp.privateKey,
       enc.ciphertext,
@@ -4046,17 +4115,17 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemImportExportPkcs8Spki:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
     const spki = new Uint8Array(
-      await subtleAny.exportKey("spki", kp.publicKey),
+      await crypto.subtle.exportKey("spki", kp.publicKey),
     );
     const pkcs8 = new Uint8Array(
-      await subtleAny.exportKey("pkcs8", kp.privateKey),
+      await crypto.subtle.exportKey("pkcs8", kp.privateKey),
     );
     // PKCS#8 must use the seed-only form (a ~86-byte DER wrapping the 64-byte
     // seed), not the much larger expanded-key form (privLen + DER overhead)
@@ -4066,14 +4135,14 @@ for (const variant of ML_KEM_VARIANTS) {
       `${variant.name} pkcs8 should be seed-form, got ${pkcs8.length} bytes`,
     );
 
-    const reimportedPub = await subtleAny.importKey(
+    const reimportedPub = await crypto.subtle.importKey(
       "spki",
       spki,
       { name: variant.name },
       true,
       ["encapsulateBits"],
     );
-    const reimportedPriv = await subtleAny.importKey(
+    const reimportedPriv = await crypto.subtle.importKey(
       "pkcs8",
       pkcs8,
       { name: variant.name },
@@ -4081,11 +4150,11 @@ for (const variant of ML_KEM_VARIANTS) {
       ["decapsulateBits"],
     );
 
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       reimportedPub,
     );
-    const dec = await subtleAny.decapsulateBits(
+    const dec = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       reimportedPriv,
       enc.ciphertext,
@@ -4094,20 +4163,20 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemImportExportRawSeed:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
     const seed = new Uint8Array(
-      await subtleAny.exportKey("raw-seed", kp.privateKey),
+      await crypto.subtle.exportKey("raw-seed", kp.privateKey),
     );
     assertEquals(seed.length, 64);
 
     // Re-importing the seed must reproduce the same key (the embedded public
     // key derived from it lets us encapsulate to the original key pair).
-    const reimported = await subtleAny.importKey(
+    const reimported = await crypto.subtle.importKey(
       "raw-seed",
       seed,
       { name: variant.name },
@@ -4118,11 +4187,11 @@ for (const variant of ML_KEM_VARIANTS) {
     assertEquals(reimported.type, "private");
 
     // The reimported key decapsulates ciphertext made for the original public.
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       kp.publicKey,
     );
-    const dec = await subtleAny.decapsulateBits(
+    const dec = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       reimported,
       enc.ciphertext,
@@ -4131,19 +4200,19 @@ for (const variant of ML_KEM_VARIANTS) {
 
     // The seed re-exports identically.
     const seed2 = new Uint8Array(
-      await subtleAny.exportKey("raw-seed", reimported),
+      await crypto.subtle.exportKey("raw-seed", reimported),
     );
     assertEquals(seed2, seed);
   });
 
   Deno.test(`mlKemImportExportJwk:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
-    const privJwk = await subtleAny.exportKey("jwk", kp.privateKey);
+    const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
     assertEquals(privJwk.kty, "AKP");
     assertEquals(privJwk.alg, variant.name);
     assert(typeof privJwk.pub === "string");
@@ -4151,7 +4220,7 @@ for (const variant of ML_KEM_VARIANTS) {
     assertEquals(privJwk.key_ops, ["decapsulateBits"]);
     assertEquals(privJwk.ext, true);
 
-    const pubJwk = await subtleAny.exportKey("jwk", kp.publicKey);
+    const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
     assertEquals(pubJwk.kty, "AKP");
     assertEquals(pubJwk.alg, variant.name);
     assert(typeof pubJwk.pub === "string");
@@ -4160,14 +4229,14 @@ for (const variant of ML_KEM_VARIANTS) {
     // The public key embedded in the private JWK matches the public JWK.
     assertEquals(privJwk.pub, pubJwk.pub);
 
-    const reimportedPriv = await subtleAny.importKey(
+    const reimportedPriv = await crypto.subtle.importKey(
       "jwk",
       privJwk,
       { name: variant.name },
       true,
       ["decapsulateBits"],
     );
-    const reimportedPub = await subtleAny.importKey(
+    const reimportedPub = await crypto.subtle.importKey(
       "jwk",
       pubJwk,
       { name: variant.name },
@@ -4175,11 +4244,11 @@ for (const variant of ML_KEM_VARIANTS) {
       ["encapsulateBits"],
     );
 
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       reimportedPub,
     );
-    const dec = await subtleAny.decapsulateBits(
+    const dec = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       reimportedPriv,
       enc.ciphertext,
@@ -4187,25 +4256,25 @@ for (const variant of ML_KEM_VARIANTS) {
     assertEquals(new Uint8Array(dec), new Uint8Array(enc.sharedKey));
 
     // The seed survives a JWK round-trip.
-    const privJwk2 = await subtleAny.exportKey("jwk", reimportedPriv);
+    const privJwk2 = await crypto.subtle.exportKey("jwk", reimportedPriv);
     assertEquals(privJwk2.priv, privJwk.priv);
     assertEquals(privJwk2.pub, privJwk.pub);
   });
 
   Deno.test(`mlKemRawPrivateNotSupported:${variant.name}`, async () => {
     // raw-private is not a spec format for ML-KEM (only raw-seed/pkcs8/jwk).
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
     await assertRejects(
-      () => subtleAny.exportKey("raw-private", kp.privateKey),
+      () => crypto.subtle.exportKey("raw-private", kp.privateKey),
       DOMException,
     );
     await assertRejects(
       () =>
-        subtleAny.importKey(
+        crypto.subtle.importKey(
           "raw-private",
           new Uint8Array(variant.privLen),
           { name: variant.name },
@@ -4217,11 +4286,11 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemGetPublicKey:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
     // getPublicKey lives on SubtleCrypto.prototype, not CryptoKey.prototype.
     assertEquals(
@@ -4230,7 +4299,7 @@ for (const variant of ML_KEM_VARIANTS) {
       "undefined",
     );
 
-    const derivedPub = await subtleAny.getPublicKey(
+    const derivedPub = await crypto.subtle.getPublicKey(
       kp.privateKey,
       ["encapsulateBits"],
     ) as CryptoKey;
@@ -4239,34 +4308,34 @@ for (const variant of ML_KEM_VARIANTS) {
     assertEquals(derivedPub.usages, ["encapsulateBits"]);
 
     const originalPubBytes = new Uint8Array(
-      await subtleAny.exportKey("raw-public", kp.publicKey),
+      await crypto.subtle.exportKey("raw-public", kp.publicKey),
     );
     const derivedPubBytes = new Uint8Array(
-      await subtleAny.exportKey("raw-public", derivedPub),
+      await crypto.subtle.exportKey("raw-public", derivedPub),
     );
     assertEquals(derivedPubBytes, originalPubBytes);
 
     // Invalid public-key usages for the algorithm reject with SyntaxError.
     await assertRejects(
-      () => subtleAny.getPublicKey(kp.privateKey, ["sign"]),
+      () => crypto.subtle.getPublicKey(kp.privateKey, ["sign"]),
       DOMException,
     );
 
     // Public keys are not valid input.
     await assertRejects(
-      () => subtleAny.getPublicKey(kp.publicKey, ["encapsulateBits"]),
+      () => crypto.subtle.getPublicKey(kp.publicKey, ["encapsulateBits"]),
       DOMException,
     );
   });
 
   Deno.test(`mlKemTamperedCiphertextRejected:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["encapsulateBits", "decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
 
-    const enc = await subtleAny.encapsulateBits(
+    const enc = await crypto.subtle.encapsulateBits(
       { name: variant.name },
       kp.publicKey,
     );
@@ -4275,7 +4344,7 @@ for (const variant of ML_KEM_VARIANTS) {
     // value rather than throwing, so just check that the result differs.
     const corrupt = new Uint8Array(enc.ciphertext);
     corrupt[corrupt.length >> 1] ^= 0x01;
-    const dec = await subtleAny.decapsulateBits(
+    const dec = await crypto.subtle.decapsulateBits(
       { name: variant.name },
       kp.privateKey,
       corrupt,
@@ -4290,13 +4359,13 @@ for (const variant of ML_KEM_VARIANTS) {
   });
 
   Deno.test(`mlKemBadCiphertextLengthRejected:${variant.name}`, async () => {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       { name: variant.name },
       true,
       ["decapsulateBits"],
-    ) as CryptoKeyPair;
+    );
     await assertRejects(() =>
-      subtleAny.decapsulateBits(
+      crypto.subtle.decapsulateBits(
         { name: variant.name },
         kp.privateKey,
         new Uint8Array(variant.ctLen - 1),
@@ -4305,20 +4374,20 @@ for (const variant of ML_KEM_VARIANTS) {
 }
 
 Deno.test(async function mlKemAlgorithmMismatchRejected() {
-  const kp = await subtleAny.generateKey(
+  const kp = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
+  );
   await assertRejects(() =>
-    subtleAny.encapsulateBits({ name: "ML-KEM-768" }, kp.publicKey)
+    crypto.subtle.encapsulateBits({ name: "ML-KEM-768" }, kp.publicKey)
   );
 });
 
 Deno.test(async function mlKemRawSeedWrongLengthRejected() {
   await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "raw-seed",
         new Uint8Array(32),
         { name: "ML-KEM-512" },
@@ -4330,16 +4399,16 @@ Deno.test(async function mlKemRawSeedWrongLengthRejected() {
 });
 
 Deno.test(async function mlKemJwkWrongKtyRejected() {
-  const kp = await subtleAny.generateKey(
+  const kp = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
-  const jwk = await subtleAny.exportKey("jwk", kp.privateKey);
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
   jwk.kty = "OKP";
   await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "jwk",
         jwk,
         { name: "ML-KEM-512" },
@@ -4351,24 +4420,24 @@ Deno.test(async function mlKemJwkWrongKtyRejected() {
 });
 
 Deno.test(async function mlKemJwkMismatchedPubRejected() {
-  const kp = await subtleAny.generateKey(
+  const kp = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
-  const privJwk = await subtleAny.exportKey("jwk", kp.privateKey);
+  );
+  const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
   // Replace the embedded public key with a different key's public key so it
   // no longer matches the seed.
-  const other = await subtleAny.generateKey(
+  const other = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
-  const otherJwk = await subtleAny.exportKey("jwk", other.publicKey);
+  );
+  const otherJwk = await crypto.subtle.exportKey("jwk", other.publicKey);
   privJwk.pub = otherJwk.pub;
   await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "jwk",
         privJwk,
         { name: "ML-KEM-512" },
@@ -4380,15 +4449,15 @@ Deno.test(async function mlKemJwkMismatchedPubRejected() {
 });
 
 Deno.test(async function mlKemJwkMismatchedAlgRejected() {
-  const kp = await subtleAny.generateKey(
+  const kp = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
-  const jwk = await subtleAny.exportKey("jwk", kp.privateKey);
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
   await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "jwk",
         jwk,
         { name: "ML-KEM-768" },
@@ -4400,15 +4469,15 @@ Deno.test(async function mlKemJwkMismatchedAlgRejected() {
 });
 
 Deno.test(async function mlKemJwkBadPrivateUsageRejected() {
-  const kp = await subtleAny.generateKey(
+  const kp = await crypto.subtle.generateKey(
     { name: "ML-KEM-512" },
     true,
     ["encapsulateBits", "decapsulateBits"],
-  ) as CryptoKeyPair;
-  const jwk = await subtleAny.exportKey("jwk", kp.privateKey);
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
   await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "jwk",
         jwk,
         { name: "ML-KEM-512" },
@@ -4468,7 +4537,7 @@ Deno.test(async function mlKemPkcs8ExpandedFormRejected() {
 
   const err = await assertRejects(
     () =>
-      subtleAny.importKey(
+      crypto.subtle.importKey(
         "pkcs8",
         pkcs8,
         { name: "ML-KEM-512" },
@@ -4483,7 +4552,12 @@ Deno.test(async function mlKemPkcs8ExpandedFormRejected() {
 // `getPublicKey` lives on SubtleCrypto.prototype and derives a public key from
 // a private key for the classical asymmetric algorithms too.
 Deno.test(async function subtleGetPublicKeyClassical() {
-  const cases = [
+  const cases: {
+    genAlg: Algorithm | EcKeyGenParams | RsaHashedKeyGenParams;
+    usages: KeyUsage[];
+    publicUsages: KeyUsage[];
+    badUsage: KeyUsage;
+  }[] = [
     {
       genAlg: { name: "ECDSA", namedCurve: "P-256" },
       usages: ["sign", "verify"],
@@ -4516,38 +4590,38 @@ Deno.test(async function subtleGetPublicKeyClassical() {
   ];
 
   for (const c of cases) {
-    const kp = await subtleAny.generateKey(
+    const kp = await crypto.subtle.generateKey(
       c.genAlg,
       true,
       c.usages,
     ) as CryptoKeyPair;
 
-    const derived = await subtleAny.getPublicKey(
+    const derived = await crypto.subtle.getPublicKey(
       kp.privateKey,
       c.publicUsages,
-    ) as CryptoKey;
+    );
     assertEquals(derived.type, "public");
     assertEquals(derived.algorithm.name, c.genAlg.name);
     assertEquals(derived.extractable, true);
     assertEquals(derived.usages, c.publicUsages);
 
     const originalSpki = new Uint8Array(
-      await subtleAny.exportKey("spki", kp.publicKey),
+      await crypto.subtle.exportKey("spki", kp.publicKey),
     );
     const derivedSpki = new Uint8Array(
-      await subtleAny.exportKey("spki", derived),
+      await crypto.subtle.exportKey("spki", derived),
     );
     assertEquals(derivedSpki, originalSpki);
 
     // Requesting an invalid public-key usage rejects with a SyntaxError.
     await assertRejects(
-      () => subtleAny.getPublicKey(kp.privateKey, [c.badUsage]),
+      () => crypto.subtle.getPublicKey(kp.privateKey, [c.badUsage]),
       DOMException,
     );
 
     // A public key is not valid input (must be a private key).
     await assertRejects(
-      () => subtleAny.getPublicKey(kp.publicKey, c.publicUsages),
+      () => crypto.subtle.getPublicKey(kp.publicKey, c.publicUsages),
       DOMException,
     );
   }
@@ -4556,21 +4630,20 @@ Deno.test(async function subtleGetPublicKeyClassical() {
 // `getPublicKey` rejects symmetric and key-derivation algorithms with a
 // NotSupportedError.
 Deno.test(async function subtleGetPublicKeyNotSupported() {
-  const aesKey = await subtleAny.generateKey(
+  const aesKey = await crypto.subtle.generateKey(
     { name: "AES-GCM", length: 256 },
     true,
     ["encrypt", "decrypt"],
   );
   await assertRejects(
-    () => subtleAny.getPublicKey(aesKey, []),
+    () => crypto.subtle.getPublicKey(aesKey, []),
     DOMException,
   );
 });
 // supports() -- synchronous feature detection per
 // https://wicg.github.io/webcrypto-modern-algos/#dom-subtlecrypto-supports
 
-// deno-lint-ignore no-explicit-any
-const supports = (SubtleCrypto as any).supports.bind(SubtleCrypto) as (
+const supports = SubtleCrypto.supports.bind(SubtleCrypto) as (
   op: string,
   alg: unknown,
   lengthOrHash?: unknown,
@@ -4769,6 +4842,53 @@ Deno.test(function subtleCryptoSupportsAesOcbIvAndTagLength() {
   }
 });
 
+// (Ende only.) AES-OCB encrypt and decrypt take a nonce of 6 to 15 bytes; the
+// draft allows 0 to 15, but the ocb3 crate needs at least 6.
+Deno.test(async function aesOcbNonceLength() {
+  const key = await crypto.subtle.generateKey(
+    { name: "AES-OCB", length: 128 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+  const data = new Uint8Array(4);
+  for (const length of [0, 1, 5, 16]) {
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.encrypt(
+          { name: "AES-OCB", iv: new Uint8Array(length) },
+          key,
+          data,
+        ),
+      "OperationError",
+      `encrypt, ${length}-byte nonce`,
+    );
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.decrypt(
+          { name: "AES-OCB", iv: new Uint8Array(length) },
+          key,
+          new Uint8Array(32),
+        ),
+      "OperationError",
+      `decrypt, ${length}-byte nonce`,
+    );
+  }
+  for (const length of [6, 12, 15]) {
+    const iv = new Uint8Array(length);
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-OCB", iv },
+      key,
+      data,
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.decrypt({ name: "AES-OCB", iv }, key, ciphertext),
+      ),
+      data,
+    );
+  }
+});
+
 Deno.test(function subtleCryptoSupportsWrapUnwrap() {
   // AES-KW supports wrapKey/unwrapKey directly.
   assert(supports("wrapKey", { name: "AES-KW", length: 256 }));
@@ -4852,7 +4972,7 @@ Deno.test(async function subtleMlDsaContextIsBound() {
     { name: "ML-DSA-65" },
     false,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const data = new TextEncoder().encode("hello");
   const ctx = new TextEncoder().encode("ctx");
   const plainSig = await crypto.subtle.sign(
@@ -4948,7 +5068,7 @@ Deno.test(async function importJwkPrivateFieldReadOnce() {
       (usages.includes("decapsulateBits")
         ? ["encapsulateBits", "decapsulateBits"]
         : usages) as KeyUsage[],
-    ) as CryptoKeyPair;
+    );
     const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
     const err = await assertRejects(
       () =>
@@ -5303,7 +5423,7 @@ Deno.test("a public key holds and gives only public data", async () => {
     [{ name: "X25519" }, ["deriveBits"]],
   ];
   for (const [algorithm, usages] of pairs) {
-    const pair = await subtleAny.generateKey(
+    const pair = await crypto.subtle.generateKey(
       algorithm,
       true,
       usages,
@@ -5314,18 +5434,18 @@ Deno.test("a public key holds and gives only public data", async () => {
 
     // The public half exports as it does when it is derived from the
     // private key.
-    const derived = await subtleAny.getPublicKey(
+    const derived = await crypto.subtle.getPublicKey(
       pair.privateKey,
       pair.publicKey.usages as KeyUsage[],
     );
-    const formats = ["spki", "jwk"];
+    const formats: KeyFormat[] = ["spki", "jwk"];
     if (["Ed25519", "Ed448", "X25519"].includes(algorithm.name)) {
       formats.push("raw");
     }
     for (const format of formats) {
       assertEquals(
-        await subtleAny.exportKey(format, pair.publicKey),
-        await subtleAny.exportKey(format, derived),
+        await crypto.subtle.exportKey(format, pair.publicKey),
+        await crypto.subtle.exportKey(format, derived),
       );
     }
     // A clone of it has no private data to import.
@@ -5342,7 +5462,7 @@ Deno.test("an EC public key exports as a raw point", async () => {
     { name: "ECDSA", namedCurve: "P-256" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const raw = new Uint8Array(
     await crypto.subtle.exportKey("raw", pair.publicKey),
   );
@@ -5566,10 +5686,10 @@ const kemProbe: Probe = async (a, b) => {
   const pa = a as CryptoKeyPair;
   const pb = b as CryptoKeyPair;
   const name = (pa.publicKey.algorithm as KeyAlgorithm).name;
-  const enc = await subtleAny.encapsulateBits({ name }, pb.publicKey);
+  const enc = await crypto.subtle.encapsulateBits({ name }, pb.publicKey);
   assertEquals(
     new Uint8Array(
-      await subtleAny.decapsulateBits(
+      await crypto.subtle.decapsulateBits(
         { name },
         pa.privateKey,
         enc.ciphertext,
@@ -5577,13 +5697,13 @@ const kemProbe: Probe = async (a, b) => {
     ),
     new Uint8Array(enc.sharedKey),
   );
-  const encByOriginal = await subtleAny.encapsulateBits(
+  const encByOriginal = await crypto.subtle.encapsulateBits(
     { name },
     pa.publicKey,
   );
   assertEquals(
     new Uint8Array(
-      await subtleAny.decapsulateBits(
+      await crypto.subtle.decapsulateBits(
         { name },
         pb.privateKey,
         encByOriginal.ciphertext,
@@ -5644,8 +5764,9 @@ const keyCases: {
   },
   {
     label: "HKDF",
-    make: (e) =>
-      crypto.subtle.importKey("raw", data, "HKDF", e, ["deriveBits"]),
+    // HKDF keys are never extractable: importKey rejects `true`.
+    make: () =>
+      crypto.subtle.importKey("raw", data, "HKDF", false, ["deriveBits"]),
     probe: kdfProbe({
       name: "HKDF",
       hash: "SHA-256",
@@ -5655,8 +5776,9 @@ const keyCases: {
   },
   {
     label: "PBKDF2",
-    make: (e) =>
-      crypto.subtle.importKey("raw", data, "PBKDF2", e, ["deriveBits"]),
+    // PBKDF2 keys are never extractable: importKey rejects `true`.
+    make: () =>
+      crypto.subtle.importKey("raw", data, "PBKDF2", false, ["deriveBits"]),
     probe: kdfProbe({
       name: "PBKDF2",
       hash: "SHA-256",
@@ -5733,7 +5855,7 @@ const keyCases: {
   ...["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"].map((name) => ({
     label: name,
     make: (e: boolean) =>
-      subtleAny.generateKey({ name }, e, [
+      crypto.subtle.generateKey({ name }, e, [
         "encapsulateBits",
         "decapsulateBits",
       ]),
@@ -5742,7 +5864,7 @@ const keyCases: {
   ...["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"].map((name) => ({
     label: name,
     make: (e: boolean) =>
-      subtleAny.generateKey({ name }, e, ["sign", "verify"]),
+      crypto.subtle.generateKey({ name }, e, ["sign", "verify"]),
     probe: signProbe({ name }),
   })),
   {
@@ -5767,7 +5889,7 @@ async function exportedForms(key: CryptoKey): Promise<string> {
   const forms: Record<string, string> = {};
   for (const format of ["raw", "spki", "pkcs8", "jwk"] as const) {
     try {
-      const out = await subtleAny.exportKey(format, key);
+      const out = await crypto.subtle.exportKey(format, key);
       forms[format] = JSON.stringify(
         out instanceof ArrayBuffer ? [...new Uint8Array(out)] : out,
       );
@@ -6143,7 +6265,7 @@ Deno.test("results are own data properties even with setters on Object.prototype
   let keyOps: unknown;
   let clonedPair: CryptoKeyPair;
   try {
-    pair = await subtleAny.generateKey(
+    pair = await crypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
       true,
       [
@@ -6152,11 +6274,11 @@ Deno.test("results are own data properties even with setters on Object.prototype
       ],
     );
     clonedPair = structuredClone(pair);
-    const kem = await subtleAny.generateKey({ name: "ML-KEM-512" }, true, [
+    const kem = await crypto.subtle.generateKey({ name: "ML-KEM-512" }, true, [
       "encapsulateBits",
       "decapsulateBits",
     ]);
-    encapsulated = await subtleAny.encapsulateBits(
+    encapsulated = await crypto.subtle.encapsulateBits(
       { name: "ML-KEM-512" },
       kem.publicKey,
     );
@@ -6281,7 +6403,7 @@ Deno.test(async function ecJwkImportRejectsMismatchedKeyPair() {
     { name: "ECDSA", namedCurve: "P-256" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const otherJwk = await crypto.subtle.exportKey("jwk", other.publicKey);
   await assertImportDataError(
     { ...p256PrivateJwk, x: otherJwk.x, y: otherJwk.y },
@@ -6362,12 +6484,12 @@ Deno.test(async function ed25519JwkImportChecksAlg() {
 // of jwk to "Ed25519"." Ed448 sets "Ed448". X25519 and X448 exports carry no
 // alg.
 Deno.test(async function okpJwkExportAlg() {
-  for (const name of ["Ed25519", "Ed448"]) {
+  for (const name of ["Ed25519", "Ed448"] as const) {
     const pair = await crypto.subtle.generateKey(
       { name },
       true,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
     assertEquals(publicJwk.alg, name);
     assertEquals(publicJwk.crv, name);
@@ -6452,10 +6574,25 @@ async function assertImportFormatDataError(
   format: "raw" | "spki" | "pkcs8" | "jwk",
   keyData: BufferSource | JsonWebKey,
   algorithm: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams,
-  usages: string[],
+  usages: KeyUsage[],
 ) {
   const err = await assertRejects(
-    () => subtleAny.importKey(format, keyData, algorithm, true, usages),
+    () =>
+      format === "jwk"
+        ? crypto.subtle.importKey(
+          format,
+          keyData as JsonWebKey,
+          algorithm,
+          true,
+          usages,
+        )
+        : crypto.subtle.importKey(
+          format,
+          keyData as BufferSource,
+          algorithm,
+          true,
+          usages,
+        ),
     DOMException,
   );
   assertEquals(err.name, "DataError");
@@ -6476,7 +6613,7 @@ Deno.test(async function rsaPrivateKeyImportRejectsInconsistentKey() {
   const [a, b] = await Promise.all([
     crypto.subtle.generateKey(rsaPssGenParams, true, ["sign", "verify"]),
     crypto.subtle.generateKey(rsaPssGenParams, true, ["sign", "verify"]),
-  ]) as CryptoKeyPair[];
+  ]);
   const jwkA = await crypto.subtle.exportKey("jwk", a.privateKey);
   const jwkB = await crypto.subtle.exportKey("jwk", b.privateKey);
   const algorithm = { name: "RSA-PSS", hash: "SHA-256" };
@@ -6535,7 +6672,7 @@ Deno.test(async function ecPkcs8ImportValidatesEcPrivateKey() {
     const [a, b] = await Promise.all([
       crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]),
       crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]),
-    ]) as CryptoKeyPair[];
+    ]);
     const pkcs8 = new Uint8Array(
       await crypto.subtle.exportKey("pkcs8", a.privateKey),
     );
@@ -6654,26 +6791,26 @@ Deno.test(async function okpPkcs8ImportValidatesPrivateKey() {
 // (Ende only.) A OneAsymmetricKey v2 ML-DSA, ML-KEM or SLH-DSA key whose
 // publicKey is not the key of its private key is rejected.
 Deno.test(async function pqcPkcs8ImportRejectsForeignPublicKey() {
-  const cases: [string, string[], string[]][] = [
+  const cases: [string, KeyUsage[], KeyUsage[]][] = [
     ["ML-DSA-44", ["sign"], ["sign", "verify"]],
     ["ML-KEM-512", ["decapsulateBits"], ["encapsulateBits", "decapsulateBits"]],
     ["SLH-DSA-SHA2-128f", ["sign"], ["sign", "verify"]],
   ];
   for (const [name, usages, generateUsages] of cases) {
     const [a, b] = await Promise.all([
-      subtleAny.generateKey({ name }, true, generateUsages),
-      subtleAny.generateKey({ name }, true, generateUsages),
+      crypto.subtle.generateKey({ name }, true, generateUsages),
+      crypto.subtle.generateKey({ name }, true, generateUsages),
     ]) as CryptoKeyPair[];
     const pkcs8 = new Uint8Array(
       await crypto.subtle.exportKey("pkcs8", a.privateKey),
     );
     const publicA = new Uint8Array(
-      await subtleAny.exportKey("raw-public", a.publicKey),
+      await crypto.subtle.exportKey("raw-public", a.publicKey),
     );
     const publicB = new Uint8Array(
-      await subtleAny.exportKey("raw-public", b.publicKey),
+      await crypto.subtle.exportKey("raw-public", b.publicKey),
     );
-    await subtleAny.importKey(
+    await crypto.subtle.importKey(
       "pkcs8",
       pkcs8WithPublicKey(pkcs8, publicA),
       name,
@@ -6943,20 +7080,20 @@ Deno.test(async function deriveBitsLengthNotMultipleOf8() {
 Deno.test(async function subtleCryptoSupportsDeriveLengthLimit() {
   const x25519 = await crypto.subtle.generateKey("X25519", false, [
     "deriveBits",
-  ]) as CryptoKeyPair;
+  ]);
   const x448 = await crypto.subtle.generateKey("X448", false, [
     "deriveBits",
-  ]) as CryptoKeyPair;
+  ]);
   const p256 = await crypto.subtle.generateKey(
     { name: "ECDH", namedCurve: "P-256" },
     false,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
   const p521 = await crypto.subtle.generateKey(
     { name: "ECDH", namedCurve: "P-521" },
     false,
     ["deriveBits"],
-  ) as CryptoKeyPair;
+  );
   const x25519Alg = { name: "X25519", public: x25519.publicKey };
   const x448Alg = { name: "X448", public: x448.publicKey };
   const p256Alg = { name: "ECDH", public: p256.publicKey };
@@ -7027,7 +7164,7 @@ Deno.test(async function rsaSignFailureIsOperationError() {
     },
     false,
     ["sign"],
-  ) as CryptoKeyPair;
+  );
   await assertRejectsDom(
     () => crypto.subtle.sign("RSASSA-PKCS1-v1_5", pkcs1.privateKey, data),
     "OperationError",
@@ -7036,7 +7173,7 @@ Deno.test(async function rsaSignFailureIsOperationError() {
     { name: "RSA-PSS", modulusLength: 1024, publicExponent, hash: "SHA-256" },
     false,
     ["sign"],
-  ) as CryptoKeyPair;
+  );
   await assertRejectsDom(
     () =>
       crypto.subtle.sign(
@@ -7083,7 +7220,7 @@ Deno.test(async function rsaPublicKeyImportIsValidated() {
     rsaPssGenParams,
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const n = base64UrlToBytes(
     (await crypto.subtle.exportKey("jwk", publicKey)).n!,
   );
@@ -7309,7 +7446,7 @@ Deno.test({ permissions: { read: true } }, async function sha3MatchesOpenSsl() {
     assert(
       await crypto.subtle.verify(
         "RSASSA-PKCS1-v1_5",
-        await subtleAny.getPublicKey(pkcs1, ["verify"]),
+        await crypto.subtle.getPublicKey(pkcs1, ["verify"]),
         fromBase64(v.pkcs1),
         message,
       ),
@@ -7322,7 +7459,9 @@ Deno.test({ permissions: { read: true } }, async function sha3MatchesOpenSsl() {
       true,
       ["sign"],
     );
-    const pssPublic: CryptoKey = await subtleAny.getPublicKey(pss, ["verify"]);
+    const pssPublic: CryptoKey = await crypto.subtle.getPublicKey(pss, [
+      "verify",
+    ]);
     const pssParams = { name: "RSA-PSS", saltLength: 32 };
     assert(
       await crypto.subtle.verify(
@@ -7378,7 +7517,7 @@ Deno.test({ permissions: { read: true } }, async function sha3MatchesOpenSsl() {
       { name: "ECDSA", namedCurve: v.namedCurve },
       false,
       ["sign", "verify"],
-    ) as CryptoKeyPair;
+    );
     const params = { name: "ECDSA", hash: v.hash };
     assert(
       await crypto.subtle.verify(
@@ -7503,7 +7642,7 @@ Deno.test(async function hashParameterMustBeUsableDigest() {
     rsaPssGenParams,
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const spki = await crypto.subtle.exportKey("spki", publicKey);
   const unusable = [
     "foo",
@@ -7609,9 +7748,14 @@ Deno.test(async function aesKwLengthIsOperationError() {
 
 // (Ende only.) WebCrypto deriveKey normalizes derivedKeyType for "get key
 // length" and rejects with that error, a NotSupportedError, when the algorithm
-// has no such operation. KMAC "get key length" has no error step; a length the
-// KMAC key can't have is an OperationError, as in KMAC "generate key".
+// has no such operation. KMAC "get key length" (modern-algos 16.7.6) has no
+// error step, so a KMAC length that isn't a multiple of 8 fails later: in
+// HKDF "derive bits" (OperationError) or in KMAC "import key"
+// (NotSupportedError, the 16.4 note).
 Deno.test(async function deriveKeyLengthErrors() {
+  // Passes deliberately malformed arguments.
+  // deno-lint-ignore no-explicit-any
+  const subtleAny = crypto.subtle as any;
   const hkdf = await crypto.subtle.importKey(
     "raw",
     new Uint8Array(16),
@@ -7644,17 +7788,35 @@ Deno.test(async function deriveKeyLengthErrors() {
       crypto.subtle.deriveKey(
         params,
         hkdf,
-        { name: "KMAC128", length: 12 } as Algorithm,
+        { name: "KMAC128", length: 12 },
         false,
         ["sign"],
       ),
     "OperationError",
+  );
+  const alice = await crypto.subtle.generateKey("X25519", false, [
+    "deriveKey",
+  ]);
+  const bob = await crypto.subtle.generateKey("X25519", false, ["deriveKey"]);
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.deriveKey(
+        { name: "X25519", public: bob.publicKey },
+        alice.privateKey,
+        { name: "KMAC128", length: 12 },
+        false,
+        ["sign"],
+      ),
+    "NotSupportedError",
   );
 });
 
 // (Ende only.) Web IDL converts null to an empty JsonWebKey dictionary, which
 // has no "kty", so importKey and unwrapKey reject with DataError.
 Deno.test(async function jwkNullIsDataError() {
+  // Passes deliberately malformed arguments.
+  // deno-lint-ignore no-explicit-any
+  const subtleAny = crypto.subtle as any;
   const algorithm = { name: "HMAC", hash: "SHA-256" };
   await assertRejectsDom(
     () => subtleAny.importKey("jwk", null, algorithm, true, ["sign"]),
@@ -7693,6 +7855,9 @@ Deno.test(async function jwkNullIsDataError() {
 // decapsulateKey) threw DataError for RSA/HMAC `hash` and EC `namedCurve`,
 // and deriveKey to AES without `length` threw OperationError.
 Deno.test(async function missingRequiredMemberIsTypeError() {
+  // Passes deliberately malformed arguments.
+  // deno-lint-ignore no-explicit-any
+  const subtleAny = crypto.subtle as any;
   const bytes = new Uint8Array(16);
   const iv = new Uint8Array(12);
   const publicExponent = new Uint8Array([1, 0, 1]);
@@ -7700,12 +7865,12 @@ Deno.test(async function missingRequiredMemberIsTypeError() {
     { name: "RSA-PSS", modulusLength: 1024, publicExponent, hash: "SHA-256" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const ec = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const pair = (name: string): Promise<CryptoKeyPair> =>
     subtleAny.generateKey(
       name === "ECDH" ? { name, namedCurve: "P-256" } : { name },
@@ -7733,7 +7898,7 @@ Deno.test(async function missingRequiredMemberIsTypeError() {
   const mlKem = await subtleAny.generateKey({ name: "ML-KEM-768" }, false, [
     "encapsulateKey",
     "decapsulateKey",
-  ]) as CryptoKeyPair;
+  ]);
 
   // [operation, algorithm with every member, required members, call]
   type Row = [
@@ -7908,7 +8073,9 @@ Deno.test(async function missingRequiredMemberIsTypeError() {
       subtleAny[op](
         a,
         await secret(
-          name === "ChaCha20-Poly1305" ? "raw-secret" : "raw",
+          name === "ChaCha20-Poly1305" || name === "AES-OCB"
+            ? "raw-secret"
+            : "raw",
           name,
           ["encrypt", "decrypt"],
         ),
@@ -8066,7 +8233,7 @@ Deno.test(async function sha3JwkHasNoAlg() {
         { ...algorithm, modulusLength: 1024, publicExponent },
         true,
         usages,
-      ) as CryptoKeyPair;
+      );
       const label = `${name} ${hash}`;
       await assertRejectsDom(
         () => crypto.subtle.exportKey("jwk", publicKey),
@@ -8270,7 +8437,7 @@ Deno.test(async function ed448Rfc8032Vectors() {
       false,
     );
     // The public key derived from the private key is the RFC's.
-    const derived = await subtleAny.getPublicKey(privateKey, ["verify"]);
+    const derived = await crypto.subtle.getPublicKey(privateKey, ["verify"]);
     assertEquals(
       new Uint8Array(await crypto.subtle.exportKey("raw", derived)),
       decodeHex(publicHex),
@@ -8355,7 +8522,7 @@ Deno.test(async function ed448ContextLength() {
     "Ed448",
     false,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const data = new Uint8Array([1, 2, 3]);
   const longest: Ed448Params = { name: "Ed448", context: new Uint8Array(255) };
   const signature = await crypto.subtle.sign(longest, privateKey, data);
@@ -8373,9 +8540,10 @@ Deno.test(async function ed448ContextLength() {
 });
 
 // (Ende only.) Ed448 verify returns false when the public key or R (the first
-// half of the signature) is a small-order point, or is not a canonical
-// encoding (RFC 8032 section 5.2.3), even though [S]B = R + [k]A holds. The
-// vectors were made with an independent Python implementation of RFC 8032.
+// half of the signature) is a small-order or mixed-order point, or is not a
+// canonical encoding (RFC 8032 section 5.2.3), even though [S]B = R + [k]A
+// holds. The vectors were made with an independent Python implementation of
+// RFC 8032.
 Deno.test(async function ed448VerifyRejectsSmallOrderAndNonCanonicalPoints() {
   const rfcKey =
     "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea" +
@@ -8428,6 +8596,16 @@ Deno.test(async function ed448VerifyRejectsSmallOrderAndNonCanonicalPoints() {
       "1aaa6b37dc579406742998489bc2cd4bbb665fcd28bd78929ac425f34bd509ba26f8" +
       "9de30262cdb8ba974f012500",
     ],
+    [
+      "public key and R of mixed order",
+      "bc45d70bcf3200ba951aceaba08132f537cb5aa26ca73fc8d405f39397673f799515" +
+      "fe14ff8bd7fd47bc715b347de963dcae9f9d84b3c56b00",
+      "00",
+      "cae72b6eb7650d26522005beef872d7a463f7e58da6f77fa25a14300fc5e7db6b954" +
+      "aa27c61be2ac0d5d967fe08996eb778d337cc1b7873b80bce93ff0077e28d50929e9" +
+      "dd42ffceea4ecadfa5e801d3f382010d96cffc4bb966ce8713d41f2b47c193e7771b" +
+      "c8e8044672a6223e05431800",
+    ],
   ];
   for (const [label, key, message, signature] of cases) {
     const publicKey = await crypto.subtle.importKey(
@@ -8457,7 +8635,7 @@ Deno.test(async function ed448ImportRejectsBadKeys() {
     "Ed448",
     true,
     ["sign", "verify"],
-  ) as CryptoKeyPair;
+  );
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey));
   assertEquals(raw.length, 57);
   for (const bad of [raw.slice(0, 56), new Uint8Array([...raw, 0])]) {
@@ -8514,7 +8692,7 @@ Deno.test(async function ecJwkExportHasNoAlg() {
         algorithm,
         true,
         usages,
-      ) as CryptoKeyPair;
+      );
       const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
       const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
       assertEquals(publicJwk.alg, undefined, `${name} ${namedCurve}`);
@@ -8551,4 +8729,412 @@ Deno.test(async function ecJwkExportHasNoAlg() {
       }
     }
   }
+});
+
+// Modern-algos draft 3.1.1: "raw" is an alias only for the algorithms in
+// WebCrypto itself. AES-OCB and KMAC list "raw-secret" and "jwk" (10.4.4,
+// 10.4.5, 16.7.4, 16.7.5), and Argon2 import lists only "raw-secret"
+// (17.4.2); any other format is a NotSupportedError.
+Deno.test(async function modernAlgorithmsRejectRawFormat() {
+  const bytes = new Uint8Array(32);
+  for (
+    const [name, usages] of [
+      ["AES-OCB", ["encrypt"]],
+      ["KMAC128", ["sign"]],
+      ["KMAC256", ["sign"]],
+    ] as [string, KeyUsage[]][]
+  ) {
+    await assertRejectsDom(
+      () => crypto.subtle.importKey("raw", bytes, name, true, usages),
+      "NotSupportedError",
+      `${name} import raw`,
+    );
+    const key = await crypto.subtle.importKey(
+      "raw-secret",
+      bytes,
+      name,
+      true,
+      usages,
+    );
+    await assertRejectsDom(
+      () => crypto.subtle.exportKey("raw", key),
+      "NotSupportedError",
+      `${name} export raw`,
+    );
+    assertEquals(
+      new Uint8Array(await crypto.subtle.exportKey("raw-secret", key)),
+      bytes,
+    );
+  }
+  for (const name of ["Argon2d", "Argon2i", "Argon2id"]) {
+    await assertRejectsDom(
+      () => crypto.subtle.importKey("raw", bytes, name, false, ["deriveBits"]),
+      "NotSupportedError",
+      `${name} import raw`,
+    );
+    await crypto.subtle.importKey("raw-secret", bytes, name, false, [
+      "deriveBits",
+    ]);
+  }
+});
+
+// Argon2 import key (modern-algos 17.4.2), HKDF import key (WebCrypto 33.4.2)
+// and PBKDF2 import key (34.4.2): "If extractable is not false, then throw a
+// SyntaxError."
+Deno.test(async function kdfImportExtractableIsSyntaxError() {
+  const bytes = new Uint8Array(16);
+  for (
+    const name of ["HKDF", "PBKDF2", "Argon2d", "Argon2i", "Argon2id"]
+  ) {
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.importKey("raw-secret", bytes, name, true, [
+          "deriveBits",
+        ]),
+      "SyntaxError",
+      name,
+    );
+  }
+  for (const name of ["HKDF", "PBKDF2"]) {
+    await assertRejectsDom(
+      () => crypto.subtle.importKey("raw", bytes, name, true, ["deriveKey"]),
+      "SyntaxError",
+      name,
+    );
+  }
+});
+
+// Modern-algos 17.4.1: "If length is null, or is less than 32 (4*8), or is
+// not a multiple of 8, then throw an OperationError. If the version member of
+// normalizedAlgorithm is present and is not 19 (0x13), then throw an
+// OperationError." `version` is an `[EnforceRange] octet`, so 256 fails Web
+// IDL conversion with a TypeError.
+Deno.test(async function argon2VersionAndLength() {
+  const key = await crypto.subtle.importKey(
+    "raw-secret",
+    new Uint8Array(8),
+    "Argon2id",
+    false,
+    ["deriveBits"],
+  );
+  const params = {
+    name: "Argon2id",
+    nonce: new Uint8Array(16),
+    parallelism: 1,
+    memory: 8,
+    passes: 1,
+  };
+  const base = new Uint8Array(
+    await crypto.subtle.deriveBits(params, key, 256),
+  );
+  assertEquals(
+    new Uint8Array(
+      await crypto.subtle.deriveBits({ ...params, version: 0x13 }, key, 256),
+    ),
+    base,
+  );
+  for (const version of [0x10, 0x12, 0x14]) {
+    await assertRejectsDom(
+      () => crypto.subtle.deriveBits({ ...params, version }, key, 256),
+      "OperationError",
+      `version ${version}`,
+    );
+    assertEquals(
+      SubtleCrypto.supports("deriveBits", { ...params, version }, 256),
+      false,
+    );
+  }
+  await assertRejects(
+    () => crypto.subtle.deriveBits({ ...params, version: 256 }, key, 256),
+    TypeError,
+  );
+  for (const length of [8, 24, 36]) {
+    await assertRejectsDom(
+      () => crypto.subtle.deriveBits(params, key, length),
+      "OperationError",
+      `length ${length}`,
+    );
+    assertEquals(SubtleCrypto.supports("deriveBits", params, length), false);
+  }
+  assertEquals(
+    new Uint8Array(await crypto.subtle.deriveBits(params, key, 32))
+      .byteLength,
+    4,
+  );
+  for (
+    const bad of [
+      { parallelism: 0 },
+      { parallelism: 2 ** 24 },
+      { parallelism: 2, memory: 15 },
+      { passes: 0 },
+    ]
+  ) {
+    await assertRejectsDom(
+      () => crypto.subtle.deriveBits({ ...params, ...bad }, key, 256),
+      "OperationError",
+      JSON.stringify(bad),
+    );
+    assertEquals(
+      SubtleCrypto.supports("deriveBits", { ...params, ...bad }, 256),
+      false,
+      JSON.stringify(bad),
+    );
+  }
+});
+
+// Modern-algos 17.2 registers Argon2 for "get key length", and 17.4.3 says
+// "Return null.", so Argon2 is a valid deriveKey target. Its import step
+// still requires a non-extractable key.
+Deno.test(async function argon2AsDeriveKeyTarget() {
+  const alice = await crypto.subtle.generateKey("X25519", false, [
+    "deriveKey",
+  ]);
+  const bob = await crypto.subtle.generateKey("X25519", false, ["deriveKey"]);
+  const algorithm = { name: "X25519", public: bob.publicKey };
+  assert(SubtleCrypto.supports("deriveKey", algorithm, "Argon2id"));
+  const key = await crypto.subtle.deriveKey(
+    algorithm,
+    alice.privateKey,
+    "Argon2id",
+    false,
+    ["deriveBits"],
+  );
+  assertEquals(key.algorithm.name, "Argon2id");
+  assertEquals(key.extractable, false);
+  assertEquals(key.usages, ["deriveBits"]);
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.deriveKey(
+        algorithm,
+        alice.privateKey,
+        "Argon2id",
+        true,
+        ["deriveBits"],
+      ),
+    "SyntaxError",
+  );
+});
+
+// Modern-algos 10.3: AeadParams has `required BufferSource iv` and
+// `[EnforceRange] octet tagLength`, and WebCrypto's AesGcmParams and
+// AesCtrParams use `[EnforceRange] octet` for `tagLength` and `length`. A
+// missing `iv` or an out-of-range octet fails Web IDL conversion with a
+// TypeError, before any key check.
+Deno.test(async function aeadParamsWebIdlConversion() {
+  // Passes deliberately malformed arguments.
+  // deno-lint-ignore no-explicit-any
+  const subtleAny = crypto.subtle as any;
+  const data = new Uint8Array(32);
+  const iv = new Uint8Array(12);
+  const chacha = await crypto.subtle.generateKey(
+    { name: "ChaCha20-Poly1305" },
+    false,
+    ["encrypt"],
+  ) as CryptoKey;
+  for (const op of ["encrypt", "decrypt"] as const) {
+    // The key lacks "decrypt", so a late check would give InvalidAccessError.
+    await assertRejects(
+      () => subtleAny[op]({ name: "ChaCha20-Poly1305" }, chacha, data),
+      TypeError,
+    );
+  }
+  for (const name of ["AES-GCM", "AES-OCB"]) {
+    const key = await crypto.subtle.generateKey(
+      { name, length: 128 },
+      false,
+      ["encrypt", "decrypt"],
+    ) as CryptoKey;
+    for (const op of ["encrypt", "decrypt"] as const) {
+      await assertRejects(
+        () => crypto.subtle[op]({ name, iv, tagLength: 256 }, key, data),
+        TypeError,
+        undefined,
+        `${name} ${op}`,
+      );
+    }
+  }
+  for (const op of ["encrypt", "decrypt"] as const) {
+    await assertRejects(
+      () =>
+        subtleAny[op](
+          { name: "ChaCha20-Poly1305", iv, tagLength: 384 },
+          chacha,
+          data,
+        ),
+      TypeError,
+    );
+  }
+  const ctr = await crypto.subtle.generateKey(
+    { name: "AES-CTR", length: 128 },
+    false,
+    ["encrypt", "decrypt"],
+  ) as CryptoKey;
+  for (const op of ["encrypt", "decrypt"] as const) {
+    await assertRejects(
+      () =>
+        crypto.subtle[op](
+          { name: "AES-CTR", counter: new Uint8Array(16), length: 256 },
+          ctr,
+          data,
+        ),
+      TypeError,
+    );
+  }
+  for (const domainSeparation of [NaN, 2 ** 32 + 1, 256]) {
+    await assertRejects(
+      () =>
+        crypto.subtle.digest(
+          { name: "TurboSHAKE128", outputLength: 256, domainSeparation },
+          data,
+        ),
+      TypeError,
+      undefined,
+      `domainSeparation ${domainSeparation}`,
+    );
+  }
+});
+
+// Modern-algos 16.3 and 16.4 notes: a byte-oriented KMAC implementation
+// "should throw a NotSupportedError in the Generate Key operation (and return
+// false from supports()) when length is not a multiple of 8", and the same in
+// Import Key. Neither operation has a step that rejects a length of 0.
+Deno.test(async function kmacKeyLengthSteps() {
+  for (const name of ["KMAC128", "KMAC256"]) {
+    await assertRejectsDom(
+      () => crypto.subtle.generateKey({ name, length: 12 }, true, ["sign"]),
+      "NotSupportedError",
+      `${name} generateKey 12`,
+    );
+    assertEquals(
+      SubtleCrypto.supports("generateKey", { name, length: 12 }),
+      false,
+    );
+    assert(SubtleCrypto.supports("generateKey", { name, length: 0 }));
+    const empty = await crypto.subtle.generateKey(
+      { name, length: 0 },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKey;
+    assertEquals((empty.algorithm as KmacKeyAlgorithm).length, 0);
+    assertEquals(
+      (await crypto.subtle.exportKey("raw-secret", empty)).byteLength,
+      0,
+    );
+    const params: KmacParams = { name, outputLength: 256 };
+    const data = new Uint8Array([1, 2, 3]);
+    const mac = await crypto.subtle.sign(params, empty, data);
+    assert(await crypto.subtle.verify(params, empty, mac, data));
+
+    // 16.7.4: a length above the data's, or at or below its length minus
+    // eight, is a DataError; a length in range but not a multiple of 8 is
+    // the note's NotSupportedError.
+    const bytes = new Uint8Array(32);
+    for (const length of [257, 248]) {
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.importKey("raw-secret", bytes, { name, length }, true, [
+            "sign",
+          ]),
+        "DataError",
+        `${name} importKey ${length}`,
+      );
+    }
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.importKey(
+          "raw-secret",
+          bytes,
+          { name, length: 250 },
+          true,
+          ["sign"],
+        ),
+      "NotSupportedError",
+      `${name} importKey 250`,
+    );
+    assertEquals(
+      SubtleCrypto.supports("importKey", { name, length: 250 }),
+      false,
+    );
+    // supports() for deriveKey checks importKey support of the derived key
+    // type, parameters included (modern-algos 3.2.6).
+    assertEquals(
+      SubtleCrypto.supports("deriveKey", "X25519", { name, length: 12 }),
+      false,
+    );
+    assert(SubtleCrypto.supports("deriveKey", "X25519", { name, length: 16 }));
+    const imported = await crypto.subtle.importKey(
+      "raw-secret",
+      new Uint8Array(),
+      name,
+      true,
+      ["sign"],
+    );
+    assertEquals((imported.algorithm as KmacKeyAlgorithm).length, 0);
+  }
+});
+
+// WebCrypto deriveKey: "If the [[type]] internal slot of result is "secret"
+// or "private" and usages is empty, then throw a SyntaxError." Modern-algos
+// 3.2.1 encapsulateKey and 3.2.3 decapsulateKey: "If usages is empty, then
+// throw a SyntaxError." The import step's own errors keep their class too.
+Deno.test(async function derivedKeyStepsRejectWithSpecClasses() {
+  const hkdf = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(16),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  const params = {
+    name: "HKDF",
+    hash: "SHA-256",
+    salt: new Uint8Array(),
+    info: new Uint8Array(),
+  };
+  const aes = { name: "AES-GCM", length: 128 };
+  await assertRejectsDom(
+    () => crypto.subtle.deriveKey(params, hkdf, aes, true, []),
+    "SyntaxError",
+    "deriveKey []",
+  );
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.deriveKey(
+        params,
+        hkdf,
+        { name: "HMAC", hash: "SHA-256" },
+        true,
+        ["encrypt"],
+      ),
+    "SyntaxError",
+    "deriveKey HMAC encrypt",
+  );
+  const kem = await crypto.subtle.generateKey("ML-KEM-768", false, [
+    "encapsulateKey",
+    "encapsulateBits",
+    "decapsulateKey",
+  ]);
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.encapsulateKey("ML-KEM-768", kem.publicKey, aes, true, []),
+    "SyntaxError",
+    "encapsulateKey []",
+  );
+  const { ciphertext } = await crypto.subtle.encapsulateBits(
+    "ML-KEM-768",
+    kem.publicKey,
+  );
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.decapsulateKey(
+        "ML-KEM-768",
+        kem.privateKey,
+        ciphertext,
+        aes,
+        true,
+        [],
+      ),
+    "SyntaxError",
+    "decapsulateKey []",
+  );
 });

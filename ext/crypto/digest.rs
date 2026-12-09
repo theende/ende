@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use crate::CryptoError;
 use crate::key::CryptoHash;
+use crate::subtle_encrypt::read_optional_u8;
 
 /// Parameter dictionary for the SHA-3-family extendable-output digest
 /// algorithms (cSHAKE / TurboSHAKE) used by [`DigestAlgorithm::Xof`].
@@ -355,34 +356,6 @@ fn read_required_u32<'a, 'b>(
       JsErrorBox::type_error(format!("'{key}' must be convertible to u32")),
     )
   })
-}
-
-fn read_optional_u8<'a, 'b>(
-  scope: &mut v8::PinScope<'a, '_>,
-  obj: v8::Local<'a, v8::Object>,
-  key: &'static str,
-  prefix: Cow<'static, str>,
-  context: &ContextFn<'b>,
-) -> Result<Option<u8>, WebIdlError> {
-  let key_v8 = v8_str(scope, key);
-  let val = obj
-    .get(scope, key_v8.into())
-    .unwrap_or_else(|| v8::undefined(scope).into());
-  if val.is_undefined() || val.is_null() {
-    return Ok(None);
-  }
-  // Read the full u32 and reject values outside `[0, 0xFF]` so a stray
-  // `0x101` does not wrap to `0x01` and slip past the caller's
-  // [1, 0x7F] domain-separation range check (TurboSHAKE edge).
-  let u = val.uint32_value(scope).unwrap_or(0);
-  if u > u8::MAX as u32 {
-    return Err(WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!("'{key}' must be in the range [0, 0xFF]")),
-    ));
-  }
-  Ok(Some(u as u8))
 }
 
 fn read_optional_buffer<'a, 'b>(

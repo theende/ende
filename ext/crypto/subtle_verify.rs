@@ -375,6 +375,16 @@ pub fn run(
       Ok(ed448_verify(key.raw.bytes(), &context, &data, &signature))
     }
     SubtleVerifyParams::MlDsa { variant, context } => {
+      // (Ende only.) Modern-algos draft 8.4.2: "If the context member of
+      // normalizedAlgorithm is present and has a length greater than 255
+      // bytes, then throw an OperationError." Upstream returned false.
+      // SLH-DSA verify (9.4.2) has no such step and returns FIPS 205
+      // slh_verify's false.
+      if context.as_ref().is_some_and(|c| c.len() > 255) {
+        return Err(CryptoError::Other(JsErrorBox::from_err(
+          crate::mldsa::MlDsaError::ContextTooLong,
+        )));
+      }
       if key.key_type != CryptoKeyType::Public {
         return Err(invalid_access("Key type not supported".to_string()));
       }

@@ -248,6 +248,11 @@ impl Operation {
         ("ChaCha20-Poly1305", None),
         ("HKDF", None),
         ("PBKDF2", None),
+        // Modern-algos 17.2 registers Argon2 for "get key length", which
+        // returns null (17.4.3). (Ende only.)
+        ("Argon2i", None),
+        ("Argon2d", None),
+        ("Argon2id", None),
       ],
       WrapKey => &[("AES-KW", None)],
       UnwrapKey => &[("AES-KW", None)],
@@ -369,12 +374,6 @@ pub enum GetKeyLengthError {
   #[class(type)]
   #[error("Invalid length: {0}")]
   HmacInvalidLength(u32),
-  // (Ende only.) KMAC "get key length" has no error step. A length the
-  // derived KMAC key can't have is an OperationError, as in KMAC "generate
-  // key", not a TypeError.
-  #[class("DOMExceptionOperationError")]
-  #[error("Invalid KMAC length: {0}")]
-  KmacInvalidLength(u32),
   // (Ende only.) deriveKey normalizes `derivedKeyType` for "get key length",
   // and an algorithm with no such operation fails that with a
   // NotSupportedError.
@@ -430,13 +429,13 @@ pub fn compute_key_length(
       }
     }
     "ChaCha20-Poly1305" => Ok(Some(256)),
-    "KMAC128" | "KMAC256" => {
-      let l = length.unwrap_or(if name == "KMAC128" { 128 } else { 256 });
-      if l == 0 || !l.is_multiple_of(8) {
-        return Err(GetKeyLengthError::KmacInvalidLength(l));
-      }
-      Ok(Some(l))
-    }
+    // Modern-algos 16.7.6 has no error step. (Ende only.) A length KMAC
+    // can't import fails later, in "derive bits" or KMAC "import key".
+    "KMAC128" | "KMAC256" => Ok(Some(length.unwrap_or(if name == "KMAC128" {
+      128
+    } else {
+      256
+    }))),
     "HKDF" | "PBKDF2" | "Argon2i" | "Argon2d" | "Argon2id" => Ok(None),
     _ => Err(GetKeyLengthError::UnsupportedAlgorithm),
   }

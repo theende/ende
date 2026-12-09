@@ -390,7 +390,8 @@ pub(crate) fn mldsa_sign(
 }
 
 /// ML-DSA verify. `public_key_bytes` is the raw FIPS 204 public key.
-/// A `context` longer than 255 bytes never verifies.
+/// A `context` longer than 255 bytes never verifies; `subtle_verify::run`
+/// rejects one with an `OperationError` before calling this.
 /// Called from [`crate::subtle_verify::run`].
 pub(crate) fn mldsa_verify(
   variant: u8,

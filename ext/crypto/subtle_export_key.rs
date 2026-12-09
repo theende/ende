@@ -132,7 +132,7 @@ pub struct JsonWebKey {
 }
 
 impl<'a> ToV8<'a> for ExportKeyOutput {
-  type Error = JsErrorBox;
+  type Error = std::convert::Infallible;
 
   fn to_v8(
     self,
@@ -312,7 +312,14 @@ fn export_symmetric(
   key: &SubtleKey,
   kind: SymKind,
 ) -> Result<ExportKeyOutput, CryptoError> {
-  let raw_alias_allowed = !matches!(kind, SymKind::ChaCha);
+  // (Ende only.) Modern-algos draft 3.1.1 makes "raw" an alias of
+  // "raw-secret" only for the algorithms in WebCrypto itself, so ChaCha20,
+  // KMAC (16.7.5) and AES-OCB (10.4.5) export "raw-secret" and "jwk" only.
+  let raw_alias_allowed = match kind {
+    SymKind::ChaCha | SymKind::Kmac => false,
+    SymKind::Aes => key.algorithm_name != "AES-OCB",
+    SymKind::Hmac => true,
+  };
   match format {
     KeyFormat::RawSecret => {
       Ok(ExportKeyOutput::Bytes(key.raw.bytes().to_vec()))

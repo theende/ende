@@ -228,7 +228,7 @@ pub enum GenerateKeyOutput {
 }
 
 impl<'a> ToV8<'a> for GenerateKeyOutput {
-  type Error = JsErrorBox;
+  type Error = std::convert::Infallible;
   fn to_v8(
     self,
     scope: &mut v8::PinScope<'a, '_>,
@@ -474,8 +474,15 @@ pub async fn run(
     GenerateKeyAlgorithm::Kmac { name, length } => {
       check_usages(&usages, &["sign", "verify"])?;
       let length = length.unwrap_or(if name == "KMAC128" { 128 } else { 256 });
-      if length == 0 || !length.is_multiple_of(8) {
-        return Err(op_error("Invalid length".into()));
+      // (Ende only.) Modern-algos 16.7.3 has no step that rejects a length,
+      // so 0 makes an empty key. Keys are whole bytes, so a length that
+      // isn't a multiple of 8 is the NotSupportedError the 16.3 note asks
+      // of byte-oriented implementations. Upstream threw OperationError for
+      // both.
+      if !length.is_multiple_of(8) {
+        return Err(not_supported(
+          "KMAC key length must be a multiple of 8".into(),
+        ));
       }
       let mut bytes = vec![0u8; (length / 8) as usize];
       crate::rand::thread_rng().fill(&mut bytes[..]);

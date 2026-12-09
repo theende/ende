@@ -266,7 +266,7 @@ impl SubtleCrypto {
       run_derive_bits(algorithm, base_key, derived_length.map(|l| l as f64))
     })
     .await??;
-    Ok(run_derive_key(bits, derived_key_type, extractable, usages))
+    run_derive_key(bits, &derived_key_type, extractable, &usages)
   }
 
   /// `SubtleCrypto.importKey(format, keyData, algorithm, extractable,
@@ -554,8 +554,18 @@ fn supports_inner<'s>(
       "wrapKey" => Some("exportKey"),
       _ => None,
     };
+    // "If the result of checking support for an algorithm with op set to
+    // "importKey" and alg set to additionalAlgorithm is false, return
+    // false." That check covers the parameters too, e.g. a KMAC `length`
+    // that isn't a multiple of 8.
     if let Some(check_op) = additional_check_op
-      && !check_support_for_algorithm(check_op, &additional_name)
+      && !supports_check(
+        scope,
+        check_op,
+        &additional_name,
+        additional_obj,
+        None,
+      )
     {
       return Some(false);
     }
@@ -667,6 +677,10 @@ fn supports_params_valid<'s>(
   {
     let Some(l) = length else { return false };
     if l == 0 || !l.is_multiple_of(8) {
+      return false;
+    }
+    // Modern-algos 17.4.1: Argon2 also rejects a length under 32.
+    if upper.starts_with("ARGON2") && l < 32 {
       return false;
     }
   }
@@ -804,9 +818,12 @@ fn supports_params_valid<'s>(
         }
         true
       }
+      // (Ende only.) The 16.3 note: a byte-oriented implementation returns
+      // false for a length that isn't a multiple of 8. A length of 0 is
+      // allowed (16.7.3 has no step that rejects it).
       "KMAC128" | "KMAC256" => {
         if let Some(l) = read_u32_member(scope, obj, b"length")
-          && (l == 0 || !l.is_multiple_of(8))
+          && !l.is_multiple_of(8)
         {
           return false;
         }
@@ -822,6 +839,12 @@ fn supports_params_valid<'s>(
       }
       _ => true,
     },
+    // (Ende only.) The 16.4 note, as for generateKey.
+    "importKey" => match upper.as_str() {
+      "KMAC128" | "KMAC256" => read_u32_member(scope, obj, b"length")
+        .is_none_or(|l| l.is_multiple_of(8)),
+      _ => true,
+    },
     "sign" | "verify" => match upper.as_str() {
       "KMAC128" | "KMAC256" => {
         let Some(l) = read_u32_member(scope, obj, b"outputLength") else {
@@ -832,19 +855,28 @@ fn supports_params_valid<'s>(
       _ => true,
     },
     "deriveBits" => match upper.as_str() {
+      // Modern-algos 17.4.1's OperationError steps: a version other than
+      // 0x13, a parallelism of 0 or above 2^24-1, memory below 8 times the
+      // parallelism, and 0 passes.
       "ARGON2I" | "ARGON2D" | "ARGON2ID" => {
+        if let Some(version) = read_u32_member(scope, obj, b"version")
+          && version != 0x13
+        {
+          return false;
+        }
+        let parallelism = read_u32_member(scope, obj, b"parallelism");
+        if let Some(p) = parallelism
+          && (p == 0 || p > 0xFF_FFFF)
+        {
+          return false;
+        }
         if let Some(memory) = read_u32_member(scope, obj, b"memory")
-          && memory == 0
+          && u64::from(memory) < 8 * u64::from(parallelism.unwrap_or(1))
         {
           return false;
         }
         if let Some(passes) = read_u32_member(scope, obj, b"passes")
           && passes == 0
-        {
-          return false;
-        }
-        if let Some(parallelism) = read_u32_member(scope, obj, b"parallelism")
-          && parallelism == 0
         {
           return false;
         }

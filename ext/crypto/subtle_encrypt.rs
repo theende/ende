@@ -51,7 +51,7 @@ pub enum SubtleEncryptParams {
     tag_length: Option<u32>,
   },
   ChaCha20Poly1305 {
-    iv: Option<Vec<u8>>,
+    iv: Vec<u8>,
     additional_data: Option<Vec<u8>>,
     tag_length: Option<u32>,
   },
@@ -124,7 +124,8 @@ impl<'a> WebIdlConverter<'a> for SubtleEncryptParams {
           &context,
         )?;
         let length =
-          read_required_u32(scope, obj, "length", prefix.clone(), &context)?;
+          read_required_u8(scope, obj, "length", prefix.clone(), &context)?
+            .into();
         Ok(Self::AesCtr { counter, length })
       }
       "AES-GCM" => {
@@ -145,7 +146,8 @@ impl<'a> WebIdlConverter<'a> for SubtleEncryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::AesGcm {
           iv,
           additional_data,
@@ -170,7 +172,8 @@ impl<'a> WebIdlConverter<'a> for SubtleEncryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::AesOcb {
           iv,
           additional_data,
@@ -180,7 +183,10 @@ impl<'a> WebIdlConverter<'a> for SubtleEncryptParams {
       "ChaCha20-Poly1305" => {
         let obj =
           maybe_obj.ok_or_else(|| missing_dict(prefix.clone(), &context))?;
-        let iv = read_optional_buffer_source(
+        // (Ende only.) AeadParams (modern-algos 10.3) has `required
+        // BufferSource iv`, so a missing iv fails dictionary conversion with
+        // a TypeError, before any key check.
+        let iv = read_required_buffer_source(
           scope,
           obj,
           "iv",
@@ -195,7 +201,8 @@ impl<'a> WebIdlConverter<'a> for SubtleEncryptParams {
           &context,
         )?;
         let tag_length =
-          read_optional_u32(scope, obj, "tagLength", prefix.clone(), &context)?;
+          read_optional_u8(scope, obj, "tagLength", prefix.clone(), &context)?
+            .map(u32::from);
         Ok(Self::ChaCha20Poly1305 {
           iv,
           additional_data,
@@ -400,10 +407,9 @@ fn arraybuffer_to_bytes(ab: v8::Local<v8::ArrayBuffer>) -> Vec<u8> {
   }
 }
 
-/// `[EnforceRange] unsigned long` conversion. WebCrypto uses this for
-/// AES-CTR `length` and AES-GCM `tagLength`; `uint32_value` (ToUint32
-/// truncation) would let `2**32 + 5` wrap to `5` past the JS converter
-/// that asserted `TypeError`.
+/// `[EnforceRange] unsigned long` conversion; [`read_optional_u8`] narrows
+/// it to `octet`. `uint32_value` (ToUint32 truncation) would let
+/// `2**32 + 5` wrap to `5` past the JS converter that asserted `TypeError`.
 fn to_enforce_range_u32<'a>(
   scope: &mut v8::PinScope<'a, '_>,
   val: v8::Local<'a, v8::Value>,
@@ -419,59 +425,54 @@ fn to_enforce_range_u32<'a>(
   Some(trunc as u32)
 }
 
-fn read_required_u32<'a, 'b>(
+/// (Ende only.) `[EnforceRange] octet` conversion, for AES-CTR `length`,
+/// AES-GCM and AeadParams `tagLength`, TurboShakeParams `domainSeparation`
+/// and Argon2Params `version`. NaN, infinities and values outside
+/// [0, 255] after truncation are a TypeError. Upstream read these as
+/// `unsigned long`.
+pub(crate) fn read_optional_u8<'a, 'b>(
   scope: &mut v8::PinScope<'a, '_>,
   obj: v8::Local<'a, v8::Object>,
   field: &'static str,
   prefix: Cow<'static, str>,
   context: &ContextFn<'b>,
-) -> Result<u32, WebIdlError> {
+) -> Result<Option<u8>, WebIdlError> {
   let key = v8_str(scope, field);
   let val = obj
     .get(scope, key.into())
     .unwrap_or_else(|| v8::undefined(scope).into());
   if val.is_undefined() {
-    return Err(WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!("required dictionary member '{field}'")),
-    ));
-  }
-  to_enforce_range_u32(scope, val).ok_or_else(|| {
-    WebIdlError::other(
-      prefix,
-      context.borrowed(),
-      JsErrorBox::type_error(format!(
-        "'{field}' is outside the [0, 2**32-1] range"
-      )),
-    )
-  })
-}
-
-fn read_optional_u32<'a, 'b>(
-  scope: &mut v8::PinScope<'a, '_>,
-  obj: v8::Local<'a, v8::Object>,
-  field: &'static str,
-  prefix: Cow<'static, str>,
-  context: &ContextFn<'b>,
-) -> Result<Option<u32>, WebIdlError> {
-  let key = v8_str(scope, field);
-  let val = obj
-    .get(scope, key.into())
-    .unwrap_or_else(|| v8::undefined(scope).into());
-  if val.is_undefined() || val.is_null() {
     return Ok(None);
   }
-  match to_enforce_range_u32(scope, val) {
+  match to_enforce_range_u32(scope, val).and_then(|v| u8::try_from(v).ok()) {
     Some(v) => Ok(Some(v)),
     None => Err(WebIdlError::other(
       prefix,
       context.borrowed(),
       JsErrorBox::type_error(format!(
-        "'{field}' is outside the [0, 2**32-1] range"
+        "'{field}' is outside the [0, 255] range"
       )),
     )),
   }
+}
+
+/// Required `[EnforceRange] octet`; see [`read_optional_u8`].
+pub(crate) fn read_required_u8<'a, 'b>(
+  scope: &mut v8::PinScope<'a, '_>,
+  obj: v8::Local<'a, v8::Object>,
+  field: &'static str,
+  prefix: Cow<'static, str>,
+  context: &ContextFn<'b>,
+) -> Result<u8, WebIdlError> {
+  read_optional_u8(scope, obj, field, prefix.clone(), context)?.ok_or_else(
+    || {
+      WebIdlError::other(
+        prefix,
+        context.borrowed(),
+        JsErrorBox::type_error(format!("required dictionary member '{field}'")),
+      )
+    },
+  )
 }
 
 /// Validate the per-algorithm prerequisites (key type, iv length, tag
@@ -625,11 +626,6 @@ pub fn run(
       if data.len() > ((1u64 << 39) - 256) as usize {
         return Err(op_error("Plaintext too large".to_string()));
       }
-      let Some(iv) = iv else {
-        return Err(CryptoError::Other(JsErrorBox::type_error(
-          "iv is required",
-        )));
-      };
       if iv.len() != 12 {
         return Err(op_error(
           "ChaCha20-Poly1305 iv must be 12 bytes".to_string(),

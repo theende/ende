@@ -38,7 +38,11 @@ type KeyUsage =
   | "sign"
   | "unwrapKey"
   | "verify"
-  | "wrapKey";
+  | "wrapKey"
+  | "encapsulateKey"
+  | "encapsulateBits"
+  | "decapsulateKey"
+  | "decapsulateBits";
 /** @category Crypto */
 type KeyFormat =
   | "jwk"
@@ -77,6 +81,8 @@ interface JsonWebKey {
   n?: string;
   oth?: RsaOtherPrimesInfo[];
   p?: string;
+  priv?: string;
+  pub?: string;
   q?: string;
   qi?: string;
   use?: string;
@@ -102,10 +108,80 @@ interface AesCtrParams extends Algorithm {
   length: number;
 }
 
+/** Parameters for AES-OCB and ChaCha20-Poly1305 `encrypt()` and `decrypt()`.
+ * `tagLength` is in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-AeadParams
+ * @category Crypto */
+interface AeadParams extends Algorithm {
+  iv: BufferSource;
+  additionalData?: BufferSource;
+  tagLength?: number;
+}
+
+/** Parameters for cSHAKE128 and cSHAKE256 `digest()`. `outputLength` is in
+ * bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-CShakeParams
+ * @category Crypto */
+interface CShakeParams extends Algorithm {
+  outputLength: number;
+  functionName?: BufferSource;
+  customization?: BufferSource;
+}
+
+/** Parameters for TurboSHAKE128 and TurboSHAKE256 `digest()`. `outputLength`
+ * is in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-TurboShakeParams
+ * @category Crypto */
+interface TurboShakeParams extends Algorithm {
+  outputLength: number;
+  domainSeparation?: number;
+}
+
+/** Parameters for KT128 and KT256 (KangarooTwelve) `digest()`.
+ * `outputLength` is in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-KangarooTwelveParams
+ * @category Crypto */
+interface KangarooTwelveParams extends Algorithm {
+  outputLength: number;
+  customization?: BufferSource;
+}
+
 /** @category Crypto */
 interface HmacKeyGenParams extends Algorithm {
   hash: HashAlgorithmIdentifier;
   length?: number;
+}
+
+/** Parameters for KMAC128 and KMAC256 `generateKey()`. `length` is the key
+ * length in bits; it defaults to 128 for KMAC128 and 256 for KMAC256.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-KmacKeyGenParams
+ * @category Crypto */
+interface KmacKeyGenParams extends Algorithm {
+  length?: number;
+}
+
+/** Parameters for KMAC128 and KMAC256 `importKey()`. `length` is the key
+ * length in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-KmacImportParams
+ * @category Crypto */
+interface KmacImportParams extends Algorithm {
+  length?: number;
+}
+
+/** Parameters for KMAC128 and KMAC256 `sign()` and `verify()`.
+ * `outputLength` is in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-KmacParams
+ * @category Crypto */
+interface KmacParams extends Algorithm {
+  outputLength: number;
+  customization?: BufferSource;
 }
 
 /** @category Crypto */
@@ -184,6 +260,14 @@ interface HmacKeyAlgorithm extends KeyAlgorithm {
   length: number;
 }
 
+/** The `algorithm` of a KMAC128 or KMAC256 key. `length` is in bits.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-KmacKeyAlgorithm
+ * @category Crypto */
+interface KmacKeyAlgorithm extends KeyAlgorithm {
+  length: number;
+}
+
 /** @category Crypto */
 interface RsaHashedKeyAlgorithm extends RsaKeyAlgorithm {
   hash: KeyAlgorithm;
@@ -215,6 +299,11 @@ interface Argon2Params extends Algorithm {
   passes: number;
   parallelism: number;
   nonce: BufferSource;
+  /** The Argon2 version number. The only defined version is 19 (0x13), which
+   * is also the default; any other value rejects with an `OperationError`.
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#dom-argon2params-version */
+  version?: number;
   secretValue?: BufferSource;
   associatedData?: BufferSource;
 }
@@ -237,6 +326,26 @@ interface AesKeyGenParams extends Algorithm {
 /** @category Crypto */
 interface AesKeyAlgorithm extends KeyAlgorithm {
   length: number;
+}
+
+/** The result of {@linkcode SubtleCrypto.encapsulateKey}: the shared key and
+ * the ciphertext to send to the holder of the decapsulation key.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-EncapsulatedKey
+ * @category Crypto */
+interface EncapsulatedKey {
+  sharedKey: CryptoKey;
+  ciphertext: ArrayBuffer;
+}
+
+/** The result of {@linkcode SubtleCrypto.encapsulateBits}: the shared secret
+ * and the ciphertext to send to the holder of the decapsulation key.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-EncapsulatedBits
+ * @category Crypto */
+interface EncapsulatedBits {
+  sharedKey: ArrayBuffer;
+  ciphertext: ArrayBuffer;
 }
 
 /** The CryptoKey dictionary of the Web Crypto API represents a cryptographic
@@ -292,6 +401,110 @@ declare var CryptoKeyPair: {
  * @category Crypto
  */
 interface SubtleCrypto {
+  /**
+   * Generates a signing key pair for an algorithm that takes no parameters
+   * besides its name: Ed25519, Ed448, ML-DSA or SLH-DSA.
+   *
+   * @example
+   * ```ts
+   * const { publicKey, privateKey } = await crypto.subtle.generateKey(
+   *   "ML-DSA-65",
+   *   false,
+   *   ["sign", "verify"],
+   * );
+   * ```
+   *
+   * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/generateKey
+   */
+  generateKey(
+    algorithm:
+      | "Ed25519"
+      | "Ed448"
+      | "ML-DSA-44"
+      | "ML-DSA-65"
+      | "ML-DSA-87"
+      | "SLH-DSA-SHA2-128s"
+      | "SLH-DSA-SHA2-128f"
+      | "SLH-DSA-SHA2-192s"
+      | "SLH-DSA-SHA2-192f"
+      | "SLH-DSA-SHA2-256s"
+      | "SLH-DSA-SHA2-256f"
+      | "SLH-DSA-SHAKE-128s"
+      | "SLH-DSA-SHAKE-128f"
+      | "SLH-DSA-SHAKE-192s"
+      | "SLH-DSA-SHAKE-192f"
+      | "SLH-DSA-SHAKE-256s"
+      | "SLH-DSA-SHAKE-256f"
+      | {
+        name:
+          | "Ed25519"
+          | "Ed448"
+          | "ML-DSA-44"
+          | "ML-DSA-65"
+          | "ML-DSA-87"
+          | "SLH-DSA-SHA2-128s"
+          | "SLH-DSA-SHA2-128f"
+          | "SLH-DSA-SHA2-192s"
+          | "SLH-DSA-SHA2-192f"
+          | "SLH-DSA-SHA2-256s"
+          | "SLH-DSA-SHA2-256f"
+          | "SLH-DSA-SHAKE-128s"
+          | "SLH-DSA-SHAKE-128f"
+          | "SLH-DSA-SHAKE-192s"
+          | "SLH-DSA-SHAKE-192f"
+          | "SLH-DSA-SHAKE-256s"
+          | "SLH-DSA-SHAKE-256f";
+      },
+    extractable: boolean,
+    keyUsages: ReadonlyArray<"sign" | "verify">,
+  ): Promise<CryptoKeyPair>;
+  /**
+   * Generates a key agreement key pair for X25519 or X448.
+   *
+   * @example
+   * ```ts
+   * const { publicKey, privateKey } = await crypto.subtle.generateKey(
+   *   "X25519",
+   *   false,
+   *   ["deriveBits"],
+   * );
+   * ```
+   *
+   * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/generateKey
+   */
+  generateKey(
+    algorithm: "X25519" | "X448" | {
+      name: "X25519" | "X448";
+    },
+    extractable: boolean,
+    keyUsages: ReadonlyArray<"deriveBits" | "deriveKey">,
+  ): Promise<CryptoKeyPair>;
+  /**
+   * Generates an ML-KEM key encapsulation key pair.
+   *
+   * @example
+   * ```ts
+   * const { publicKey, privateKey } = await crypto.subtle.generateKey(
+   *   "ML-KEM-768",
+   *   false,
+   *   ["encapsulateBits", "decapsulateBits"],
+   * );
+   * ```
+   *
+   * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/generateKey
+   */
+  generateKey(
+    algorithm: "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" | {
+      name: "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024";
+    },
+    extractable: boolean,
+    keyUsages: ReadonlyArray<
+      | "encapsulateKey"
+      | "encapsulateBits"
+      | "decapsulateKey"
+      | "decapsulateBits"
+    >,
+  ): Promise<CryptoKeyPair>;
   /**
    * Generates an asymmetric cryptographic key pair for encryption, signing, or
    * key exchange.
@@ -381,7 +594,7 @@ interface SubtleCrypto {
    * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/generateKey
    */
   generateKey(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | KmacKeyGenParams,
     extractable: boolean,
     keyUsages: KeyUsage[],
   ): Promise<CryptoKeyPair | CryptoKey>;
@@ -415,6 +628,7 @@ interface SubtleCrypto {
     algorithm:
       | AlgorithmIdentifier
       | HmacImportParams
+      | KmacImportParams
       | RsaHashedImportParams
       | EcKeyImportParams,
     extractable: boolean,
@@ -442,6 +656,7 @@ interface SubtleCrypto {
     algorithm:
       | AlgorithmIdentifier
       | HmacImportParams
+      | KmacImportParams
       | RsaHashedImportParams
       | EcKeyImportParams,
     extractable: boolean,
@@ -478,6 +693,16 @@ interface SubtleCrypto {
     key: CryptoKey,
   ): Promise<ArrayBuffer>;
   /**
+   * Exports a cryptographic key in a format known only at run time: a JSON Web
+   * Key for `"jwk"`, otherwise an `ArrayBuffer`.
+   *
+   * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/exportKey
+   */
+  exportKey(
+    format: KeyFormat,
+    key: CryptoKey,
+  ): Promise<ArrayBuffer | JsonWebKey>;
+  /**
    * Generates a digital signature using a private cryptographic key.
    *
    * This method is used to sign data with an asymmetric key (e.g., RSA-PSS, ECDSA).
@@ -494,6 +719,7 @@ interface SubtleCrypto {
       | AlgorithmIdentifier
       | RsaPssParams
       | EcdsaParams
+      | KmacParams
       | ContextParams
       | Ed448Params,
     key: CryptoKey,
@@ -516,6 +742,7 @@ interface SubtleCrypto {
       | AlgorithmIdentifier
       | RsaPssParams
       | EcdsaParams
+      | KmacParams
       | ContextParams
       | Ed448Params,
     key: CryptoKey,
@@ -536,7 +763,11 @@ interface SubtleCrypto {
    * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/digest
    */
   digest(
-    algorithm: AlgorithmIdentifier,
+    algorithm:
+      | AlgorithmIdentifier
+      | CShakeParams
+      | TurboShakeParams
+      | KangarooTwelveParams,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
   /**
@@ -557,7 +788,8 @@ interface SubtleCrypto {
       | RsaOaepParams
       | AesCbcParams
       | AesGcmParams
-      | AesCtrParams,
+      | AesCtrParams
+      | AeadParams,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
@@ -577,7 +809,8 @@ interface SubtleCrypto {
       | RsaOaepParams
       | AesCbcParams
       | AesGcmParams
-      | AesCtrParams,
+      | AesCtrParams
+      | AeadParams,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
@@ -599,7 +832,7 @@ interface SubtleCrypto {
       | Argon2Params
       | EcdhKeyDeriveParams,
     baseKey: CryptoKey,
-    length: number,
+    length?: number | null,
   ): Promise<ArrayBuffer>;
   /**
    * This method is used to derive a secret key from a base or master key using a cryptographic algorithm.
@@ -620,12 +853,14 @@ interface SubtleCrypto {
       | AlgorithmIdentifier
       | HkdfParams
       | Pbkdf2Params
+      | Argon2Params
       | EcdhKeyDeriveParams,
     baseKey: CryptoKey,
     derivedKeyType:
       | AlgorithmIdentifier
       | AesDerivedKeyParams
       | HmacImportParams
+      | KmacImportParams
       | HkdfParams
       | Pbkdf2Params,
     extractable: boolean,
@@ -649,7 +884,9 @@ interface SubtleCrypto {
       | AlgorithmIdentifier
       | RsaOaepParams
       | AesCbcParams
-      | AesCtrParams,
+      | AesGcmParams
+      | AesCtrParams
+      | AeadParams,
   ): Promise<ArrayBuffer>;
   /**
    * Unwraps (decrypts) a previously wrapped key.
@@ -678,15 +915,128 @@ interface SubtleCrypto {
       | AlgorithmIdentifier
       | RsaOaepParams
       | AesCbcParams
-      | AesCtrParams,
+      | AesGcmParams
+      | AesCtrParams
+      | AeadParams,
     unwrappedKeyAlgorithm:
       | AlgorithmIdentifier
       | HmacImportParams
+      | KmacImportParams
       | RsaHashedImportParams
       | EcKeyImportParams,
     extractable: boolean,
     keyUsages: KeyUsage[],
   ): Promise<CryptoKey>;
+  /**
+   * Returns the public key of an asymmetric private key, with the given
+   * usages. The private key does not need to be extractable.
+   *
+   * @example
+   * ```ts
+   * const publicKey = await crypto.subtle.getPublicKey(privateKey, ["verify"]);
+   * ```
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-getPublicKey
+   */
+  getPublicKey(key: CryptoKey, keyUsages: KeyUsage[]): Promise<CryptoKey>;
+  /**
+   * Generates a shared key and its ciphertext with a key encapsulation
+   * mechanism (ML-KEM), using the recipient's public encapsulation key.
+   *
+   * @example
+   * ```ts
+   * const { sharedKey, ciphertext } = await crypto.subtle.encapsulateKey(
+   *   "ML-KEM-768",
+   *   publicKey,
+   *   "AES-GCM",
+   *   false,
+   *   ["encrypt", "decrypt"],
+   * );
+   * ```
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-encapsulateKey
+   */
+  encapsulateKey(
+    encapsulationAlgorithm: AlgorithmIdentifier,
+    encapsulationKey: CryptoKey,
+    sharedKeyAlgorithm:
+      | AlgorithmIdentifier
+      | AesDerivedKeyParams
+      | HmacImportParams
+      | KmacImportParams,
+    extractable: boolean,
+    keyUsages: KeyUsage[],
+  ): Promise<EncapsulatedKey>;
+  /**
+   * Generates a shared secret and its ciphertext with a key encapsulation
+   * mechanism (ML-KEM), using the recipient's public encapsulation key.
+   *
+   * @example
+   * ```ts
+   * const { sharedKey, ciphertext } = await crypto.subtle.encapsulateBits(
+   *   "ML-KEM-768",
+   *   publicKey,
+   * );
+   * ```
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-encapsulateBits
+   */
+  encapsulateBits(
+    encapsulationAlgorithm: AlgorithmIdentifier,
+    encapsulationKey: CryptoKey,
+  ): Promise<EncapsulatedBits>;
+  /**
+   * Recovers the shared key from a ciphertext made by
+   * {@linkcode SubtleCrypto.encapsulateKey}, using the private decapsulation
+   * key.
+   *
+   * @example
+   * ```ts
+   * const sharedKey = await crypto.subtle.decapsulateKey(
+   *   "ML-KEM-768",
+   *   privateKey,
+   *   ciphertext,
+   *   "AES-GCM",
+   *   false,
+   *   ["encrypt", "decrypt"],
+   * );
+   * ```
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-decapsulateKey
+   */
+  decapsulateKey(
+    decapsulationAlgorithm: AlgorithmIdentifier,
+    decapsulationKey: CryptoKey,
+    ciphertext: BufferSource,
+    sharedKeyAlgorithm:
+      | AlgorithmIdentifier
+      | AesDerivedKeyParams
+      | HmacImportParams
+      | KmacImportParams,
+    extractable: boolean,
+    keyUsages: KeyUsage[],
+  ): Promise<CryptoKey>;
+  /**
+   * Recovers the shared secret from a ciphertext made by
+   * {@linkcode SubtleCrypto.encapsulateBits}, using the private decapsulation
+   * key.
+   *
+   * @example
+   * ```ts
+   * const sharedSecret = await crypto.subtle.decapsulateBits(
+   *   "ML-KEM-768",
+   *   privateKey,
+   *   ciphertext,
+   * );
+   * ```
+   *
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-decapsulateBits
+   */
+  decapsulateBits(
+    decapsulationAlgorithm: AlgorithmIdentifier,
+    decapsulationKey: CryptoKey,
+    ciphertext: BufferSource,
+  ): Promise<ArrayBuffer>;
 }
 
 /** The constructor object for {@linkcode SubtleCrypto}.
@@ -711,7 +1061,7 @@ declare var SubtleCrypto: {
    * key algorithm for `"wrapKey"` / `"unwrapKey"`, or the shared-key
    * algorithm for `"encapsulateKey"` / `"decapsulateKey"` — otherwise.
    *
-   * @see https://wicg.github.io/webcrypto-modern-algos/#dom-subtlecrypto-supports
+   * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
    */
   supports(
     operation:
