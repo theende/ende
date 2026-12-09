@@ -3153,6 +3153,7 @@ Deno.test(async function rawPublicAliasForExistingAsymmetricAlgorithms() {
     [{ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"], ["verify"]],
     [{ name: "ECDH", namedCurve: "P-256" }, ["deriveBits"], []],
     [{ name: "Ed25519" }, ["sign", "verify"], ["verify"]],
+    [{ name: "Ed448" }, ["sign", "verify"], ["verify"]],
     [{ name: "X25519" }, ["deriveBits"], []],
     [{ name: "X448" }, ["deriveBits"], []],
   ];
@@ -3565,7 +3566,10 @@ Deno.test(async function slhDsaContextLongerThan255BytesIsOperationError() {
     ["sign", "verify"],
   ) as CryptoKeyPair;
   const data = new TextEncoder().encode("payload");
-  const params = { name: algorithm, context: new Uint8Array(256) } as AnyAlg;
+  const params: ContextParams = {
+    name: algorithm,
+    context: new Uint8Array(256),
+  };
   const err = await assertRejects(
     () => crypto.subtle.sign(params, pair.privateKey, data),
     DOMException,
@@ -3582,10 +3586,10 @@ Deno.test(async function slhDsaSignVerifyAndExportRoundTrips() {
   ) as CryptoKeyPair;
   const subtle = crypto.subtle as AnyAlg;
   const data = new TextEncoder().encode("stateless hash signatures");
-  const params = {
+  const params: ContextParams = {
     name: algorithm,
     context: new TextEncoder().encode("deno"),
-  } as AnyAlg;
+  };
   const signature = await crypto.subtle.sign(params, pair.privateKey, data);
   assert(await crypto.subtle.verify(params, pair.publicKey, signature, data));
   assertEquals(
@@ -4585,12 +4589,20 @@ Deno.test(function subtleCryptoSupportsBasic() {
   }));
   assert(supports("generateKey", "ChaCha20-Poly1305"));
   assert(supports("generateKey", "Ed25519"));
+  assert(supports("generateKey", "Ed448"));
   // importKey / exportKey
   assert(supports("importKey", "HKDF"));
   assert(supports("exportKey", "AES-CBC"));
   // sign / verify
   assert(supports("sign", "Ed25519"));
   assert(supports("verify", { name: "HMAC" }));
+  // (Ende only.) Ed448, from the Secure Curves draft.
+  for (const op of ["sign", "verify", "importKey", "exportKey"]) {
+    assert(supports(op, "Ed448"));
+  }
+  assert(supports("sign", { name: "Ed448", context: new Uint8Array(3) }));
+  assert(supports("getPublicKey", "Ed448"));
+  assertEquals(supports("deriveBits", "Ed448"), false);
 });
 
 Deno.test(function subtleCryptoSupportsPqcAlgorithms() {
@@ -4850,8 +4862,7 @@ Deno.test(async function subtleMlDsaContextIsBound() {
   );
   assertEquals(
     await crypto.subtle.verify(
-      // deno-lint-ignore no-explicit-any
-      { name: "ML-DSA-65", context: ctx } as any,
+      { name: "ML-DSA-65", context: ctx },
       publicKey,
       plainSig,
       data,
@@ -4859,8 +4870,7 @@ Deno.test(async function subtleMlDsaContextIsBound() {
     false,
   );
   const ctxSig = await crypto.subtle.sign(
-    // deno-lint-ignore no-explicit-any
-    { name: "ML-DSA-65", context: ctx } as any,
+    { name: "ML-DSA-65", context: ctx },
     privateKey,
     data,
   );
@@ -5251,6 +5261,7 @@ Deno.test("key material of a non-extractable private key is not reachable", asyn
       publicExponent: new Uint8Array([1, 0, 1]),
     }, ["sign", "verify"]],
     [{ name: "Ed25519" }, ["sign", "verify"]],
+    [{ name: "Ed448" }, ["sign", "verify"]],
     [{ name: "X25519" }, ["deriveBits"]],
   ];
   for (const [algorithm, usages] of pairs) {
@@ -5288,6 +5299,7 @@ Deno.test("a public key holds and gives only public data", async () => {
     [{ name: "ECDSA", namedCurve: "P-521" }, ["sign", "verify"]],
     [{ name: "ECDH", namedCurve: "P-256" }, ["deriveBits"]],
     [{ name: "Ed25519" }, ["sign", "verify"]],
+    [{ name: "Ed448" }, ["sign", "verify"]],
     [{ name: "X25519" }, ["deriveBits"]],
   ];
   for (const [algorithm, usages] of pairs) {
@@ -5307,7 +5319,9 @@ Deno.test("a public key holds and gives only public data", async () => {
       pair.publicKey.usages as KeyUsage[],
     );
     const formats = ["spki", "jwk"];
-    if (["Ed25519", "X25519"].includes(algorithm.name)) formats.push("raw");
+    if (["Ed25519", "Ed448", "X25519"].includes(algorithm.name)) {
+      formats.push("raw");
+    }
     for (const format of formats) {
       assertEquals(
         await subtleAny.exportKey(format, pair.publicKey),
@@ -5698,6 +5712,12 @@ const keyCases: {
     make: (e) =>
       crypto.subtle.generateKey({ name: "Ed25519" }, e, ["sign", "verify"]),
     probe: signProbe({ name: "Ed25519" }),
+  },
+  {
+    label: "Ed448",
+    make: (e) =>
+      crypto.subtle.generateKey({ name: "Ed448" }, e, ["sign", "verify"]),
+    probe: signProbe({ name: "Ed448" }),
   },
   {
     label: "X25519",
@@ -6272,12 +6292,13 @@ Deno.test(async function ecJwkImportRejectsMismatchedKeyPair() {
 
 const okpPrivateUsages: Record<string, KeyUsage[]> = {
   Ed25519: ["sign"],
+  Ed448: ["sign"],
   X25519: ["deriveBits"],
   X448: ["deriveBits"],
 };
 
 async function generateOkpPrivateJwk(name: string): Promise<JsonWebKey> {
-  const usages: KeyUsage[] = name === "Ed25519"
+  const usages: KeyUsage[] = name.startsWith("Ed")
     ? ["sign", "verify"]
     : ["deriveBits"];
   const pair = await crypto.subtle.generateKey(
@@ -6309,20 +6330,22 @@ Deno.test(async function okpJwkImportRejectsMismatchedX() {
 });
 
 // (Ende only.) WebCrypto Ed25519 "import key", jwk: "If the alg field of jwk
-// is present and is not "Ed25519" or "EdDSA", then throw a DataError."
+// is present and is not "Ed25519" or "EdDSA", then throw a DataError." Ed448
+// likewise with "Ed448" (Secure Curves draft).
 Deno.test(async function ed25519JwkImportChecksAlg() {
-  const jwk = await generateOkpPrivateJwk("Ed25519");
-  for (const alg of ["Ed25519", "EdDSA"]) {
-    await crypto.subtle.importKey(
-      "jwk",
-      { ...jwk, alg },
-      "Ed25519",
-      true,
-      ["sign"],
-    );
-  }
-  for (const alg of ["ed25519", "ED25519", "ES256"]) {
-    await assertImportDataError({ ...jwk, alg }, "Ed25519", ["sign"]);
+  for (const name of ["Ed25519", "Ed448"]) {
+    const jwk = await generateOkpPrivateJwk(name);
+    for (const alg of [name, "EdDSA"]) {
+      await crypto.subtle.importKey("jwk", { ...jwk, alg }, name, true, [
+        "sign",
+      ]);
+    }
+    const other = name === "Ed25519" ? "Ed448" : "Ed25519";
+    for (
+      const alg of [name.toLowerCase(), name.toUpperCase(), other, "ES256"]
+    ) {
+      await assertImportDataError({ ...jwk, alg }, name, ["sign"]);
+    }
   }
   // X25519 import ignores alg.
   const x25519 = await generateOkpPrivateJwk("X25519");
@@ -6336,19 +6359,23 @@ Deno.test(async function ed25519JwkImportChecksAlg() {
 });
 
 // (Ende only.) WebCrypto Ed25519 "export key", jwk: "Set the alg attribute
-// of jwk to "Ed25519"." X25519 and X448 exports carry no alg.
+// of jwk to "Ed25519"." Ed448 sets "Ed448". X25519 and X448 exports carry no
+// alg.
 Deno.test(async function okpJwkExportAlg() {
-  const pair = await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    true,
-    ["sign", "verify"],
-  ) as CryptoKeyPair;
-  const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
-  assertEquals(publicJwk.alg, "Ed25519");
-  assertEquals(Object.keys(publicJwk).length, 6);
-  const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
-  assertEquals(privateJwk.alg, "Ed25519");
-  assertEquals(Object.keys(privateJwk).length, 7);
+  for (const name of ["Ed25519", "Ed448"]) {
+    const pair = await crypto.subtle.generateKey(
+      { name },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    assertEquals(publicJwk.alg, name);
+    assertEquals(publicJwk.crv, name);
+    assertEquals(Object.keys(publicJwk).length, 6);
+    const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    assertEquals(privateJwk.alg, name);
+    assertEquals(Object.keys(privateJwk).length, 7);
+  }
   for (const name of ["X25519", "X448"]) {
     const jwk = await generateOkpPrivateJwk(name);
     assertEquals(jwk.alg, undefined);
@@ -6422,7 +6449,7 @@ function pkcs8WithPublicKey(pkcs8: Uint8Array, publicKey: Uint8Array) {
 }
 
 async function assertImportFormatDataError(
-  format: "pkcs8" | "jwk",
+  format: "raw" | "spki" | "pkcs8" | "jwk",
   keyData: BufferSource | JsonWebKey,
   algorithm: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams,
   usages: string[],
@@ -6585,9 +6612,11 @@ Deno.test(async function ecPkcs8ImportValidatesEcPrivateKey() {
 // (RFC 8410 section 7) and, in a OneAsymmetricKey v2, a publicKey that is the
 // key of the private key.
 Deno.test(async function okpPkcs8ImportValidatesPrivateKey() {
-  for (const name of ["Ed25519", "X25519", "X448"]) {
-    const usages: KeyUsage[] = name === "Ed25519" ? ["sign"] : ["deriveBits"];
-    const generateUsages: KeyUsage[] = name === "Ed25519"
+  for (const name of ["Ed25519", "Ed448", "X25519", "X448"]) {
+    const usages: KeyUsage[] = name.startsWith("Ed")
+      ? ["sign"]
+      : ["deriveBits"];
+    const generateUsages: KeyUsage[] = name.startsWith("Ed")
       ? ["sign", "verify"]
       : ["deriveBits"];
     const [a, b] = await Promise.all([
@@ -6763,6 +6792,58 @@ Deno.test(async function ed25519VerifyRejectsSmallOrderPoints() {
       ),
       verified,
       key,
+    );
+  }
+});
+
+// Ed25519 verify returns false for a public key or R encoded with y >= p
+// (RFC 8032 section 5.1.3: "If the resulting value is >= p, decoding fails"),
+// even though [S]B = R + [k]A holds for the decoded points. Of the 38
+// encodings with y >= p, these decode to small-order points; the rest are off
+// the curve or of mixed order, where no such signature can be built without
+// the discrete log. The vectors were made with an independent Python
+// implementation of RFC 8032; the third uses the TEST 1 key.
+Deno.test(async function ed25519VerifyRejectsNonCanonicalPoints() {
+  const cases: [string, string, string, string][] = [
+    [
+      "public key the identity, y = p + 1",
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "03",
+      "93c9449be4e3975f799a691f11d3bdab8ac6348ba2afbdfb9310fdb6b32ebdd7" +
+      "6745230100000000000000000000000000000000000000000000000000000000",
+    ],
+    [
+      "public key of order 4, y = p",
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "04",
+      "93c9449be4e3975f799a691f11d3bdab8ac6348ba2afbdfb9310fdb6b32ebdd7" +
+      "6745230100000000000000000000000000000000000000000000000000000000",
+    ],
+    [
+      "R the identity, y = p + 1",
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "03",
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f" +
+      "b865b3ef667ba43743690100c5203107fb3de9c758c234830387789704586b03",
+    ],
+  ];
+  for (const [label, key, message, signature] of cases) {
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeHex(key),
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+    assertEquals(
+      await crypto.subtle.verify(
+        "Ed25519",
+        publicKey,
+        decodeHex(signature),
+        decodeHex(message),
+      ),
+      false,
+      label,
     );
   }
 });
@@ -8096,6 +8177,378 @@ Deno.test(async function sha3JwkHasNoAlg() {
         "DataError",
         `HMAC ${hash} unwrapKey alg ${alg}`,
       );
+    }
+  }
+});
+
+// (Ende only.) Ed448, from the Secure Curves in the Web Cryptography API
+// draft. RFC 8032 section 7.4 test vectors "-----Blank", "-----1 octet" and
+// "-----1 octet (with context)".
+Deno.test(async function ed448Rfc8032Vectors() {
+  const cases: [string, string, string, string, string][] = [
+    [
+      "6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3" +
+      "528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b",
+      "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778" +
+      "edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+      "",
+      "",
+      "533a37f6bbe457251f023c0d88f976ae2dfb504a843e34d2074fd823d41a591f" +
+      "2b233f034f628281f2fd7a22ddd47d7828c59bd0a21bfd3980ff0d2028d4b18a" +
+      "9df63e006c5d1c2d345b925d8dc00b4104852db99ac5c7cdda8530a113a0f4db" +
+      "b61149f05a7363268c71d95808ff2e652600",
+    ],
+    [
+      "c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463a" +
+      "fbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+      "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c086" +
+      "6aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+      "03",
+      "",
+      "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f435" +
+      "2541b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779805e0dbcc0aae1cb" +
+      "cee1afb2e027df36bc04dcecbf154336c19f0af7e0a6472905e799f1953d2a0f" +
+      "f3348ab21aa4adafd1d234441cf807c03a00",
+    ],
+    [
+      "c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463a" +
+      "fbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+      "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c086" +
+      "6aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+      "03",
+      "666f6f",
+      "d4f8f6131770dd46f40867d6fd5d5055de43541f8c5e35abbcd001b32a89f7d2" +
+      "151f7647f11d8ca2ae279fb842d607217fce6e042f6815ea000c85741de5c8da" +
+      "1144a6a1aba7f96de42505d7a7298524fda538fccbbb754f578c1cad10d54d0d" +
+      "5428407e85dcbc98a49155c13764e66c3c00",
+    ],
+  ];
+  for (const [secret, publicHex, message, context, signature] of cases) {
+    const privateKey = await crypto.subtle.importKey(
+      "jwk",
+      {
+        kty: "OKP",
+        crv: "Ed448",
+        d: btoaUrlSafe(decodeHex(secret)),
+        x: btoaUrlSafe(decodeHex(publicHex)),
+      },
+      "Ed448",
+      false,
+      ["sign"],
+    );
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeHex(publicHex),
+      "Ed448",
+      true,
+      ["verify"],
+    );
+    const params: Ed448Params = context === ""
+      ? { name: "Ed448" }
+      : { name: "Ed448", context: decodeHex(context) };
+    const data = decodeHex(message);
+    assertEquals(
+      new Uint8Array(await crypto.subtle.sign(params, privateKey, data)),
+      decodeHex(signature),
+    );
+    assert(
+      await crypto.subtle.verify(
+        params,
+        publicKey,
+        decodeHex(signature),
+        data,
+      ),
+    );
+    // A different context is a different signature.
+    assertEquals(
+      await crypto.subtle.verify(
+        { name: "Ed448", context: decodeHex("626172") },
+        publicKey,
+        decodeHex(signature),
+        data,
+      ),
+      false,
+    );
+    // The public key derived from the private key is the RFC's.
+    const derived = await subtleAny.getPublicKey(privateKey, ["verify"]);
+    assertEquals(
+      new Uint8Array(await crypto.subtle.exportKey("raw", derived)),
+      decodeHex(publicHex),
+    );
+  }
+});
+
+// (Ende only.) Ed448 keys and signatures from OpenSSL 3.5 (genpkey -algorithm
+// ED448; pkeyutl -sign -rawin, with -pkeyopt context-string:Ende for the
+// second signature). Ed448 signatures are deterministic, so Ende's equal
+// OpenSSL's, and Ende exports the same SPKI and PKCS #8 DER.
+Deno.test(async function ed448OpenSslInterop() {
+  const pkcs8 = decodeHex(
+    "3047020100300506032b6571043b0439a8e8614d2e85f11b947bdbc16d799d62f460" +
+      "7d48b2245f1361889e7bfdfc0e183c7dbe3f388cec3c4c35f9d2b0cbd653280680bc" +
+      "77c2bafb09",
+  );
+  const spki = decodeHex(
+    "3043300506032b6571033a000a135bc9d864752d030697adb1007494c1c03c4fda26" +
+      "4cc91ee187b47d328dcdb2750fefa9cde25c0dc98ba32fcb2a3f152f4659b919e0ba" +
+      "80",
+  );
+  const data = new TextEncoder().encode("Ende Ed448 OpenSSL");
+  const cases: [Ed448Params, string][] = [
+    [
+      { name: "Ed448" },
+      "63de565d9d2a787cca86356259801662c0700cda360395c1ed71de5f601edb1d20a6" +
+      "6f4dfb0f40afe75dc3804cbf2293a51d8ecd8b121e88008df11cabb23bcebef0ea30" +
+      "40608536deda910947af0fa229771a55be3a5bb92c03559425d97ff2090c1a05516a" +
+      "89ef96f56561643331bc0200",
+    ],
+    [
+      { name: "Ed448", context: new TextEncoder().encode("Ende") },
+      "c4be3199efce600b884c12bb0a425f940dc4ad17cf68d62cf745937d2685e3a8bcd2" +
+      "07e1d426bb79a865d1d1dd922d7346ea3086188bb2b20063ae560adcd167da75a8c3" +
+      "b88341deb79c402ce7621dd994116954a991f1f39cc459ae3da2c292f6d3f2b82bea" +
+      "fc347004359757e466a40300",
+    ],
+  ];
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    pkcs8,
+    "Ed448",
+    true,
+    ["sign"],
+  );
+  const publicKey = await crypto.subtle.importKey(
+    "spki",
+    spki,
+    "Ed448",
+    true,
+    ["verify"],
+  );
+  assertEquals(privateKey.algorithm, { name: "Ed448" });
+  assertEquals(
+    new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey)),
+    pkcs8,
+  );
+  assertEquals(
+    new Uint8Array(await crypto.subtle.exportKey("spki", publicKey)),
+    spki,
+  );
+  assertEquals(
+    new Uint8Array(await crypto.subtle.exportKey("raw", publicKey)),
+    spki.slice(-57),
+  );
+  for (const [params, signature] of cases) {
+    assert(
+      await crypto.subtle.verify(params, publicKey, decodeHex(signature), data),
+    );
+    assertEquals(
+      new Uint8Array(await crypto.subtle.sign(params, privateKey, data)),
+      decodeHex(signature),
+    );
+  }
+});
+
+// (Ende only.) Ed448 sign and verify: "If context has a length greater than
+// 255 bytes, then throw an OperationError."
+Deno.test(async function ed448ContextLength() {
+  const { publicKey, privateKey } = await crypto.subtle.generateKey(
+    "Ed448",
+    false,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const data = new Uint8Array([1, 2, 3]);
+  const longest: Ed448Params = { name: "Ed448", context: new Uint8Array(255) };
+  const signature = await crypto.subtle.sign(longest, privateKey, data);
+  assertEquals(signature.byteLength, 114);
+  assert(await crypto.subtle.verify(longest, publicKey, signature, data));
+  const tooLong: Ed448Params = { name: "Ed448", context: new Uint8Array(256) };
+  await assertRejectsDom(
+    () => crypto.subtle.sign(tooLong, privateKey, data),
+    "OperationError",
+  );
+  await assertRejectsDom(
+    () => crypto.subtle.verify(tooLong, publicKey, signature, data),
+    "OperationError",
+  );
+});
+
+// (Ende only.) Ed448 verify returns false when the public key or R (the first
+// half of the signature) is a small-order point, or is not a canonical
+// encoding (RFC 8032 section 5.2.3), even though [S]B = R + [k]A holds. The
+// vectors were made with an independent Python implementation of RFC 8032.
+Deno.test(async function ed448VerifyRejectsSmallOrderAndNonCanonicalPoints() {
+  const rfcKey =
+    "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea" +
+    "01eb00742802b8438ea4cb82169c235160627b4c3a9480";
+  const cases: [string, string, string, string][] = [
+    [
+      "public key (0, -1), of order 2",
+      "fefffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffff" +
+      "ffffffffffffffffffffffffffffffffffffffffffff00",
+      "02",
+      "db4baa46045dfb510bbe4083a39d10f6b59a350ea38147ff8235230a98fb0dfa1059" +
+      "9cdaa4495d254d96f82d49c7669efad12b53ac6ba2fe806745230100000000000000" +
+      "00000000000000000000000000000000000000000000000000000000000000000000" +
+      "000000000000000000000000",
+    ],
+    [
+      "public key the identity",
+      "01000000000000000000000000000000000000000000000000000000000000000000" +
+      "0000000000000000000000000000000000000000000000",
+      "03",
+      "24b455b9fba204aef441bf7c5c62ef094a65caf15c7eb8007dcadcf56604f205efa6" +
+      "63255bb6a2dab26907d2b6389961052ed4ac53945d01006745230100000000000000" +
+      "00000000000000000000000000000000000000000000000000000000000000000000" +
+      "000000000000000000000000",
+    ],
+    [
+      "R the identity",
+      rfcKey,
+      "03",
+      "01000000000000000000000000000000000000000000000000000000000000000000" +
+      "0000000000000000000000000000000000000000000000386d4cea6aa377c2f3d23b" +
+      "55f9f0fcce532c9280a16d701d1855b5ab2562476d0532a54dd97899bf4811383742" +
+      "d142ba5d7bbf391f801c0f00",
+    ],
+    [
+      "public key with an unused bit set",
+      rfcKey.slice(0, -2) + "81",
+      "03",
+      "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f4352541" +
+      "b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd77980109897beebf58a30dd7bc4" +
+      "9d0c907c7f0ba328ee73c348027d093917337ad29de5b57f0925fe2c4067d72709bc" +
+      "e0d4230cfe3e073237f60800",
+    ],
+    [
+      "R with an unused bit set",
+      rfcKey,
+      "03",
+      "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f4352541" +
+      "b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779816c374e43e6121d52ba17bd" +
+      "1aaa6b37dc579406742998489bc2cd4bbb665fcd28bd78929ac425f34bd509ba26f8" +
+      "9de30262cdb8ba974f012500",
+    ],
+  ];
+  for (const [label, key, message, signature] of cases) {
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeHex(key),
+      "Ed448",
+      false,
+      ["verify"],
+    );
+    assertEquals(
+      await crypto.subtle.verify(
+        "Ed448",
+        publicKey,
+        decodeHex(signature),
+        decodeHex(message),
+      ),
+      false,
+      label,
+    );
+  }
+});
+
+// (Ende only.) Ed448 raw, spki and pkcs8 import check lengths, the id-Ed448
+// OID and the usages.
+Deno.test(async function ed448ImportRejectsBadKeys() {
+  const { publicKey, privateKey } = await crypto.subtle.generateKey(
+    "Ed448",
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey));
+  assertEquals(raw.length, 57);
+  for (const bad of [raw.slice(0, 56), new Uint8Array([...raw, 0])]) {
+    await assertImportFormatDataError("raw", bad, "Ed448", ["verify"]);
+  }
+  const spki = new Uint8Array(await crypto.subtle.exportKey("spki", publicKey));
+  const pkcs8 = new Uint8Array(
+    await crypto.subtle.exportKey("pkcs8", privateKey),
+  );
+  // id-Ed448 is 1.3.101.113; 1.3.101.111 is id-X448.
+  for (const [format, der] of [["spki", spki], ["pkcs8", pkcs8]] as const) {
+    const oid = der.findIndex((_, i) =>
+      der[i] === 0x2b && der[i + 1] === 0x65 && der[i + 2] === 0x71
+    );
+    const wrongOid = der.slice();
+    wrongOid[oid + 2] = 0x6f;
+    await assertImportFormatDataError(
+      format,
+      wrongOid,
+      "Ed448",
+      format === "spki" ? ["verify"] : ["sign"],
+    );
+  }
+  await assertRejectsDom(
+    () => crypto.subtle.importKey("raw", raw, "Ed448", true, ["sign"]),
+    "SyntaxError",
+  );
+  await assertRejectsDom(
+    () => crypto.subtle.importKey("pkcs8", pkcs8, "Ed448", true, ["verify"]),
+    "SyntaxError",
+  );
+  await assertRejectsDom(
+    () => crypto.subtle.generateKey("Ed448", true, ["deriveBits"]),
+    "SyntaxError",
+  );
+});
+
+// (Ende only.) WebCrypto ECDSA and ECDH "export key", jwk set no alg (an
+// ECDSA key isn't bound to a hash). ECDSA import accepts "ES256", "ES384" or
+// "ES512" for its curve and rejects any other; ECDH import ignores alg.
+Deno.test(async function ecJwkExportHasNoAlg() {
+  const curves: [string, string][] = [
+    ["P-256", "ES256"],
+    ["P-384", "ES384"],
+    ["P-521", "ES512"],
+  ];
+  for (const [namedCurve, es] of curves) {
+    for (const name of ["ECDSA", "ECDH"]) {
+      const algorithm = { name, namedCurve };
+      const usages: KeyUsage[] = name === "ECDSA"
+        ? ["sign", "verify"]
+        : ["deriveBits"];
+      const pair = await crypto.subtle.generateKey(
+        algorithm,
+        true,
+        usages,
+      ) as CryptoKeyPair;
+      const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+      const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+      assertEquals(publicJwk.alg, undefined, `${name} ${namedCurve}`);
+      assertEquals(privateJwk.alg, undefined, `${name} ${namedCurve}`);
+      const privateUsages: KeyUsage[] = name === "ECDSA"
+        ? ["sign"]
+        : ["deriveBits"];
+      if (name === "ECDSA") {
+        await crypto.subtle.importKey(
+          "jwk",
+          { ...privateJwk, alg: es },
+          algorithm,
+          true,
+          privateUsages,
+        );
+        const other = es === "ES256" ? "ES384" : "ES256";
+        for (const alg of [other, "ECDH-ES", "ECDH"]) {
+          await assertImportDataError(
+            { ...privateJwk, alg },
+            algorithm,
+            privateUsages,
+          );
+        }
+      } else {
+        for (const alg of ["ECDH-ES", "ECDH", "ES256"]) {
+          await crypto.subtle.importKey(
+            "jwk",
+            { ...privateJwk, alg },
+            algorithm,
+            true,
+            privateUsages,
+          );
+        }
+      }
     }
   }
 });

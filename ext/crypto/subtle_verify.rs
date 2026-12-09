@@ -19,6 +19,7 @@ use crate::CryptoError;
 use crate::KeyData;
 use crate::VerifyArg;
 use crate::crypto_key::CryptoKeyType;
+use crate::ed448::ed448_verify;
 use crate::ed25519::ed25519_verify;
 use crate::key::Algorithm;
 use crate::key::CryptoHash;
@@ -50,6 +51,9 @@ pub enum SubtleVerifyParams {
     customization: Option<Vec<u8>>,
   },
   Ed25519,
+  Ed448 {
+    context: Option<Vec<u8>>,
+  },
   MlDsa {
     variant: u8,
     context: Option<Vec<u8>>,
@@ -70,6 +74,7 @@ impl SubtleVerifyParams {
       Self::Hmac => "HMAC",
       Self::Kmac { name, .. } => name,
       Self::Ed25519 => "Ed25519",
+      Self::Ed448 { .. } => "Ed448",
       Self::MlDsa { variant, .. } => match variant {
         0 => "ML-DSA-44",
         1 => "ML-DSA-65",
@@ -142,6 +147,21 @@ impl<'a> WebIdlConverter<'a> for SubtleVerifyParams {
         })
       }
       "Ed25519" => Ok(Self::Ed25519),
+      "Ed448" => {
+        let context_bytes = match maybe_obj {
+          Some(o) => read_optional_buffer_source(
+            scope,
+            o,
+            "context",
+            prefix.clone(),
+            &context,
+          )?,
+          None => None,
+        };
+        Ok(Self::Ed448 {
+          context: context_bytes,
+        })
+      }
       "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => {
         let variant = match canonical {
           "ML-DSA-44" => 0,
@@ -193,6 +213,7 @@ fn canonical_verify_name(name: &str) -> Option<&'static str> {
     "KMAC128",
     "KMAC256",
     "Ed25519",
+    "Ed448",
     "ML-DSA-44",
     "ML-DSA-65",
     "ML-DSA-87",
@@ -340,6 +361,18 @@ pub fn run(
         return Err(invalid_access("Key type not supported".to_string()));
       }
       Ok(ed25519_verify(key.raw.bytes(), &data, &signature))
+    }
+    SubtleVerifyParams::Ed448 { context } => {
+      if key.key_type != CryptoKeyType::Public {
+        return Err(invalid_access("Key type not supported".to_string()));
+      }
+      let context = context.unwrap_or_default();
+      if context.len() > ende_crypto_provider::ed448::MAX_CONTEXT_LENGTH {
+        return Err(op_error(
+          "Ed448 context must be at most 255 bytes".to_string(),
+        ));
+      }
+      Ok(ed448_verify(key.raw.bytes(), &context, &data, &signature))
     }
     SubtleVerifyParams::MlDsa { variant, context } => {
       if key.key_type != CryptoKeyType::Public {

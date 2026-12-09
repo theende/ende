@@ -297,6 +297,8 @@ fn validate_key_shape(
     ("ECDH", T::Private | T::Public) => (Family::Ec, DERIVE),
     ("Ed25519", T::Private) => (Family::Okp(32), &["sign"]),
     ("Ed25519", T::Public) => (Family::Okp(32), &["verify"]),
+    ("Ed448", T::Private) => (Family::Okp(57), &["sign"]),
+    ("Ed448", T::Public) => (Family::Okp(57), &["verify"]),
     ("X25519", T::Private | T::Public) => (Family::Okp(32), DERIVE),
     ("X448", T::Private | T::Public) => (Family::Okp(56), DERIVE),
     (n, T::Private) if is_ml_dsa(n) || is_slh_dsa(n) => {

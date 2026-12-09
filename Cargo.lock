@@ -2698,8 +2698,7 @@ dependencies = [
 [[package]]
 name = "ed448-goldilocks"
 version = "0.14.0-pre.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b805154de2e68f59874ec217ca36790dcffe500cd872c60fe509d28d0814a74d"
+source = "git+https://github.com/theende/ed448-goldilocks?rev=71a469f8cc3eb13ee493309c8a4801a853003c6f#71a469f8cc3eb13ee493309c8a4801a853003c6f"
 dependencies = [
  "ed448",
  "elliptic-curve 0.14.3",

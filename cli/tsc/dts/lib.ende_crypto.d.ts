@@ -123,6 +123,24 @@ interface EcdsaParams extends Algorithm {
   hash: HashAlgorithmIdentifier;
 }
 
+/** Parameters for ML-DSA and SLH-DSA `sign()` and `verify()`: an optional
+ * context of at most 255 bytes bound into the signature.
+ *
+ * @see https://wicg.github.io/webcrypto-modern-algos/#dfn-ContextParams
+ * @category Crypto */
+interface ContextParams extends Algorithm {
+  context?: BufferSource;
+}
+
+/** Parameters for Ed448 `sign()` and `verify()`: an optional context of at
+ * most 255 bytes bound into the signature.
+ *
+ * @see https://wicg.github.io/webcrypto-secure-curves/#dfn-Ed448Params
+ * @category Crypto */
+interface Ed448Params extends Algorithm {
+  context?: BufferSource;
+}
+
 /** @category Crypto */
 interface RsaHashedImportParams extends Algorithm {
   hash: HashAlgorithmIdentifier;
@@ -472,7 +490,12 @@ interface SubtleCrypto {
    * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/sign
    */
   sign(
-    algorithm: AlgorithmIdentifier | RsaPssParams | EcdsaParams,
+    algorithm:
+      | AlgorithmIdentifier
+      | RsaPssParams
+      | EcdsaParams
+      | ContextParams
+      | Ed448Params,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
@@ -489,7 +512,12 @@ interface SubtleCrypto {
    * @see https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/verify
    */
   verify(
-    algorithm: AlgorithmIdentifier | RsaPssParams | EcdsaParams,
+    algorithm:
+      | AlgorithmIdentifier
+      | RsaPssParams
+      | EcdsaParams
+      | ContextParams
+      | Ed448Params,
     key: CryptoKey,
     signature: BufferSource,
     data: BufferSource,

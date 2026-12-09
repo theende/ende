@@ -52,6 +52,7 @@ mod crypto_key;
 mod decrypt;
 mod digest;
 mod ed25519;
+mod ed448;
 mod encrypt;
 mod export_key;
 mod gcm;
@@ -83,6 +84,7 @@ mod x25519;
 mod x448;
 
 pub use crate::decrypt::DecryptError;
+pub use crate::ed448::Ed448Error;
 pub use crate::ed25519::Ed25519Error;
 pub use crate::encrypt::EncryptError;
 pub use crate::export_key::ExportKeyError;

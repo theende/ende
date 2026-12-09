@@ -275,7 +275,7 @@ impl SubtleCrypto {
   /// [`crate::subtle_import_key`]. Returns the v8 `CryptoKey` object.
   ///
   /// All algorithm paths (RSA-*, ECDSA, ECDH, AES-*, HMAC, HKDF,
-  /// PBKDF2, ChaCha20-Poly1305, Ed25519, X25519, X448, ML-KEM-*,
+  /// PBKDF2, ChaCha20-Poly1305, Ed25519, Ed448, X25519, X448, ML-KEM-*,
   /// ML-DSA-*) are implemented in Rust.
   #[rename("importKey")]
   #[required(4)]

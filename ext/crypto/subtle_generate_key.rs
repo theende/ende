@@ -22,6 +22,7 @@ use ende_core::webidl::WebIdlError;
 
 use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
+use crate::ed448::generate_ed448_keypair;
 use crate::ed25519::generate_ed25519_keypair;
 use crate::generate_key::generate_aes;
 use crate::generate_key::generate_ec;
@@ -70,6 +71,7 @@ pub enum GenerateKeyAlgorithm {
   },
   ChaCha20Poly1305,
   Ed25519,
+  Ed448,
   X25519,
   X448,
   MlKem(crate::mlkem::MlKemVariant),
@@ -183,6 +185,7 @@ impl<'a> WebIdlConverter<'a> for GenerateKeyAlgorithm {
       }
       "ChaCha20-Poly1305" => Self::ChaCha20Poly1305,
       "Ed25519" => Self::Ed25519,
+      "Ed448" => Self::Ed448,
       "X25519" => Self::X25519,
       "X448" => Self::X448,
       "ML-KEM-512" => Self::MlKem(crate::mlkem::MlKemVariant::MlKem512),
@@ -506,6 +509,22 @@ pub async fn run(
         return Err(op_error("Failed to generate key".into()));
       }
       let alg = AlgorithmDict::new("Ed25519");
+      let (pub_us, priv_us) = pair_usages_ed25519(&usages);
+      Ok(GenerateKeyOutput::Pair {
+        algorithm: alg,
+        pub_usages: pub_us,
+        priv_usages: priv_us,
+        pub_raw: RawKeyData::Raw(pubkey.to_vec().into_boxed_slice()),
+        priv_raw: RawKeyData::Raw(pkey.to_vec().into_boxed_slice()),
+        extractable,
+      })
+    }
+    GenerateKeyAlgorithm::Ed448 => {
+      check_usages(&usages, &["sign", "verify"])?;
+      let mut pkey = [0u8; 57];
+      let mut pubkey = [0u8; 57];
+      generate_ed448_keypair(&mut pkey, &mut pubkey);
+      let alg = AlgorithmDict::new("Ed448");
       let (pub_us, priv_us) = pair_usages_ed25519(&usages);
       Ok(GenerateKeyOutput::Pair {
         algorithm: alg,

@@ -23,6 +23,9 @@ use ende_core::webidl::WebIdlErrorKind;
 
 use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
+use crate::ed448::export_pkcs8_ed448;
+use crate::ed448::export_spki_ed448;
+use crate::ed448::jwk_x_ed448;
 use crate::ed25519::export_pkcs8_ed25519;
 use crate::ed25519::export_spki_ed25519;
 use crate::ed25519::jwk_x_ed25519;
@@ -280,6 +283,7 @@ pub fn run(
     "RSASSA-PKCS1-v1_5" | "RSA-PSS" | "RSA-OAEP" => export_rsa(format, &key),
     "ECDSA" | "ECDH" => export_ec(format, &key),
     "Ed25519" => export_okp(format, &key, OkpKind::Ed25519),
+    "Ed448" => export_okp(format, &key, OkpKind::Ed448),
     "X25519" => export_okp(format, &key, OkpKind::X25519),
     "X448" => export_okp(format, &key, OkpKind::X448),
     "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" => {
@@ -582,16 +586,9 @@ fn export_ec(
     crv: Some(curve_name.to_string()),
     ..Default::default()
   };
-  jwk.alg = Some(if key.algorithm_name == "ECDSA" {
-    match curve {
-      crate::shared::EcNamedCurve::P256 => "ES256",
-      crate::shared::EcNamedCurve::P384 => "ES384",
-      crate::shared::EcNamedCurve::P521 => "ES512",
-    }
-    .to_string()
-  } else {
-    "ECDH".to_string()
-  });
+  // (Ende only.) ECDSA and ECDH "export key", jwk set no alg: an ECDSA key
+  // isn't bound to one hash, and "ECDH" is not a JWA algorithm. Upstream set
+  // "ES256"/"ES384"/"ES512" and "ECDH".
   match res {
     ExportKeyResult::JwkPublicEc { x, y } => {
       jwk.x = Some(x);
@@ -610,6 +607,7 @@ fn export_ec(
 #[derive(Copy, Clone)]
 enum OkpKind {
   Ed25519,
+  Ed448,
   X25519,
   X448,
 }
@@ -617,6 +615,7 @@ enum OkpKind {
 fn okp_crv(kind: OkpKind) -> &'static str {
   match kind {
     OkpKind::Ed25519 => "Ed25519",
+    OkpKind::Ed448 => "Ed448",
     OkpKind::X25519 => "X25519",
     OkpKind::X448 => "X448",
   }
@@ -643,6 +642,9 @@ fn export_okp(
         OkpKind::Ed25519 => {
           export_spki_ed25519(raw).map_err(|e| op_error(e.to_string()))?
         }
+        OkpKind::Ed448 => {
+          export_spki_ed448(raw).map_err(|e| op_error(e.to_string()))?
+        }
         OkpKind::X25519 => {
           export_spki_x25519(raw).map_err(|e| op_error(e.to_string()))?
         }
@@ -658,22 +660,25 @@ fn export_okp(
       }
       let (prefix, len_byte): (&[u8], u8) = match kind {
         OkpKind::Ed25519 => (&[0x04, 0x22], 0x20),
+        OkpKind::Ed448 => (&[0x04, 0x3b], 0x39),
         OkpKind::X25519 => (&[0x04, 0x22], 0x20),
         OkpKind::X448 => (&[0x04, 0x3a], 0x38),
       };
       let mut combined = Vec::with_capacity(prefix.len() + raw.len());
       combined.extend_from_slice(prefix);
       combined.extend_from_slice(raw);
-      let mut pkcs8: Vec<u8> = match kind {
-        OkpKind::Ed25519 => export_pkcs8_ed25519(&combined)
-          .map_err(|e| op_error(e.to_string()))?,
-        OkpKind::X25519 => {
-          export_pkcs8_x25519(&combined).map_err(|e| op_error(e.to_string()))?
-        }
-        OkpKind::X448 => {
-          export_pkcs8_x448(&combined).map_err(|e| op_error(e.to_string()))?
-        }
-      };
+      let mut pkcs8: Vec<u8> =
+        match kind {
+          OkpKind::Ed25519 => export_pkcs8_ed25519(&combined)
+            .map_err(|e| op_error(e.to_string()))?,
+          OkpKind::Ed448 => export_pkcs8_ed448(&combined)
+            .map_err(|e| op_error(e.to_string()))?,
+          OkpKind::X25519 => export_pkcs8_x25519(&combined)
+            .map_err(|e| op_error(e.to_string()))?,
+          OkpKind::X448 => {
+            export_pkcs8_x448(&combined).map_err(|e| op_error(e.to_string()))?
+          }
+        };
       if pkcs8.len() > 15 {
         pkcs8[15] = len_byte;
       }
@@ -688,14 +693,18 @@ fn export_okp(
         ..Default::default()
       };
       // (Ende only.) Ed25519 "export key", jwk: "Set the alg attribute of
-      // jwk to "Ed25519"" (w3c/webcrypto#401). X25519 and X448 set none.
-      if matches!(kind, OkpKind::Ed25519) {
-        jwk.alg = Some("Ed25519".to_string());
+      // jwk to "Ed25519"" (w3c/webcrypto#401); Ed448 to "Ed448". X25519 and
+      // X448 set none.
+      if matches!(kind, OkpKind::Ed25519 | OkpKind::Ed448) {
+        jwk.alg = Some(okp_crv(kind).to_string());
       }
       if key.key_type == CryptoKeyType::Private {
         let x = match kind {
           OkpKind::Ed25519 => {
             jwk_x_ed25519(raw).map_err(|e| op_error(e.to_string()))?
+          }
+          OkpKind::Ed448 => {
+            jwk_x_ed448(raw).map_err(|e| op_error(e.to_string()))?
           }
           OkpKind::X25519 => {
             x25519_public_key(raw).map_err(|e| op_error(e.to_string()))?

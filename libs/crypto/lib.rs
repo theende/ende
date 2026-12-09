@@ -5,6 +5,7 @@
 #![deny(clippy::unused_async)]
 #![deny(clippy::unnecessary_wraps)]
 
+pub mod ed448;
 mod ffi;
 pub mod spki;
 pub mod x448;

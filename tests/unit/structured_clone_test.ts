@@ -491,6 +491,20 @@ Deno.test("structuredClone CryptoKey", async () => {
   const edClone = structuredClone(edKeyPair.privateKey);
   assertEquals(edClone.type, "private");
   assertEquals(edClone.algorithm.name, "Ed25519");
+
+  // (Ende only.) Ed448 key pair
+  const ed448KeyPair = await crypto.subtle.generateKey(
+    "Ed448",
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const ed448Clone = structuredClone(ed448KeyPair.privateKey);
+  assertEquals(ed448Clone.type, "private");
+  assertEquals(ed448Clone.algorithm.name, "Ed448");
+  assertEquals(
+    await crypto.subtle.exportKey("jwk", ed448Clone),
+    await crypto.subtle.exportKey("jwk", ed448KeyPair.privateKey),
+  );
 });
 
 Deno.test("structuredClone CryptoKey", async () => {

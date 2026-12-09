@@ -101,12 +101,12 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
 
     const data = new TextEncoder().encode("ctx payload");
     const sig = await crypto.subtle.sign(
-      { name, context: new Uint8Array(0) } as AnyAlg,
+      { name, context: new Uint8Array(0) },
       privateKey,
       data,
     );
     const ok = await crypto.subtle.verify(
-      { name, context: new Uint8Array(0) } as AnyAlg,
+      { name, context: new Uint8Array(0) },
       publicKey,
       sig,
       data,
@@ -123,14 +123,14 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     const data = new TextEncoder().encode("payload");
     const context = new Uint8Array([1, 2, 3]);
     const sig = await crypto.subtle.sign(
-      { name, context } as AnyAlg,
+      { name, context },
       privateKey,
       data,
     );
     assertEquals(sig.byteLength, sigLen);
     assert(
       await crypto.subtle.verify(
-        { name, context } as AnyAlg,
+        { name, context },
         publicKey,
         sig,
         data,
@@ -143,7 +143,7 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     );
     assert(
       !await crypto.subtle.verify(
-        { name, context: new Uint8Array([1, 2, 4]) } as AnyAlg,
+        { name, context: new Uint8Array([1, 2, 4]) },
         publicKey,
         sig,
         data,
@@ -160,14 +160,14 @@ for (const [name, pubLen, _privLen, sigLen] of variants) {
     const data = new TextEncoder().encode("payload");
     const context = new Uint8Array(256);
     const err = await assertRejects(
-      () => crypto.subtle.sign({ name, context } as AnyAlg, privateKey, data),
+      () => crypto.subtle.sign({ name, context }, privateKey, data),
       DOMException,
     );
     assertEquals(err.name, "OperationError");
     const sig = await crypto.subtle.sign({ name } as AnyAlg, privateKey, data);
     assert(
       !await crypto.subtle.verify(
-        { name, context } as AnyAlg,
+        { name, context },
         publicKey,
         sig,
         data,
@@ -565,7 +565,7 @@ Deno.test("webcrypto ML-DSA-44 verifies an OpenSSL signature with context", asyn
   const context = new TextEncoder().encode("ende-v1");
   assert(
     await crypto.subtle.verify(
-      { name: "ML-DSA-44", context } as AnyAlg,
+      { name: "ML-DSA-44", context },
       publicKey,
       sig,
       data,

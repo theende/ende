@@ -2,14 +2,14 @@
 
 //! `SubtleCrypto.getPublicKey()` body in Rust.
 //!
-//! Per the WICG modern-algos spec, derives the matching public key of a
-//! private CryptoKey for asymmetric algorithms (RSA-*, ECDSA, ECDH,
-//! Ed25519, X25519, X448, ML-DSA, ML-KEM, SLH-DSA). For ML-KEM the public key is
-//! recovered from the expanded decapsulation key bytes; for ML-DSA the
-//! key pair is re-derived from the seed (always present in the seeded
-//! private key material). For RSA/EC keys the path round-trips through
-//! the existing SPKI export + import. For OKP keys the path computes the
-//! raw public key bytes and re-imports as JWK.
+//! Per the WICG modern-algos spec, derives the matching public key of a private
+//! CryptoKey for asymmetric algorithms (RSA-*, ECDSA, ECDH, Ed25519, Ed448,
+//! X25519, X448, ML-DSA, ML-KEM, SLH-DSA). For ML-KEM the public key is
+//! recovered from the expanded decapsulation key bytes; for ML-DSA the key pair
+//! is re-derived from the seed (always present in the seeded private key
+//! material). For RSA/EC keys the path round-trips through the existing SPKI
+//! export + import. For OKP keys the path computes the raw public key bytes and
+//! re-imports as JWK.
 
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -18,6 +18,7 @@ use ende_core::v8;
 
 use crate::CryptoError;
 use crate::crypto_key::CryptoKeyType;
+use crate::ed448::jwk_x_ed448;
 use crate::ed25519::jwk_x_ed25519;
 use crate::export_key::ExportKeyAlgorithm;
 use crate::export_key::ExportKeyFormat;
@@ -43,7 +44,7 @@ pub fn run<'s>(
   let algorithm_name = key.algorithm_name.as_str();
   match algorithm_name {
     "RSASSA-PKCS1-v1_5" | "RSA-PSS" | "RSA-OAEP" | "ECDSA" | "ECDH"
-    | "Ed25519" | "X25519" | "X448" | "ML-DSA-44" | "ML-DSA-65"
+    | "Ed25519" | "Ed448" | "X25519" | "X448" | "ML-DSA-44" | "ML-DSA-65"
     | "ML-DSA-87" | "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" => {}
     _ if crate::slhdsa::variant_from_name(algorithm_name).is_some() => {}
     other => {
@@ -186,9 +187,11 @@ pub fn run<'s>(
         &usages,
       )
     }
-    "Ed25519" | "X25519" | "X448" => {
+    "Ed25519" | "Ed448" | "X25519" | "X448" => {
       let x = match algorithm_name {
         "Ed25519" => jwk_x_ed25519(key.raw.bytes())
+          .map_err(|_| op_error("Failed to derive public key".into()))?,
+        "Ed448" => jwk_x_ed448(key.raw.bytes())
           .map_err(|_| op_error("Failed to derive public key".into()))?,
         "X25519" => x25519_public_key(key.raw.bytes())
           .map_err(|_| op_error("Failed to derive public key".into()))?,

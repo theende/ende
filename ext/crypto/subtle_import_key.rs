@@ -313,6 +313,14 @@ pub fn run<'s>(
       extractable,
       usages,
     ),
+    "Ed448" => import_key_okp(
+      scope,
+      OkpKind::Ed448,
+      format,
+      key_data,
+      extractable,
+      usages,
+    ),
     "X25519" => import_key_okp(
       scope,
       OkpKind::X25519,
@@ -1354,6 +1362,7 @@ fn raw_key_data_to_raw(rkd: crate::shared::RustRawKeyData) -> RawKeyData {
 #[derive(Copy, Clone)]
 enum OkpKind {
   Ed25519,
+  Ed448,
   X25519,
   X448,
 }
@@ -1362,6 +1371,7 @@ impl OkpKind {
   fn name(self) -> &'static str {
     match self {
       Self::Ed25519 => "Ed25519",
+      Self::Ed448 => "Ed448",
       Self::X25519 => "X25519",
       Self::X448 => "X448",
     }
@@ -1369,31 +1379,33 @@ impl OkpKind {
   fn key_len(self) -> usize {
     match self {
       Self::Ed25519 => 32,
+      Self::Ed448 => 57,
       Self::X25519 => 32,
       Self::X448 => 56,
     }
   }
   fn pub_usages(self) -> &'static [&'static str] {
     match self {
-      Self::Ed25519 => &["verify"],
+      Self::Ed25519 | Self::Ed448 => &["verify"],
       Self::X25519 | Self::X448 => &[],
     }
   }
   fn priv_usages(self) -> &'static [&'static str] {
     match self {
-      Self::Ed25519 => &["sign"],
+      Self::Ed25519 | Self::Ed448 => &["sign"],
       Self::X25519 | Self::X448 => &["deriveKey", "deriveBits"],
     }
   }
   fn jwk_use(self) -> &'static str {
     match self {
-      Self::Ed25519 => "sig",
+      Self::Ed25519 | Self::Ed448 => "sig",
       Self::X25519 | Self::X448 => "enc",
     }
   }
   fn import_spki(self, key_data: &[u8], out: &mut [u8]) -> bool {
     let oid = match self {
       Self::Ed25519 => crate::ed25519::ED25519_OID,
+      Self::Ed448 => crate::ed448::ED448_OID,
       Self::X25519 => crate::x25519::X25519_OID,
       Self::X448 => crate::x448::X448_OID,
     };
@@ -1414,6 +1426,7 @@ impl OkpKind {
   fn jwk_x_from_d(self, d: &[u8]) -> Option<String> {
     match self {
       Self::Ed25519 => crate::ed25519::jwk_x_ed25519(d).ok(),
+      Self::Ed448 => crate::ed448::jwk_x_ed448(d).ok(),
       Self::X25519 => crate::x25519::x25519_public_key(d).ok(),
       Self::X448 => crate::x448::x448_public_key(d).ok(),
     }
@@ -1423,6 +1436,7 @@ impl OkpKind {
     use elliptic_curve::pkcs8::der::Decode;
     let oid = match self {
       Self::Ed25519 => crate::ed25519::ED25519_OID,
+      Self::Ed448 => crate::ed448::ED448_OID,
       Self::X25519 => crate::x25519::X25519_OID,
       Self::X448 => crate::x448::X448_OID,
     };
@@ -1525,11 +1539,11 @@ fn import_key_okp<'s>(
         return Err(data_error("Invalid curve".into()));
       }
       // (Ende only.) Ed25519: "If the alg field of jwk is present and is not
-      // "Ed25519" or "EdDSA", then throw a DataError." X25519 and X448
-      // ignore "alg".
-      if matches!(kind, OkpKind::Ed25519)
+      // "Ed25519" or "EdDSA", then throw a DataError." Ed448 likewise with
+      // "Ed448". X25519 and X448 ignore "alg".
+      if matches!(kind, OkpKind::Ed25519 | OkpKind::Ed448)
         && let Some(alg) = read_string_member(scope, jwk, b"alg")
-        && alg != "Ed25519"
+        && alg != kind.name()
         && alg != "EdDSA"
       {
         return Err(data_error("Invalid key algorithm".into()));
