@@ -9,18 +9,20 @@ use rsa::pkcs8::der::Decode;
 use spki::der::Encode;
 use spki::der::asn1::BitString;
 
+/// (Ende only.) Errors from `sign` and `generate` reach JavaScript with
+/// these classes, so they are DOMExceptions, as for ML-DSA.
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
 pub enum SlhDsaError {
-  #[class(generic)]
+  #[class("DOMExceptionDataError")]
   #[error("Invalid SLH-DSA key data")]
   InvalidKeyData,
   #[class(generic)]
   #[error("Unknown SLH-DSA variant")]
   UnknownVariant,
-  #[class(generic)]
+  #[class("DOMExceptionOperationError")]
   #[error("SLH-DSA operation failed")]
   OperationFailed,
-  #[class(generic)]
+  #[class("DOMExceptionOperationError")]
   #[error("SLH-DSA context must be at most 255 bytes")]
   ContextTooLong,
   #[class(generic)]
@@ -288,5 +290,29 @@ pub(crate) fn export_pkcs8(
 impl From<SlhDsaError> for JsErrorBox {
   fn from(value: SlhDsaError) -> Self {
     JsErrorBox::from_err(value)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use deno_error::JsErrorClass;
+
+  use super::*;
+
+  // Errors from `sign` reach JavaScript with their own class, so each must
+  // be a DOMException, not a plain Error.
+  #[test]
+  fn sign_errors_are_dom_exceptions() {
+    let variant = variant_from_name("SLH-DSA-SHAKE-128f").unwrap();
+    let bad_key = sign(variant, &[0u8; 3], b"data", None).unwrap_err();
+    assert_eq!(bad_key.get_class(), "DOMExceptionDataError");
+    let (_, private_key) = generate(variant).unwrap();
+    let long_context =
+      sign(variant, &private_key, b"data", Some(&[0u8; 256])).unwrap_err();
+    assert_eq!(long_context.get_class(), "DOMExceptionOperationError");
+    assert_eq!(
+      SlhDsaError::OperationFailed.get_class(),
+      "DOMExceptionOperationError"
+    );
   }
 }

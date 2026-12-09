@@ -25,9 +25,9 @@ pub enum MlDsaError {
   #[class("DOMExceptionOperationError")]
   #[error("Signing failed")]
   SigningFailed,
-  #[class("DOMExceptionNotSupportedError")]
-  #[error("Non-empty context is not supported")]
-  ContextNotSupported,
+  #[class("DOMExceptionOperationError")]
+  #[error("ML-DSA context must be at most 255 bytes")]
+  ContextTooLong,
   #[class("DOMExceptionNotSupportedError")]
   #[error("unsupported ML-DSA PKCS#8 private key format")]
   UnsupportedPkcs8Format,
@@ -350,8 +350,8 @@ pub(crate) fn mldsa_export_spki(
 
 /// ML-DSA sign. `private_key_bytes` is the FIPS 204 expanded private
 /// key (`d || z` for raw-seed imports), and `context` is the optional
-/// FIPS 204 §5.2 application context byte string (only `None` or empty
-/// is currently accepted). Called from [`crate::subtle_sign::run`].
+/// FIPS 204 §5.2 application context byte string (at most 255 bytes).
+/// Called from [`crate::subtle_sign::run`].
 pub(crate) fn mldsa_sign(
   variant: u8,
   private_key_bytes: &[u8],
@@ -359,8 +359,12 @@ pub(crate) fn mldsa_sign(
   context: Option<&[u8]>,
 ) -> Result<Vec<u8>, MlDsaError> {
   let p = params(variant)?;
-  if context.is_some_and(|c| !c.is_empty()) {
-    return Err(MlDsaError::ContextNotSupported);
+  let context = context.unwrap_or_default();
+  if context.len() > 255 {
+    return Err(MlDsaError::ContextTooLong);
+  }
+  if !context.is_empty() {
+    return sign_with_context(variant, private_key_bytes, data, context);
   }
   let key_pair =
     PqdsaKeyPair::from_raw_private_key(p.signing, private_key_bytes)
@@ -373,8 +377,8 @@ pub(crate) fn mldsa_sign(
 }
 
 /// ML-DSA verify. `public_key_bytes` is the raw FIPS 204 public key.
-/// Matches the sign-side limitation that only empty `context` is
-/// accepted. Called from [`crate::subtle_verify::run`].
+/// A `context` longer than 255 bytes never verifies.
+/// Called from [`crate::subtle_verify::run`].
 pub(crate) fn mldsa_verify(
   variant: u8,
   public_key_bytes: &[u8],
@@ -385,12 +389,98 @@ pub(crate) fn mldsa_verify(
   let Ok(p) = params(variant) else {
     return false;
   };
-  if context.is_some_and(|c| !c.is_empty()) {
+  let context = context.unwrap_or_default();
+  if context.len() > 255 {
     return false;
+  }
+  if !context.is_empty() {
+    return verify_with_context(
+      variant,
+      public_key_bytes,
+      data,
+      signature,
+      context,
+    );
   }
   UnparsedPublicKey::new(p.verifying, public_key_bytes)
     .verify(data, signature)
     .is_ok()
+}
+
+// (Ende only.) aws-lc-rs has no API for the FIPS 204 context string, so a
+// non-empty context goes through the `fips204` crate. The key and signature
+// encodings are the FIPS 204 ones on both sides.
+macro_rules! with_fips204 {
+  ($variant:expr, $alg:ident, $body:block, $unknown:expr) => {
+    match $variant {
+      0 => {
+        use fips204::ml_dsa_44 as $alg;
+        $body
+      }
+      1 => {
+        use fips204::ml_dsa_65 as $alg;
+        $body
+      }
+      2 => {
+        use fips204::ml_dsa_87 as $alg;
+        $body
+      }
+      _ => $unknown,
+    }
+  };
+}
+
+fn sign_with_context(
+  variant: u8,
+  private_key_bytes: &[u8],
+  data: &[u8],
+  context: &[u8],
+) -> Result<Vec<u8>, MlDsaError> {
+  use fips204::traits::SerDes;
+  use fips204::traits::Signer;
+  with_fips204!(
+    variant,
+    alg,
+    {
+      let bytes = private_key_bytes
+        .try_into()
+        .map_err(|_| MlDsaError::InvalidKeyData)?;
+      let key = alg::PrivateKey::try_from_bytes(bytes)
+        .map_err(|_| MlDsaError::InvalidKeyData)?;
+      key
+        .try_sign(data, context)
+        .map(|sig| sig.to_vec())
+        .map_err(|_| MlDsaError::SigningFailed)
+    },
+    Err(MlDsaError::UnknownVariant)
+  )
+}
+
+fn verify_with_context(
+  variant: u8,
+  public_key_bytes: &[u8],
+  data: &[u8],
+  signature: &[u8],
+  context: &[u8],
+) -> bool {
+  use fips204::traits::SerDes;
+  use fips204::traits::Verifier;
+  with_fips204!(
+    variant,
+    alg,
+    {
+      let (Ok(key_bytes), Ok(signature)) =
+        (public_key_bytes.try_into(), signature.try_into())
+      else {
+        return false;
+      };
+      let Ok(key) = alg::PublicKey::try_from_bytes(key_bytes) else {
+        return false;
+      };
+      key.verify(data, &signature, context)
+    },
+    false
+  )
 }
 
 trait AsRawBytesVec {
@@ -402,5 +492,42 @@ impl AsRawBytesVec for aws_lc_rs::signature::PqdsaPrivateKey<'_> {
     use aws_lc_rs::encoding::AsRawBytes;
     let raw = self.as_raw_bytes().map_err(|_| ())?;
     Ok(raw.as_ref().to_vec())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // A non-empty context signs and verifies with `fips204`, everything else
+  // with aws-lc, so the two must agree on the FIPS 204 key and signature
+  // encodings. Sign with each library and verify with the other.
+  #[test]
+  fn fips204_interops_with_aws_lc() {
+    use fips204::traits::SerDes;
+    use fips204::traits::Signer;
+    use fips204::traits::Verifier;
+    let seed = [7u8; 32];
+    let data = b"interop";
+    with_fips204!(
+      0u8,
+      alg,
+      {
+        let (private_key, public_key) = mldsa_from_seed(0, &seed).unwrap();
+        let sk = alg::PrivateKey::try_from_bytes(
+          private_key.clone().try_into().unwrap(),
+        )
+        .unwrap();
+        let pk = alg::PublicKey::try_from_bytes(
+          public_key.clone().try_into().unwrap(),
+        )
+        .unwrap();
+        let fips_sig = sk.try_sign(data, b"").unwrap();
+        assert!(mldsa_verify(0, &public_key, data, &fips_sig, None));
+        let aws_sig = mldsa_sign(0, &private_key, data, None).unwrap();
+        assert!(pk.verify(data, &aws_sig.try_into().unwrap(), b""));
+      },
+      unreachable!()
+    );
   }
 }

@@ -31,6 +31,7 @@ elliptic-curve = { workspace = true, features = ["std", "pem", "arithmetic"] }
 ende_core.workspace = true
 ende_crypto_provider.workspace = true
 fips203 = { workspace = true, features = ["ml-kem-512", "ml-kem-768", "ml-kem-1024"] }
+fips204.workspace = true
 fips205.workspace = true
 hmac.workspace = true
 num-traits.workspace = true
