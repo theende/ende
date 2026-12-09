@@ -324,7 +324,7 @@ fn export_symmetric(
         ..Default::default()
       };
       jwk.k = Some(b64_url(key.raw.bytes()));
-      jwk.alg = Some(jwk_alg_for_symmetric(kind, key)?);
+      jwk.alg = jwk_alg_for_symmetric(kind, key)?;
       Ok(ExportKeyOutput::Jwk(Box::new(jwk)))
     }
     _ => Err(not_supported("Not implemented".to_string())),
@@ -334,7 +334,7 @@ fn export_symmetric(
 fn jwk_alg_for_symmetric(
   kind: SymKind,
   key: &SubtleKey,
-) -> Result<String, CryptoError> {
+) -> Result<Option<String>, CryptoError> {
   match kind {
     SymKind::Aes => {
       let len = key.algorithm_length.unwrap_or(0);
@@ -353,29 +353,31 @@ fn jwk_alg_for_symmetric(
           )));
         }
       };
-      Ok(format!("A{len}{suffix}"))
+      Ok(Some(format!("A{len}{suffix}")))
     }
-    SymKind::ChaCha => Ok("C20P".to_string()),
+    SymKind::ChaCha => Ok(Some("C20P".to_string())),
     SymKind::Hmac => {
       let hash = key.algorithm_hash.ok_or_else(|| {
         not_supported("Hash algorithm not supported".to_string())
       })?;
       Ok(
         match hash {
-          ShaHash::Sha1 => "HS1",
-          ShaHash::Sha256 => "HS256",
-          ShaHash::Sha384 => "HS384",
-          ShaHash::Sha512 => "HS512",
-          ShaHash::Sha3_256 => "HS3-256",
-          ShaHash::Sha3_384 => "HS3-384",
-          ShaHash::Sha3_512 => "HS3-512",
+          ShaHash::Sha1 => Some("HS1"),
+          ShaHash::Sha256 => Some("HS256"),
+          ShaHash::Sha384 => Some("HS384"),
+          ShaHash::Sha512 => Some("HS512"),
+          // (Ende only.) HMAC "export key" (jwk): for a hash from another
+          // specification, `alg` comes from that specification's export
+          // steps, and none defines one for SHA-3, so the JWK has no `alg`.
+          // Upstream wrote "HS3-256" and so on, which nothing defines.
+          ShaHash::Sha3_256 | ShaHash::Sha3_384 | ShaHash::Sha3_512 => None,
         }
-        .to_string(),
+        .map(str::to_string),
       )
     }
     SymKind::Kmac => match key.algorithm_name.as_str() {
-      "KMAC128" => Ok("K128".to_string()),
-      "KMAC256" => Ok("K256".to_string()),
+      "KMAC128" => Ok(Some("K128".to_string())),
+      "KMAC256" => Ok(Some("K256".to_string())),
       other => Err(not_supported(format!("Unsupported KMAC variant: {other}"))),
     },
   }
@@ -459,6 +461,14 @@ fn export_rsa(
   }
 }
 
+/// (Ende only.) RSA "export key" (jwk): a hash with no `alg` of its own
+/// "Otherwise: ... If an error occurred or there are no applicable
+/// specifications, throw a NotSupportedError." No specification defines a
+/// JWK `alg` for RSA with SHA-3; upstream wrote "RS3-256" and so on.
+fn sha3_rsa_jwk() -> CryptoError {
+  not_supported("No JWK 'alg' is defined for RSA with a SHA-3 hash".to_string())
+}
+
 fn rsa_jwk_alg(key: &SubtleKey) -> Result<String, CryptoError> {
   let hash = key
     .algorithm_hash
@@ -470,27 +480,27 @@ fn rsa_jwk_alg(key: &SubtleKey) -> Result<String, CryptoError> {
         ShaHash::Sha256 => "RS256",
         ShaHash::Sha384 => "RS384",
         ShaHash::Sha512 => "RS512",
-        ShaHash::Sha3_256 => "RS3-256",
-        ShaHash::Sha3_384 => "RS3-384",
-        ShaHash::Sha3_512 => "RS3-512",
+        ShaHash::Sha3_256 | ShaHash::Sha3_384 | ShaHash::Sha3_512 => {
+          return Err(sha3_rsa_jwk());
+        }
       },
       "RSA-PSS" => match hash {
         ShaHash::Sha1 => "PS1",
         ShaHash::Sha256 => "PS256",
         ShaHash::Sha384 => "PS384",
         ShaHash::Sha512 => "PS512",
-        ShaHash::Sha3_256 => "PS3-256",
-        ShaHash::Sha3_384 => "PS3-384",
-        ShaHash::Sha3_512 => "PS3-512",
+        ShaHash::Sha3_256 | ShaHash::Sha3_384 | ShaHash::Sha3_512 => {
+          return Err(sha3_rsa_jwk());
+        }
       },
       "RSA-OAEP" => match hash {
         ShaHash::Sha1 => "RSA-OAEP",
         ShaHash::Sha256 => "RSA-OAEP-256",
         ShaHash::Sha384 => "RSA-OAEP-384",
         ShaHash::Sha512 => "RSA-OAEP-512",
-        ShaHash::Sha3_256 => "RSA-OAEP3-256",
-        ShaHash::Sha3_384 => "RSA-OAEP3-384",
-        ShaHash::Sha3_512 => "RSA-OAEP3-512",
+        ShaHash::Sha3_256 | ShaHash::Sha3_384 | ShaHash::Sha3_512 => {
+          return Err(sha3_rsa_jwk());
+        }
       },
       other => {
         return Err(not_supported(format!("Unsupported RSA variant: {other}")));

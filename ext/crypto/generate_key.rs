@@ -83,6 +83,11 @@ fn generate_key_rsa(
   if exponent != *PUB_EXPONENT_1 && exponent != *PUB_EXPONENT_2 {
     return Err(GenerateKeyError::BadPublicExponent);
   }
+  // (Ende only.) No larger key than import takes: "If generation of the key
+  // pair fails, then throw an OperationError."
+  if modulus_length as usize > RSA_MAX_MODULUS_BITS {
+    return Err(GenerateKeyError::FailedRSAKeyGeneration);
+  }
 
   let mut rng = OsRng;
 

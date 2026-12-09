@@ -29,7 +29,6 @@ use rsa::Pss;
 use rsa::RsaPrivateKey;
 use rsa::RsaPublicKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::signature::SignatureEncoding;
 use rsa::signature::Signer;
 use rsa::signature::Verifier;
@@ -160,28 +159,34 @@ pub enum CryptoError {
   #[class(type)]
   #[error("Missing argument saltLength")]
   MissingArgumentSaltLength,
-  #[class(type)]
+  // (Ende only.) NotSupportedError, not TypeError: an algorithm the operation
+  // doesn't implement.
+  #[class("DOMExceptionNotSupportedError")]
   #[error("unsupported algorithm")]
   UnsupportedAlgorithm,
   #[class(generic)]
   #[error(transparent)]
   KeyRejected(#[from] aws_lc_rs::error::KeyRejected),
-  #[class(generic)]
+  // (Ende only.) The variants from here to `DecodePrivateKey` are failures
+  // while performing an operation, which WebCrypto makes an OperationError
+  // ("If performing the operation results in an error, then throw an
+  // OperationError"), not a plain Error or TypeError.
+  #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   RSA(#[from] rsa::Error),
-  #[class(generic)]
+  #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Pkcs1(#[from] rsa::pkcs1::Error),
-  #[class(generic)]
+  #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Unspecified(#[from] aws_lc_rs::error::Unspecified),
-  #[class(type)]
+  #[class("DOMExceptionOperationError")]
   #[error("Invalid key format")]
   InvalidKeyFormat,
-  #[class(generic)]
+  #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   P256Ecdsa(#[from] p256::ecdsa::Error),
-  #[class(type)]
+  #[class("DOMExceptionOperationError")]
   #[error("Unexpected error decoding private key")]
   DecodePrivateKey,
   #[class(type)]
@@ -199,10 +204,13 @@ pub enum CryptoError {
   #[class(generic)]
   #[error(transparent)]
   Base64Decode(#[from] base64::DecodeError),
-  #[class(type)]
+  // (Ende only.) AES-KW "wrap key": "If plaintext is not a multiple of 64
+  // bits in length, then throw an OperationError."
+  #[class("DOMExceptionOperationError")]
   #[error("Data must be multiple of 8 bytes")]
   DataInvalidSize,
-  #[class(type)]
+  // (Ende only.) OperationError, as for the variants above.
+  #[class("DOMExceptionOperationError")]
   #[error("Invalid key length")]
   InvalidKeyLength,
   #[class("DOMExceptionOperationError")]
@@ -324,24 +332,37 @@ pub(crate) fn sign_key_sync(
       Algorithm::RsassaPkcs1v15 => {
         use rsa::pkcs1v15::SigningKey;
         let private_key = RsaPrivateKey::from_pkcs1_der(&key.data)?;
+        // (Ende only.) `try_sign`, not `sign`, which panics when the key is
+        // too short for the hash.
         match args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)? {
           CryptoHash::Sha1 => {
             let signing_key = SigningKey::<Sha1>::new(private_key);
-            signing_key.sign(data)
+            signing_key.try_sign(data)?
           }
           CryptoHash::Sha256 => {
             let signing_key = SigningKey::<Sha256>::new(private_key);
-            signing_key.sign(data)
+            signing_key.try_sign(data)?
           }
           CryptoHash::Sha384 => {
             let signing_key = SigningKey::<Sha384>::new(private_key);
-            signing_key.sign(data)
+            signing_key.try_sign(data)?
           }
           CryptoHash::Sha512 => {
             let signing_key = SigningKey::<Sha512>::new(private_key);
-            signing_key.sign(data)
+            signing_key.try_sign(data)?
           }
-          _ => return Err(CryptoError::UnsupportedAlgorithm),
+          CryptoHash::Sha3_256 => {
+            let signing_key = SigningKey::<Sha3_256>::new(private_key);
+            signing_key.try_sign(data)?
+          }
+          CryptoHash::Sha3_384 => {
+            let signing_key = SigningKey::<Sha3_384>::new(private_key);
+            signing_key.try_sign(data)?
+          }
+          CryptoHash::Sha3_512 => {
+            let signing_key = SigningKey::<Sha3_512>::new(private_key);
+            signing_key.try_sign(data)?
+          }
         }
         .to_vec()
       }
@@ -375,7 +396,21 @@ pub(crate) fn sign_key_sync(
             let hashed = Sha512::digest(data);
             signing_key.sign(Some(&mut rng), &private_key, &hashed)?
           }
-          _ => return Err(CryptoError::UnsupportedAlgorithm),
+          CryptoHash::Sha3_256 => {
+            let signing_key = Pss::new_with_salt::<Sha3_256>(salt_len);
+            let hashed = Sha3_256::digest(data);
+            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
+          }
+          CryptoHash::Sha3_384 => {
+            let signing_key = Pss::new_with_salt::<Sha3_384>(salt_len);
+            let hashed = Sha3_384::digest(data);
+            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
+          }
+          CryptoHash::Sha3_512 => {
+            let signing_key = Pss::new_with_salt::<Sha3_512>(salt_len);
+            let hashed = Sha3_512::digest(data);
+            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
+          }
         }
         .to_vec()
       }
@@ -394,7 +429,9 @@ pub(crate) fn sign_key_sync(
               CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
               CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
               CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-              _ => return Err(CryptoError::UnsupportedAlgorithm),
+              CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+              CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+              CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
             };
             // Sign the prehashed message, producing a raw r||s signature.
             let signature: P256Signature =
@@ -410,7 +447,9 @@ pub(crate) fn sign_key_sync(
               CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
               CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
               CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-              _ => return Err(CryptoError::UnsupportedAlgorithm),
+              CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+              CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+              CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
             };
             // (Ende only.) P-384 field size is 48 bytes; bits2field requires
             // at least half that (24 bytes), so a SHA-1 digest is left-padded
@@ -437,7 +476,9 @@ pub(crate) fn sign_key_sync(
               CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
               CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
               CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-              _ => return Err(CryptoError::UnsupportedAlgorithm),
+              CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+              CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+              CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
             };
             // P-521 field size is 66 bytes; bits2field requires at least
             // half that (33 bytes). Left-pad shorter hashes to meet the
@@ -569,7 +610,18 @@ pub(crate) fn verify_key_sync(
             let verifying_key = VerifyingKey::<Sha512>::new(public_key);
             verifying_key.verify(data, &signature).is_ok()
           }
-          _ => return Err(CryptoError::UnsupportedAlgorithm),
+          CryptoHash::Sha3_256 => {
+            let verifying_key = VerifyingKey::<Sha3_256>::new(public_key);
+            verifying_key.verify(data, &signature).is_ok()
+          }
+          CryptoHash::Sha3_384 => {
+            let verifying_key = VerifyingKey::<Sha3_384>::new(public_key);
+            verifying_key.verify(data, &signature).is_ok()
+          }
+          CryptoHash::Sha3_512 => {
+            let verifying_key = VerifyingKey::<Sha3_512>::new(public_key);
+            verifying_key.verify(data, &signature).is_ok()
+          }
         }
       }
       Algorithm::RsaPss => {
@@ -602,7 +654,21 @@ pub(crate) fn verify_key_sync(
             let hashed = Sha512::digest(data);
             pss.verify(&public_key, &hashed, signature).is_ok()
           }
-          _ => return Err(CryptoError::UnsupportedAlgorithm),
+          CryptoHash::Sha3_256 => {
+            let pss = Pss::new_with_salt::<Sha3_256>(salt_len);
+            let hashed = Sha3_256::digest(data);
+            pss.verify(&public_key, &hashed, signature).is_ok()
+          }
+          CryptoHash::Sha3_384 => {
+            let pss = Pss::new_with_salt::<Sha3_384>(salt_len);
+            let hashed = Sha3_384::digest(data);
+            pss.verify(&public_key, &hashed, signature).is_ok()
+          }
+          CryptoHash::Sha3_512 => {
+            let pss = Pss::new_with_salt::<Sha3_512>(salt_len);
+            let hashed = Sha3_512::digest(data);
+            pss.verify(&public_key, &hashed, signature).is_ok()
+          }
         }
       }
       Algorithm::Hmac => {
@@ -654,7 +720,9 @@ pub(crate) fn verify_key_sync(
                   CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
                   CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
                   CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-                  _ => return Err(CryptoError::UnsupportedAlgorithm),
+                  CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+                  CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+                  CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
                 };
                 verifying_key.verify_prehash(&prehash, &signature).is_ok()
               }
@@ -680,7 +748,9 @@ pub(crate) fn verify_key_sync(
                   CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
                   CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
                   CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-                  _ => return Err(CryptoError::UnsupportedAlgorithm),
+                  CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+                  CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+                  CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
                 };
                 // (Ende only.) P-384 field size is 48 bytes; bits2field
                 // requires at least half that (24 bytes). Left-pad shorter
@@ -718,7 +788,9 @@ pub(crate) fn verify_key_sync(
                   CryptoHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
                   CryptoHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
                   CryptoHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-                  _ => return Err(CryptoError::UnsupportedAlgorithm),
+                  CryptoHash::Sha3_256 => Sha3_256::digest(data).to_vec(),
+                  CryptoHash::Sha3_384 => Sha3_384::digest(data).to_vec(),
+                  CryptoHash::Sha3_512 => Sha3_512::digest(data).to_vec(),
                 };
                 // P-521 field size is 66 bytes; bits2field requires at least
                 // half that (33 bytes). Left-pad shorter hashes to meet the
@@ -770,19 +842,36 @@ pub(crate) fn derive_bits_sync(
       assert!(length > 0);
       assert!(length.is_multiple_of(8));
 
-      let algorithm = match hash.ok_or_else(JsErrorBox::not_supported)? {
-        CryptoHash::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
-        CryptoHash::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
-        CryptoHash::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
-        CryptoHash::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
-        _ => return Err(CryptoError::UnsupportedAlgorithm),
-      };
-
       let iterations =
         NonZeroU32::new(iterations.ok_or_else(JsErrorBox::not_supported)?)
           .unwrap();
       let secret = key.data;
       let mut out = vec![0; length / 8];
+      let algorithm = match hash.ok_or_else(JsErrorBox::not_supported)? {
+        CryptoHash::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
+        CryptoHash::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
+        CryptoHash::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
+        CryptoHash::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
+        // (Ende only.) aws-lc has no SHA-3 PBKDF2.
+        CryptoHash::Sha3_256 => {
+          pbkdf2_hmac::<hmac::Hmac<Sha3_256>>(
+            &secret, &salt, iterations, &mut out,
+          );
+          return Ok(out);
+        }
+        CryptoHash::Sha3_384 => {
+          pbkdf2_hmac::<hmac::Hmac<Sha3_384>>(
+            &secret, &salt, iterations, &mut out,
+          );
+          return Ok(out);
+        }
+        CryptoHash::Sha3_512 => {
+          pbkdf2_hmac::<hmac::Hmac<Sha3_512>>(
+            &secret, &salt, iterations, &mut out,
+          );
+          return Ok(out);
+        }
+      };
       pbkdf2::derive(algorithm, iterations, &salt, &secret, &mut out);
       Ok(out)
     }
@@ -897,17 +986,35 @@ pub(crate) fn derive_bits_sync(
     }
     Algorithm::Hkdf => {
       let salt = salt.ok_or_else(JsErrorBox::not_supported)?;
+      let info = info.ok_or(CryptoError::MissingArgumentInfo)?;
+      let secret = key.data;
+      let length = length / 8;
+
       let algorithm = match hash.ok_or_else(JsErrorBox::not_supported)? {
         CryptoHash::Sha1 => hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
         CryptoHash::Sha256 => hkdf::HKDF_SHA256,
         CryptoHash::Sha384 => hkdf::HKDF_SHA384,
         CryptoHash::Sha512 => hkdf::HKDF_SHA512,
-        _ => return Err(CryptoError::UnsupportedAlgorithm),
+        // (Ende only.) aws-lc has no SHA-3 HKDF.
+        CryptoHash::Sha3_256 => {
+          return hkdf_hmac::<hmac::Hmac<Sha3_256>>(
+            &secret, &salt, &info, length,
+          )
+          .ok_or(CryptoError::HKDFLengthTooLarge);
+        }
+        CryptoHash::Sha3_384 => {
+          return hkdf_hmac::<hmac::Hmac<Sha3_384>>(
+            &secret, &salt, &info, length,
+          )
+          .ok_or(CryptoError::HKDFLengthTooLarge);
+        }
+        CryptoHash::Sha3_512 => {
+          return hkdf_hmac::<hmac::Hmac<Sha3_512>>(
+            &secret, &salt, &info, length,
+          )
+          .ok_or(CryptoError::HKDFLengthTooLarge);
+        }
       };
-
-      let info = info.ok_or(CryptoError::MissingArgumentInfo)?;
-      let secret = key.data;
-      let length = length / 8;
 
       let salt = hkdf::Salt::new(algorithm, &salt);
       let prk = salt.extract(&secret);
@@ -923,12 +1030,88 @@ pub(crate) fn derive_bits_sync(
   }
 }
 
+/// (Ende only.) PBKDF2 (RFC 8018, section 5.2) with HMAC over `M` as the
+/// PRF, for the hashes aws-lc doesn't offer (SHA-3).
+fn pbkdf2_hmac<M>(
+  password: &[u8],
+  salt: &[u8],
+  iterations: NonZeroU32,
+  out: &mut [u8],
+) where
+  M: hmac::Mac + hmac::digest::KeyInit + Clone,
+{
+  let prf = <M as hmac::Mac>::new_from_slice(password)
+    .expect("HMAC takes a key of any length");
+  let hash_len = <M as hmac::digest::OutputSizeUser>::output_size();
+  for (i, block) in out.chunks_mut(hash_len).enumerate() {
+    let index = u32::try_from(i + 1).expect("PBKDF2 block index fits in u32");
+    let mut u = prf
+      .clone()
+      .chain_update(salt)
+      .chain_update(index.to_be_bytes())
+      .finalize()
+      .into_bytes();
+    let mut t = u.clone();
+    for _ in 1..iterations.get() {
+      u = prf.clone().chain_update(&u).finalize().into_bytes();
+      t.iter_mut().zip(u.iter()).for_each(|(t, u)| *t ^= u);
+    }
+    block.copy_from_slice(&t[..block.len()]);
+  }
+}
+
+/// (Ende only.) HKDF (RFC 5869) with HMAC over `M`, for the hashes aws-lc
+/// doesn't offer (SHA-3). `None` if `length` is over 255 hash lengths.
+fn hkdf_hmac<M>(
+  ikm: &[u8],
+  salt: &[u8],
+  info: &[u8],
+  length: usize,
+) -> Option<Vec<u8>>
+where
+  M: hmac::Mac + hmac::digest::KeyInit + Clone,
+{
+  let hash_len = <M as hmac::digest::OutputSizeUser>::output_size();
+  if length > 255 * hash_len {
+    return None;
+  }
+  // An empty salt is the same HMAC key as HashLen zero bytes.
+  let prk = <M as hmac::Mac>::new_from_slice(salt)
+    .expect("HMAC takes a key of any length")
+    .chain_update(ikm)
+    .finalize()
+    .into_bytes();
+  let prf = <M as hmac::Mac>::new_from_slice(&prk)
+    .expect("HMAC takes a key of any length");
+  let mut okm = Vec::with_capacity(length);
+  let mut t = Vec::new();
+  for counter in 1..=255u8 {
+    if okm.len() >= length {
+      break;
+    }
+    t = prf
+      .clone()
+      .chain_update(&t)
+      .chain_update(info)
+      .chain_update([counter])
+      .finalize()
+      .into_bytes()
+      .to_vec();
+    okm.extend_from_slice(&t);
+  }
+  okm.truncate(length);
+  Some(okm)
+}
+
 fn read_rsa_public_key(key_data: KeyData) -> Result<RsaPublicKey, CryptoError> {
   let public_key = match key_data.r#type {
     KeyType::Private => {
       RsaPrivateKey::from_pkcs1_der(&key_data.data)?.to_public_key()
     }
-    KeyType::Public => RsaPublicKey::from_pkcs1_der(&key_data.data)?,
+    // (Ende only.) Up to 16384 bits, not the 4096 of `from_pkcs1_der`.
+    KeyType::Public => {
+      crate::shared::rsa_public_key_from_pkcs1_der(&key_data.data)?
+    }
     KeyType::Secret => return Err(CryptoError::InvalidKeyFormat),
   };
   Ok(public_key)
@@ -1002,4 +1185,51 @@ fn test_fast_uuid_v4_correctness() {
     .as_uuid()
     .to_string();
   assert_eq!(uuid, uuid_lib);
+}
+
+// (Ende only.) Bad key material only reaches these helpers if import let it
+// through, so JavaScript can't trigger these errors; they must still be
+// DOMExceptions, not a plain Error or TypeError.
+#[test]
+fn malformed_key_errors_are_dom_exceptions() {
+  use deno_error::JsErrorClass;
+
+  let bad_key = |r#type| KeyData {
+    r#type,
+    data: Box::new([0u8; 3]),
+  };
+  let sign = |algorithm, named_curve| {
+    let args =
+      SignArg::new(algorithm, Some(32), Some(CryptoHash::Sha256), named_curve);
+    sign_key_sync(bad_key(KeyType::Private), args, b"data").unwrap_err()
+  };
+  for err in [
+    sign(Algorithm::RsassaPkcs1v15, None),
+    sign(Algorithm::RsaPss, None),
+    sign(Algorithm::Ecdsa, Some(CryptoNamedCurve::P256)),
+    derive_bits_sync(
+      bad_key(KeyType::Private),
+      Some(bad_key(KeyType::Public)),
+      Algorithm::Ecdh,
+      None,
+      256,
+      None,
+      Some(CryptoNamedCurve::P256),
+      None,
+      None,
+    )
+    .unwrap_err(),
+    CryptoError::InvalidKeyLength,
+    CryptoError::DataInvalidSize,
+    CryptoError::Unspecified(aws_lc_rs::error::Unspecified),
+  ] {
+    assert_eq!(err.get_class(), "DOMExceptionOperationError", "{err}");
+  }
+  let args = SignArg::new(Algorithm::Pbkdf2, None, None, None);
+  assert_eq!(
+    sign_key_sync(bad_key(KeyType::Secret), args, b"data")
+      .unwrap_err()
+      .get_class(),
+    "DOMExceptionNotSupportedError"
+  );
 }

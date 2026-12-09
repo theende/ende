@@ -65,6 +65,25 @@ fn crypto_error_to_js(err: CryptoError) -> JsErrorBox {
   }
 }
 
+/// (Ende only.) deriveKey normalizes `derivedKeyType` for "get key length"
+/// before it looks at `baseKey`. For AES that is AesDerivedKeyParams, whose
+/// `length` is required, so a missing one is a Web IDL TypeError. Upstream
+/// threw an OperationError, after the `baseKey` checks.
+pub fn check_key_length_params(
+  derived: &ImportAlgorithm,
+) -> Result<(), CryptoError> {
+  match derived.name.as_str() {
+    "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB"
+      if derived.length.is_none() =>
+    {
+      Err(CryptoError::Other(JsErrorBox::type_error(
+        "required dictionary member 'length'",
+      )))
+    }
+    _ => Ok(()),
+  }
+}
+
 /// Resolve the per-algorithm derived-key length used to feed `deriveBits`.
 /// Mirrors the legacy JS `op_crypto_get_key_length(name, length, hash)`
 /// call after the `normalizeAlgorithm(..., "get key length")` step.

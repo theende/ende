@@ -124,6 +124,28 @@ impl<'a> WebIdlConverter<'a> for ImportAlgorithm {
     let public_exponent = obj
       .as_ref()
       .and_then(|o| read_buffer_source_bytes(scope, *o, b"publicExponent"));
+    // (Ende only.) Web IDL: converting to RsaHashedImportParams,
+    // EcKeyImportParams or HmacImportParams throws a TypeError when a
+    // required member is missing. Upstream went on to the import steps and
+    // threw a DataError. This converter serves importKey and the importKey
+    // normalization of unwrapKey, deriveKey, encapsulateKey and
+    // decapsulateKey.
+    let missing = match canonical.as_str() {
+      "RSASSA-PKCS1-v1_5" | "RSA-PSS" | "RSA-OAEP" | "HMAC"
+        if hash_name.is_none() =>
+      {
+        Some("hash")
+      }
+      "ECDSA" | "ECDH" if named_curve.is_none() => Some("namedCurve"),
+      _ => None,
+    };
+    if let Some(field) = missing {
+      return Err(WebIdlError::other(
+        prefix,
+        context,
+        JsErrorBox::type_error(format!("required dictionary member '{field}'")),
+      ));
+    }
     Ok(ImportAlgorithm {
       name: canonical,
       hash_name,
@@ -187,6 +209,11 @@ impl ImportKeyData {
     format: KeyFormat,
   ) -> Result<Self, CryptoError> {
     if format == KeyFormat::Jwk {
+      // (Ende only.) Web IDL converts null and undefined to an empty
+      // JsonWebKey dictionary, whose missing `kty` is a DataError.
+      if value.is_null_or_undefined() {
+        return Ok(Self::Jwk(v8::Global::new(scope, v8::Object::new(scope))));
+      }
       if v8::Local::<v8::ArrayBufferView>::try_from(value).is_ok()
         || v8::Local::<v8::ArrayBuffer>::try_from(value).is_ok()
       {
@@ -259,7 +286,7 @@ pub fn run<'s>(
     }
     "HMAC" => import_key_hmac(
       scope,
-      algorithm.hash_name.as_deref(),
+      normalize_hash(algorithm.hash_name.as_deref())?,
       algorithm.length,
       format,
       key_data,
@@ -314,7 +341,7 @@ pub fn run<'s>(
     "RSASSA-PKCS1-v1_5" | "RSA-PSS" | "RSA-OAEP" => import_key_rsa(
       scope,
       name,
-      algorithm.hash_name.as_deref(),
+      normalize_hash(algorithm.hash_name.as_deref())?,
       format,
       key_data,
       extractable,
@@ -335,6 +362,27 @@ pub fn run<'s>(
     // and the WebCrypto WPT suite both rely on the exact message.
     _ => Err(not_supported("Unrecognized algorithm name".into())),
   }
+}
+
+/// (Ende only.) The `hash` member of RsaHashedImportParams and
+/// HmacImportParams, normalized as "normalize an algorithm" does: the
+/// registered name of a digest these keys can use, or NotSupportedError.
+/// Modern Algorithms in WebCrypto doesn't expect the extendable-output
+/// digests (cSHAKE, TurboSHAKE, KangarooTwelve) to work as a `hash`, so they
+/// are refused here, as generateKey refuses them. Upstream stored any string,
+/// so a key with `hash: "foo"` imported and then failed when used.
+fn normalize_hash(
+  hash_name: Option<&str>,
+) -> Result<Option<&'static str>, CryptoError> {
+  hash_name
+    .map(|name| {
+      crate::subtle_generate_key::sha_from_name(name)
+        .map(crate::subtle_generate_key::sha_name)
+        .ok_or_else(|| {
+          not_supported(format!("Unrecognized hash algorithm: {name}"))
+        })
+    })
+    .transpose()
 }
 
 fn import_key_rsa<'s>(
@@ -610,6 +658,9 @@ fn import_key_rsa<'s>(
   }
 }
 
+// (Ende only.) No SHA-3 entries: no specification defines a JWK `alg` for
+// RSA with SHA-3, so RSA "import key" rejects upstream's "RS3-256" and so on
+// with a DataError, like any unknown `alg`.
 fn rsa_jwk_alg_to_hash(
   name: &str,
   alg: &str,
@@ -619,23 +670,14 @@ fn rsa_jwk_alg_to_hash(
     ("RSASSA-PKCS1-v1_5", "RS256") => "SHA-256",
     ("RSASSA-PKCS1-v1_5", "RS384") => "SHA-384",
     ("RSASSA-PKCS1-v1_5", "RS512") => "SHA-512",
-    ("RSASSA-PKCS1-v1_5", "RS3-256") => "SHA3-256",
-    ("RSASSA-PKCS1-v1_5", "RS3-384") => "SHA3-384",
-    ("RSASSA-PKCS1-v1_5", "RS3-512") => "SHA3-512",
     ("RSA-PSS", "PS1") => "SHA-1",
     ("RSA-PSS", "PS256") => "SHA-256",
     ("RSA-PSS", "PS384") => "SHA-384",
     ("RSA-PSS", "PS512") => "SHA-512",
-    ("RSA-PSS", "PS3-256") => "SHA3-256",
-    ("RSA-PSS", "PS3-384") => "SHA3-384",
-    ("RSA-PSS", "PS3-512") => "SHA3-512",
     ("RSA-OAEP", "RSA-OAEP") => "SHA-1",
     ("RSA-OAEP", "RSA-OAEP-256") => "SHA-256",
     ("RSA-OAEP", "RSA-OAEP-384") => "SHA-384",
     ("RSA-OAEP", "RSA-OAEP-512") => "SHA-512",
-    ("RSA-OAEP", "RSA-OAEP3-256") => "SHA3-256",
-    ("RSA-OAEP", "RSA-OAEP3-384") => "SHA3-384",
-    ("RSA-OAEP", "RSA-OAEP3-512") => "SHA3-512",
     _ => {
       return Err(data_error(format!(
         "'alg' property of JsonWebKey unrecognized for {name}: {alg}"
@@ -1695,14 +1737,21 @@ fn import_key_hmac<'s>(
       let bytes = read_jwk_b64_field(scope, jwk_l, b"k").ok_or_else(|| {
         data_error("'k' property of JsonWebKey is required".into())
       })?;
-      let expected = hmac_jwk_alg(&hash_name)
-        .ok_or_else(|| not_supported("Hash algorithm not supported".into()))?;
+      // (Ende only.) `None` for SHA-3: no specification defines a JWK
+      // `alg` for HMAC with SHA-3 (upstream used "HS3-256" and so on), so
+      // any `alg` is a DataError, as a mismatched one is for SHA-1/2.
+      let expected = hmac_jwk_alg(&hash_name);
       if let Some(alg) = read_string_member(scope, jwk_l, b"alg")
-        && alg != expected
+        && Some(alg.as_str()) != expected
       {
-        return Err(data_error(format!(
-          "'alg' property of JsonWebKey must be '{expected}'"
-        )));
+        return Err(data_error(match expected {
+          Some(expected) => {
+            format!("'alg' property of JsonWebKey must be '{expected}'")
+          }
+          None => {
+            format!("No JsonWebKey 'alg' is defined for HMAC with {hash_name}")
+          }
+        }));
       }
       bytes
     }
@@ -1880,9 +1929,6 @@ fn hmac_jwk_alg(hash_name: &str) -> Option<&'static str> {
     "SHA-256" => "HS256",
     "SHA-384" => "HS384",
     "SHA-512" => "HS512",
-    "SHA3-256" => "HS3-256",
-    "SHA3-384" => "HS3-384",
-    "SHA3-512" => "HS3-512",
     _ => return None,
   })
 }

@@ -259,6 +259,7 @@ impl SubtleCrypto {
     extractable: bool,
     #[webidl] usages: Vec<String>,
   ) -> Result<DerivedKey, CryptoError> {
+    crate::subtle_derive_key::check_key_length_params(&derived_key_type)?;
     check_base_key(&algorithm, &base_key)?;
     let derived_length = key_length_for(&derived_key_type)?;
     let bits = spawn_blocking(move || {
@@ -701,9 +702,11 @@ fn supports_params_valid<'s>(
     return true;
   };
 
-  // Any supplied `hash` must be a recognized digest algorithm.
+  // Any supplied `hash` must be a digest that works as a `hash`. (Ende
+  // only.) Not the extendable-output digests, which importKey and
+  // generateKey refuse.
   if let Some(hash_name) = read_optional_hash_name(scope, obj)
-    && registered_algorithm("digest", &hash_name).is_none()
+    && crate::subtle_generate_key::sha_from_name(&hash_name).is_none()
   {
     return false;
   }

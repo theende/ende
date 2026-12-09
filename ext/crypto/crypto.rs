@@ -106,10 +106,10 @@ impl Crypto {
   /// cryptographically strong random bytes and returns it unchanged.
   /// Rejects non-integer typed-array kinds with `TypeMismatchError` and
   /// inputs longer than 65536 bytes with `QuotaExceededError`, per spec.
-  /// Per the WebCrypto spec all non-integer arguments (including non-
-  /// `ArrayBufferView` values like `null`, primitives, `DataView`, and
-  /// floating-point typed arrays) surface as `TypeMismatchError`, not
-  /// the WebIDL-default `TypeError`.
+  /// (Ende only.) A value that isn't an `ArrayBufferView` (`null`,
+  /// primitives, plain objects) fails the Web IDL conversion with a
+  /// `TypeError`; `DataView` and floating-point typed arrays are
+  /// `TypeMismatchError`.
   #[required(1)]
   fn get_random_values<'s>(
     &self,
@@ -118,7 +118,11 @@ impl Crypto {
     typed_array: v8::Local<'s, v8::Value>,
   ) -> Result<v8::Local<'s, v8::Value>, CryptoError> {
     let view = v8::Local::<v8::ArrayBufferView>::try_from(typed_array)
-      .map_err(|_| CryptoError::TypedArrayNotInteger)?;
+      .map_err(|_| {
+        CryptoError::Other(deno_error::JsErrorBox::type_error(
+          "Failed to execute 'getRandomValues' on 'Crypto': Argument 1 is not an ArrayBufferView",
+        ))
+      })?;
     if !(view.is_int8_array()
       || view.is_uint8_array()
       || view.is_uint8_clamped_array()

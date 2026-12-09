@@ -6921,3 +6921,1181 @@ Deno.test(function cryptoGlobalAttributeDescriptor() {
   assert(desc.enumerable);
   assert(desc.configurable);
 });
+
+async function assertRejectsDom(
+  fn: () => Promise<unknown>,
+  name: string,
+  msg?: string,
+) {
+  const err = await assertRejects(fn, DOMException, undefined, msg);
+  assertEquals(err.name, name, msg);
+}
+
+// (Ende only.) WebCrypto RSASSA-PKCS1-v1_5 and RSA-PSS "sign": "If performing
+// the operation results in an error, then throw an OperationError." A key too
+// short for the hash, or a salt too long for the key, used to panic or reject
+// with a plain Error.
+Deno.test(async function rsaSignFailureIsOperationError() {
+  const publicExponent = new Uint8Array([1, 0, 1]);
+  const pkcs1 = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 512,
+      publicExponent,
+      hash: "SHA-512",
+    },
+    false,
+    ["sign"],
+  ) as CryptoKeyPair;
+  await assertRejectsDom(
+    () => crypto.subtle.sign("RSASSA-PKCS1-v1_5", pkcs1.privateKey, data),
+    "OperationError",
+  );
+  const pss = await crypto.subtle.generateKey(
+    { name: "RSA-PSS", modulusLength: 1024, publicExponent, hash: "SHA-256" },
+    false,
+    ["sign"],
+  ) as CryptoKeyPair;
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.sign(
+        { name: "RSA-PSS", saltLength: 1000 },
+        pss.privateKey,
+        data,
+      ),
+    "OperationError",
+  );
+});
+
+const fromBase64 = (s: string): Uint8Array<ArrayBuffer> =>
+  Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+// SubjectPublicKeyInfo DER for an rsaEncryption key with modulus `n` and
+// public exponent `e` (big-endian, no sign byte).
+function rsaSpki(n: Uint8Array, e: Uint8Array): Uint8Array<ArrayBuffer> {
+  const int = (v: Uint8Array) =>
+    derTlv(0x02, v[0] & 0x80 ? new Uint8Array([0, ...v]) : v);
+  const rsaEncryption = derTlv(
+    0x06,
+    new Uint8Array([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]),
+  );
+  const algorithm = derTlv(0x30, rsaEncryption, new Uint8Array([0x05, 0]));
+  return derTlv(
+    0x30,
+    algorithm,
+    derTlv(0x03, new Uint8Array([0]), derTlv(0x30, int(n), int(e))),
+  );
+}
+
+const rsaUsages = (name: string, type: "public" | "private") =>
+  (name === "RSA-OAEP"
+    ? (type === "public" ? ["encrypt"] : ["decrypt"])
+    : (type === "public" ? ["verify"] : ["sign"])) as KeyUsage[];
+
+// (Ende only.) WebCrypto RSA "import key": "If publicKey can be determined to
+// not be a valid RSA public key according to [RFC3447], then throw a
+// DataError." Public keys get the rule private keys already had: odd e with
+// 2 < e < 2^33 (so e = 1, an even e or e >= 2^33 is refused), at most 16384
+// bits. Upstream imported these and failed at verify or encrypt.
+Deno.test(async function rsaPublicKeyImportIsValidated() {
+  const { publicKey } = await crypto.subtle.generateKey(
+    rsaPssGenParams,
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const n = base64UrlToBytes(
+    (await crypto.subtle.exportKey("jwk", publicKey)).n!,
+  );
+  const big = new Uint8Array(2049).fill(0xff); // 16392 bits
+  const cases: [string, Uint8Array, Uint8Array][] = [
+    ["e = 1", n, new Uint8Array([1])],
+    ["e = 2", n, new Uint8Array([2])],
+    ["e = 65536", n, new Uint8Array([1, 0, 0])],
+    ["e = 2^33 + 1", n, new Uint8Array([2, 0, 0, 0, 1])],
+    ["16392-bit modulus", big, new Uint8Array([1, 0, 1])],
+  ];
+  for (const name of ["RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP"]) {
+    const algorithm = { name, hash: "SHA-256" };
+    const usages = rsaUsages(name, "public");
+    for (const [label, modulus, e] of cases) {
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.importKey(
+            "spki",
+            rsaSpki(modulus, e),
+            algorithm,
+            true,
+            usages,
+          ),
+        "DataError",
+        `${name} spki ${label}`,
+      );
+      const jwk = {
+        kty: "RSA",
+        n: btoaUrlSafe(modulus),
+        e: btoaUrlSafe(e),
+      };
+      await assertRejectsDom(
+        () => crypto.subtle.importKey("jwk", jwk, algorithm, true, usages),
+        "DataError",
+        `${name} jwk ${label}`,
+      );
+    }
+    // e = 3 is the smallest exponent allowed.
+    await crypto.subtle.importKey(
+      "spki",
+      rsaSpki(n, new Uint8Array([3])),
+      algorithm,
+      true,
+      usages,
+    );
+  }
+  // unwrapKey imports through the same checks.
+  const wrappingKey = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 128 },
+    false,
+    ["encrypt", "unwrapKey"],
+  );
+  const iv = new Uint8Array(12);
+  const wrapped = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    wrappingKey,
+    new TextEncoder().encode(
+      JSON.stringify({ kty: "RSA", n: btoaUrlSafe(n), e: "AQ" }),
+    ),
+  );
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.unwrapKey(
+        "jwk",
+        wrapped,
+        wrappingKey,
+        { name: "AES-GCM", iv },
+        { name: "RSA-PSS", hash: "SHA-256" },
+        true,
+        ["verify"],
+      ),
+    "DataError",
+    "unwrapKey",
+  );
+  // generateKey refuses what import refuses: "If generation of the key pair
+  // fails, then throw an OperationError."
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.generateKey(
+        { ...rsaPssGenParams, modulusLength: 16392 },
+        true,
+        ["sign", "verify"],
+      ),
+    "OperationError",
+    "generateKey 16392 bits",
+  );
+});
+
+// (Ende only.) RSA keys up to 16384 bits, the browsers' limit, work for every
+// operation; upstream stopped public keys at 4096 bits. Signatures and
+// ciphertexts come from OpenSSL (tests/testdata/webcrypto/rsa_large_vectors.json).
+Deno.test(
+  { permissions: { read: true } },
+  async function rsaLargeKeysMatchOpenSsl() {
+    const vectors = JSON.parse(
+      await Deno.readTextFile(
+        "tests/testdata/webcrypto/rsa_large_vectors.json",
+      ),
+    );
+    const message = fromBase64(vectors.message);
+    for (const bits of ["rsa8192", "rsa16384"]) {
+      const v = vectors[bits];
+      const spki = fromBase64(v.spki);
+      const pkcs1 = await crypto.subtle.importKey(
+        "spki",
+        spki,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      assert(
+        await crypto.subtle.verify(
+          "RSASSA-PKCS1-v1_5",
+          pkcs1,
+          fromBase64(v.pkcs1Sha256),
+          message,
+        ),
+        `${bits} PKCS1 verify`,
+      );
+      const oaep = await crypto.subtle.importKey(
+        "spki",
+        spki,
+        { name: "RSA-OAEP", hash: "SHA-256" },
+        false,
+        ["encrypt", "wrapKey"],
+      );
+      const ciphertext = await crypto.subtle.encrypt("RSA-OAEP", oaep, message);
+      assertEquals(ciphertext.byteLength, spki.length > 1500 ? 2048 : 1024);
+      const aes = await crypto.subtle.generateKey(
+        { name: "AES-GCM", length: 128 },
+        true,
+        ["encrypt"],
+      );
+      await crypto.subtle.wrapKey("raw", aes, oaep, "RSA-OAEP");
+    }
+    const v = vectors.rsa8192;
+    const pss = await crypto.subtle.importKey(
+      "spki",
+      fromBase64(v.spki),
+      { name: "RSA-PSS", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    assert(
+      await crypto.subtle.verify(
+        { name: "RSA-PSS", saltLength: 32 },
+        pss,
+        fromBase64(v.pssSha256Salt32),
+        message,
+      ),
+      "8192 PSS verify",
+    );
+    const pkcs8 = fromBase64(v.pkcs8);
+    const signer = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.sign("RSASSA-PKCS1-v1_5", signer, message),
+      ),
+      fromBase64(v.pkcs1Sha256),
+    );
+    const decrypter = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSA-OAEP", hash: "SHA-256" },
+      false,
+      ["decrypt"],
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.decrypt(
+          "RSA-OAEP",
+          decrypter,
+          fromBase64(v.oaepSha256),
+        ),
+      ),
+      message,
+    );
+  },
+);
+
+// (Ende only.) Modern Algorithms in WebCrypto: SHA3-256/384/512 are digests,
+// so every operation that takes a `hash` takes them. Upstream rejected them in
+// RSASSA-PKCS1-v1_5, RSA-PSS, ECDSA, HKDF and PBKDF2. Expected values come
+// from OpenSSL (tests/testdata/webcrypto/sha3_vectors.json).
+Deno.test({ permissions: { read: true } }, async function sha3MatchesOpenSsl() {
+  const vectors = JSON.parse(
+    await Deno.readTextFile("tests/testdata/webcrypto/sha3_vectors.json"),
+  );
+  const message = fromBase64(vectors.message);
+  const pem = await Deno.readTextFile(
+    "tests/testdata/webcrypto/id_rsaEncryption.pem",
+  );
+  const pkcs8 = fromBase64(
+    pem.replace(/-----[^-]+-----/g, "").replace(/\s/g, ""),
+  );
+  for (
+    const [hash, v] of Object.entries(vectors.rsa) as [
+      string,
+      Record<string, string>,
+    ][]
+  ) {
+    const pkcs1 = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSASSA-PKCS1-v1_5", hash },
+      true,
+      ["sign"],
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pkcs1, message),
+      ),
+      fromBase64(v.pkcs1),
+      `${hash} PKCS1 sign`,
+    );
+    assert(
+      await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        await subtleAny.getPublicKey(pkcs1, ["verify"]),
+        fromBase64(v.pkcs1),
+        message,
+      ),
+      `${hash} PKCS1 verify`,
+    );
+    const pss = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSA-PSS", hash },
+      true,
+      ["sign"],
+    );
+    const pssPublic: CryptoKey = await subtleAny.getPublicKey(pss, ["verify"]);
+    const pssParams = { name: "RSA-PSS", saltLength: 32 };
+    assert(
+      await crypto.subtle.verify(
+        pssParams,
+        pssPublic,
+        fromBase64(v.pssSalt32),
+        message,
+      ),
+      `${hash} PSS verify`,
+    );
+    assert(
+      await crypto.subtle.verify(
+        pssParams,
+        pssPublic,
+        await crypto.subtle.sign(pssParams, pss, message),
+        message,
+      ),
+      `${hash} PSS sign`,
+    );
+    const oaep = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSA-OAEP", hash },
+      false,
+      ["decrypt"],
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.decrypt("RSA-OAEP", oaep, fromBase64(v.oaep)),
+      ),
+      message,
+      `${hash} OAEP decrypt`,
+    );
+  }
+  for (const v of vectors.ecdsa) {
+    const key = await crypto.subtle.importKey(
+      "spki",
+      fromBase64(v.spki),
+      { name: "ECDSA", namedCurve: v.namedCurve },
+      false,
+      ["verify"],
+    );
+    assert(
+      await crypto.subtle.verify(
+        { name: "ECDSA", hash: v.hash },
+        key,
+        fromBase64(v.signature),
+        message,
+      ),
+      `ECDSA ${v.namedCurve} ${v.hash} verify`,
+    );
+    const pair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: v.namedCurve },
+      false,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const params = { name: "ECDSA", hash: v.hash };
+    assert(
+      await crypto.subtle.verify(
+        params,
+        pair.publicKey,
+        await crypto.subtle.sign(params, pair.privateKey, message),
+        message,
+      ),
+      `ECDSA ${v.namedCurve} ${v.hash} sign`,
+    );
+  }
+  for (const v of vectors.hmac) {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      fromBase64(v.key),
+      { name: "HMAC", hash: v.hash },
+      false,
+      ["sign"],
+    );
+    assertEquals(
+      new Uint8Array(await crypto.subtle.sign("HMAC", key, message)),
+      fromBase64(v.mac),
+      `HMAC ${v.hash}`,
+    );
+  }
+  // An HMAC key's default length is the hash's block size, for SHA3-N the
+  // rate (1600 - 2N) bits, whether generated or derived.
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(16),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  for (const [hash, length] of [[256, 1088], [384, 832], [512, 576]]) {
+    const algorithm = { name: "HMAC", hash: `SHA3-${hash}` };
+    const generated = await crypto.subtle.generateKey(algorithm, true, [
+      "sign",
+    ]) as CryptoKey;
+    const derived = await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(),
+        info: new Uint8Array(),
+      },
+      hkdfKey,
+      algorithm,
+      true,
+      ["sign"],
+    );
+    for (const key of [generated, derived]) {
+      assertEquals((key.algorithm as HmacKeyAlgorithm).length, length);
+      assertEquals(
+        (await crypto.subtle.exportKey("raw", key)).byteLength * 8,
+        length,
+      );
+    }
+  }
+  for (const v of vectors.hkdf) {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      fromBase64(v.ikm),
+      "HKDF",
+      false,
+      ["deriveBits"],
+    );
+    const params = {
+      name: "HKDF",
+      hash: v.hash,
+      salt: fromBase64(v.salt),
+      info: fromBase64(v.info),
+    };
+    assertEquals(
+      new Uint8Array(await crypto.subtle.deriveBits(params, key, 800)),
+      fromBase64(v.okm),
+      `HKDF ${v.hash}`,
+    );
+    // "If L is greater than 255 * HashLen, then throw an OperationError."
+    const hashLen = parseInt(v.hash.slice(5)) / 8;
+    await assertRejectsDom(
+      () => crypto.subtle.deriveBits(params, key, (255 * hashLen + 1) * 8),
+      "OperationError",
+      `HKDF ${v.hash} too long`,
+    );
+  }
+  for (const v of vectors.pbkdf2) {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      fromBase64(v.password),
+      "PBKDF2",
+      false,
+      ["deriveBits"],
+    );
+    assertEquals(
+      new Uint8Array(
+        await crypto.subtle.deriveBits(
+          {
+            name: "PBKDF2",
+            hash: v.hash,
+            salt: fromBase64(v.salt),
+            iterations: v.iterations,
+          },
+          key,
+          800,
+        ),
+      ),
+      fromBase64(v.dk),
+      `PBKDF2 ${v.hash}`,
+    );
+  }
+});
+
+// (Ende only.) WebCrypto "normalize an algorithm" normalizes a `hash` member
+// as a digest algorithm: an unknown name is a NotSupportedError, and a known
+// one takes its registered casing. Modern Algorithms in WebCrypto: the
+// extendable-output digests (cSHAKE, TurboSHAKE, KangarooTwelve) are not
+// expected to work as a `hash`, so they are refused where the key is made
+// rather than when it is used. Upstream's importKey stored any string.
+Deno.test(async function hashParameterMustBeUsableDigest() {
+  const { publicKey } = await crypto.subtle.generateKey(
+    rsaPssGenParams,
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const spki = await crypto.subtle.exportKey("spki", publicKey);
+  const unusable = [
+    "foo",
+    "cSHAKE128",
+    "cSHAKE256",
+    "TurboSHAKE128",
+    "TurboSHAKE256",
+    "KT128",
+    "KT256",
+  ];
+  for (const hash of unusable) {
+    for (const name of ["RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP"]) {
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.importKey(
+            "spki",
+            spki,
+            { name, hash },
+            true,
+            rsaUsages(name, "public"),
+          ),
+        "NotSupportedError",
+        `${name} importKey ${hash}`,
+      );
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.generateKey(
+            { ...rsaPssGenParams, name, hash },
+            true,
+            [...rsaUsages(name, "public"), ...rsaUsages(name, "private")],
+          ),
+        "NotSupportedError",
+        `${name} generateKey ${hash}`,
+      );
+    }
+    await assertRejectsDom(
+      () =>
+        crypto.subtle.importKey(
+          "raw",
+          new Uint8Array(16),
+          { name: "HMAC", hash },
+          true,
+          ["sign"],
+        ),
+      "NotSupportedError",
+      `HMAC importKey ${hash}`,
+    );
+    await assertRejectsDom(
+      () => crypto.subtle.generateKey({ name: "HMAC", hash }, true, ["sign"]),
+      "NotSupportedError",
+      `HMAC generateKey ${hash}`,
+    );
+    assertEquals(
+      supports("importKey", { name: "HMAC", hash }),
+      false,
+      `supports HMAC ${hash}`,
+    );
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(16),
+    { name: "HMAC", hash: "sha3-256" },
+    true,
+    ["sign"],
+  );
+  assertEquals((key.algorithm as HmacKeyAlgorithm).hash.name, "SHA3-256");
+});
+
+// (Ende only.) WebCrypto AES-KW "wrap key": "If plaintext is not a multiple of
+// 64 bits in length, then throw an OperationError." Unwrapping a ciphertext
+// that isn't is an OperationError too, as for any failed Key Unwrap.
+Deno.test(async function aesKwLengthIsOperationError() {
+  const kek = await crypto.subtle.generateKey(
+    { name: "AES-KW", length: 128 },
+    false,
+    ["wrapKey", "unwrapKey"],
+  );
+  const hmac = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(9),
+    { name: "HMAC", hash: "SHA-256" },
+    true,
+    ["sign"],
+  );
+  await assertRejectsDom(
+    () => crypto.subtle.wrapKey("raw", hmac, kek, "AES-KW"),
+    "OperationError",
+  );
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.unwrapKey(
+        "raw",
+        new Uint8Array(17),
+        kek,
+        "AES-KW",
+        { name: "HMAC", hash: "SHA-256" },
+        true,
+        ["sign"],
+      ),
+    "OperationError",
+  );
+});
+
+// (Ende only.) WebCrypto deriveKey normalizes derivedKeyType for "get key
+// length" and rejects with that error, a NotSupportedError, when the algorithm
+// has no such operation. KMAC "get key length" has no error step; a length the
+// KMAC key can't have is an OperationError, as in KMAC "generate key".
+Deno.test(async function deriveKeyLengthErrors() {
+  const hkdf = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(16),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  const params = {
+    name: "HKDF",
+    hash: "SHA-256",
+    salt: new Uint8Array(),
+    info: new Uint8Array(),
+  };
+  for (
+    const [derivedKeyType, usages] of [
+      [{ name: "RSA-OAEP", hash: "SHA-256" }, ["encrypt"]],
+      [{ name: "ECDSA", namedCurve: "P-256" }, ["sign"]],
+      [{ name: "Ed25519" }, ["sign"]],
+      [{ name: "Unknown" }, ["sign"]],
+    ] as const
+  ) {
+    await assertRejectsDom(
+      () => subtleAny.deriveKey(params, hkdf, derivedKeyType, false, usages),
+      "NotSupportedError",
+      derivedKeyType.name,
+    );
+  }
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.deriveKey(
+        params,
+        hkdf,
+        { name: "KMAC128", length: 12 } as Algorithm,
+        false,
+        ["sign"],
+      ),
+    "OperationError",
+  );
+});
+
+// (Ende only.) Web IDL converts null to an empty JsonWebKey dictionary, which
+// has no "kty", so importKey and unwrapKey reject with DataError.
+Deno.test(async function jwkNullIsDataError() {
+  const algorithm = { name: "HMAC", hash: "SHA-256" };
+  await assertRejectsDom(
+    () => subtleAny.importKey("jwk", null, algorithm, true, ["sign"]),
+    "DataError",
+  );
+  const kek = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 128 },
+    false,
+    ["encrypt", "unwrapKey"],
+  );
+  const iv = new Uint8Array(12);
+  const wrapped = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    kek,
+    new TextEncoder().encode("null"),
+  );
+  await assertRejectsDom(
+    () =>
+      crypto.subtle.unwrapKey(
+        "jwk",
+        wrapped,
+        kek,
+        { name: "AES-GCM", iv },
+        algorithm,
+        true,
+        ["sign"],
+      ),
+    "DataError",
+  );
+});
+
+// (Ende only.) Web IDL: converting an algorithm to its params dictionary
+// throws a TypeError when a `required` member (or `name`) is missing, on every
+// path that normalizes an algorithm. importKey (and the importKey
+// normalization inside unwrapKey, deriveKey, encapsulateKey and
+// decapsulateKey) threw DataError for RSA/HMAC `hash` and EC `namedCurve`,
+// and deriveKey to AES without `length` threw OperationError.
+Deno.test(async function missingRequiredMemberIsTypeError() {
+  const bytes = new Uint8Array(16);
+  const iv = new Uint8Array(12);
+  const publicExponent = new Uint8Array([1, 0, 1]);
+  const rsa = await crypto.subtle.generateKey(
+    { name: "RSA-PSS", modulusLength: 1024, publicExponent, hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const ec = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const pair = (name: string): Promise<CryptoKeyPair> =>
+    subtleAny.generateKey(
+      name === "ECDH" ? { name, namedCurve: "P-256" } : { name },
+      false,
+      ["deriveBits"],
+    );
+  const secret = (format: string, name: string, usages: KeyUsage[]) =>
+    crypto.subtle.importKey(
+      format as "raw",
+      format === "raw" && name.startsWith("AES") ? bytes : new Uint8Array(32),
+      name,
+      false,
+      usages,
+    );
+  const spkiRsa = await crypto.subtle.exportKey("spki", rsa.publicKey);
+  const spkiEc = await crypto.subtle.exportKey("spki", ec.publicKey);
+  const hkdf = await secret("raw", "HKDF", ["deriveBits", "deriveKey"]);
+  const aesGcm = await secret("raw", "AES-GCM", ["encrypt", "unwrapKey"]);
+  const hkdfParams = {
+    name: "HKDF",
+    hash: "SHA-256",
+    salt: bytes,
+    info: bytes,
+  };
+  const mlKem = await subtleAny.generateKey({ name: "ML-KEM-768" }, false, [
+    "encapsulateKey",
+    "decapsulateKey",
+  ]) as CryptoKeyPair;
+
+  // [operation, algorithm with every member, required members, call]
+  type Row = [
+    string,
+    Record<string, unknown>,
+    string[],
+    (algorithm: unknown) => Promise<unknown>,
+  ];
+  const rows: Row[] = [];
+  for (const name of ["RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP"]) {
+    const [pub, priv]: KeyUsage[] = name === "RSA-OAEP"
+      ? ["encrypt", "decrypt"]
+      : ["verify", "sign"];
+    rows.push(
+      [
+        "generateKey",
+        { name, modulusLength: 1024, publicExponent, hash: "SHA-256" },
+        ["modulusLength", "publicExponent", "hash"],
+        (a) => subtleAny.generateKey(a, true, [pub, priv]),
+      ],
+      [
+        "importKey",
+        { name, hash: "SHA-256" },
+        ["hash"],
+        (a) => subtleAny.importKey("spki", spkiRsa, a, true, [pub]),
+      ],
+    );
+  }
+  for (const name of ["ECDSA", "ECDH"]) {
+    rows.push(
+      [
+        "generateKey",
+        { name, namedCurve: "P-256" },
+        ["namedCurve"],
+        (a) =>
+          subtleAny.generateKey(a, true, [
+            name === "ECDSA" ? "sign" : "deriveBits",
+          ]),
+      ],
+      [
+        "importKey",
+        { name, namedCurve: "P-256" },
+        ["namedCurve"],
+        (a) =>
+          subtleAny.importKey("spki", spkiEc, a, true, [
+            ...(name === "ECDSA" ? ["verify"] : []),
+          ]),
+      ],
+    );
+  }
+  for (const name of ["AES-CTR", "AES-CBC", "AES-GCM", "AES-KW", "AES-OCB"]) {
+    rows.push(
+      [
+        "generateKey",
+        { name, length: 128 },
+        ["length"],
+        (a) =>
+          subtleAny.generateKey(a, true, [
+            name === "AES-KW" ? "wrapKey" : "encrypt",
+          ]),
+      ],
+      [
+        "deriveKey (derivedKeyType)",
+        { name, length: 128 },
+        ["length"],
+        (a) =>
+          subtleAny.deriveKey(hkdfParams, hkdf, a, true, [
+            name === "AES-KW" ? "wrapKey" : "encrypt",
+          ]),
+      ],
+    );
+  }
+  const hmac = { name: "HMAC", hash: "SHA-256" };
+  rows.push(
+    [
+      "generateKey",
+      hmac,
+      ["hash"],
+      (a) => subtleAny.generateKey(a, true, ["sign"]),
+    ],
+    [
+      "importKey",
+      hmac,
+      ["hash"],
+      (a) => subtleAny.importKey("raw", bytes, a, true, ["sign"]),
+    ],
+    [
+      "unwrapKey (unwrappedKeyAlgorithm)",
+      hmac,
+      ["hash"],
+      (a) =>
+        subtleAny.unwrapKey(
+          "raw",
+          new Uint8Array(32),
+          aesGcm,
+          { name: "AES-GCM", iv },
+          a,
+          true,
+          ["sign"],
+        ),
+    ],
+    [
+      "deriveKey (derivedKeyType)",
+      hmac,
+      ["hash"],
+      (a) => subtleAny.deriveKey(hkdfParams, hkdf, a, true, ["sign"]),
+    ],
+    [
+      "encapsulateKey (sharedKeyAlgorithm)",
+      hmac,
+      ["hash"],
+      (a) =>
+        subtleAny.encapsulateKey(
+          { name: "ML-KEM-768" },
+          mlKem.publicKey,
+          a,
+          true,
+          ["sign"],
+        ),
+    ],
+    [
+      "decapsulateKey (sharedKeyAlgorithm)",
+      hmac,
+      ["hash"],
+      (a) =>
+        subtleAny.decapsulateKey(
+          { name: "ML-KEM-768" },
+          mlKem.privateKey,
+          new Uint8Array(1088),
+          a,
+          true,
+          ["sign"],
+        ),
+    ],
+  );
+  for (const [op, call] of [["sign", 0], ["verify", 1]] as const) {
+    const run = (key: CryptoKey) => (a: unknown) =>
+      call === 0
+        ? subtleAny.sign(a, key, bytes)
+        : subtleAny.verify(a, key, new Uint8Array(128), bytes);
+    const kmac = (name: string) =>
+      secret("raw-secret", name, ["sign", "verify"]);
+    rows.push(
+      [
+        op,
+        { name: "RSA-PSS", saltLength: 32 },
+        ["saltLength"],
+        run(call === 0 ? rsa.privateKey : rsa.publicKey),
+      ],
+      [
+        op,
+        { name: "ECDSA", hash: "SHA-256" },
+        ["hash"],
+        run(call === 0 ? ec.privateKey : ec.publicKey),
+      ],
+      [
+        op,
+        { name: "KMAC128", outputLength: 256 },
+        ["outputLength"],
+        async (a) => run(await kmac("KMAC128"))(a),
+      ],
+      [
+        op,
+        { name: "KMAC256", outputLength: 256 },
+        ["outputLength"],
+        async (a) => run(await kmac("KMAC256"))(a),
+      ],
+    );
+  }
+  for (const op of ["encrypt", "decrypt"] as const) {
+    const run = (name: string) => async (a: unknown) =>
+      subtleAny[op](
+        a,
+        await secret(
+          name === "ChaCha20-Poly1305" ? "raw-secret" : "raw",
+          name,
+          ["encrypt", "decrypt"],
+        ),
+        new Uint8Array(32),
+      );
+    rows.push(
+      [
+        op,
+        { name: "AES-CTR", counter: bytes, length: 64 },
+        ["counter", "length"],
+        run("AES-CTR"),
+      ],
+      [op, { name: "AES-CBC", iv: bytes }, ["iv"], run("AES-CBC")],
+      [op, { name: "AES-GCM", iv }, ["iv"], run("AES-GCM")],
+      [op, { name: "AES-OCB", iv }, ["iv"], run("AES-OCB")],
+      [
+        op,
+        { name: "ChaCha20-Poly1305", iv },
+        ["iv"],
+        run("ChaCha20-Poly1305"),
+      ],
+    );
+  }
+  rows.push([
+    "unwrapKey (unwrapAlgorithm)",
+    { name: "AES-GCM", iv },
+    ["iv"],
+    (a) =>
+      subtleAny.unwrapKey(
+        "raw",
+        new Uint8Array(32),
+        aesGcm,
+        a,
+        "AES-CBC",
+        true,
+        ["encrypt"],
+      ),
+  ]);
+  for (const name of ["ECDH", "X25519", "X448"]) {
+    rows.push([
+      "deriveBits",
+      { name, public: (await pair(name)).publicKey },
+      ["public"],
+      async (a) => subtleAny.deriveBits(a, (await pair(name)).privateKey, 128),
+    ]);
+  }
+  rows.push(
+    [
+      "deriveBits",
+      hkdfParams,
+      ["hash", "salt", "info"],
+      (a) => subtleAny.deriveBits(a, hkdf, 128),
+    ],
+    [
+      "deriveKey",
+      hkdfParams,
+      ["hash", "salt", "info"],
+      (a) =>
+        subtleAny.deriveKey(a, hkdf, { name: "AES-GCM", length: 128 }, true, [
+          "encrypt",
+        ]),
+    ],
+    [
+      "deriveBits",
+      { name: "PBKDF2", hash: "SHA-256", salt: bytes, iterations: 1 },
+      ["hash", "salt", "iterations"],
+      async (a) =>
+        subtleAny.deriveBits(
+          a,
+          await secret("raw", "PBKDF2", ["deriveBits"]),
+          128,
+        ),
+    ],
+  );
+  for (const name of ["Argon2d", "Argon2i", "Argon2id"]) {
+    rows.push([
+      "deriveBits",
+      { name, nonce: bytes, parallelism: 1, memory: 8, passes: 1 },
+      ["nonce", "parallelism", "memory", "passes"],
+      async (a) =>
+        subtleAny.deriveBits(
+          a,
+          await secret("raw-secret", name, ["deriveBits"]),
+          128,
+        ),
+    ]);
+  }
+  for (
+    const name of [
+      "cSHAKE128",
+      "cSHAKE256",
+      "TurboSHAKE128",
+      "TurboSHAKE256",
+      "KT128",
+      "KT256",
+    ]
+  ) {
+    rows.push([
+      "digest",
+      { name, outputLength: 256 },
+      ["outputLength"],
+      (a) => subtleAny.digest(a, bytes),
+    ]);
+  }
+
+  for (const [op, algorithm, required, call] of rows) {
+    for (const member of [...required, "name"]) {
+      const partial = { ...algorithm };
+      delete partial[member];
+      await assertRejects(
+        () => call(partial),
+        TypeError,
+        member,
+        `${op} ${algorithm.name} without '${member}'`,
+      );
+    }
+  }
+});
+
+// (Ende only.) No specification defines a JWK `alg` for RSA or HMAC keys with
+// a SHA-3 hash; upstream invented RS3-*, PS3-*, RSA-OAEP3-* and HS3-*.
+// WebCrypto RSA "export key" (jwk): a hash without an `alg` mapping is a
+// NotSupportedError; RSA "import key": an unknown `alg` is a DataError. HMAC
+// "export key" defines no error, so the JWK carries no `alg`; HMAC "import
+// key" defines no `alg` for these hashes, so a present `alg` is a DataError.
+// A JWK without `alg` imports. wrapKey and unwrapKey follow export and import.
+Deno.test(async function sha3JwkHasNoAlg() {
+  const wrappingKey = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 128 },
+    false,
+    ["wrapKey", "unwrapKey", "encrypt"],
+  ) as CryptoKey;
+  const wrap = { name: "AES-GCM", iv: new Uint8Array(12) };
+  const wrapJson = async (jwk: object) =>
+    await crypto.subtle.encrypt(
+      wrap,
+      wrappingKey,
+      new TextEncoder().encode(JSON.stringify(jwk)),
+    );
+  const publicExponent = new Uint8Array([1, 0, 1]);
+  for (const bits of ["256", "384", "512"]) {
+    const hash = `SHA3-${bits}`;
+    for (
+      const [name, prefix] of [
+        ["RSASSA-PKCS1-v1_5", "RS3-"],
+        ["RSA-PSS", "PS3-"],
+        ["RSA-OAEP", "RSA-OAEP3-"],
+      ]
+    ) {
+      const algorithm = { name, hash };
+      const usages: KeyUsage[] = name === "RSA-OAEP"
+        ? ["encrypt", "decrypt"]
+        : ["verify", "sign"];
+      const { publicKey } = await crypto.subtle.generateKey(
+        { ...algorithm, modulusLength: 1024, publicExponent },
+        true,
+        usages,
+      ) as CryptoKeyPair;
+      const label = `${name} ${hash}`;
+      await assertRejectsDom(
+        () => crypto.subtle.exportKey("jwk", publicKey),
+        "NotSupportedError",
+        `${label} exportKey`,
+      );
+      await assertRejectsDom(
+        () => crypto.subtle.wrapKey("jwk", publicKey, wrappingKey, wrap),
+        "NotSupportedError",
+        `${label} wrapKey`,
+      );
+      const spki = await crypto.subtle.exportKey("spki", publicKey);
+      const jwk = await crypto.subtle.exportKey(
+        "jwk",
+        await crypto.subtle.importKey(
+          "spki",
+          spki,
+          { name, hash: "SHA-256" },
+          true,
+          [usages[0]],
+        ),
+      );
+      delete jwk.alg;
+      delete jwk.key_ops;
+      const imported = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        algorithm,
+        true,
+        [usages[0]],
+      );
+      assertEquals(
+        (imported.algorithm as RsaHashedKeyAlgorithm).hash.name,
+        hash,
+      );
+      await crypto.subtle.unwrapKey(
+        "jwk",
+        await wrapJson(jwk),
+        wrappingKey,
+        wrap,
+        algorithm,
+        true,
+        [usages[0]],
+      );
+      const withAlg = { ...jwk, alg: prefix + bits };
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.importKey("jwk", withAlg, algorithm, true, [usages[0]]),
+        "DataError",
+        `${label} importKey alg ${withAlg.alg}`,
+      );
+      await assertRejectsDom(
+        async () =>
+          crypto.subtle.unwrapKey(
+            "jwk",
+            await wrapJson(withAlg),
+            wrappingKey,
+            wrap,
+            algorithm,
+            true,
+            [usages[0]],
+          ),
+        "DataError",
+        `${label} unwrapKey alg ${withAlg.alg}`,
+      );
+    }
+
+    const algorithm = { name: "HMAC", hash };
+    const key = await crypto.subtle.generateKey(algorithm, true, [
+      "sign",
+    ]) as CryptoKey;
+    const jwk = await crypto.subtle.exportKey("jwk", key);
+    assertEquals(jwk.alg, undefined, `HMAC ${hash} exportKey`);
+    const wrapped = await crypto.subtle.wrapKey("jwk", key, wrappingKey, wrap);
+    const unwrapped = await crypto.subtle.unwrapKey(
+      "jwk",
+      wrapped,
+      wrappingKey,
+      wrap,
+      algorithm,
+      true,
+      ["sign"],
+    );
+    assertEquals(
+      await crypto.subtle.exportKey("raw", unwrapped),
+      await crypto.subtle.exportKey("raw", key),
+    );
+    for (const alg of [`HS3-${bits}`, "HS256"]) {
+      await assertRejectsDom(
+        () =>
+          crypto.subtle.importKey("jwk", { ...jwk, alg }, algorithm, true, [
+            "sign",
+          ]),
+        "DataError",
+        `HMAC ${hash} importKey alg ${alg}`,
+      );
+      await assertRejectsDom(
+        async () =>
+          crypto.subtle.unwrapKey(
+            "jwk",
+            await wrapJson({ ...jwk, alg }),
+            wrappingKey,
+            wrap,
+            algorithm,
+            true,
+            ["sign"],
+          ),
+        "DataError",
+        `HMAC ${hash} unwrapKey alg ${alg}`,
+      );
+    }
+  }
+});

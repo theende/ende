@@ -744,7 +744,7 @@ fn ml_kem_name(variant: crate::mlkem::MlKemVariant) -> &'static str {
   }
 }
 
-fn sha_name(h: ShaHash) -> &'static str {
+pub(crate) fn sha_name(h: ShaHash) -> &'static str {
   match h {
     ShaHash::Sha1 => "SHA-1",
     ShaHash::Sha256 => "SHA-256",

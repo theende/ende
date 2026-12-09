@@ -1,5 +1,10 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
-import { assertNotEquals, assertStrictEquals } from "./test_util.ts";
+import {
+  assertEquals,
+  assertNotEquals,
+  assertStrictEquals,
+  assertThrows,
+} from "./test_util.ts";
 
 Deno.test(function getRandomValuesInt8Array() {
   const arr = new Int8Array(32);
@@ -60,4 +65,19 @@ Deno.test(function getRandomValuesReturnValue() {
   const rtn = crypto.getRandomValues(arr);
   assertNotEquals(arr, new Uint32Array(8));
   assertStrictEquals(rtn, arr);
+});
+
+// (Ende only.) Web IDL rejects an argument that isn't an ArrayBufferView with a
+// TypeError; only an ArrayBufferView that isn't an integer array is a
+// TypeMismatchError.
+Deno.test(function getRandomValuesArgumentErrors() {
+  // deno-lint-ignore no-explicit-any
+  const getRandomValues = crypto.getRandomValues.bind(crypto) as any;
+  for (const value of [null, undefined, 1, "a", {}, [1], new ArrayBuffer(8)]) {
+    assertThrows(() => getRandomValues(value), TypeError);
+  }
+  for (const value of [new Float32Array(1), new DataView(new ArrayBuffer(1))]) {
+    const err = assertThrows(() => getRandomValues(value), DOMException);
+    assertEquals(err.name, "TypeMismatchError");
+  }
 });

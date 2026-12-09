@@ -364,12 +364,18 @@ pub enum GetKeyLengthError {
   #[class(type)]
   #[error("Invalid length: {0}")]
   HmacInvalidLength(u32),
-  #[class(type)]
+  // (Ende only.) KMAC "get key length" has no error step. A length the
+  // derived KMAC key can't have is an OperationError, as in KMAC "generate
+  // key", not a TypeError.
+  #[class("DOMExceptionOperationError")]
   #[error("Invalid KMAC length: {0}")]
   KmacInvalidLength(u32),
-  #[class(type)]
-  #[error("Unreachable")]
-  Unreachable,
+  // (Ende only.) deriveKey normalizes `derivedKeyType` for "get key length",
+  // and an algorithm with no such operation fails that with a
+  // NotSupportedError.
+  #[class("DOMExceptionNotSupportedError")]
+  #[error("Algorithm does not support 'get key length'")]
+  UnsupportedAlgorithm,
 }
 
 /// "Get key length" sub-algorithm per
@@ -403,8 +409,14 @@ pub fn compute_key_length(
       } else {
         let hash = hash_name.unwrap_or_default();
         let block = match hash {
-          "SHA-1" | "SHA-256" | "SHA3-256" => 512,
-          "SHA-384" | "SHA-512" | "SHA3-384" | "SHA3-512" => 1024,
+          "SHA-1" | "SHA-256" => 512,
+          "SHA-384" | "SHA-512" => 1024,
+          // (Ende only.) "The block size in bits of the hash function": for
+          // SHA3-N that is the rate, (1600 - 2N) bits (FIPS 202), as
+          // generateKey already uses. Upstream used 512 and 1024.
+          "SHA3-256" => 1088,
+          "SHA3-384" => 832,
+          "SHA3-512" => 576,
           _ => {
             return Err(GetKeyLengthError::HmacUnknownHash(hash.to_string()));
           }
@@ -421,7 +433,7 @@ pub fn compute_key_length(
       Ok(Some(l))
     }
     "HKDF" | "PBKDF2" | "Argon2i" | "Argon2d" | "Argon2id" => Ok(None),
-    _ => Err(GetKeyLengthError::Unreachable),
+    _ => Err(GetKeyLengthError::UnsupportedAlgorithm),
   }
 }
 

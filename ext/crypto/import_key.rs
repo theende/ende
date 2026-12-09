@@ -294,6 +294,10 @@ fn validate_rsa_private_key(
   if key.other_prime_infos.is_some() {
     return Err(ImportKeyError::InvalidRSAPrivateKey);
   }
+  // (Ende only.) The same public-part rule as public keys, which also caps
+  // the modulus at 16384 bits.
+  rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
+    .map_err(|_| ImportKeyError::InvalidRSAPrivateKey)?;
   let int = |value: UintRef| BigUint::from_bytes_be(value.as_bytes());
   let private_key = rsa::RsaPrivateKey::from_components(
     int(key.modulus),
@@ -311,6 +315,20 @@ fn validate_rsa_private_key(
   Ok(())
 }
 
+/// (Ende only.) WebCrypto RSA "import key": "If publicKey can be determined
+/// to not be a valid RSA public key according to [RFC3447], then throw a
+/// DataError." Applies the rule `validate_rsa_private_key` applies to a
+/// private key's public part (odd n, odd e with 2 < e < 2^33 and e < n), with
+/// the modulus capped at 16384 bits. Upstream imported such keys, which then
+/// failed in verify and encrypt.
+fn validate_rsa_public_key(
+  key: &rsa::pkcs1::RsaPublicKey,
+) -> Result<(), ImportKeyError> {
+  rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
+    .map_err(|_| ImportKeyError::InvalidRSAPublicKey)?;
+  Ok(())
+}
+
 fn import_key_rsa_jwk(
   key_data: KeyData,
 ) -> Result<ImportKeyResult, ImportKeyError> {
@@ -323,6 +341,7 @@ fn import_key_rsa_jwk(
         modulus,
         public_exponent,
       };
+      validate_rsa_public_key(&public_key)?;
 
       let mut data = Vec::new();
       public_key
@@ -410,6 +429,7 @@ fn import_key_rsassa(
       let public_key = rsa::pkcs1::RsaPublicKey::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
+      validate_rsa_public_key(&public_key)?;
 
       let bytes_consumed = public_key.encoded_len()?;
 
@@ -495,6 +515,7 @@ fn import_key_rsapss(
       let public_key = rsa::pkcs1::RsaPublicKey::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
+      validate_rsa_public_key(&public_key)?;
 
       let bytes_consumed = public_key.encoded_len()?;
 
@@ -580,6 +601,7 @@ fn import_key_rsaoaep(
       let public_key = rsa::pkcs1::RsaPublicKey::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
+      validate_rsa_public_key(&public_key)?;
 
       let bytes_consumed = public_key.encoded_len()?;
 

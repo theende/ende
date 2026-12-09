@@ -24,6 +24,36 @@ use sha3::Sha3_512;
 pub const RSA_ENCRYPTION_OID: const_oid::ObjectIdentifier =
   const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 
+/// (Ende only.) The largest RSA modulus, in bits, that Ende imports,
+/// generates and uses: the browsers' limit. `RsaPublicKey::new` (and so
+/// `from_pkcs1_der`) stops at 4096 bits.
+pub const RSA_MAX_MODULUS_BITS: usize = 16384;
+
+/// (Ende only.) An RSA public key from its big-endian modulus and exponent,
+/// checked as `rsa` checks every key (odd n, odd e with 2 < e < 2^33 and
+/// e < n), up to [`RSA_MAX_MODULUS_BITS`].
+pub fn rsa_public_key(
+  modulus: &[u8],
+  public_exponent: &[u8],
+) -> rsa::Result<rsa::RsaPublicKey> {
+  rsa::RsaPublicKey::new_with_max_size(
+    rsa::BigUint::from_bytes_be(modulus),
+    rsa::BigUint::from_bytes_be(public_exponent),
+    RSA_MAX_MODULUS_BITS,
+  )
+}
+
+/// (Ende only.) [`rsa_public_key`] from PKCS#1 `RSAPublicKey` DER, the form
+/// a public key is stored in.
+pub fn rsa_public_key_from_pkcs1_der(
+  der: &[u8],
+) -> rsa::Result<rsa::RsaPublicKey> {
+  use rsa::pkcs1::der::Decode;
+  let key = rsa::pkcs1::RsaPublicKey::from_der(der)
+    .map_err(|e| rsa::Error::from(rsa::pkcs1::Error::from(e)))?;
+  rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
+}
+
 pub const ID_SECP256R1_OID: const_oid::ObjectIdentifier =
   const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 pub const ID_SECP384R1_OID: const_oid::ObjectIdentifier =

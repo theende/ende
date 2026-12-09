@@ -47,7 +47,9 @@ serde.workspace = true
 serde_bytes.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-sha3.workspace = true
+# (Ende only.) `oid` gives the SHA-3 hashes the OIDs RSASSA-PKCS1-v1_5 needs
+# for its DigestInfo prefix.
+sha3 = { workspace = true, features = ["oid"] }
 signature.workspace = true
 spki.workspace = true
 subtle.workspace = true
