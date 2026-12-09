@@ -388,14 +388,9 @@
       "WebSocket interface: constant CLOSING on interface prototype object",
       "WebSocket interface: constant CLOSED on interface object",
       "WebSocket interface: constant CLOSED on interface prototype object",
-      "WebSocket interface: attribute onopen",
-      "WebSocket interface: attribute onerror",
-      "WebSocket interface: attribute onclose",
-      "WebSocket interface: attribute onmessage",
       "CloseEvent interface: attribute wasClean",
       "CloseEvent interface: attribute code",
-      "CloseEvent interface: attribute reason",
-      "Stringification of new CloseEvent(\"close\")"
+      "CloseEvent interface: attribute reason"
     ]
   },
   "idlharness.any.worker.html": {
@@ -410,14 +405,9 @@
       "WebSocket interface: constant CLOSING on interface prototype object",
       "WebSocket interface: constant CLOSED on interface object",
       "WebSocket interface: constant CLOSED on interface prototype object",
-      "WebSocket interface: attribute onopen",
-      "WebSocket interface: attribute onerror",
-      "WebSocket interface: attribute onclose",
-      "WebSocket interface: attribute onmessage",
       "CloseEvent interface: attribute wasClean",
       "CloseEvent interface: attribute code",
-      "CloseEvent interface: attribute reason",
-      "Stringification of new CloseEvent(\"close\")"
+      "CloseEvent interface: attribute reason"
     ]
   },
   "mixed-content.https.any.html": false,

@@ -7,6 +7,7 @@ const { core, primordials } = __bootstrap;
 const {
   Error,
   ObjectDefineProperties,
+  ObjectGetOwnPropertyDescriptor,
   SafeWeakMap,
   Symbol,
   SymbolFor,
@@ -424,30 +425,39 @@ function assertGlobalReceiver(receiver) {
   }
 }
 
+// (Ende only.) As Web IDL specifies for `location` of Window, which is
+// [PutForwards=href, LegacyUnforgeable]: the accessors are named "get location"
+// and "set location", the property isn't configurable, and assigning to it
+// assigns to `location.href`, which Ende doesn't support.
 const locationDescriptor = {
   __proto__: null,
-  get() {
-    assertGlobalReceiver(this);
-    return location;
-  },
-  set() {
-    throw new DOMException(`Cannot set "location"`, "NotSupportedError");
-  },
-  enumerable: true,
+  ...ObjectGetOwnPropertyDescriptor({
+    get location() {
+      assertGlobalReceiver(this);
+      return location;
+    },
+    set location(value) {
+      assertGlobalReceiver(this);
+      location.href = value;
+    },
+  }, "location"),
+  configurable: false,
 };
+// (Ende only.) `location` of WorkerGlobalScope is readonly: the getter is
+// named "get location" and there is no setter.
 const workerLocationDescriptor = {
   __proto__: null,
-  get() {
-    assertGlobalReceiver(this);
-    if (workerLocation == null) {
-      throw new Error(
-        `Assertion: "globalThis.location" must be defined in a worker`,
-      );
-    }
-    return workerLocation;
-  },
-  configurable: true,
-  enumerable: true,
+  ...ObjectGetOwnPropertyDescriptor({
+    get location() {
+      assertGlobalReceiver(this);
+      if (workerLocation == null) {
+        throw new Error(
+          `Assertion: "globalThis.location" must be defined in a worker`,
+        );
+      }
+      return workerLocation;
+    },
+  }, "location"),
 };
 
 // Not [Serializable]: structuredClone throws a DataCloneError.

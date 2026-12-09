@@ -115,7 +115,7 @@ const {
   QuotaExceededError,
 } = core.loadExtScript("ext:ende_web/01_dom_exception.js");
 import {
-  assertGlobalReceiver,
+  readonlyGlobalAttribute,
   registerCryptoBrand,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,
@@ -125,6 +125,7 @@ import {
   memoizeLazy,
 } from "ext:runtime/98_global_scope_window.js";
 import {
+  installWorkerGlobalScopeAttributes,
   workerRuntimeGlobalProperties,
 } from "ext:runtime/98_global_scope_worker.js";
 const { SymbolMetadata } = core.loadExtScript("ext:ende_web/00_infra.js");
@@ -1167,10 +1168,7 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
       // Empty string matches what browsers do.
       name: core.propWritable(""),
       close: core.propWritable(windowClose),
-      closed: core.propGetterOnly(function () {
-        assertGlobalReceiver(this);
-        return windowIsClosing;
-      }),
+      closed: readonlyGlobalAttribute("closed", () => windowIsClosing),
     });
     if (disableOffscreenCanvas) {
       delete globalThis.OffscreenCanvas;
@@ -1284,6 +1282,7 @@ function bootstrapWorkerRuntime(
       delete globalThis.Cache;
       delete globalThis.BroadcastChannel;
     }
+    installWorkerGlobalScopeAttributes();
     if (enableTestingFeaturesFlag) {
       ObjectDefineProperty(
         globalThis,

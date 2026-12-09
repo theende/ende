@@ -100,7 +100,6 @@
       "Cache interface: calling addAll(sequence<RequestInfo>) on self.cacheInstance with too few arguments must throw TypeError",
       "CacheStorage interface: existence and properties of interface object",
       "CacheStorage interface: operation match(RequestInfo, optional MultiCacheQueryOptions)",
-      "Window interface: attribute caches",
       "Navigator interface: attribute serviceWorker",
       "idl_test setup"
     ]
@@ -186,7 +185,6 @@
       "Cache interface: calling addAll(sequence<RequestInfo>) on self.cacheInstance with too few arguments must throw TypeError",
       "CacheStorage interface: existence and properties of interface object",
       "CacheStorage interface: operation match(RequestInfo, optional MultiCacheQueryOptions)",
-      "WorkerGlobalScope interface: attribute caches",
       "WorkerNavigator interface: attribute serviceWorker"
     ]
   },

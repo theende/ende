@@ -7,13 +7,15 @@ import {
   op_bootstrap_user_agent,
 } from "ext:core/ops";
 import {
-  assertGlobalReceiver,
-  selfDescriptor,
+  readonlyGlobalAttribute,
+  workerSelfDescriptor,
 } from "ext:runtime/98_global_scope_shared.js";
 const {
   ObjectDefineProperties,
   ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
   ObjectPrototypeIsPrototypeOf,
+  SafeArrayIterator,
   StringPrototypeSlice,
   StringPrototypeToUpperCase,
   SymbolFor,
@@ -201,18 +203,39 @@ ObjectDefineProperty(WorkerNavigatorPrototype, SymbolToStringTag, {
 
 const workerRuntimeGlobalProperties = {
   WorkerLocation: location.workerLocationConstructorDescriptor,
-  location: location.workerLocationDescriptor,
   WorkerGlobalScope: globalInterfaces.workerGlobalScopeConstructorDescriptor,
   DedicatedWorkerGlobalScope:
     globalInterfaces.dedicatedWorkerGlobalScopeConstructorDescriptor,
   WorkerNavigator: core.propNonEnumerable(WorkerNavigator),
-  navigator: core.propGetterOnly(function () {
-    assertGlobalReceiver(this);
-    return workerNavigator;
-  }),
   NavigatorUAData: core.propNonEnumerable(NavigatorUAData),
-  self: selfDescriptor,
 };
+
+// (Ende only.) Web IDL puts the attributes of WorkerGlobalScope, and of the
+// WindowOrWorkerGlobalScope mixin it includes, on WorkerGlobalScope.prototype:
+// only DedicatedWorkerGlobalScope, the global object's own interface, is
+// [Global]. Their getters still require the global object as receiver.
+const workerGlobalScopeAttributes = {
+  location: location.workerLocationDescriptor,
+  navigator: readonlyGlobalAttribute("navigator", () => workerNavigator),
+  self: workerSelfDescriptor,
+};
+
+// Moves the WindowOrWorkerGlobalScope attributes, which the snapshot installs
+// on the global object for both kinds of runtime, to
+// WorkerGlobalScope.prototype, next to the WorkerGlobalScope ones. Runs when a
+// worker starts, before its code, and after any of them were removed.
+function installWorkerGlobalScopeAttributes() {
+  const prototype = globalInterfaces.WorkerGlobalScope.prototype;
+  ObjectDefineProperties(prototype, workerGlobalScopeAttributes);
+  for (
+    const name of new SafeArrayIterator(["caches", "crypto", "performance"])
+  ) {
+    const descriptor = ObjectGetOwnPropertyDescriptor(globalThis, name);
+    if (descriptor === undefined) continue;
+    ObjectDefineProperty(prototype, name, descriptor);
+    delete globalThis[name];
+  }
+}
 
 // Not [Serializable]: structuredClone throws a DataCloneError.
 {
@@ -222,4 +245,4 @@ const workerRuntimeGlobalProperties = {
   markNotSerializable(WorkerNavigator.prototype);
 }
 
-export { workerRuntimeGlobalProperties };
+export { installWorkerGlobalScopeAttributes, workerRuntimeGlobalProperties };

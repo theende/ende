@@ -1,7 +1,12 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 import { join } from "@ende/path";
-import { assert, assertEquals, assertRejects } from "./test_util.ts";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "./test_util.ts";
 
 Deno.test(function globalThisExists() {
   assert(globalThis != null);
@@ -18,10 +23,21 @@ Deno.test(function selfExists() {
   assert(self != null);
 });
 
+// The descriptor of an attribute of the global object, own or on the first
+// prototype that has it: Web IDL puts the WorkerGlobalScope attributes on
+// WorkerGlobalScope.prototype.
+function globalAttributeDescriptor(name: string): PropertyDescriptor {
+  let object = globalThis;
+  while (!Object.hasOwn(object, name)) {
+    object = Object.getPrototypeOf(object);
+  }
+  return Object.getOwnPropertyDescriptor(object, name)!;
+}
+
 // The Web IDL attribute getter uses the global object for a nullish
 // receiver and rejects any other object that isn't the global.
 function selfGetterReceivers() {
-  const getSelf = Object.getOwnPropertyDescriptor(globalThis, "self")!.get!;
+  const getSelf = globalAttributeDescriptor("self").get!;
   const results: Record<string, string> = {};
   for (
     const [label, receiver] of [
@@ -58,7 +74,8 @@ Deno.test(function selfGetterChecksReceiver() {
 });
 
 Deno.test(async function selfGetterChecksReceiverInWorker() {
-  const source = `${selfGetterReceivers.toString()}
+  const source = `${globalAttributeDescriptor.toString()}
+    ${selfGetterReceivers.toString()}
     postMessage(selfGetterReceivers());`;
   const worker = new Worker(
     `data:application/javascript,${encodeURIComponent(source)}`,
@@ -75,7 +92,7 @@ Deno.test(async function selfGetterChecksReceiverInWorker() {
 function globalGetterForeignReceivers(names: string[]) {
   const results: Record<string, string[]> = {};
   for (const name of names) {
-    const get = Object.getOwnPropertyDescriptor(globalThis, name)!.get!;
+    const get = globalAttributeDescriptor(name).get!;
     results[name] = [];
     for (const receiver of [{}, 0, Object.create(globalThis)]) {
       try {
@@ -104,6 +121,7 @@ const windowGetters = [
   "localStorage",
   "location",
   "navigator",
+  "performance",
   "sessionStorage",
 ];
 
@@ -115,8 +133,15 @@ Deno.test(function globalGettersCheckReceiver() {
 });
 
 Deno.test(async function globalGettersCheckReceiverInWorker() {
-  const workerGetters = ["caches", "crypto", "location", "navigator"];
-  const source = `${globalGetterForeignReceivers.toString()}
+  const workerGetters = [
+    "caches",
+    "crypto",
+    "location",
+    "navigator",
+    "performance",
+  ];
+  const source = `${globalAttributeDescriptor.toString()}
+    ${globalGetterForeignReceivers.toString()}
     postMessage(globalGetterForeignReceivers(${
     JSON.stringify(workerGetters)
   }));`;
@@ -127,6 +152,203 @@ Deno.test(async function globalGettersCheckReceiverInWorker() {
   const { promise, resolve } = Promise.withResolvers<unknown>();
   worker.onmessage = (e) => resolve(e.data);
   assertEquals(await promise, expectedForeignReceivers(workerGetters));
+  worker.terminate();
+});
+
+// (Ende only.) The attributes of the global object have the accessors Web
+// IDL gives them: a getter named "get <name>", and a setter named
+// "set <name>" unless the attribute is readonly without [Replaceable] or
+// [PutForwards]. For each name: [getter name, setter name].
+function globalAttributeAccessorNames(names: string[]) {
+  return Object.fromEntries(names.map((name) => {
+    const desc = globalAttributeDescriptor(name);
+    return [name, [desc.get?.name, desc.set?.name ?? null]];
+  }));
+}
+
+Deno.test(function globalAttributeAccessorsAreNamed() {
+  assertEquals(
+    globalAttributeAccessorNames([
+      "caches",
+      "closed",
+      "crypto",
+      "location",
+      "navigator",
+      "onload",
+      "performance",
+      "self",
+    ]),
+    {
+      caches: ["get caches", null],
+      closed: ["get closed", null],
+      crypto: ["get crypto", null],
+      location: ["get location", "set location"],
+      navigator: ["get navigator", null],
+      onload: ["get onload", "set onload"],
+      performance: ["get performance", "set performance"],
+      self: ["get self", "set self"],
+    },
+  );
+  // `localStorage = x` is still silently ignored (webstorage_test.ts).
+  assertEquals(
+    globalAttributeDescriptor("localStorage").get?.name,
+    "get localStorage",
+  );
+  assertEquals(
+    globalAttributeDescriptor("sessionStorage").get?.name,
+    "get sessionStorage",
+  );
+});
+
+Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
+  const source = `${globalAttributeDescriptor.toString()}
+    ${globalAttributeAccessorNames.toString()}
+    postMessage(globalAttributeAccessorNames(${
+    JSON.stringify([
+      "caches",
+      "crypto",
+      "location",
+      "navigator",
+      "onmessage",
+      "performance",
+      "self",
+    ])
+  }));`;
+  const worker = new Worker(
+    `data:application/javascript,${encodeURIComponent(source)}`,
+    { type: "module" },
+  );
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  worker.onmessage = (e) => resolve(e.data);
+  assertEquals(await promise, {
+    caches: ["get caches", null],
+    crypto: ["get crypto", null],
+    location: ["get location", null],
+    navigator: ["get navigator", null],
+    onmessage: ["get onmessage", "set onmessage"],
+    performance: ["get performance", "set performance"],
+    self: ["get self", null],
+  });
+  worker.terminate();
+});
+
+// (Ende only.) Assigning to a readonly attribute of the global object throws
+// in strict mode, as there is no setter.
+Deno.test(function readonlyGlobalAttributesRejectAssignment() {
+  for (const name of ["caches", "closed", "crypto", "navigator"]) {
+    // deno-lint-ignore no-explicit-any
+    const before = (globalThis as any)[name];
+    assertThrows(() => {
+      // deno-lint-ignore no-explicit-any
+      (globalThis as any)[name] = 1;
+    }, TypeError);
+    // deno-lint-ignore no-explicit-any
+    assert((globalThis as any)[name] === before, name);
+  }
+});
+
+// (Ende only.) Assigning to a [Replaceable] attribute of the global object
+// replaces it with an own data property holding the value.
+Deno.test(function replaceableGlobalAttributesAreReplaced() {
+  for (const name of ["performance", "self"]) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name)!;
+    try {
+      // deno-lint-ignore no-explicit-any
+      (globalThis as any)[name] = 1;
+      assertEquals(Object.getOwnPropertyDescriptor(globalThis, name), {
+        value: 1,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } finally {
+      Object.defineProperty(globalThis, name, original);
+    }
+  }
+  assertThrows(
+    () => globalAttributeDescriptor("performance").set!.call({}, 1),
+    TypeError,
+  );
+});
+
+// (Ende only.) `location` is [PutForwards=href]: assigning to it assigns to
+// `location.href`, which Ende doesn't support.
+Deno.test(function locationAssignmentForwardsToHref() {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, "location")!;
+  assertEquals(desc.configurable, false);
+  assertThrows(
+    () => {
+      // deno-lint-ignore no-global-assign
+      location = "https://example.com/" as unknown as Location;
+    },
+    DOMException,
+    'Cannot set "location.href"',
+  );
+  assertThrows(() => desc.set!.call({}, "https://example.com/"), TypeError);
+});
+
+// (Ende only.) In a worker, the attributes of WorkerGlobalScope and of the
+// WindowOrWorkerGlobalScope mixin are on WorkerGlobalScope.prototype, not on
+// the global object: only DedicatedWorkerGlobalScope is [Global]. A readonly
+// one rejects assignment; a [Replaceable] one is replaced by an own property.
+function workerGlobalScopeAttributes() {
+  const names = [
+    "caches",
+    "crypto",
+    "location",
+    "navigator",
+    "performance",
+    "self",
+  ];
+  // deno-lint-ignore no-explicit-any
+  const proto = (globalThis as any).WorkerGlobalScope.prototype;
+  const placement = names.map((name) => [
+    name,
+    Object.hasOwn(globalThis, name),
+    Object.hasOwn(proto, name),
+  ]);
+  let assignSelf = "returned";
+  try {
+    // deno-lint-ignore no-explicit-any
+    (globalThis as any).self = 1;
+  } catch (error) {
+    assignSelf = (error as Error).name;
+  }
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).performance = 1;
+  const performance = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "performance",
+  );
+  return { placement, assignSelf, performance };
+}
+
+Deno.test(async function workerGlobalScopeAttributesOnPrototype() {
+  const source = `${workerGlobalScopeAttributes.toString()}
+    postMessage(workerGlobalScopeAttributes());`;
+  const worker = new Worker(
+    `data:application/javascript,${encodeURIComponent(source)}`,
+    { type: "module" },
+  );
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  worker.onmessage = (e) => resolve(e.data);
+  assertEquals(await promise, {
+    placement: [
+      ["caches", false, true],
+      ["crypto", false, true],
+      ["location", false, true],
+      ["navigator", false, true],
+      ["performance", false, true],
+      ["self", false, true],
+    ],
+    assignSelf: "TypeError",
+    performance: {
+      value: 1,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+  });
   worker.terminate();
 });
 

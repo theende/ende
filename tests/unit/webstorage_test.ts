@@ -3,11 +3,16 @@
 
 import { assert, assertEquals, assertThrows } from "./test_util.ts";
 
-Deno.test({ permissions: "none" }, function webStoragesReassignable() {
-  // Can reassign to web storages
-  globalThis.localStorage = 1 as any;
-  globalThis.sessionStorage = 1 as any;
-  // The actual values don't change
+// (Ende only.) localStorage and sessionStorage are Web IDL readonly
+// attributes: they have no setter, so assigning to them in strict code (this
+// module) throws, and the value doesn't change.
+Deno.test({ permissions: "none" }, function webStoragesReadonly() {
+  assertThrows(() => {
+    globalThis.localStorage = 1 as any;
+  }, TypeError);
+  assertThrows(() => {
+    globalThis.sessionStorage = 1 as any;
+  }, TypeError);
   assert(globalThis.localStorage instanceof globalThis.Storage);
   assert(globalThis.sessionStorage instanceof globalThis.Storage);
 });

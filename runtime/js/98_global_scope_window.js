@@ -7,8 +7,8 @@ import {
   op_bootstrap_user_agent,
 } from "ext:core/ops";
 import {
-  assertGlobalReceiver,
-  selfDescriptor,
+  readonlyGlobalAttribute,
+  windowSelfDescriptor,
 } from "ext:runtime/98_global_scope_shared.js";
 const {
   ObjectDefineProperties,
@@ -221,39 +221,21 @@ const mainRuntimeGlobalProperties = {
   Location: location.locationConstructorDescriptor,
   location: location.locationDescriptor,
   Window: globalInterfaces.windowConstructorDescriptor,
-  self: selfDescriptor,
+  self: windowSelfDescriptor,
   Navigator: core.propNonEnumerable(Navigator),
-  navigator: core.propGetterOnly(function () {
-    assertGlobalReceiver(this);
-    return navigator;
-  }),
+  navigator: readonlyGlobalAttribute("navigator", () => navigator),
   NavigatorUAData: core.propNonEnumerable(NavigatorUAData),
   alert: core.propWritableLazyLoaded((p) => p.alert, lazyPrompt),
   confirm: core.propWritableLazyLoaded((p) => p.confirm, lazyPrompt),
   prompt: core.propWritableLazyLoaded((p) => p.prompt, lazyPrompt),
-  // Match the previous descriptor shape (get-only with a silent `set() {}`):
-  // `webstorage_test.ts` relies on `globalThis.localStorage = 1` being
-  // silently ignored rather than throwing.
-  localStorage: {
-    __proto__: null,
-    configurable: true,
-    enumerable: true,
-    get() {
-      assertGlobalReceiver(this);
-      return lazyWebStorage().localStorage();
-    },
-    set() {},
-  },
-  sessionStorage: {
-    __proto__: null,
-    configurable: true,
-    enumerable: true,
-    get() {
-      assertGlobalReceiver(this);
-      return lazyWebStorage().sessionStorage();
-    },
-    set() {},
-  },
+  localStorage: readonlyGlobalAttribute(
+    "localStorage",
+    () => lazyWebStorage().localStorage(),
+  ),
+  sessionStorage: readonlyGlobalAttribute(
+    "sessionStorage",
+    () => lazyWebStorage().sessionStorage(),
+  ),
   Storage: core.propNonEnumerableLazyLoaded((w) => w.Storage, lazyWebStorage),
 };
 

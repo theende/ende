@@ -1674,9 +1674,11 @@ function defineEventHandler(
   isSpecialErrorEventHandler = false,
 ) {
   // HTML specification section 8.1.7.1
-  ObjectDefineProperty(emitter, `on${name}`, {
-    __proto__: null,
-    get() {
+  // (Ende only.) Like Web IDL attribute accessors, the getter and setter are
+  // named "get on<name>" and "set on<name>".
+  const attribute = `on${name}`;
+  const { get, set } = ObjectGetOwnPropertyDescriptor({
+    get [attribute]() {
       const self = eventHandlerReceiver(emitter, this);
       if (!self[_eventHandlers]) {
         return null;
@@ -1684,7 +1686,7 @@ function defineEventHandler(
 
       return MapPrototypeGet(self[_eventHandlers], name)?.handler ?? null;
     },
-    set(value) {
+    set [attribute](value) {
       const self = eventHandlerReceiver(emitter, this);
       // All three Web IDL event handler types are nullable callback functions
       // with the [LegacyTreatNonObjectAsNull] extended attribute, meaning
@@ -1716,6 +1718,11 @@ function defineEventHandler(
         MapPrototypeSet(self[_eventHandlers], name, handlerWrapper);
       }
     },
+  }, attribute);
+  ObjectDefineProperty(emitter, attribute, {
+    __proto__: null,
+    get,
+    set,
     configurable: true,
     enumerable: true,
   });

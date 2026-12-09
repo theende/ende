@@ -1,7 +1,12 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 import { core, primordials } from "ext:core/mod.js";
-const { SafeArrayIterator, TypeError } = primordials;
+const {
+  ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
+  SafeArrayIterator,
+  TypeError,
+} = primordials;
 
 const event = core.loadExtScript("ext:ende_web/02_event.js");
 const loadBase64 = () => core.loadExtScript("ext:ende_web/05_base64.js");
@@ -16,7 +21,7 @@ const worker = core.loadExtScript("ext:runtime/11_workers.js");
 const performance = core.loadExtScript("ext:ende_web/15_performance.js");
 // crypto is installed eagerly: the impl is a thin cppgc port, so eager eval is
 // cheap. `crypto.crypto` itself is a getter that mints the cppgc Crypto
-// instance lazily (see propGetterOnly below).
+// instance lazily (see the `crypto` attribute below).
 const crypto = core.loadExtScript("ext:ende_crypto/00_crypto.js");
 const url = core.loadExtScript("ext:ende_web/00_url.js");
 const loadUrlPattern = () =>
@@ -102,11 +107,53 @@ function assertGlobalReceiver(receiver) {
   }
 }
 
-// `self` of Window and WorkerGlobalScope.
-const selfDescriptor = core.propGetterOnly(function () {
-  assertGlobalReceiver(this);
-  return globalThis;
-});
+// (Ende only.) The descriptor of a Web IDL readonly attribute of the global
+// object: a getter named "get <name>" and no setter, so assigning to it
+// throws in strict mode.
+function readonlyGlobalAttribute(name, getValue) {
+  return {
+    __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get [name]() {
+        assertGlobalReceiver(this);
+        return getValue();
+      },
+    }, name),
+  };
+}
+
+// (Ende only.) The descriptor of a Web IDL [Replaceable] readonly attribute of
+// the global object: its setter, named "set <name>", replaces the attribute
+// with an own data property holding the assigned value.
+function replaceableGlobalAttribute(name, getValue) {
+  return {
+    __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get [name]() {
+        assertGlobalReceiver(this);
+        return getValue();
+      },
+      set [name](value) {
+        assertGlobalReceiver(this);
+        ObjectDefineProperty(globalThis, name, {
+          __proto__: null,
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    }, name),
+  };
+}
+
+// `self` of Window, which is [Replaceable], and of WorkerGlobalScope, which
+// isn't.
+const windowSelfDescriptor = replaceableGlobalAttribute(
+  "self",
+  () => globalThis,
+);
+const workerSelfDescriptor = readonlyGlobalAttribute("self", () => globalThis);
 
 // https://developer.mozilla.org/en-US/docs/Web/API/WindowOrWorkerGlobalScope
 const windowOrWorkerGlobalScope = {
@@ -284,14 +331,7 @@ const windowOrWorkerGlobalScope = {
   ),
   clearInterval: core.propWritable(timers.clearInterval),
   clearTimeout: core.propWritable(timers.clearTimeout),
-  caches: {
-    enumerable: true,
-    configurable: true,
-    get() {
-      assertGlobalReceiver(this);
-      return lazyCache().cacheStorage();
-    },
-  },
+  caches: readonlyGlobalAttribute("caches", () => lazyCache().cacheStorage()),
   CacheStorage: core.propNonEnumerableLazyLoaded(
     (c) => c.CacheStorage,
     lazyCache,
@@ -303,10 +343,7 @@ const windowOrWorkerGlobalScope = {
   console: core.propNonEnumerable(
     new console.Console((msg, level) => core.print(msg, level > 1)),
   ),
-  crypto: core.propGetterOnly(function () {
-    assertGlobalReceiver(this);
-    return crypto.crypto;
-  }),
+  crypto: readonlyGlobalAttribute("crypto", () => crypto.crypto),
   Crypto: core.propNonEnumerable(crypto.Crypto),
   SubtleCrypto: core.propNonEnumerable(crypto.SubtleCrypto),
   // `fetch` is installed as a plain data descriptor whose value is a lazy
@@ -321,7 +358,11 @@ const windowOrWorkerGlobalScope = {
     (e) => e.EventSource,
     lazyEventSource,
   ),
-  performance: core.propWritable(performance.performance),
+  // (Ende only.) A [Replaceable] attribute, not a data property.
+  performance: replaceableGlobalAttribute(
+    "performance",
+    () => performance.performance,
+  ),
   reportError: core.propWritable(event.reportError),
   setInterval: core.propWritable(timers.setInterval),
   setTimeout: core.propWritable(timers.setTimeout),
@@ -571,8 +612,10 @@ function registerCryptoBrand() {
 
 export {
   assertGlobalReceiver,
+  readonlyGlobalAttribute,
   registerCryptoBrand,
-  selfDescriptor,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,
+  windowSelfDescriptor,
+  workerSelfDescriptor,
 };

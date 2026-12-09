@@ -6296,3 +6296,11 @@ Deno.test(async function pqcPkcs8ImportRejectsForeignPublicKey() {
     );
   }
 });
+
+Deno.test(function cryptoGlobalAttributeDescriptor() {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  assertEquals(desc.get?.name, "get crypto");
+  assertEquals(desc.set, undefined);
+  assert(desc.enumerable);
+  assert(desc.configurable);
+});
