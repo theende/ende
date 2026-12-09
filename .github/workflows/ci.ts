@@ -36,8 +36,9 @@ const cacheVersion = 134;
 // for linux-x86_64 and macos-aarch64, the Windows-only tests, and the
 // ci-status gate. The macOS jobs only run on the schedule and on manual
 // dispatch, and the Windows-only tests not on PRs. Turned off: Windows builds
-// and the full Windows tests, release builds (tag builds), WPT, benchmarks,
-// ende_core nextest/miri.
+// and the full Windows tests, release builds (tag builds), WPT other than
+// WebCryptoAPI (run on linux-x86_64 debug), benchmarks, ende_core
+// nextest/miri.
 // Restore the full matrix once Ende is fully operational by setting this to
 // true and regenerating.
 const fullMatrix = false;
@@ -467,6 +468,9 @@ const allBuildItems = handleBuildItems([{
   ...Runners.linuxX86,
   profile: "debug",
   use_sysroot: true,
+  // (Ende only.) Lean CI runs the WebCryptoAPI WPT subset here, since it
+  // drops the release build that runs the full suite.
+  wpt: !fullMatrix && isNotTag,
 }, {
   ...Runners.linuxArm,
   profile: "debug",
@@ -476,6 +480,10 @@ const allBuildItems = handleBuildItems([{
   use_sysroot: true,
   skip_pr: true,
 }]);
+// (Ende only.) The WPT tests the debug WPT job runs: everything with the full
+// matrix, only WebCryptoAPI in lean CI.
+const wptDebugFilter = fullMatrix ? "--all" : "-- WebCryptoAPI";
+
 // Lean CI keeps only the debug builds for linux-x86_64 and macos-aarch64.
 const buildItems = fullMatrix
   ? allBuildItems
@@ -1153,7 +1161,7 @@ const buildJobs = buildItems.map((rawBuildItem) => {
               "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json \\",
               "    ./tests/wpt/wpt.ts setup",
               "deno run -RWNE --allow-run --lock=tools/deno.lock.json --config tests/config/ende.json --unsafely-ignore-certificate-errors \\",
-              '    ./tests/wpt/wpt.ts run --all --quiet --binary="$ENDE_BIN"',
+              `    ./tests/wpt/wpt.ts run --quiet --binary="$ENDE_BIN" ${wptDebugFilter}`,
             ],
           },
           {
