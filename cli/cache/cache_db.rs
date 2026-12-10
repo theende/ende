@@ -605,10 +605,35 @@ fn recover_database(
     "Cache database '{}' is corrupt, deleting and retrying... ({err:?})",
     path.to_string_lossy()
   );
-  remove_database_files(path).ok()?;
+  remove_database_files_with_retry(path).ok()?;
   open_connection_and_init(Some(path)).ok()
   // `lock_file` is dropped, and the lock released, after the new database
   // is created and initialized.
+}
+
+/// (Ende only.) On Windows, a file can't be deleted while another process has
+/// it open. During a recovery that is a process whose own open of the corrupt
+/// file is failing, and it closes the file a moment later, so deleting is
+/// retried with the same backoff as lock contention.
+fn remove_database_files_with_retry(path: &Path) -> std::io::Result<()> {
+  let mut delay = LOCK_CONTENTION_BASE_DELAY;
+  let mut attempt = 0;
+  loop {
+    match remove_database_files(path) {
+      Ok(()) => return Ok(()),
+      Err(err) if attempt < LOCK_CONTENTION_RETRIES => {
+        attempt += 1;
+        log::debug!(
+          "Could not delete cache database '{}', retrying in {}ms ({err:#}).",
+          path.to_string_lossy(),
+          delay.as_millis(),
+        );
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(LOCK_CONTENTION_MAX_DELAY);
+      }
+      Err(err) => return Err(err),
+    }
+  }
 }
 
 fn remove_database_files(path: &Path) -> std::io::Result<()> {
@@ -1079,6 +1104,36 @@ mod tests {
         assert_eq!(count, 1, "a connection is on a deleted database");
       }
     }
+  }
+
+  // (Ende only.) On Windows a file another process still has open can't be
+  // deleted, which during a recovery lasts only until that process's failed
+  // open closes it. Deleting is retried; here the folder is read-only (so
+  // deleting fails) until another thread makes it writable again.
+  #[cfg(unix)]
+  #[test]
+  fn removing_database_files_retries_a_temporary_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new();
+    let dir = temp_dir.path().join("cache").to_path_buf();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("data");
+    std::fs::write(&path, b"corrupt").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+      .unwrap();
+    let restore = {
+      let dir = dir.clone();
+      std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+          .unwrap();
+      })
+    };
+    let result = remove_database_files_with_retry(&path);
+    restore.join().unwrap();
+    result.unwrap();
+    assert!(!path.exists());
   }
 
   // (Ende only.)
