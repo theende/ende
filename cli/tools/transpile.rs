@@ -311,11 +311,10 @@ pub async fn transpile(
           matches!(transpile_flags.source_map, SourceMapMode::Separate)
         })
         .map(|sm| {
-          let ext = output_path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy();
-          (output_path.with_extension(format!("{ext}.map")), sm)
+          // `out.js` -> `out.js.map`, and `out` -> `out.map` (not `out..map`).
+          let mut map_path = output_path.clone().into_os_string();
+          map_path.push(".map");
+          (PathBuf::from(map_path), sm)
         });
       let linked_text;
       let js_text = if let Some((map_path, _)) = &maybe_map {

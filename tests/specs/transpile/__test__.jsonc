@@ -49,6 +49,18 @@
         }
       ]
     },
+    "source_map_separate_no_extension": {
+      "steps": [
+        {
+          "args": "transpile main.ts -o out --source-map separate",
+          "output": "[WILDCARD]ende transpile is experimental and subject to changes\nEmit [WILDCARD]out\nEmit [WILDCARD]out.map\n"
+        },
+        {
+          "args": "run --allow-read check_map_no_ext.ts",
+          "output": "out\n//# sourceMappingURL=out.map\n"
+        }
+      ]
+    },
     "declaration": {
       "steps": [
         {
