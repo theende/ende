@@ -470,6 +470,17 @@ fn open_connection(
       "Failed creating cache db. Folder readonly: {}",
       path.display()
     );
+    // (Ende only.) SQLite also reports a read-only database while another
+    // process is replacing a corrupt one: wait for that and open it again. In
+    // a folder that really is read-only, the recovery lock can't be created,
+    // so this falls through at once.
+    if let Some(conn) = recover_database(
+      path,
+      std::io::stderr().is_terminal(),
+      &open_connection_and_init,
+    ) {
+      return Ok(ConnectionState::Connected(conn));
+    }
     return handle_failure_mode(config, err, open_connection_and_init);
   }
 
@@ -488,24 +499,9 @@ fn open_connection(
   };
 
   let is_tty = std::io::stderr().is_terminal();
-  if is_corruption_error(&err) {
-    log::log!(
-      if is_tty {
-        log::Level::Warn
-      } else {
-        log::Level::Trace
-      },
-      "Cache database '{}' is corrupt, deleting and retrying... ({err:?})",
-      path.to_string_lossy()
-    );
-
-    if remove_database_files(path).is_ok() {
-      // Try once more if we successfully deleted it
-      let res = open_connection_and_init(Some(path));
-      if let Ok(conn) = res {
-        return Ok(ConnectionState::Connected(conn));
-      };
-    }
+  if let Some(conn) = recover_database(path, is_tty, &open_connection_and_init)
+  {
+    return Ok(ConnectionState::Connected(conn));
   }
 
   log_failure_mode(path, is_tty, config);
@@ -551,6 +547,70 @@ fn is_corruption_error(err: &rusqlite::Error) -> bool {
 /// (Ende only.) Deletes a database file along with its WAL, shared-memory
 /// and rollback journal files, so a new database never pairs with a stale
 /// WAL left by the old one.
+/// (Ende only.) The last attempt to open the database, which replaces it if
+/// SQLite says it is corrupt. Two processes can find the same corrupt file at
+/// once; if each deleted it, the slower one would delete the database the
+/// faster one had just created and was using, and a process opening the file
+/// while it is being replaced gets errors other than corruption. So this runs
+/// under an exclusive lock on `<path>.recover.lock` and opens the database
+/// again once it has the lock: if another process has replaced it meanwhile,
+/// that database is used, and it is deleted only if this open also finds it
+/// corrupt. The lock file stays, since deleting it would let two processes
+/// hold locks on different files. Returns `None` if the database still can't
+/// be opened, or the lock can't be taken (then nothing is deleted).
+fn recover_database(
+  path: &Path,
+  is_tty: bool,
+  open_connection_and_init: impl Fn(
+    Option<&Path>,
+  ) -> Result<Connection, rusqlite::Error>,
+) -> Option<Connection> {
+  let mut lock_path = path.as_os_str().to_owned();
+  lock_path.push(".recover.lock");
+  let lock_file = std::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(&lock_path)
+    .inspect_err(|err| {
+      log::debug!("Could not open cache recovery lock: {err:#}");
+    })
+    .ok()?;
+  lock_file
+    .lock()
+    .inspect_err(|err| {
+      log::debug!("Could not lock cache recovery lock: {err:#}");
+    })
+    .ok()?;
+
+  // Another process may still be setting the new database up, so contention
+  // is retried here as on any other open.
+  let err = match open_connection_and_init(Some(path)) {
+    Ok(conn) => return Some(conn),
+    Err(err) => err,
+  };
+  let err = match retry_open(path, err, &open_connection_and_init) {
+    Ok(conn) => return Some(conn),
+    Err(err) => err,
+  };
+  if !is_corruption_error(&err) {
+    return None;
+  }
+  log::log!(
+    if is_tty {
+      log::Level::Warn
+    } else {
+      log::Level::Trace
+    },
+    "Cache database '{}' is corrupt, deleting and retrying... ({err:?})",
+    path.to_string_lossy()
+  );
+  remove_database_files(path).ok()?;
+  open_connection_and_init(Some(path)).ok()
+  // `lock_file` is dropped, and the lock released, after the new database
+  // is created and initialized.
+}
+
 fn remove_database_files(path: &Path) -> std::io::Result<()> {
   for suffix in ["", "-wal", "-shm", "-journal"] {
     let mut companion = path.as_os_str().to_owned();
@@ -918,10 +978,12 @@ mod tests {
       let attempts = AtomicUsize::new(0);
       let state =
         open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
-          if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+          // The first open, its retry, and the recheck under the recovery
+          // lock and its retry all find the file corrupt.
+          if attempts.fetch_add(1, Ordering::SeqCst) < 4 {
             return Err(sqlite_error(code));
           }
-          // The retry after deleting sees none of the old files.
+          // The open after deleting sees none of the old files.
           for file in &files {
             assert!(!file.exists(), "{} was kept", file.display());
           }
@@ -929,7 +991,93 @@ mod tests {
         })
         .unwrap();
       assert!(matches!(state, ConnectionState::Connected(_)));
-      assert_eq!(attempts.load(Ordering::SeqCst), 3);
+      assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    }
+  }
+
+  // (Ende only.) Process A has already replaced a corrupt database when
+  // process B, which saw the corrupt file a moment earlier, starts its own
+  // recovery. B must use A's database, not delete it.
+  #[tokio::test]
+  async fn recovery_keeps_a_database_another_process_recovered() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = TempDir::new();
+    let path = temp_dir.path().join("data").to_path_buf();
+    let a = open_and_init_test_db(&path).unwrap();
+    a.execute("insert into test values ('from a')", []).unwrap();
+
+    let attempts = AtomicUsize::new(0);
+    let state = open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+      // B's first open and its retry both still saw the corrupt file.
+      if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+        return Err(sqlite_error(rusqlite::ffi::SQLITE_CORRUPT));
+      }
+      open_and_init_test_db(maybe_path.unwrap())
+    })
+    .unwrap();
+    let ConnectionState::Connected(b) = state else {
+      panic!("expected a connection");
+    };
+    let count = |conn: &Connection| -> i64 {
+      conn
+        .query_row(
+          "select count(*) from test where value = 'from a'",
+          [],
+          |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&b), 1, "B must open the database A recovered");
+    let fresh = open_and_init_test_db(&path).unwrap();
+    assert_eq!(count(&fresh), 1, "A's database must still be on disk");
+  }
+
+  // (Ende only.) Threads that open the same corrupt file at once all end up
+  // on one database: only one of them replaces it.
+  #[test]
+  fn concurrent_recoveries_share_one_database() {
+    use std::sync::Arc;
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    for _ in 0..20 {
+      let temp_dir = TempDir::new();
+      let path = temp_dir.path().join("data").to_path_buf();
+      std::fs::write(&path, vec![0xAB; 4096]).unwrap();
+      let barrier = Arc::new(Barrier::new(THREADS));
+      let handles = (0..THREADS)
+        .map(|_| {
+          let path = path.clone();
+          let barrier = barrier.clone();
+          std::thread::spawn(move || {
+            barrier.wait();
+            let state =
+              open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+                open_and_init_test_db(maybe_path.unwrap())
+              })
+              .unwrap();
+            let ConnectionState::Connected(conn) = state else {
+              panic!("expected a connection");
+            };
+            conn
+          })
+        })
+        .collect::<Vec<_>>();
+      let conns = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect::<Vec<_>>();
+      conns[0]
+        .execute("insert into test values ('shared')", [])
+        .unwrap();
+      for conn in &conns {
+        let count: i64 = conn
+          .query_row("select count(*) from test", [], |r| r.get(0))
+          .unwrap();
+        assert_eq!(count, 1, "a connection is on a deleted database");
+      }
     }
   }
 
