@@ -9,6 +9,19 @@ use super::cache_db::CacheDBConfiguration;
 use super::cache_db::CacheDBHash;
 use super::cache_db::CacheFailure;
 
+/// (Ende only.) The type-check cache's version: Ende's version plus a hash
+/// of the type checker's embedded sources (lib .d.ts files and the compiler),
+/// so that changing them empties the cache even when the version string stays
+/// the same, as in debug builds. See `emit_tsc_sources_hash` in cli/build.rs.
+pub static TYPE_CHECK_CACHE_VERSION: std::sync::LazyLock<String> =
+  std::sync::LazyLock::new(|| {
+    format!(
+      "{}+tsc.{}",
+      ende_lib::version::ENDE_VERSION_INFO.ende,
+      env!("ENDE_TSC_SOURCES_HASH")
+    )
+  });
+
 pub static TYPE_CHECK_CACHE_DB: CacheDBConfiguration = CacheDBConfiguration {
   table_initializer: concat!(
     "CREATE TABLE IF NOT EXISTS checkcache (",
@@ -125,6 +138,18 @@ impl TypeCheckCache {
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn version_includes_the_type_checker_sources() {
+    let version = TYPE_CHECK_CACHE_VERSION.as_str();
+    let hash = env!("ENDE_TSC_SOURCES_HASH");
+    assert_eq!(hash.len(), 16);
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+      version,
+      format!("{}+tsc.{hash}", ende_lib::version::ENDE_VERSION_INFO.ende)
+    );
+  }
 
   #[test]
   pub fn check_cache_general_use() {

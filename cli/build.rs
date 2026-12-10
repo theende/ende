@@ -564,6 +564,43 @@ fn embed_runtime_sums(out_dir: &Path) {
   .unwrap();
 }
 
+/// (Ende only.) Hashes everything the type checker embeds (the lib .d.ts
+/// files and the TypeScript compiler sources) into `ENDE_TSC_SOURCES_HASH`.
+/// The type-check cache uses it as part of its version, so a change to any of
+/// them empties the cache even when Ende's version string stays the same, as
+/// in debug builds. tsc's incremental build info reports the built-in libs as
+/// version "1", so without this it keeps reusing results from the old types.
+fn emit_tsc_sources_hash() {
+  use sha2::Digest;
+  let mut files = Vec::new();
+  for entry in std::fs::read_dir("tsc/dts").unwrap() {
+    let path = entry.unwrap().path();
+    if path.is_file() {
+      files.push(path);
+    }
+  }
+  files.sort();
+  for js in [
+    "tsc/00_typescript.js",
+    "tsc/97_ts_host.js",
+    "tsc/98_lsp.js",
+    "tsc/99_main_compiler.js",
+  ] {
+    files.push(PathBuf::from(js));
+  }
+  println!("cargo:rerun-if-changed=tsc/dts");
+  let mut hasher = sha2::Sha256::new();
+  for path in &files {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let contents = std::fs::read(path).unwrap();
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update((contents.len() as u64).to_le_bytes());
+    hasher.update(&contents);
+  }
+  let hash = format!("{:x}", hasher.finalize());
+  println!("cargo:rustc-env=ENDE_TSC_SOURCES_HASH={}", &hash[..16]);
+}
+
 fn emit_dts_rerun_if_changed() {
   let dts_dir = Path::new("tsc/dts");
   for entry in std::fs::read_dir(dts_dir).unwrap() {
@@ -713,6 +750,7 @@ fn main() {
   // include_str! in debug mode). Without this, cargo may use stale
   // cached artifacts when dts files change.
   emit_dts_rerun_if_changed();
+  emit_tsc_sources_hash();
 
   if !cfg!(debug_assertions) && std::env::var("CARGO_FEATURE_HMR").is_err() {
     compress_sources(&out_dir);

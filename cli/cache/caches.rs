@@ -9,6 +9,7 @@ use once_cell::sync::OnceCell;
 use super::cache_db::CacheDB;
 use super::cache_db::CacheDBConfiguration;
 use super::check::TYPE_CHECK_CACHE_DB;
+use super::check::TYPE_CHECK_CACHE_VERSION;
 use super::code_cache::CODE_CACHE_DB;
 use super::fast_check::FAST_CHECK_CACHE_DB;
 use super::incremental::INCREMENTAL_CACHE_DB;
@@ -43,12 +44,21 @@ impl Caches {
     config: &'static CacheDBConfiguration,
     path: Option<PathBuf>,
   ) -> CacheDB {
+    Self::make_db_with_version(cell, config, path, ENDE_VERSION_INFO.ende)
+  }
+
+  fn make_db_with_version(
+    cell: &OnceCell<CacheDB>,
+    config: &'static CacheDBConfiguration,
+    path: Option<PathBuf>,
+    version: &'static str,
+  ) -> CacheDB {
     cell
       .get_or_init(|| {
         if let Some(path) = path {
-          CacheDB::from_path(config, path, ENDE_VERSION_INFO.ende)
+          CacheDB::from_path(config, path, version)
         } else {
-          CacheDB::in_memory(config, ENDE_VERSION_INFO.ende)
+          CacheDB::in_memory(config, version)
         }
       })
       .clone()
@@ -103,7 +113,8 @@ impl Caches {
   }
 
   pub fn type_checking_cache_db(&self) -> CacheDB {
-    Self::make_db(
+    // (Ende only.) Versioned by the type checker's sources too.
+    Self::make_db_with_version(
       &self.type_checking_cache_db,
       &TYPE_CHECK_CACHE_DB,
       self
@@ -111,6 +122,7 @@ impl Caches {
         .get_or_create()
         .ok()
         .map(|dir| dir.type_checking_cache_db_file_path()),
+      TYPE_CHECK_CACHE_VERSION.as_str(),
     )
   }
 
