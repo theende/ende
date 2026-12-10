@@ -7,6 +7,7 @@ import {
   op_bootstrap_user_agent,
 } from "ext:core/ops";
 import {
+  assertGlobalReceiver,
   readonlyGlobalAttribute,
   windowSelfDescriptor,
 } from "ext:runtime/98_global_scope_shared.js";
@@ -236,11 +237,32 @@ ObjectDefineProperty(NavigatorPrototype, SymbolToStringTag, {
   configurable: true,
 });
 
+// (Ende only.) Window's `name`, a Web IDL attribute of the global object. It
+// only stores the string: Ende has no browsing context to name. Empty string
+// matches what browsers do for a new window.
+let windowName = "";
+const windowNameDescriptor = {
+  __proto__: null,
+  ...ObjectGetOwnPropertyDescriptor({
+    get name() {
+      assertGlobalReceiver(this);
+      return windowName;
+    },
+    set name(value) {
+      assertGlobalReceiver(this);
+      const prefix = "Failed to set 'name' on 'Window'";
+      webidl.requiredArguments(arguments.length, 1, prefix);
+      windowName = webidl.converters.DOMString(value, prefix, "Value");
+    },
+  }, "name"),
+};
+
 const mainRuntimeGlobalProperties = {
   Location: location.locationConstructorDescriptor,
   location: location.locationDescriptor,
   Window: globalInterfaces.windowConstructorDescriptor,
   self: windowSelfDescriptor,
+  name: windowNameDescriptor,
   Navigator: core.propNonEnumerable(Navigator),
   navigator: readonlyGlobalAttribute("navigator", () => navigator),
   NavigatorUAData: core.propNonEnumerable(NavigatorUAData),

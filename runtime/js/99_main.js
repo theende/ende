@@ -117,6 +117,7 @@ const {
 import {
   readonlyGlobalAttribute,
   registerCryptoBrand,
+  replaceableGlobalAttribute,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,
 } from "ext:runtime/98_global_scope_shared.js";
@@ -1163,10 +1164,6 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
     // global `undefined` is non-configurable on `globalThis`.
     core.defineGlobalProperties(globalThis, mainRuntimeGlobalProperties);
     ObjectDefineProperties(globalThis, {
-      // TODO(bartlomieju): in the future we might want to change the
-      // behavior of setting `name` to actually update the process name.
-      // Empty string matches what browsers do.
-      name: core.propWritable(""),
       close: core.propWritable(windowClose),
       closed: readonlyGlobalAttribute("closed", () => windowIsClosing),
     });
@@ -1266,7 +1263,10 @@ function bootstrapWorkerRuntime(
 
     ObjectDefineProperties(globalThis, workerRuntimeGlobalProperties);
     ObjectDefineProperties(globalThis, {
-      name: core.propWritable(name),
+      // (Ende only.) DedicatedWorkerGlobalScope's [Replaceable] `name`, the
+      // Worker's `name` option. DedicatedWorkerGlobalScope is [Global], so
+      // its members are on the global object itself.
+      name: replaceableGlobalAttribute("name", () => name),
       // TODO(bartlomieju): should be readonly?
       close: core.propNonEnumerable(workerClose),
       postMessage: core.propWritable(postMessage),

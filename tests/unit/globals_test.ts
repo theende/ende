@@ -120,6 +120,7 @@ const windowGetters = [
   "crypto",
   "localStorage",
   "location",
+  "name",
   "navigator",
   "performance",
   "sessionStorage",
@@ -137,6 +138,7 @@ Deno.test(async function globalGettersCheckReceiverInWorker() {
     "caches",
     "crypto",
     "location",
+    "name",
     "navigator",
     "performance",
   ];
@@ -173,6 +175,7 @@ Deno.test(function globalAttributeAccessorsAreNamed() {
       "closed",
       "crypto",
       "location",
+      "name",
       "navigator",
       "onload",
       "performance",
@@ -183,6 +186,7 @@ Deno.test(function globalAttributeAccessorsAreNamed() {
       closed: ["get closed", null],
       crypto: ["get crypto", null],
       location: ["get location", "set location"],
+      name: ["get name", "set name"],
       navigator: ["get navigator", null],
       onload: ["get onload", "set onload"],
       performance: ["get performance", "set performance"],
@@ -209,6 +213,7 @@ Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
       "caches",
       "crypto",
       "location",
+      "name",
       "navigator",
       "onmessage",
       "performance",
@@ -225,6 +230,7 @@ Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
     caches: ["get caches", null],
     crypto: ["get crypto", null],
     location: ["get location", null],
+    name: ["get name", "set name"],
     navigator: ["get navigator", null],
     onmessage: ["get onmessage", "set onmessage"],
     performance: ["get performance", "set performance"],
@@ -649,6 +655,95 @@ Deno.test(function windowNameIsDefined() {
   assertEquals(name, "foobar");
   name = "";
   assertEquals(name, "");
+});
+
+// (Ende only.) Window's `name` is a Web IDL attribute of the global object: an
+// accessor pair that converts the assigned value to a DOMString.
+Deno.test(function windowNameIsDOMStringAttribute() {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, "name")!;
+  assertEquals(
+    [desc.get?.name, desc.set?.name, desc.enumerable, desc.configurable],
+    ["get name", "set name", true, true],
+  );
+  try {
+    name = 1 as unknown as string;
+    assertEquals(name, "1");
+    name = { toString: () => "object" } as unknown as string;
+    assertEquals(name, "object");
+    assertThrows(() => {
+      name = Symbol() as unknown as string;
+    }, TypeError);
+    assertEquals(name, "object");
+    desc.set!.call(undefined, null);
+    assertEquals(name, "null");
+    assertThrows(() => Reflect.apply(desc.set!, globalThis, []), TypeError);
+    assertThrows(() => desc.set!.call({}, "foreign"), TypeError);
+    assertEquals(name, "null");
+  } finally {
+    name = "";
+  }
+});
+
+// (Ende only.) In a worker, `name` is a [Replaceable] readonly attribute of
+// DedicatedWorkerGlobalScope. That interface is [Global], so the attribute is
+// on the global object itself, not on a prototype. It returns the `name`
+// option of the Worker, and assigning to it replaces it with an own data
+// property.
+function dedicatedWorkerName() {
+  // deno-lint-ignore no-explicit-any
+  const global = globalThis as any;
+  const desc = Object.getOwnPropertyDescriptor(globalThis, "name")!;
+  const before = {
+    onPrototypes: [
+      global.DedicatedWorkerGlobalScope.prototype,
+      global.WorkerGlobalScope.prototype,
+    ].some((proto) => Object.hasOwn(proto, "name")),
+    accessors: [
+      desc.get?.name,
+      desc.set?.name,
+      desc.enumerable,
+      desc.configurable,
+    ],
+    name: global.name,
+  };
+  global.name = 1;
+  return { before, after: Object.getOwnPropertyDescriptor(globalThis, "name") };
+}
+
+async function runDedicatedWorkerName(options: WorkerOptions) {
+  const source = `${dedicatedWorkerName.toString()}
+    postMessage(dedicatedWorkerName());`;
+  const worker = new Worker(
+    `data:application/javascript,${encodeURIComponent(source)}`,
+    { type: "module", ...options },
+  );
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  worker.onmessage = (e) => resolve(e.data);
+  const result = await promise;
+  worker.terminate();
+  return result;
+}
+
+function expectedDedicatedWorkerName(name: string) {
+  return {
+    before: {
+      onPrototypes: false,
+      accessors: ["get name", "set name", true, true],
+      name,
+    },
+    after: { value: 1, writable: true, enumerable: true, configurable: true },
+  };
+}
+
+Deno.test(async function dedicatedWorkerNameIsReplaceableAttribute() {
+  assertEquals(
+    await runDedicatedWorkerName({ name: "named worker" }),
+    expectedDedicatedWorkerName("named worker"),
+  );
+  assertEquals(
+    await runDedicatedWorkerName({}),
+    expectedDedicatedWorkerName(""),
+  );
 });
 
 Deno.test(async function promiseWithResolvers() {

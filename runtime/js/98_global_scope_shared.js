@@ -614,6 +614,7 @@ export {
   assertGlobalReceiver,
   readonlyGlobalAttribute,
   registerCryptoBrand,
+  replaceableGlobalAttribute,
   unstableForWindowOrWorkerGlobalScope,
   windowOrWorkerGlobalScope,
   windowSelfDescriptor,
