@@ -9,6 +9,7 @@ const {
   FunctionPrototypeCall,
   JSONParse,
   ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
   ObjectKeys,
   ObjectPrototypeIsPrototypeOf,
   ObjectSetPrototypeOf,
@@ -754,20 +755,24 @@ const RequestPrototype = Request.prototype;
 markNotSerializable(RequestPrototype);
 mixinBody(RequestPrototype, requestBody, requestMimeType, isRequest);
 const requestJson = RequestPrototype.json;
+// (Ende only.) A method, not a function, so that, like a Web IDL operation, it
+// isn't a constructor.
 ObjectDefineProperty(RequestPrototype, "json", {
   __proto__: null,
-  value: function json() {
-    try {
-      webidl.assertBranded(this, RequestPrototype);
-      const text = toInnerRequest(this).consumeTextBody?.();
-      if (text !== null && text !== undefined) {
-        return PromiseResolve(JSONParse(text));
+  ...ObjectGetOwnPropertyDescriptor({
+    json() {
+      try {
+        webidl.assertBranded(this, RequestPrototype);
+        const text = toInnerRequest(this).consumeTextBody?.();
+        if (text !== null && text !== undefined) {
+          return PromiseResolve(JSONParse(text));
+        }
+      } catch (error) {
+        return PromiseReject(error);
       }
-    } catch (error) {
-      return PromiseReject(error);
-    }
-    return FunctionPrototypeCall(requestJson, this);
-  },
+      return FunctionPrototypeCall(requestJson, this);
+    },
+  }, "json"),
   writable: true,
   configurable: true,
   enumerable: true,

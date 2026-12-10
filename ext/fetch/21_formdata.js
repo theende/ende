@@ -280,7 +280,13 @@ class FormData {
   }
 }
 
-webidl.mixinPairIterable("FormData", FormData, entryList, "name", "value");
+webidl.mixinPairIterable(
+  "FormData",
+  FormData,
+  (formData) => formData[entryList],
+  "name",
+  "value",
+);
 
 webidl.configureInterface(FormData);
 const FormDataPrototype = FormData.prototype;

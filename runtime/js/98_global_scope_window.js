@@ -12,6 +12,7 @@ import {
 } from "ext:runtime/98_global_scope_shared.js";
 const {
   ObjectDefineProperties,
+  ObjectGetOwnPropertyDescriptor,
   ObjectPrototypeIsPrototypeOf,
   SymbolFor,
   StringPrototypeToUpperCase,
@@ -132,80 +133,98 @@ const platform = memoizeLazy(() =>
   getNavigatorPlatform(core.build.arch, core.build.os)
 );
 
+// (Ende only.) Like Web IDL attribute accessors, the getters are named
+// "get <name>".
 ObjectDefineProperties(Navigator.prototype, {
   gpu: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get gpu() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        const webgpu = loadWebGPU();
+        webgpu.initGPU();
+        return webgpu.gpu;
+      },
+    }, "gpu"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      const webgpu = loadWebGPU();
-      webgpu.initGPU();
-      return webgpu.gpu;
-    },
   },
   hardwareConcurrency: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get hardwareConcurrency() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return numCpus();
+      },
+    }, "hardwareConcurrency"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return numCpus();
-    },
   },
   userAgent: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get userAgent() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return userAgent();
+      },
+    }, "userAgent"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return userAgent();
-    },
   },
   language: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get language() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return language();
+      },
+    }, "language"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return language();
-    },
   },
   languages: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get languages() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return [language()];
+      },
+    }, "languages"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return [language()];
-    },
   },
   locks: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get locks() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return loadLocks().locks;
+      },
+    }, "locks"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return loadLocks().locks;
-    },
   },
   platform: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get platform() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return platform();
+      },
+    }, "platform"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return platform();
-    },
   },
   userAgentData: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get userAgentData() {
+        webidl.assertBranded(this, NavigatorPrototype);
+        return navigatorUAData;
+      },
+    }, "userAgentData"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, NavigatorPrototype);
-      return navigatorUAData;
-    },
   },
 });
 const NavigatorPrototype = Navigator.prototype;

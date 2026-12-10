@@ -116,80 +116,98 @@ class WorkerNavigator {
 
 const workerNavigator = webidl.createBranded(WorkerNavigator);
 
+// (Ende only.) Like Web IDL attribute accessors, the getters are named
+// "get <name>".
 ObjectDefineProperties(WorkerNavigator.prototype, {
   gpu: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get gpu() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        const webgpu = loadWebGPU();
+        webgpu.initGPU();
+        return webgpu.gpu;
+      },
+    }, "gpu"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      const webgpu = loadWebGPU();
-      webgpu.initGPU();
-      return webgpu.gpu;
-    },
   },
   hardwareConcurrency: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get hardwareConcurrency() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return numCpus();
+      },
+    }, "hardwareConcurrency"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return numCpus();
-    },
   },
   userAgent: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get userAgent() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return userAgent();
+      },
+    }, "userAgent"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return userAgent();
-    },
   },
   language: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get language() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return language();
+      },
+    }, "language"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return language();
-    },
   },
   languages: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get languages() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return [language()];
+      },
+    }, "languages"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return [language()];
-    },
   },
   locks: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get locks() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return loadLocks().locks;
+      },
+    }, "locks"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return loadLocks().locks;
-    },
   },
   platform: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get platform() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return platform();
+      },
+    }, "platform"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return platform();
-    },
   },
   userAgentData: {
     __proto__: null,
+    ...ObjectGetOwnPropertyDescriptor({
+      get userAgentData() {
+        webidl.assertBranded(this, WorkerNavigatorPrototype);
+        return navigatorUAData;
+      },
+    }, "userAgentData"),
     configurable: true,
     enumerable: true,
-    get() {
-      webidl.assertBranded(this, WorkerNavigatorPrototype);
-      return navigatorUAData;
-    },
   },
 });
 const WorkerNavigatorPrototype = WorkerNavigator.prototype;

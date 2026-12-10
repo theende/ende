@@ -27,6 +27,7 @@ const {
   FunctionPrototypeCall,
   ObjectAssign,
   ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
   ObjectPrototypeIsPrototypeOf,
   SafeArrayIterator,
   StringPrototypeSlice,
@@ -259,25 +260,27 @@ const UUID_BATCH_SIZE = 128;
 let uuidBatchData;
 let uuidBatch = UUID_BATCH_SIZE;
 
-function randomUUID() {
-  if (this !== cryptoSingleton || usesSeededRng) {
-    return FunctionPrototypeCall(cppgcRandomUUID, this);
-  }
-  if (uuidBatch === UUID_BATCH_SIZE) {
-    uuidBatchData = op_crypto_random_uuid_batch();
-    uuidBatch = 0;
-  }
-  const start = uuidBatch++ * UUID_STRING_BYTES;
-  return StringPrototypeSlice(
-    uuidBatchData,
-    start,
-    start + UUID_STRING_BYTES,
-  );
-}
-
+// (Ende only.) A method, not a function, so that, like a Web IDL operation, it
+// isn't a constructor.
 ObjectDefineProperty(CryptoPrototype, "randomUUID", {
   __proto__: null,
-  value: randomUUID,
+  ...ObjectGetOwnPropertyDescriptor({
+    randomUUID() {
+      if (this !== cryptoSingleton || usesSeededRng) {
+        return FunctionPrototypeCall(cppgcRandomUUID, this);
+      }
+      if (uuidBatch === UUID_BATCH_SIZE) {
+        uuidBatchData = op_crypto_random_uuid_batch();
+        uuidBatch = 0;
+      }
+      const start = uuidBatch++ * UUID_STRING_BYTES;
+      return StringPrototypeSlice(
+        uuidBatchData,
+        start,
+        start + UUID_STRING_BYTES,
+      );
+    },
+  }, "randomUUID"),
   writable: true,
   enumerable: true,
   configurable: true,

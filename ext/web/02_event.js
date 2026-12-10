@@ -312,22 +312,6 @@ class Event {
     return ArrayPrototypeMap(composedPath, (p) => p.item);
   }
 
-  get NONE() {
-    return Event.NONE;
-  }
-
-  get CAPTURING_PHASE() {
-    return Event.CAPTURING_PHASE;
-  }
-
-  get AT_TARGET() {
-    return Event.AT_TARGET;
-  }
-
-  get BUBBLING_PHASE() {
-    return Event.BUBBLING_PHASE;
-  }
-
   get eventPhase() {
     return this[_attributes].eventPhase;
   }
@@ -383,45 +367,20 @@ class Event {
     return this[_attributes].composed;
   }
 
-  get initialized() {
-    return true;
-  }
-
   get timeStamp() {
     return this[_attributes].timeStamp;
   }
 }
 
-ObjectDefineProperty(Event, "NONE", {
-  __proto__: null,
-  value: 0,
-  writable: false,
-  enumerable: true,
-  configurable: false,
-});
-
-ObjectDefineProperty(Event, "CAPTURING_PHASE", {
-  __proto__: null,
-  value: 1,
-  writable: false,
-  enumerable: true,
-  configurable: false,
-});
-
-ObjectDefineProperty(Event, "AT_TARGET", {
-  __proto__: null,
-  value: 2,
-  writable: false,
-  enumerable: true,
-  configurable: false,
-});
-
-ObjectDefineProperty(Event, "BUBBLING_PHASE", {
-  __proto__: null,
-  value: 3,
-  writable: false,
-  enumerable: true,
-  configurable: false,
+// (Ende only.) As Web IDL specifies, the attributes and operations are
+// enumerable, and the constants are data properties of both Event and
+// Event.prototype.
+webidl.configureInterface(Event);
+webidl.defineConstants(Event, {
+  NONE: 0,
+  CAPTURING_PHASE: 1,
+  AT_TARGET: 2,
+  BUBBLING_PHASE: 3,
 });
 
 const EventPrototype = Event.prototype;
@@ -468,8 +427,6 @@ const EVENT_PROPS = [
   "timeStamp",
   "type",
 ];
-
-defineEnumerableProps(Event, EVENT_PROPS);
 
 // This is currently the only node type we are using, so instead of implementing
 // the whole of the Node interface at the moment, this just gives us the one
@@ -1296,6 +1253,8 @@ class CloseEvent extends Event {
   }
 }
 
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(CloseEvent);
 const CloseEventPrototype = CloseEvent.prototype;
 ObjectDefineProperty(CloseEventPrototype, SymbolToStringTag, {
   __proto__: null,
@@ -1460,6 +1419,8 @@ class MessageEvent extends Event {
   }
 }
 
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(MessageEvent);
 const MessageEventPrototype = MessageEvent.prototype;
 ObjectDefineProperty(MessageEventPrototype, SymbolToStringTag, {
   __proto__: null,

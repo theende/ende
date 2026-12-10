@@ -853,47 +853,51 @@ function blobFromObjectUrl(url) {
   return blob;
 }
 
-/**
- * @param {Blob} blob
- * @returns {string}
- */
-function createObjectURL(blob) {
-  const prefix = "Failed to execute 'createObjectURL' on 'URL'";
-  webidl.requiredArguments(arguments.length, 1, prefix);
-  if (!isBlob(blob)) {
-    // Node.js throws ERR_INVALID_ARG_TYPE for non-Blob arguments; preserve
-    // that `code` while still throwing a TypeError as the web platform does.
-    const err = new TypeError(
-      `${prefix}: The "blob" argument must be an instance of Blob`,
-    );
-    err.code = "ERR_INVALID_ARG_TYPE";
-    throw err;
-  }
-  blob = webidl.converters["Blob"](blob, prefix, "Argument 1");
+// (Ende only.) Methods, not functions, so that, like Web IDL operations, they
+// aren't constructors.
+const objectURLMethods = {
+  /**
+   * @param {Blob} blob
+   * @returns {string}
+   */
+  createObjectURL(blob) {
+    const prefix = "Failed to execute 'createObjectURL' on 'URL'";
+    webidl.requiredArguments(arguments.length, 1, prefix);
+    if (!isBlob(blob)) {
+      // Node.js throws ERR_INVALID_ARG_TYPE for non-Blob arguments; preserve
+      // that `code` while still throwing a TypeError as the web platform does.
+      const err = new TypeError(
+        `${prefix}: The "blob" argument must be an instance of Blob`,
+      );
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    blob = webidl.converters["Blob"](blob, prefix, "Argument 1");
 
-  return op_blob_create_object_url(blob.type, getParts(blob));
-}
+    return op_blob_create_object_url(blob.type, getParts(blob));
+  },
 
-/**
- * @param {string} url
- * @returns {void}
- */
-function revokeObjectURL(url) {
-  const prefix = "Failed to execute 'revokeObjectURL' on 'URL'";
-  if (arguments.length < 1) {
-    const err = new TypeError(
-      `${prefix}: 1 argument required, but only 0 present`,
-    );
-    err.code = "ERR_MISSING_ARGS";
-    throw err;
-  }
-  url = webidl.converters["DOMString"](url, prefix, "Argument 1");
+  /**
+   * @param {string} url
+   * @returns {void}
+   */
+  revokeObjectURL(url) {
+    const prefix = "Failed to execute 'revokeObjectURL' on 'URL'";
+    if (arguments.length < 1) {
+      const err = new TypeError(
+        `${prefix}: 1 argument required, but only 0 present`,
+      );
+      err.code = "ERR_MISSING_ARGS";
+      throw err;
+    }
+    url = webidl.converters["DOMString"](url, prefix, "Argument 1");
 
-  op_blob_revoke_object_url(url);
-}
+    op_blob_revoke_object_url(url);
+  },
+};
 
-URL.createObjectURL = createObjectURL;
-URL.revokeObjectURL = revokeObjectURL;
+URL.createObjectURL = objectURLMethods.createObjectURL;
+URL.revokeObjectURL = objectURLMethods.revokeObjectURL;
 
 function isBlob(obj) {
   return ObjectPrototypeIsPrototypeOf(BlobPrototype, obj);

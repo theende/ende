@@ -35,7 +35,6 @@ const {
   decodeURIComponent,
   Error,
   ErrorPrototypeToString,
-  ObjectDefineProperties,
   ObjectPrototypeIsPrototypeOf,
   PromisePrototypeCatch,
   PromisePrototypeThen,
@@ -589,23 +588,6 @@ class WebSocket extends EventTarget {
     return this[_readyState];
   }
 
-  get CONNECTING() {
-    webidl.assertBranded(this, WebSocketPrototype);
-    return CONNECTING;
-  }
-  get OPEN() {
-    webidl.assertBranded(this, WebSocketPrototype);
-    return OPEN;
-  }
-  get CLOSING() {
-    webidl.assertBranded(this, WebSocketPrototype);
-    return CLOSING;
-  }
-  get CLOSED() {
-    webidl.assertBranded(this, WebSocketPrototype);
-    return CLOSED;
-  }
-
   get extensions() {
     webidl.assertBranded(this, WebSocketPrototype);
     return this[_extensions];
@@ -1023,24 +1005,9 @@ class WebSocket extends EventTarget {
   }
 }
 
-ObjectDefineProperties(WebSocket, {
-  CONNECTING: {
-    __proto__: null,
-    value: 0,
-  },
-  OPEN: {
-    __proto__: null,
-    value: 1,
-  },
-  CLOSING: {
-    __proto__: null,
-    value: 2,
-  },
-  CLOSED: {
-    __proto__: null,
-    value: 3,
-  },
-});
+// (Ende only.) As Web IDL specifies, the constants are data properties of
+// both WebSocket and WebSocket.prototype.
+webidl.defineConstants(WebSocket, { CONNECTING, OPEN, CLOSING, CLOSED });
 
 defineEventHandler(WebSocket.prototype, "message");
 defineEventHandler(WebSocket.prototype, "error");

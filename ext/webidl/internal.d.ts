@@ -568,7 +568,7 @@ declare module "ext:ende_webidl/00_webidl.js" {
   function mixinPairIterable(
     name: string,
     prototype: any,
-    dataSymbol: symbol,
+    getPairs: (object: any) => any[],
     keyKey: string | number | symbol,
     valueKey: string | number | symbol,
   ): void;

@@ -224,6 +224,9 @@ class BroadcastChannel extends EventTarget {
 
 defineEventHandler(BroadcastChannel.prototype, "message");
 defineEventHandler(BroadcastChannel.prototype, "messageerror");
+// (Ende only.) Its attributes and operations are enumerable, as Web IDL
+// specifies.
+webidl.configureInterface(BroadcastChannel);
 const BroadcastChannelPrototype = BroadcastChannel.prototype;
 ObjectDefineProperty(BroadcastChannelPrototype, SymbolToStringTag, {
   __proto__: null,

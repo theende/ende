@@ -200,6 +200,9 @@ class NavigatorUAData {
     );
   }
 }
+// (Ende only.) Its attributes and operations are enumerable, as Web IDL
+// specifies.
+webidl.configureInterface(NavigatorUAData);
 const NavigatorUADataPrototype = NavigatorUAData.prototype;
 ObjectDefineProperty(NavigatorUADataPrototype, SymbolToStringTag, {
   __proto__: null,

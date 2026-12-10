@@ -102,6 +102,8 @@ class GPUError {
     );
   }
 }
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(GPUError);
 const GPUErrorPrototype = GPUError.prototype;
 
 class GPUValidationError extends GPUError {
@@ -164,6 +166,8 @@ class GPUPipelineError extends DOMException {
     data.reason = this.#reason;
   }
 }
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(GPUPipelineError);
 const GPUPipelineErrorPrototype = GPUPipelineError.prototype;
 
 // Registered as a cloneable resource by ext:ende_web/13_message_port.js, so a
@@ -202,6 +206,8 @@ class GPUUncapturedErrorEvent extends Event {
     return this.#error;
   }
 }
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(GPUUncapturedErrorEvent);
 const GPUUncapturedErrorEventPrototype = GPUUncapturedErrorEvent.prototype;
 
 const GPUPrototype = GPU.prototype;

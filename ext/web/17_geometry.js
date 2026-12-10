@@ -16,6 +16,7 @@ const {
 } = core.ops;
 const {
   ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
   ObjectPrototypeIsPrototypeOf,
   ReflectApply,
   SymbolFor,
@@ -229,13 +230,17 @@ function deserializeGeometry(data) {
   throw new TypeError(`Unknown geometry type: ${type}`);
 }
 
+// (Ende only.) The operations are methods, not functions, so that, like Web
+// IDL operations, they aren't constructors.
 if (op_geometry_get_enable_css_parser_features()) {
   // https://drafts.csswg.org/geometry/#dommatrixreadonly-stringification-behavior
   ObjectDefineProperty(DOMMatrixReadOnlyPrototype, "toString", {
     __proto__: null,
-    value: function toString() {
-      return op_geometry_matrix_to_string(this);
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      toString() {
+        return op_geometry_matrix_to_string(this);
+      },
+    }, "toString"),
     writable: true,
     enumerable: true,
     configurable: true,
@@ -244,12 +249,14 @@ if (op_geometry_get_enable_css_parser_features()) {
   // https://drafts.csswg.org/geometry/#dom-dommatrix-setmatrixvalue
   ObjectDefineProperty(DOMMatrixPrototype, "setMatrixValue", {
     __proto__: null,
-    value: function setMatrixValue(transformList) {
-      const prefix = "Failed to execute 'setMatrixValue' on 'DOMMatrix'";
-      webidl.requiredArguments(arguments.length, 1, prefix);
-      op_geometry_matrix_set_matrix_value(this, transformList);
-      return this;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      setMatrixValue(transformList) {
+        const prefix = "Failed to execute 'setMatrixValue' on 'DOMMatrix'";
+        webidl.requiredArguments(arguments.length, 1, prefix);
+        op_geometry_matrix_set_matrix_value(this, transformList);
+        return this;
+      },
+    }, "setMatrixValue"),
     writable: true,
     enumerable: true,
     configurable: true,

@@ -10,7 +10,6 @@ const {
   Number,
   NumberIsFinite,
   NumberIsNaN,
-  ObjectDefineProperties,
   ObjectPrototypeIsPrototypeOf,
   StringPrototypeEndsWith,
   StringPrototypeIncludes,
@@ -19,8 +18,6 @@ const {
   StringPrototypeStartsWith,
   StringPrototypeToLowerCase,
   SymbolFor,
-  ObjectDefineProperty,
-  SymbolToStringTag,
 } = primordials;
 
 const webidl = core.loadExtScript("ext:ende_webidl/00_webidl.js");
@@ -165,19 +162,6 @@ class EventSource extends EventTarget {
   get readyState() {
     webidl.assertBranded(this, EventSourcePrototype);
     return this.#readyState;
-  }
-
-  get CONNECTING() {
-    webidl.assertBranded(this, EventSourcePrototype);
-    return CONNECTING;
-  }
-  get OPEN() {
-    webidl.assertBranded(this, EventSourcePrototype);
-    return OPEN;
-  }
-  get CLOSED() {
-    webidl.assertBranded(this, EventSourcePrototype);
-    return CLOSED;
   }
 
   /** @type {string} */
@@ -418,28 +402,12 @@ class EventSource extends EventTarget {
 }
 
 const EventSourcePrototype = EventSource.prototype;
-ObjectDefineProperty(EventSourcePrototype, SymbolToStringTag, {
-  __proto__: null,
-  value: "EventSource",
-  writable: false,
-  enumerable: false,
-  configurable: true,
-});
 
-ObjectDefineProperties(EventSource, {
-  CONNECTING: {
-    __proto__: null,
-    value: 0,
-  },
-  OPEN: {
-    __proto__: null,
-    value: 1,
-  },
-  CLOSED: {
-    __proto__: null,
-    value: 2,
-  },
-});
+// (Ende only.) As Web IDL specifies, the attributes and operations are
+// enumerable, and the constants are data properties of both EventSource and
+// EventSource.prototype.
+webidl.configureInterface(EventSource);
+webidl.defineConstants(EventSource, { CONNECTING, OPEN, CLOSED });
 
 defineEventHandler(EventSource.prototype, "open");
 defineEventHandler(EventSource.prototype, "message");

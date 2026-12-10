@@ -35,166 +35,216 @@ class Location {
     const url = new URL(href);
     url.username = "";
     url.password = "";
+    // [LegacyUnforgeable] members: own, non-configurable properties of the
+    // instance. (Ende only.) Like Web IDL members, the getters and setters are
+    // named "get <name>" and "set <name>", and the operations are methods, so
+    // they aren't constructors.
     ObjectDefineProperties(this, {
       hash: {
         __proto__: null,
-        get() {
-          return url.hash;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.hash"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get hash() {
+            return url.hash;
+          },
+          set hash(_value) {
+            throw new DOMException(
+              `Cannot set "location.hash"`,
+              "NotSupportedError",
+            );
+          },
+        }, "hash"),
         enumerable: true,
+        configurable: false,
       },
       host: {
         __proto__: null,
-        get() {
-          return url.host;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.host"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get host() {
+            return url.host;
+          },
+          set host(_value) {
+            throw new DOMException(
+              `Cannot set "location.host"`,
+              "NotSupportedError",
+            );
+          },
+        }, "host"),
         enumerable: true,
+        configurable: false,
       },
       hostname: {
         __proto__: null,
-        get() {
-          return url.hostname;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.hostname"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get hostname() {
+            return url.hostname;
+          },
+          set hostname(_value) {
+            throw new DOMException(
+              `Cannot set "location.hostname"`,
+              "NotSupportedError",
+            );
+          },
+        }, "hostname"),
         enumerable: true,
+        configurable: false,
       },
       href: {
         __proto__: null,
-        get() {
-          return url.href;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.href"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get href() {
+            return url.href;
+          },
+          set href(_value) {
+            throw new DOMException(
+              `Cannot set "location.href"`,
+              "NotSupportedError",
+            );
+          },
+        }, "href"),
         enumerable: true,
+        configurable: false,
       },
       origin: {
         __proto__: null,
-        get() {
-          return url.origin;
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get origin() {
+            return url.origin;
+          },
+        }, "origin"),
         enumerable: true,
+        configurable: false,
       },
       pathname: {
         __proto__: null,
-        get() {
-          return url.pathname;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.pathname"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get pathname() {
+            return url.pathname;
+          },
+          set pathname(_value) {
+            throw new DOMException(
+              `Cannot set "location.pathname"`,
+              "NotSupportedError",
+            );
+          },
+        }, "pathname"),
         enumerable: true,
+        configurable: false,
       },
       port: {
         __proto__: null,
-        get() {
-          return url.port;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.port"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get port() {
+            return url.port;
+          },
+          set port(_value) {
+            throw new DOMException(
+              `Cannot set "location.port"`,
+              "NotSupportedError",
+            );
+          },
+        }, "port"),
         enumerable: true,
+        configurable: false,
       },
       protocol: {
         __proto__: null,
-        get() {
-          return url.protocol;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.protocol"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get protocol() {
+            return url.protocol;
+          },
+          set protocol(_value) {
+            throw new DOMException(
+              `Cannot set "location.protocol"`,
+              "NotSupportedError",
+            );
+          },
+        }, "protocol"),
         enumerable: true,
+        configurable: false,
       },
       search: {
         __proto__: null,
-        get() {
-          return url.search;
-        },
-        set() {
-          throw new DOMException(
-            `Cannot set "location.search"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get search() {
+            return url.search;
+          },
+          set search(_value) {
+            throw new DOMException(
+              `Cannot set "location.search"`,
+              "NotSupportedError",
+            );
+          },
+        }, "search"),
         enumerable: true,
+        configurable: false,
       },
       ancestorOrigins: {
         __proto__: null,
-        get() {
-          // TODO(nayeemrmn): Replace with a `DOMStringList` instance.
-          return {
-            length: 0,
-            item: () => null,
-            contains: () => false,
-          };
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          get ancestorOrigins() {
+            // TODO(nayeemrmn): Replace with a `DOMStringList` instance.
+            return {
+              length: 0,
+              item: () => null,
+              contains: () => false,
+            };
+          },
+        }, "ancestorOrigins"),
         enumerable: true,
+        configurable: false,
       },
       assign: {
         __proto__: null,
-        value: function assign() {
-          throw new DOMException(
-            `Cannot call "location.assign()"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          assign() {
+            throw new DOMException(
+              `Cannot call "location.assign()"`,
+              "NotSupportedError",
+            );
+          },
+        }, "assign"),
+        writable: false,
         enumerable: true,
+        configurable: false,
       },
       reload: {
         __proto__: null,
-        value: function reload() {
-          throw new DOMException(
-            `Cannot call "location.reload()"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          reload() {
+            throw new DOMException(
+              `Cannot call "location.reload()"`,
+              "NotSupportedError",
+            );
+          },
+        }, "reload"),
+        writable: false,
         enumerable: true,
+        configurable: false,
       },
       replace: {
         __proto__: null,
-        value: function replace() {
-          throw new DOMException(
-            `Cannot call "location.replace()"`,
-            "NotSupportedError",
-          );
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          replace() {
+            throw new DOMException(
+              `Cannot call "location.replace()"`,
+              "NotSupportedError",
+            );
+          },
+        }, "replace"),
+        writable: false,
         enumerable: true,
+        configurable: false,
       },
       toString: {
         __proto__: null,
-        value: function toString() {
-          return url.href;
-        },
+        ...ObjectGetOwnPropertyDescriptor({
+          toString() {
+            return url.href;
+          },
+        }, "toString"),
+        writable: false,
         enumerable: true,
+        configurable: false,
       },
       [SymbolFor("Deno.privateCustomInspect")]: {
         __proto__: null,
@@ -240,124 +290,146 @@ class WorkerLocation {
   }
 }
 
+// (Ende only.) Like Web IDL members, the getters are named "get <name>", and
+// toString is a method, so it isn't a constructor.
 ObjectDefineProperties(WorkerLocation.prototype, {
   hash: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.hash;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get hash() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.hash;
+      },
+    }, "hash"),
     configurable: true,
     enumerable: true,
   },
   host: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.host;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get host() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.host;
+      },
+    }, "host"),
     configurable: true,
     enumerable: true,
   },
   hostname: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.hostname;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get hostname() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.hostname;
+      },
+    }, "hostname"),
     configurable: true,
     enumerable: true,
   },
   href: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.href;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get href() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.href;
+      },
+    }, "href"),
     configurable: true,
     enumerable: true,
   },
   origin: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.origin;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get origin() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.origin;
+      },
+    }, "origin"),
     configurable: true,
     enumerable: true,
   },
   pathname: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.pathname;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get pathname() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.pathname;
+      },
+    }, "pathname"),
     configurable: true,
     enumerable: true,
   },
   port: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.port;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get port() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.port;
+      },
+    }, "port"),
     configurable: true,
     enumerable: true,
   },
   protocol: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.protocol;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get protocol() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.protocol;
+      },
+    }, "protocol"),
     configurable: true,
     enumerable: true,
   },
   search: {
     __proto__: null,
-    get() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.search;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      get search() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.search;
+      },
+    }, "search"),
     configurable: true,
     enumerable: true,
   },
   toString: {
     __proto__: null,
-    value: function toString() {
-      const url = WeakMapPrototypeGet(workerLocationUrls, this);
-      if (url == null) {
-        throw new TypeError("Illegal invocation");
-      }
-      return url.href;
-    },
+    ...ObjectGetOwnPropertyDescriptor({
+      toString() {
+        const url = WeakMapPrototypeGet(workerLocationUrls, this);
+        if (url == null) {
+          throw new TypeError("Illegal invocation");
+        }
+        return url.href;
+      },
+    }, "toString"),
     configurable: true,
     enumerable: true,
     writable: true,

@@ -563,8 +563,11 @@ pub const DESKTOP_JS: &str = r#"
   // visible but doesn't take the whole desktop runtime down with it.
   try {
     Object.defineProperties(Notification, {
+      // (Ende only.) Named "get permission", like Web IDL attribute getters.
       permission: {
-        get() { return cachedNotificationPermission; },
+        ...Object.getOwnPropertyDescriptor({
+          get permission() { return cachedNotificationPermission; },
+        }, "permission"),
         enumerable: true,
         configurable: true,
       },
@@ -756,11 +759,14 @@ pub const DESKTOP_JS: &str = r#"
       // Install as a prototype getter (as in browsers) rather than an own
       // data property, asserting the receiver is a real Navigator.
       const NavigatorPrototype = Object.getPrototypeOf(navigator);
+      // (Ende only.) Named "get clipboard", like Web IDL attribute getters.
       Object.defineProperty(NavigatorPrototype, "clipboard", {
-        get() {
-          webidl.assertBranded(this, NavigatorPrototype);
-          return clipboard;
-        },
+        ...Object.getOwnPropertyDescriptor({
+          get clipboard() {
+            webidl.assertBranded(this, NavigatorPrototype);
+            return clipboard;
+          },
+        }, "clipboard"),
         enumerable: true,
         configurable: true,
       });

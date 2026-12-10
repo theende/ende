@@ -212,12 +212,10 @@
   "idlharness.window.html?exclude=Node": {
     "expectedFailures": [
       "Event interface: attribute srcElement",
-      "Event interface: operation composedPath()",
       "Event interface: operation stopPropagation()",
       "Event interface: attribute cancelBubble",
       "Event interface: operation stopImmediatePropagation()",
       "Event interface: attribute returnValue",
-      "Event interface: operation preventDefault()",
       "Event interface: attribute defaultPrevented",
       "Event interface: operation initEvent(DOMString, optional boolean, optional boolean)",
       "CustomEvent interface: operation initCustomEvent(DOMString, optional boolean, optional boolean, optional any)",
@@ -862,12 +860,10 @@
   "idlharness.any.worker.html": {
     "expectedFailures": [
       "Event interface: attribute srcElement",
-      "Event interface: operation composedPath()",
       "Event interface: operation stopPropagation()",
       "Event interface: attribute cancelBubble",
       "Event interface: operation stopImmediatePropagation()",
       "Event interface: attribute returnValue",
-      "Event interface: operation preventDefault()",
       "Event interface: attribute defaultPrevented",
       "Event interface: operation initEvent(DOMString, optional boolean, optional boolean)",
       "Event interface: new Event(\"foo\") must have own property \"isTrusted\"",

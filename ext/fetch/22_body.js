@@ -16,6 +16,7 @@ const {
   DataViewPrototypeGetByteOffset,
   JSONParse,
   ObjectDefineProperties,
+  ObjectGetOwnPropertyDescriptor,
   ObjectPrototypeIsPrototypeOf,
   ObjectSetPrototypeOf,
   PromisePrototypeCatch,
@@ -313,55 +314,64 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     return packageData(body, type, mimeType);
   }
 
+  // (Ende only.) Like Web IDL members, the getters are named "get body" and
+  // "get bodyUsed", and the operations are methods, so they aren't
+  // constructors.
   /** @type {PropertyDescriptorMap} */
   const mixin = {
     body: {
       __proto__: null,
-      /**
-       * @returns {ReadableStream<Uint8Array> | null}
-       */
-      get() {
-        webidl.assertBranded(this, prototype);
-        const inner = getBody(this);
-        if (inner === null) {
-          return null;
-        } else {
-          return inner.stream;
-        }
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        /**
+         * @returns {ReadableStream<Uint8Array> | null}
+         */
+        get body() {
+          webidl.assertBranded(this, prototype);
+          const inner = getBody(this);
+          if (inner === null) {
+            return null;
+          } else {
+            return inner.stream;
+          }
+        },
+      }, "body"),
       configurable: true,
       enumerable: true,
     },
     bodyUsed: {
       __proto__: null,
-      /**
-       * @returns {boolean}
-       */
-      get() {
-        webidl.assertBranded(this, prototype);
-        try {
-          const inner = getBody(this);
-          if (inner !== null) {
-            return inner.consumed();
+      ...ObjectGetOwnPropertyDescriptor({
+        /**
+         * @returns {boolean}
+         */
+        get bodyUsed() {
+          webidl.assertBranded(this, prototype);
+          try {
+            const inner = getBody(this);
+            if (inner !== null) {
+              return inner.consumed();
+            }
+          } catch (error) {
+            // An object that only carries the brand fails here too, and that
+            // is an illegal invocation, not a closed request.
+            if (!isInstance(this)) throw error;
+            // Request is closed.
+            return true;
           }
-        } catch (error) {
-          // An object that only carries the brand fails here too, and that
-          // is an illegal invocation, not a closed request.
-          if (!isInstance(this)) throw error;
-          // Request is closed.
-          return true;
-        }
-        return false;
-      },
+          return false;
+        },
+      }, "bodyUsed"),
       configurable: true,
       enumerable: true,
     },
     arrayBuffer: {
       __proto__: null,
       /** @returns {Promise<ArrayBuffer>} */
-      value: function arrayBuffer() {
-        return consumeBody(this, "ArrayBuffer");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        arrayBuffer() {
+          return consumeBody(this, "ArrayBuffer");
+        },
+      }, "arrayBuffer"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -369,9 +379,11 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     blob: {
       __proto__: null,
       /** @returns {Promise<Blob>} */
-      value: function blob() {
-        return consumeBody(this, "Blob");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        blob() {
+          return consumeBody(this, "Blob");
+        },
+      }, "blob"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -379,9 +391,11 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     bytes: {
       __proto__: null,
       /** @returns {Promise<Uint8Array>} */
-      value: function bytes() {
-        return consumeBody(this, "bytes");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        bytes() {
+          return consumeBody(this, "bytes");
+        },
+      }, "bytes"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -389,9 +403,11 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     formData: {
       __proto__: null,
       /** @returns {Promise<FormData>} */
-      value: function formData() {
-        return consumeBody(this, "FormData");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        formData() {
+          return consumeBody(this, "FormData");
+        },
+      }, "formData"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -399,9 +415,11 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     json: {
       __proto__: null,
       /** @returns {Promise<any>} */
-      value: function json() {
-        return consumeBody(this, "JSON");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        json() {
+          return consumeBody(this, "JSON");
+        },
+      }, "json"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -409,9 +427,11 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     text: {
       __proto__: null,
       /** @returns {Promise<string>} */
-      value: function text() {
-        return consumeBody(this, "text");
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        text() {
+          return consumeBody(this, "text");
+        },
+      }, "text"),
       writable: true,
       configurable: true,
       enumerable: true,
@@ -419,21 +439,23 @@ function mixinBody(prototype, getBody, getMimeType, isInstance) {
     textStream: {
       __proto__: null,
       /** @returns {ReadableStream<string>} */
-      value: function textStream() {
-        webidl.assertBranded(this, prototype);
-        const inner = getBody(this);
-        if (inner !== null && inner.unusable()) {
-          throw new TypeError("Body already consumed.");
-        }
-        if (inner === null) {
-          // A null body yields an empty, already-closed stream. Per the spec
-          // this is returned as-is; no decoder is set up for it.
-          const emptyStream = new ReadableStream();
-          readableStreamClose(emptyStream);
-          return emptyStream;
-        }
-        return inner.stream.pipeThrough(new TextDecoderStream());
-      },
+      ...ObjectGetOwnPropertyDescriptor({
+        textStream() {
+          webidl.assertBranded(this, prototype);
+          const inner = getBody(this);
+          if (inner !== null && inner.unusable()) {
+            throw new TypeError("Body already consumed.");
+          }
+          if (inner === null) {
+            // A null body yields an empty, already-closed stream. Per the spec
+            // this is returned as-is; no decoder is set up for it.
+            const emptyStream = new ReadableStream();
+            readableStreamClose(emptyStream);
+            return emptyStream;
+          }
+          return inner.stream.pipeThrough(new TextDecoderStream());
+        },
+      }, "textStream"),
       writable: true,
       configurable: true,
       enumerable: true,

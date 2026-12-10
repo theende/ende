@@ -469,7 +469,13 @@ class URLSearchParams {
   }
 }
 
-webidl.mixinPairIterable("URLSearchParams", URLSearchParams, _list, 0, 1);
+webidl.mixinPairIterable(
+  "URLSearchParams",
+  URLSearchParams,
+  (params) => params[_list],
+  0,
+  1,
+);
 
 webidl.configureInterface(URLSearchParams);
 const URLSearchParamsPrototype = URLSearchParams.prototype;

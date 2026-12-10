@@ -447,6 +447,9 @@ class WebSocketStream {
     );
   }
 }
+// (Ende only.) Its attributes and operations are enumerable, as Web IDL
+// specifies.
+webidl.configureInterface(WebSocketStream);
 const WebSocketStreamPrototype = WebSocketStream.prototype;
 
 function validateCloseCodeAndReason(closeInfo) {

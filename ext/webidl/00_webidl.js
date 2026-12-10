@@ -56,6 +56,7 @@ const {
   ObjectGetOwnPropertyDescriptors,
   ObjectGetPrototypeOf,
   ObjectHasOwn,
+  ObjectKeys,
   ObjectPrototypeIsPrototypeOf,
   ObjectIs,
   ObjectSetPrototypeOf,
@@ -72,7 +73,6 @@ const {
   SafeSet,
   SetPrototypeEntries,
   SetPrototypeForEach,
-  SetPrototypeKeys,
   SetPrototypeValues,
   SetPrototypeHas,
   SetPrototypeClear,
@@ -1352,7 +1352,9 @@ const _iteratorInternal = Symbol("iterator internal");
 
 const globalIteratorPrototype = ObjectGetPrototypeOf(ArrayIteratorPrototype);
 
-function mixinPairIterable(name, prototype, dataSymbol, keyKey, valueKey) {
+// (Ende only.) `getPairs` returns the pairs of an instance, which lets an
+// interface compute them without a symbol-keyed member on its prototype.
+function mixinPairIterable(name, prototype, getPairs, keyKey, valueKey) {
   const iteratorPrototype = ObjectCreate(globalIteratorPrototype, {
     [SymbolToStringTag]: {
       __proto__: null,
@@ -1371,7 +1373,7 @@ function mixinPairIterable(name, prototype, dataSymbol, keyKey, valueKey) {
         throw err;
       }
       const { target, kind, index } = internal;
-      const values = target[dataSymbol];
+      const values = getPairs(target);
       const len = values.length;
       if (index >= len) {
         return { value: undefined, done: true };
@@ -1400,7 +1402,7 @@ function mixinPairIterable(name, prototype, dataSymbol, keyKey, valueKey) {
       const label = `${name} Iterator`;
       if (!internal) return `${label} {}`;
       const { target, kind, index } = internal;
-      const values = target[dataSymbol];
+      const values = getPairs(target);
       const remaining = ArrayPrototypeSlice(values, index);
       const items = ArrayPrototypeMap(remaining, (pair) => {
         if (kind === "key") return inspect(pair[keyKey], inspectOptions);
@@ -1468,7 +1470,7 @@ function mixinPairIterable(name, prototype, dataSymbol, keyKey, valueKey) {
       // `globalThis`, and Node's test suite asserts the callback's `this`
       // is `undefined` when no `thisArg` is given.
       idlCallback = FunctionPrototypeBind(idlCallback, thisArg);
-      const pairs = this[dataSymbol];
+      const pairs = getPairs(this);
       for (let i = 0; i < pairs.length; i++) {
         const entry = pairs[i];
         idlCallback(entry[valueKey], entry[keyKey], this);
@@ -1528,6 +1530,24 @@ function configureInterface(interface_) {
   });
 }
 
+// (Ende only.) Defines Web IDL constants: non-writable, enumerable,
+// non-configurable data properties of both the interface object and its
+// prototype.
+function defineConstants(interface_, constants) {
+  const names = ObjectKeys(constants);
+  for (let i = 0; i < names.length; ++i) {
+    const descriptor = {
+      __proto__: null,
+      value: constants[names[i]],
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    ObjectDefineProperty(interface_, names[i], descriptor);
+    ObjectDefineProperty(interface_.prototype, names[i], descriptor);
+  }
+}
+
 function configureProperties(obj) {
   const descriptors = ObjectGetOwnPropertyDescriptors(obj);
   for (const key in descriptors) {
@@ -1561,68 +1581,83 @@ const setlikeInner = SymbolFor("setlike_set");
 
 // Ref: https://webidl.spec.whatwg.org/#es-setlike
 function setlikeObjectWrap(objPrototype, readonly) {
+  // (Ende only.) Like Web IDL members, the functions are named after their
+  // members: "get size", "entries", and so on. As Web IDL specifies, `keys`
+  // and @@iterator are the `values` function itself.
+  const methods = {
+    get size() {
+      return this[setlikeInner]().size;
+    },
+    entries() {
+      return SetPrototypeEntries(this[setlikeInner]());
+    },
+    values() {
+      return SetPrototypeValues(this[setlikeInner]());
+    },
+    forEach(callbackfn, thisArg) {
+      return SetPrototypeForEach(this[setlikeInner](), callbackfn, thisArg);
+    },
+    has(value) {
+      return SetPrototypeHas(this[setlikeInner](), value);
+    },
+    add(value) {
+      return SetPrototypeAdd(this[setlikeInner](), value);
+    },
+    delete(value) {
+      return SetPrototypeDelete(this[setlikeInner](), value);
+    },
+    clear() {
+      return SetPrototypeClear(this[setlikeInner]());
+    },
+  };
   ObjectDefineProperties(objPrototype, {
     size: {
       __proto__: null,
       configurable: true,
       enumerable: true,
-      get() {
-        return this[setlikeInner]().size;
-      },
+      get: ObjectGetOwnPropertyDescriptor(methods, "size").get,
     },
     [SymbolIterator]: {
       __proto__: null,
       configurable: true,
       enumerable: false,
       writable: true,
-      value() {
-        return this[setlikeInner]()[SymbolIterator]();
-      },
+      value: methods.values,
     },
     entries: {
       __proto__: null,
       configurable: true,
       enumerable: true,
       writable: true,
-      value() {
-        return SetPrototypeEntries(this[setlikeInner]());
-      },
+      value: methods.entries,
     },
     keys: {
       __proto__: null,
       configurable: true,
       enumerable: true,
       writable: true,
-      value() {
-        return SetPrototypeKeys(this[setlikeInner]());
-      },
+      value: methods.values,
     },
     values: {
       __proto__: null,
       configurable: true,
       enumerable: true,
       writable: true,
-      value() {
-        return SetPrototypeValues(this[setlikeInner]());
-      },
+      value: methods.values,
     },
     forEach: {
       __proto__: null,
       configurable: true,
       enumerable: true,
       writable: true,
-      value(callbackfn, thisArg) {
-        return SetPrototypeForEach(this[setlikeInner](), callbackfn, thisArg);
-      },
+      value: methods.forEach,
     },
     has: {
       __proto__: null,
       configurable: true,
       enumerable: true,
       writable: true,
-      value(value) {
-        return SetPrototypeHas(this[setlikeInner](), value);
-      },
+      value: methods.has,
     },
   });
 
@@ -1633,27 +1668,21 @@ function setlikeObjectWrap(objPrototype, readonly) {
         configurable: true,
         enumerable: true,
         writable: true,
-        value(value) {
-          return SetPrototypeAdd(this[setlikeInner](), value);
-        },
+        value: methods.add,
       },
       delete: {
         __proto__: null,
         configurable: true,
         enumerable: true,
         writable: true,
-        value(value) {
-          return SetPrototypeDelete(this[setlikeInner](), value);
-        },
+        value: methods.delete,
       },
       clear: {
         __proto__: null,
         configurable: true,
         enumerable: true,
         writable: true,
-        value() {
-          return SetPrototypeClear(this[setlikeInner]());
-        },
+        value: methods.clear,
       },
     });
   }
@@ -1695,6 +1724,7 @@ return {
   createPromiseConverter,
   createRecordConverter,
   createSequenceConverter,
+  defineConstants,
   illegalConstructor,
   invokeCallbackFunction,
   isAsyncSequence,

@@ -37,7 +37,6 @@ const {
 
 const _headerList = Symbol("header list");
 const _lowerNames = Symbol("lowercase header names");
-const _iterableHeaders = Symbol("iterable headers");
 const _iterableHeadersCache = Symbol("iterable headers cache");
 const _guard = Symbol("guard");
 const _headerListGetter = Symbol("header list getter");
@@ -224,15 +223,15 @@ function fillHeaderList(list, object, prefix, context, opts) {
   // responses just to tweak a header). The source's entries are already
   // validated byte strings, so copy them directly and skip the expensive
   // webidl `sequence<sequence<ByteString>>` conversion plus per-entry
-  // revalidation. `_iterableHeaders` yields the same combined+sorted entries
+  // revalidation. `iterableHeaders` yields the same combined+sorted entries
   // the slow path would produce, so the result is identical.
   if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, object)) {
-    // `_iterableHeaders` yields already-combined, sorted, lowercased and
+    // `iterableHeaders` yields already-combined, sorted, lowercased and
     // validated entries (one per name, except set-cookie), which is exactly the
     // shape `fillHeaderList` builds for a fresh list -- so push them straight in
     // and skip both the webidl conversion and `appendHeaderToList`'s per-entry
     // revalidation and casing dedup.
-    const entries = object[_iterableHeaders];
+    const entries = iterableHeaders(object);
     for (let i = 0; i < entries.length; ++i) {
       const entry = entries[i];
       ArrayPrototypePush(list, [entry[0], entry[1]]);
@@ -352,6 +351,72 @@ function getDecodeSplitHeader(list, name) {
 let headerTargetOf;
 let setHeaderTarget;
 
+// (Ende only.) The combined, sorted header list that Headers iterates. A
+// function, not a symbol-keyed getter on Headers.prototype, so that it isn't
+// a member of the interface.
+/**
+ * @param {Headers} headers
+ * @returns {[string, string][]}
+ */
+function iterableHeaders(headers) {
+  const list = headerListFromHeaders(headers);
+
+  if (
+    headers[_guard] === "immutable" &&
+    headers[_iterableHeadersCache] !== undefined
+  ) {
+    return headers[_iterableHeadersCache];
+  }
+
+  // The order of steps are not similar to the ones suggested by the
+  // spec but produce the same result.
+  const seenHeaders = { __proto__: null };
+  const entries = [];
+  for (let i = 0; i < list.length; ++i) {
+    const entry = list[i];
+    const name = byteLowerCase(entry[0]);
+    const value = entry[1];
+    if (value === null) throw new TypeError("Unreachable");
+    // The following if statement is not spec compliant.
+    // `set-cookie` is the only header that can not be concatenated,
+    // so must be given to the user as multiple headers.
+    // The else block of the if statement is spec compliant again.
+    if (name === "set-cookie") {
+      ArrayPrototypePush(entries, [name, value]);
+    } else {
+      // The following code has the same behaviour as getHeader()
+      // at the end of loop. But it avoids looping through the entire
+      // list to combine multiple values with same header name. It
+      // instead gradually combines them as they are found.
+      const seenHeaderIndex = seenHeaders[name];
+      if (seenHeaderIndex !== undefined) {
+        const entryValue = entries[seenHeaderIndex][1];
+        entries[seenHeaderIndex][1] = entryValue.length > 0
+          ? entryValue + "\x2C\x20" + value
+          : value;
+      } else {
+        seenHeaders[name] = entries.length; // store header index in entries array
+        ArrayPrototypePush(entries, [name, value]);
+      }
+    }
+  }
+
+  ArrayPrototypeSort(
+    entries,
+    (a, b) => {
+      const akey = a[0];
+      const bkey = b[0];
+      if (akey > bkey) return 1;
+      if (akey < bkey) return -1;
+      return 0;
+    },
+  );
+
+  headers[_iterableHeadersCache] = entries;
+
+  return entries;
+}
+
 class Headers {
   /** @type {HeaderList} */
   [_headerList] = [];
@@ -364,65 +429,6 @@ class Headers {
   #headerTarget = null;
   /** @type {"immutable" | "request" | "request-no-cors" | "response" | "none"} */
   [_guard];
-
-  get [_iterableHeaders]() {
-    const list = headerListFromHeaders(this);
-
-    if (
-      this[_guard] === "immutable" &&
-      this[_iterableHeadersCache] !== undefined
-    ) {
-      return this[_iterableHeadersCache];
-    }
-
-    // The order of steps are not similar to the ones suggested by the
-    // spec but produce the same result.
-    const seenHeaders = { __proto__: null };
-    const entries = [];
-    for (let i = 0; i < list.length; ++i) {
-      const entry = list[i];
-      const name = byteLowerCase(entry[0]);
-      const value = entry[1];
-      if (value === null) throw new TypeError("Unreachable");
-      // The following if statement is not spec compliant.
-      // `set-cookie` is the only header that can not be concatenated,
-      // so must be given to the user as multiple headers.
-      // The else block of the if statement is spec compliant again.
-      if (name === "set-cookie") {
-        ArrayPrototypePush(entries, [name, value]);
-      } else {
-        // The following code has the same behaviour as getHeader()
-        // at the end of loop. But it avoids looping through the entire
-        // list to combine multiple values with same header name. It
-        // instead gradually combines them as they are found.
-        const seenHeaderIndex = seenHeaders[name];
-        if (seenHeaderIndex !== undefined) {
-          const entryValue = entries[seenHeaderIndex][1];
-          entries[seenHeaderIndex][1] = entryValue.length > 0
-            ? entryValue + "\x2C\x20" + value
-            : value;
-        } else {
-          seenHeaders[name] = entries.length; // store header index in entries array
-          ArrayPrototypePush(entries, [name, value]);
-        }
-      }
-    }
-
-    ArrayPrototypeSort(
-      entries,
-      (a, b) => {
-        const akey = a[0];
-        const bkey = b[0];
-        if (akey > bkey) return 1;
-        if (akey < bkey) return -1;
-        return 0;
-      },
-    );
-
-    this[_iterableHeadersCache] = entries;
-
-    return entries;
-  }
 
   static {
     headerTargetOf = (headers) => headers.#headerTarget;
@@ -668,7 +674,7 @@ class Headers {
   }
 }
 
-webidl.mixinPairIterable("Headers", Headers, _iterableHeaders, 0, 1);
+webidl.mixinPairIterable("Headers", Headers, iterableHeaders, 0, 1);
 
 webidl.configureInterface(Headers);
 const HeadersPrototype = Headers.prototype;
@@ -782,7 +788,7 @@ function guardFromHeaders(headers) {
  * @returns {[string, string][]}
  */
 function headersEntries(headers) {
-  return headers[_iterableHeaders];
+  return iterableHeaders(headers);
 }
 
 return {

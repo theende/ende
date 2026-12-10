@@ -462,6 +462,9 @@ class Worker extends EventTarget {
   }
 }
 
+// (Ende only.) Its attributes and operations are enumerable, as Web IDL
+// specifies.
+webidl.configureInterface(Worker);
 const WorkerPrototype = Worker.prototype;
 ObjectDefineProperty(WorkerPrototype, SymbolToStringTag, {
   __proto__: null,
