@@ -4,26 +4,30 @@
 const doNotModify =
   "/* DO NOT MODIFY: use rebuild_async_stubs.js to regenerate */\n";
 
-// The template function we build op_async_N functions from
-function __TEMPLATE__(__ARGS_PARAM__) {
-  const id = nextPromiseId;
-  try {
-    // deno-fmt-ignore
-    const maybeResult = __OP__.call(this, __ARGS__);
-    if (maybeResult !== undefined) {
-      return PromiseResolve(maybeResult);
+// The template method we build op_async_N functions from. (Ende only.) It's a
+// method, not a function, so the stubs, which cppgc classes install as their
+// async methods, aren't constructors: Web IDL operations aren't.
+const template = {
+  __TEMPLATE__(__ARGS_PARAM__) {
+    const id = nextPromiseId;
+    try {
+      // deno-fmt-ignore
+      const maybeResult = __OP__.call(this, __ARGS__);
+      if (maybeResult !== undefined) {
+        return PromiseResolve(maybeResult);
+      }
+    } catch (err) {
+      __ERR__;
+      ErrorCaptureStackTrace(err, fn);
+      return PromiseReject(err);
     }
-  } catch (err) {
-    __ERR__;
-    ErrorCaptureStackTrace(err, __TEMPLATE__);
-    return PromiseReject(err);
-  }
-  if (isLeakTracingEnabled) {
-    submitLeakTrace(id);
-  }
-  nextPromiseId = (id + 1) & 0x7fffffff;
-  return setPromise(id);
-}
+    if (isLeakTracingEnabled) {
+      submitLeakTrace(id);
+    }
+    nextPromiseId = (id + 1) & 0x7fffffff;
+    return setPromise(id);
+  },
+};
 
 const infraJsPath = new URL("00_infra.js", import.meta.url);
 const infraJs = Deno.readTextFileSync(infraJsPath);
@@ -32,7 +36,7 @@ const infraPristine = infraJs.replaceAll(
   /\/\* BEGIN TEMPLATE ([^ ]+) \*\/.*?\/\* END TEMPLATE \*\//smg,
   "TEMPLATE-$1",
 );
-const templateString = __TEMPLATE__.toString();
+const templateString = template.__TEMPLATE__.toString();
 let asyncStubCases = "/* BEGIN TEMPLATE setUpAsyncStub */\n";
 asyncStubCases += doNotModify;
 const vars = "abcdefghijklm";
@@ -43,7 +47,7 @@ for (let i = 0; i < 10; i++) {
   }
   const name = `async_op_${i}`;
   // Replace the name and args, and add a two-space indent
-  const func = `fn = ${templateString}`
+  const func = `fn = {\n  ${templateString},\n}.${name}`
     .replaceAll(/__TEMPLATE__/g, name)
     .replaceAll(/__ARGS__/g, args)
     .replaceAll(/__ARGS_PARAM__/g, args.replace(/id(, )?/, ""))
