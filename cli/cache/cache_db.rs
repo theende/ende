@@ -287,21 +287,34 @@ impl CacheDB {
     conn.execute_batch(&sql)?;
 
     // Check the version
-    let existing_version = conn
-      .query_row(
-        "SELECT value FROM info WHERE key='CLI_VERSION' LIMIT 1",
-        [],
-        |row| row.get::<_, String>(0),
-      )
-      .optional()?
-      .unwrap_or_default();
+    let read_version = || {
+      conn
+        .query_row(
+          "SELECT value FROM info WHERE key='CLI_VERSION' LIMIT 1",
+          [],
+          |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(Option::unwrap_or_default)
+    };
 
-    // If Ende has been upgraded, run the SQL to update the version
-    if existing_version != version {
-      conn.execute_batch(config.on_version_change)?;
-      let mut stmt = conn
-        .prepare("INSERT OR REPLACE INTO info (key, value) VALUES (?1, ?2)")?;
-      stmt.execute(["CLI_VERSION", version])?;
+    // If Ende has been upgraded, run the SQL to update the version.
+    // (Ende only.) Check again inside a write transaction, so that when
+    // several processes open a new cache at once only the first clears it;
+    // otherwise a later one would delete what the others already wrote.
+    if read_version()? != version {
+      let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+      )?;
+      if read_version()? != version {
+        tx.execute_batch(config.on_version_change)?;
+        let mut stmt = tx.prepare(
+          "INSERT OR REPLACE INTO info (key, value) VALUES (?1, ?2)",
+        )?;
+        stmt.execute(["CLI_VERSION", version])?;
+      }
+      tx.commit()?;
     }
 
     // Preheat any prepared queries
@@ -422,6 +435,16 @@ fn open_connection(
     Option<&Path>,
   ) -> Result<Connection, rusqlite::Error>,
 ) -> Result<ConnectionState, AnyError> {
+  // (Ende only.) Create the parent folder before the first open, not after
+  // it fails. When SQLite can't create the file, it opens it read-only
+  // instead; if another process creates the folder and file in between, the
+  // connection ends up read-only and every write to it fails.
+  if let Some(parent) = path.and_then(Path::parent)
+    && let Err(err) = std::fs::create_dir_all(parent)
+  {
+    log::debug!("Failed creating the cache db parent dir: {:#}", err);
+  }
+
   // Success on first try? We hope that this is the case.
   let err = match open_connection_and_init(path) {
     Ok(conn) => return Ok(ConnectionState::Connected(conn)),
@@ -445,68 +468,39 @@ fn open_connection(
     return handle_failure_mode(config, err, open_connection_and_init);
   }
 
-  // ensure the parent directory exists
-  if let Some(parent) = path.parent() {
-    match std::fs::create_dir_all(parent) {
-      Ok(_) => {
-        log::debug!("Created parent directory for cache db.");
-      }
-      Err(err) => {
-        log::debug!("Failed creating the cache db parent dir: {:#}", err);
-      }
-    }
-  }
-
-  // If the failure is just transient lock contention (another process is
-  // currently operating on the database — for example recovering a WAL-mode
-  // database, which surfaces as SQLITE_BUSY_RECOVERY / error code 261), the
-  // file is not corrupt. Wait for the other process to finish by retrying with
-  // exponential backoff instead of deleting it.
-  // See https://github.com/denoland/deno/issues/27283.
-  if is_lock_contention_error(&err) {
-    match retry_open_with_backoff(path, &open_connection_and_init) {
-      Ok(conn) => return Ok(ConnectionState::Connected(conn)),
-      Err(err) => {
-        // Still locked after exhausting retries. Don't delete the file — it
-        // belongs to another process and is not corrupt — just degrade
-        // gracefully to the configured failure mode.
-        log_failure_mode(path, std::io::stderr().is_terminal(), config);
-        return handle_failure_mode(config, err, open_connection_and_init);
-      }
-    }
-  }
-
-  // There are rare times in the tests when we can't initialize a cache DB the first time, but it succeeds the second time, so
-  // we don't log these at a debug level.
-  log::trace!(
-    "Could not initialize cache database '{}', retrying... ({err:?})",
-    path.to_string_lossy(),
-  );
-
-  // Try a second time
-  let err = match open_connection_and_init(Some(path)) {
+  // (Ende only.) Retry every failure before giving up, and delete the file
+  // only when SQLite says it is corrupt. Errors such as SQLITE_BUSY come from
+  // other processes opening the same database at the same moment. Upstream
+  // Deno deleted the file when its second attempt met them: in a fresh cache
+  // folder the first open failed with SQLITE_CANTOPEN, and the retry then
+  // got SQLITE_BUSY. Deleting the file under other processes breaks their
+  // connections: the new main file shares the old one's WAL and
+  // shared-memory files, and connections on either file can lose tables
+  // ("no such table: codecache").
+  let err = match retry_open(path, err, &open_connection_and_init) {
     Ok(conn) => return Ok(ConnectionState::Connected(conn)),
     Err(err) => err,
   };
 
-  // Failed, try deleting it
   let is_tty = std::io::stderr().is_terminal();
-  log::log!(
-    if is_tty {
-      log::Level::Warn
-    } else {
-      log::Level::Trace
-    },
-    "Could not initialize cache database '{}', deleting and retrying... ({err:?})",
-    path.to_string_lossy()
-  );
+  if is_corruption_error(&err) {
+    log::log!(
+      if is_tty {
+        log::Level::Warn
+      } else {
+        log::Level::Trace
+      },
+      "Cache database '{}' is corrupt, deleting and retrying... ({err:?})",
+      path.to_string_lossy()
+    );
 
-  if std::fs::remove_file(path).is_ok() {
-    // Try a third time if we successfully deleted it
-    let res = open_connection_and_init(Some(path));
-    if let Ok(conn) = res {
-      return Ok(ConnectionState::Connected(conn));
-    };
+    if remove_database_files(path).is_ok() {
+      // Try once more if we successfully deleted it
+      let res = open_connection_and_init(Some(path));
+      if let Ok(conn) = res {
+        return Ok(ConnectionState::Connected(conn));
+      };
+    }
   }
 
   log_failure_mode(path, is_tty, config);
@@ -518,6 +512,9 @@ fn open_connection(
 /// WAL-mode database file, which surfaces as `SQLITE_BUSY_RECOVERY`). The
 /// underlying file is not corrupt and the operation should be retried rather
 /// than the file deleted.
+///
+/// (Ende only.) Also counts `SQLITE_PROTOCOL`, which SQLite documents as a
+/// race between processes setting up their WAL connections.
 fn is_lock_contention_error(err: &rusqlite::Error) -> bool {
   matches!(
     err,
@@ -526,8 +523,40 @@ fn is_lock_contention_error(err: &rusqlite::Error) -> bool {
         ffi_err.code,
         rusqlite::ErrorCode::DatabaseBusy
           | rusqlite::ErrorCode::DatabaseLocked
+          | rusqlite::ErrorCode::FileLockingProtocolFailed
       )
   )
+}
+
+/// (Ende only.) Returns whether SQLite reports the database file itself as
+/// damaged (`SQLITE_CORRUPT`, `SQLITE_NOTADB`). Only these justify deleting
+/// a cache database; another process can't cause them by using the file.
+fn is_corruption_error(err: &rusqlite::Error) -> bool {
+  matches!(
+    err,
+    rusqlite::Error::SqliteFailure(ffi_err, _)
+      if matches!(
+        ffi_err.code,
+        rusqlite::ErrorCode::DatabaseCorrupt
+          | rusqlite::ErrorCode::NotADatabase
+      )
+  )
+}
+
+/// (Ende only.) Deletes a database file along with its WAL, shared-memory
+/// and rollback journal files, so a new database never pairs with a stale
+/// WAL left by the old one.
+fn remove_database_files(path: &Path) -> std::io::Result<()> {
+  for suffix in ["", "-wal", "-shm", "-journal"] {
+    let mut companion = path.as_os_str().to_owned();
+    companion.push(suffix);
+    match std::fs::remove_file(&companion) {
+      Ok(()) => {}
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+      Err(err) => return Err(err),
+    }
+  }
+  Ok(())
 }
 
 /// Maximum number of times to retry opening a database that is busy because
@@ -538,41 +567,57 @@ const LOCK_CONTENTION_RETRIES: u32 = 7;
 const LOCK_CONTENTION_BASE_DELAY: Duration = Duration::from_millis(10);
 const LOCK_CONTENTION_MAX_DELAY: Duration = Duration::from_millis(1000);
 
-/// Retry opening the database with exponential backoff while it remains locked
-/// by another process. Returns the last error if the contention does not clear
-/// within [`LOCK_CONTENTION_RETRIES`] attempts, or immediately if a different
-/// (non-contention) error is encountered.
-fn retry_open_with_backoff(
+/// Retry opening the database after `err`. Lock contention (for example
+/// another process recovering a WAL-mode database, SQLITE_BUSY_RECOVERY) is
+/// retried with exponential backoff, up to [`LOCK_CONTENTION_RETRIES`] times;
+/// see https://github.com/denoland/deno/issues/27283. Any other error gets
+/// one immediate retry, and a second such error ends the retries. Returns
+/// the last error if the database still can't be opened.
+///
+/// (Ende only.) Upstream Deno checks for contention only after the first
+/// attempt, so contention met on the second attempt led to deleting the file.
+fn retry_open(
   path: &Path,
+  mut err: rusqlite::Error,
   open_connection_and_init: impl Fn(
     Option<&Path>,
   ) -> Result<Connection, rusqlite::Error>,
 ) -> Result<Connection, rusqlite::Error> {
   let mut delay = LOCK_CONTENTION_BASE_DELAY;
-  let mut last_err = None;
-  for attempt in 1..=LOCK_CONTENTION_RETRIES {
-    log::debug!(
-      "Cache database '{}' is locked by another process, retrying in {}ms (attempt {}/{}).",
-      path.to_string_lossy(),
-      delay.as_millis(),
-      attempt,
-      LOCK_CONTENTION_RETRIES,
-    );
-    std::thread::sleep(delay);
+  let mut attempt = 0;
+  let mut retried_other_error = false;
+  loop {
+    if is_lock_contention_error(&err) {
+      if attempt == LOCK_CONTENTION_RETRIES {
+        break;
+      }
+      attempt += 1;
+      log::debug!(
+        "Cache database '{}' is locked by another process, retrying in {}ms (attempt {}/{}).",
+        path.to_string_lossy(),
+        delay.as_millis(),
+        attempt,
+        LOCK_CONTENTION_RETRIES,
+      );
+      std::thread::sleep(delay);
+      delay = (delay * 2).min(LOCK_CONTENTION_MAX_DELAY);
+    } else if retried_other_error {
+      break;
+    } else {
+      retried_other_error = true;
+      // There are rare times in the tests when we can't initialize a cache DB the first time, but it succeeds the second time, so
+      // we don't log these at a debug level.
+      log::trace!(
+        "Could not initialize cache database '{}', retrying... ({err:?})",
+        path.to_string_lossy(),
+      );
+    }
     match open_connection_and_init(Some(path)) {
       Ok(conn) => return Ok(conn),
-      Err(err) => {
-        // If the error changed to something other than lock contention, stop
-        // retrying and surface it to the regular recovery path.
-        if !is_lock_contention_error(&err) {
-          return Err(err);
-        }
-        last_err = Some(err);
-      }
+      Err(next_err) => err = next_err,
     }
-    delay = (delay * 2).min(LOCK_CONTENTION_MAX_DELAY);
   }
-  Err(last_err.unwrap_or(rusqlite::Error::SqliteSingleThreadedMode))
+  Err(err)
 }
 
 fn log_failure_mode(path: &Path, is_tty: bool, config: &CacheDBConfiguration) {
@@ -744,6 +789,210 @@ mod tests {
     assert!(matches!(state, ConnectionState::Connected(_)));
     // Crucially, the on-disk file owned by another process is preserved.
     assert!(path.exists());
+  }
+
+  fn sqlite_error(code: std::ffi::c_int) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+  }
+
+  /// Opens `path` the way `CacheDB` does, with `TEST_DB`.
+  fn open_and_init_test_db(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(path)?;
+    CacheDB::initialize_connection(&TEST_DB, &conn, "1.0")?;
+    Ok(conn)
+  }
+
+  fn companion_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut companion = path.as_os_str().to_owned();
+    companion.push(suffix);
+    PathBuf::from(companion)
+  }
+
+  // (Ende only.) Regression test: a fresh cache folder makes the first open
+  // fail with SQLITE_CANTOPEN, and the retry then meets another process's
+  // lock (SQLITE_BUSY). That used to delete the database under the process
+  // holding it.
+  #[tokio::test]
+  async fn contention_on_retry_does_not_delete() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = TempDir::new();
+    let path = temp_dir.path().join("data").to_path_buf();
+    let other = open_and_init_test_db(&path).unwrap();
+    other
+      .execute("insert into test values ('kept')", [])
+      .unwrap();
+
+    let attempts = AtomicUsize::new(0);
+    let state = open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+      match attempts.fetch_add(1, Ordering::SeqCst) {
+        0 => Err(sqlite_error(rusqlite::ffi::SQLITE_CANTOPEN)),
+        1 | 2 => Err(sqlite_error(rusqlite::ffi::SQLITE_BUSY)),
+        _ => match maybe_path {
+          Some(path) => open_and_init_test_db(path),
+          None => Connection::open_in_memory(),
+        },
+      }
+    })
+    .unwrap();
+
+    let ConnectionState::Connected(conn) = state else {
+      panic!("expected a connection");
+    };
+    // The on-disk database, not the in-memory fallback.
+    let value: String = conn
+      .query_row("select value from test", [], |row| row.get(0))
+      .unwrap();
+    assert_eq!(value, "kept");
+    // The other connection still sees its table and the new writes.
+    conn.execute("insert into test values ('new')", []).unwrap();
+    let count: i64 = other
+      .query_row("select count(*) from test", [], |row| row.get(0))
+      .unwrap();
+    assert_eq!(count, 2);
+  }
+
+  // (Ende only.)
+  #[tokio::test]
+  async fn non_corruption_failure_never_deletes() {
+    for code in [
+      rusqlite::ffi::SQLITE_CANTOPEN,
+      rusqlite::ffi::SQLITE_IOERR,
+      rusqlite::ffi::SQLITE_ERROR,
+      rusqlite::ffi::SQLITE_BUSY,
+      rusqlite::ffi::SQLITE_LOCKED,
+      rusqlite::ffi::SQLITE_PROTOCOL,
+      rusqlite::ffi::SQLITE_READONLY,
+    ] {
+      let temp_dir = TempDir::new();
+      let path = temp_dir.path().join("data").to_path_buf();
+      let files = [
+        path.clone(),
+        companion_path(&path, "-wal"),
+        companion_path(&path, "-shm"),
+        companion_path(&path, "-journal"),
+      ];
+      for file in &files {
+        std::fs::write(file, b"in use by another process").unwrap();
+      }
+      let state =
+        open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+          match maybe_path {
+            Some(_) => Err(sqlite_error(code)),
+            None => Connection::open_in_memory(),
+          }
+        })
+        .unwrap();
+      // Falls back to the configured in-memory cache.
+      assert!(matches!(state, ConnectionState::Connected(_)));
+      for file in &files {
+        assert!(file.exists(), "code {code} deleted {}", file.display());
+      }
+    }
+  }
+
+  // (Ende only.)
+  #[tokio::test]
+  async fn corruption_deletes_database_wal_shm_and_journal() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    for code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+      let temp_dir = TempDir::new();
+      let path = temp_dir.path().join("data").to_path_buf();
+      let files = [
+        path.clone(),
+        companion_path(&path, "-wal"),
+        companion_path(&path, "-shm"),
+        companion_path(&path, "-journal"),
+      ];
+      for file in &files {
+        std::fs::write(file, b"corrupt").unwrap();
+      }
+      let attempts = AtomicUsize::new(0);
+      let state =
+        open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+          if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(sqlite_error(code));
+          }
+          // The retry after deleting sees none of the old files.
+          for file in &files {
+            assert!(!file.exists(), "{} was kept", file.display());
+          }
+          open_and_init_test_db(maybe_path.unwrap())
+        })
+        .unwrap();
+      assert!(matches!(state, ConnectionState::Connected(_)));
+      assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+  }
+
+  // (Ende only.)
+  #[tokio::test]
+  async fn not_a_database_file_is_replaced() {
+    let temp_dir = TempDir::new();
+    let path = temp_dir.path().join("data").to_path_buf();
+    std::fs::write(&path, vec![0xAB; 4096]).unwrap();
+    let state = open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+      match maybe_path {
+        Some(path) => open_and_init_test_db(path),
+        None => panic!("should not fall back to memory"),
+      }
+    })
+    .unwrap();
+    let ConnectionState::Connected(conn) = state else {
+      panic!("expected a connection");
+    };
+    conn.execute("insert into test values ('x')", []).unwrap();
+  }
+
+  // (Ende only.) Threads with their own connections open one new database
+  // at once, as several processes do with a fresh cache folder. Every one
+  // must end up on the shared file and see the others' writes.
+  #[tokio::test]
+  async fn concurrent_first_opens_share_one_database() {
+    const THREADS: usize = 16;
+    for _ in 0..5 {
+      let temp_dir = TempDir::new();
+      // The folder doesn't exist yet, like a fresh cache folder.
+      let path = temp_dir.path().join("missing").join("data").to_path_buf();
+      let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+      let handles = (0..THREADS)
+        .map(|i| {
+          let path = path.clone();
+          let barrier = barrier.clone();
+          std::thread::spawn(move || {
+            barrier.wait();
+            let state =
+              open_connection(&TEST_DB, Some(path.as_path()), |maybe_path| {
+                match maybe_path {
+                  Some(path) => open_and_init_test_db(path),
+                  None => panic!("fell back to an in-memory cache"),
+                }
+              })
+              .unwrap();
+            let ConnectionState::Connected(conn) = state else {
+              panic!("expected a connection");
+            };
+            conn
+              .execute("insert into test values (?1)", [i.to_string()])
+              .unwrap();
+            conn
+          })
+        })
+        .collect::<Vec<_>>();
+      let conns = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+      for conn in &conns {
+        let count: usize = conn
+          .query_row("select count(*) from test", [], |row| row.get(0))
+          .unwrap();
+        assert_eq!(count, THREADS);
+      }
+    }
   }
 
   #[tokio::test]
