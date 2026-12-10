@@ -383,16 +383,26 @@ type GPUFlagsConstant = number;
 
 /** @category GPU */
 declare namespace GPUBufferUsage {
-  const MAP_READ: 0x0001;
-  const MAP_WRITE: 0x0002;
-  const COPY_SRC: 0x0004;
-  const COPY_DST: 0x0008;
-  const INDEX: 0x0010;
-  const VERTEX: 0x0020;
-  const UNIFORM: 0x0040;
-  const STORAGE: 0x0080;
-  const INDIRECT: 0x0100;
-  const QUERY_RESOLVE: 0x0200;
+  /** @category GPU */
+  export const MAP_READ: 0x0001;
+  /** @category GPU */
+  export const MAP_WRITE: 0x0002;
+  /** @category GPU */
+  export const COPY_SRC: 0x0004;
+  /** @category GPU */
+  export const COPY_DST: 0x0008;
+  /** @category GPU */
+  export const INDEX: 0x0010;
+  /** @category GPU */
+  export const VERTEX: 0x0020;
+  /** @category GPU */
+  export const UNIFORM: 0x0040;
+  /** @category GPU */
+  export const STORAGE: 0x0080;
+  /** @category GPU */
+  export const INDIRECT: 0x0100;
+  /** @category GPU */
+  export const QUERY_RESOLVE: 0x0200;
 }
 
 /** @category GPU */
@@ -400,8 +410,10 @@ type GPUMapModeFlags = number;
 
 /** @category GPU */
 declare namespace GPUMapMode {
-  const READ: 0x0001;
-  const WRITE: 0x0002;
+  /** @category GPU */
+  export const READ: 0x0001;
+  /** @category GPU */
+  export const WRITE: 0x0002;
 }
 
 /**
@@ -468,11 +480,16 @@ type GPUTextureUsageFlags = number;
 
 /** @category GPU */
 declare namespace GPUTextureUsage {
-  const COPY_SRC: 0x01;
-  const COPY_DST: 0x02;
-  const TEXTURE_BINDING: 0x04;
-  const STORAGE_BINDING: 0x08;
-  const RENDER_ATTACHMENT: 0x10;
+  /** @category GPU */
+  export const COPY_SRC: 0x01;
+  /** @category GPU */
+  export const COPY_DST: 0x02;
+  /** @category GPU */
+  export const TEXTURE_BINDING: 0x04;
+  /** @category GPU */
+  export const STORAGE_BINDING: 0x08;
+  /** @category GPU */
+  export const RENDER_ATTACHMENT: 0x10;
 }
 
 /** @category GPU */
@@ -667,9 +684,12 @@ type GPUShaderStageFlags = number;
 
 /** @category GPU */
 declare namespace GPUShaderStage {
-  const VERTEX: 0x1;
-  const FRAGMENT: 0x2;
-  const COMPUTE: 0x4;
+  /** @category GPU */
+  export const VERTEX: 0x1;
+  /** @category GPU */
+  export const FRAGMENT: 0x2;
+  /** @category GPU */
+  export const COMPUTE: 0x4;
 }
 
 /** @category GPU */
@@ -954,11 +974,16 @@ type GPUColorWriteFlags = number;
 
 /** @category GPU */
 declare namespace GPUColorWrite {
-  const RED: 0x1;
-  const GREEN: 0x2;
-  const BLUE: 0x4;
-  const ALPHA: 0x8;
-  const ALL: 0xF;
+  /** @category GPU */
+  export const RED: 0x1;
+  /** @category GPU */
+  export const GREEN: 0x2;
+  /** @category GPU */
+  export const BLUE: 0x4;
+  /** @category GPU */
+  export const ALPHA: 0x8;
+  /** @category GPU */
+  export const ALL: 0xF;
 }
 
 /** @category GPU */

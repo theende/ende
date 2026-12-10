@@ -8,27 +8,50 @@
 /// <reference lib="ende.cache" />
 /// <reference lib="es2022.intl" />
 
-declare interface UIEventInit extends EventInit {
+/** Options for constructing a {@linkcode UIEvent}.
+ *
+ * @category Events
+ */
+interface UIEventInit extends EventInit {
   detail?: number;
   view?: null;
 }
 
+/** A user interface event: the base class of {@linkcode FocusEvent},
+ * {@linkcode KeyboardEvent} and {@linkcode MouseEvent}. `view` is always
+ * `null`.
+ *
+ * @category Events
+ */
 declare class UIEvent extends Event {
   constructor(type: string, init?: UIEventInit);
   readonly detail: number;
   readonly view: null;
 }
 
-declare interface FocusEventInit extends UIEventInit {
+/** Options for constructing a {@linkcode FocusEvent}.
+ *
+ * @category Events
+ */
+interface FocusEventInit extends UIEventInit {
   relatedTarget?: EventTarget | null;
 }
 
+/** Fired when a window gains or loses focus, as the `focus` and `blur` events
+ * of {@linkcode Ende.BrowserWindow}.
+ *
+ * @category Events
+ */
 declare class FocusEvent extends UIEvent {
   constructor(type: string, init?: FocusEventInit);
   readonly relatedTarget: EventTarget | null;
 }
 
-declare interface KeyboardEventInit extends UIEventInit {
+/** Options for constructing a {@linkcode KeyboardEvent}.
+ *
+ * @category Events
+ */
+interface KeyboardEventInit extends UIEventInit {
   key?: string;
   code?: string;
   location?: number;
@@ -40,6 +63,11 @@ declare interface KeyboardEventInit extends UIEventInit {
   isComposing?: boolean;
 }
 
+/** Fired when a key is pressed or released, as the `keydown` and `keyup` events
+ * of {@linkcode Ende.BrowserWindow}.
+ *
+ * @category Events
+ */
 declare class KeyboardEvent extends UIEvent {
   constructor(type: string, init?: KeyboardEventInit);
   readonly key: string;
@@ -54,7 +82,11 @@ declare class KeyboardEvent extends UIEvent {
   getModifierState(key: string): boolean;
 }
 
-declare interface MouseEventInit extends UIEventInit {
+/** Options for constructing a {@linkcode MouseEvent}.
+ *
+ * @category Events
+ */
+interface MouseEventInit extends UIEventInit {
   button?: number;
   clientX?: number;
   clientY?: number;
@@ -64,6 +96,13 @@ declare interface MouseEventInit extends UIEventInit {
   metaKey?: boolean;
 }
 
+/** Fired for mouse buttons, clicks and pointer movement in an
+ * {@linkcode Ende.BrowserWindow}, and for clicks on an {@linkcode Ende.Tray}
+ * icon. `screenX` and `screenY` hold the same window-relative values as
+ * `clientX` and `clientY`.
+ *
+ * @category Events
+ */
 declare class MouseEvent extends UIEvent {
   constructor(type: string, init?: MouseEventInit);
   readonly button: number;
@@ -78,13 +117,22 @@ declare class MouseEvent extends UIEvent {
   getModifierState(key: string): boolean;
 }
 
-declare interface WheelEventInit extends MouseEventInit {
+/** Options for constructing a {@linkcode WheelEvent}.
+ *
+ * @category Events
+ */
+interface WheelEventInit extends MouseEventInit {
   deltaX?: number;
   deltaY?: number;
   deltaZ?: number;
   deltaMode?: number;
 }
 
+/** Fired when the user scrolls with a mouse wheel or trackpad, as the `wheel`
+ * event of {@linkcode Ende.BrowserWindow}.
+ *
+ * @category Events
+ */
 declare class WheelEvent extends MouseEvent {
   constructor(type: string, init?: WheelEventInit);
   readonly deltaX: number;
@@ -93,10 +141,23 @@ declare class WheelEvent extends MouseEvent {
   readonly deltaMode: number;
 }
 
-declare type NotificationPermission = "default" | "denied" | "granted";
-declare type NotificationDirection = "auto" | "ltr" | "rtl";
+/** Whether the user allows the app to show notifications. `"default"` means the
+ * user hasn't decided yet.
+ *
+ * @category Platform
+ */
+type NotificationPermission = "default" | "denied" | "granted";
+/** The text direction of a notification.
+ *
+ * @category Platform
+ */
+type NotificationDirection = "auto" | "ltr" | "rtl";
 
-declare interface NotificationOptions {
+/** Options for constructing a {@linkcode Notification}.
+ *
+ * @category Platform
+ */
+interface NotificationOptions {
   body?: string;
   data?: any;
   dir?: NotificationDirection;
@@ -108,18 +169,32 @@ declare interface NotificationOptions {
   tag?: string;
 }
 
-declare interface NotificationPermissionCallback {
+/** The deprecated callback of {@linkcode Notification.requestPermission}.
+ * Receives the resulting permission.
+ *
+ * @category Platform
+ */
+interface NotificationPermissionCallback {
   (permission: NotificationPermission): void;
 }
 
-declare interface NotificationEventMap {
+/** Events a {@linkcode Notification} fires, by type.
+ *
+ * @category Platform
+ */
+interface NotificationEventMap {
   click: Event;
   close: Event;
   error: Event;
   show: Event;
 }
 
-declare interface Notification extends EventTarget {
+/** A notification shown by the operating system. Only available in apps
+ * compiled with `ende desktop`.
+ *
+ * @category Platform
+ */
+interface Notification extends EventTarget {
   readonly title: string;
   readonly body: string;
   readonly data: any;
@@ -176,6 +251,8 @@ declare interface Notification extends EventTarget {
  * URL schemes are accepted (the value round-trips through the
  * {@linkcode Notification.icon} property) but the OS notification is
  * shown without an icon.
+ *
+ * @category Platform
  */
 declare var Notification: {
   prototype: Notification;
@@ -187,14 +264,26 @@ declare var Notification: {
   ): Promise<NotificationPermission>;
 };
 
-/** Permissions API state value. Mirrors the Web Permissions API. */
-declare type PermissionState = "granted" | "denied" | "prompt";
+/** Permissions API state value. Mirrors the Web Permissions API.
+ *
+ * @category Permissions
+ */
+type PermissionState = "granted" | "denied" | "prompt";
 
-declare interface PermissionStatusEventMap {
+/** Events a {@linkcode PermissionStatus} fires, by type.
+ *
+ * @category Permissions
+ */
+interface PermissionStatusEventMap {
   change: Event;
 }
 
-declare interface PermissionStatus extends EventTarget {
+/** The state of a permission, as resolved by {@linkcode Permissions.query}. The
+ * desktop runtime never fires `change` events.
+ *
+ * @category Permissions
+ */
+interface PermissionStatus extends EventTarget {
   readonly name: string;
   readonly state: PermissionState;
   onchange: ((this: PermissionStatus, ev: Event) => any) | null;
@@ -227,22 +316,40 @@ declare interface PermissionStatus extends EventTarget {
   ): void;
 }
 
+/** `PermissionStatus` has no constructor: instances come from
+ * {@linkcode Permissions.query}.
+ *
+ * @category Permissions
+ */
 declare var PermissionStatus: {
   prototype: PermissionStatus;
 };
 
-declare interface PermissionDescriptor {
+/** Names the permission to look up with {@linkcode Permissions.query}.
+ *
+ * @category Permissions
+ */
+interface PermissionDescriptor {
   name: string;
 }
 
-declare interface Permissions {
+/** Looks up permission states; available as `navigator.permissions` in apps
+ * compiled with `ende desktop`. Only `"notifications"` is answered by the
+ * operating system; any other name resolves to `"denied"`.
+ *
+ * @category Permissions
+ */
+interface Permissions {
   query(descriptor: PermissionDescriptor): Promise<PermissionStatus>;
 }
 
 /** Read from and write plain text to the system clipboard. A subset of the
  * web [Clipboard API](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard);
- * only the text methods are backed by `ende desktop`. */
-declare interface Clipboard extends EventTarget {
+ * only the text methods are backed by `ende desktop`.
+ *
+ * @category Platform
+ */
+interface Clipboard extends EventTarget {
   /** Resolve with the clipboard's text content, or an empty string when the
    * clipboard is empty or holds no text.
    *
@@ -260,14 +367,20 @@ declare interface Clipboard extends EventTarget {
 }
 
 /** `Clipboard` has no constructor: the only instance is
- * {@linkcode Navigator.clipboard}. */
+ * {@linkcode Navigator.clipboard}.
+ *
+ * @category Platform
+ */
 declare var Clipboard: {
   prototype: Clipboard;
 };
 
 /** Extends the {@linkcode Navigator} provided by `ende.window` with the
- * Permissions and Clipboard API surface available to `ende desktop` apps. */
-declare interface Navigator {
+ * Permissions and Clipboard API surface available to `ende desktop` apps.
+ *
+ * @category Platform
+ */
+interface Navigator {
   readonly permissions: Permissions;
   readonly clipboard: Clipboard;
 }
@@ -277,9 +390,14 @@ declare namespace Ende {
 
   /** The application version read from `ende.json` at compile time, or
    * `null` if no version was configured. Only available in apps compiled
-   * with `ende desktop`. */
+   * with `ende desktop`.
+   *
+   * @category Desktop */
   export const desktopVersion: string | null;
 
+  /** Options for {@linkcode Ende.autoUpdate}.
+   *
+   * @category Desktop */
   export interface AutoUpdateOptions {
     /** Base URL of the release server hosting `latest.json` and patch
      * files. Defaults to `desktop.release.baseUrl` from `ende.json` when
@@ -399,10 +517,23 @@ declare namespace Ende {
    *   },
    * });
    * ```
+   *
+   * @category Desktop
    */
   export function autoUpdate(url: string): void;
+  /** Start checking a release server for over-the-air updates, configured by
+   * `options`. Without `options.url`, the server is `desktop.release.baseUrl`
+   * from `ende.json`. Updates are checked, staged and rolled back as described
+   * for the `url` overload.
+   *
+   * Only available in apps compiled with `ende desktop`.
+   *
+   * @category Desktop */
   export function autoUpdate(options?: AutoUpdateOptions): void;
 
+  /** Options for {@linkcode BrowserWindow.openDevtools}.
+   *
+   * @category Desktop */
   export interface OpenDevtoolsOptions {
     /** Inspect the CEF renderer isolate. @default {true} */
     renderer?: boolean;
@@ -415,7 +546,9 @@ declare namespace Ende {
     deno?: boolean;
   }
 
-  /** Options for {@linkcode BrowserWindow.printToPdf}. */
+  /** Options for {@linkcode BrowserWindow.printToPdf}.
+   *
+   * @category Desktop */
   export interface PrintToPdfOptions {
     /** Also write the PDF to this file, replacing it if it exists. The promise
      * still resolves with the same bytes.
@@ -426,6 +559,9 @@ declare namespace Ende {
     path?: string;
   }
 
+  /** Options for the {@linkcode BrowserWindow} constructor.
+   *
+   * @category Desktop */
   export interface BrowserWindowOptions {
     title?: string;
     /** @default {800} */
@@ -493,11 +629,19 @@ declare namespace Ende {
     visible?: boolean;
   }
 
-  interface BrowserWindowObject {
+  /** An object that crosses the webview boundary, such as one returned by
+   * {@linkcode BrowserWindow.executeJs}.
+   *
+   * @category Desktop */
+  export interface BrowserWindowObject {
     [key: string]: BrowserWindowValue;
   }
 
-  type BrowserWindowValue =
+  /** A value that crosses the webview boundary, such as the result of
+   * {@linkcode BrowserWindow.executeJs}.
+   *
+   * @category Desktop */
+  export type BrowserWindowValue =
     | null
     | boolean
     | number
@@ -506,8 +650,10 @@ declare namespace Ende {
     | BrowserWindowValue[]
     | Uint8Array;
 
-  /** The leaf types that survive the trip across the webview boundary. */
-  type BrowserWindowLeaf =
+  /** The leaf types that survive the trip across the webview boundary.
+   *
+   * @category Desktop */
+  export type BrowserWindowLeaf =
     | null
     | undefined
     | void
@@ -532,8 +678,10 @@ declare namespace Ende {
    * break `Record<string, unknown>` payloads.
    *
    * `undefined` (and optional) properties are dropped during serialization,
-   * and a handler that returns nothing resolves as `null` in the webview. */
-  type BrowserWindowSerializable<T> = unknown extends T ? T
+   * and a handler that returns nothing resolves as `null` in the webview.
+   *
+   * @category Desktop */
+  export type BrowserWindowSerializable<T> = unknown extends T ? T
     : T extends BrowserWindowLeaf ? T
     : T extends (...args: any[]) => any ? never
     : T extends readonly (infer U)[] ? readonly BrowserWindowSerializable<U>[]
@@ -546,7 +694,9 @@ declare namespace Ende {
    * with arbitrary arguments — nothing checks them at runtime. Supply an
    * explicit type argument to {@linkcode BrowserWindow} to have the
    * arguments of {@linkcode BrowserWindow.bind} handlers checked and
-   * inferred. Handler return values are checked either way. */
+   * inferred. Handler return values are checked either way.
+   *
+   * @category Desktop */
   export type WindowBindings = Record<
     string,
     (this: BrowserWindow, ...args: any[]) => Promise<unknown>
@@ -559,8 +709,10 @@ declare namespace Ende {
    * `R extends BrowserWindowSerializable<R>` type-parameter constraint,
    * because a type parameter constrained by a conditional type over itself
    * is circular (TS2313). Intersecting the string makes the mismatch print
-   * the reason. */
-  type BrowserWindowSerializableCheck<F> = F extends
+   * the reason.
+   *
+   * @category Desktop */
+  export type BrowserWindowSerializableCheck<F> = F extends
     (...args: any[]) => Promise<infer P>
     ? [P] extends [BrowserWindowSerializable<P>] ? unknown
     : "binding handler must resolve with a serializable value"
@@ -573,8 +725,10 @@ declare namespace Ende {
    * {@linkcode BrowserWindow.bind} keeps the caller's own parameter types.
    * Replacing `T[K]` with a common supertype here would instead force every
    * handler's parameters to be checked contravariantly against that
-   * supertype, rejecting any handler that narrows them. */
-  type ValidBindings<T> = {
+   * supertype, rejecting any handler that narrows them.
+   *
+   * @category Desktop */
+  export type ValidBindings<T> = {
     [K in keyof T]: T[K] extends (...args: infer A) => Promise<infer P>
       ? [A, P] extends
         [BrowserWindowSerializable<A>, BrowserWindowSerializable<P>] ? T[K]
@@ -582,6 +736,10 @@ declare namespace Ende {
       : never;
   };
 
+  /** An entry in an application, context, dock or tray menu: a clickable item,
+   * a submenu, a separator, or an item with a platform-defined `role`.
+   *
+   * @category Desktop */
   export type MenuItem =
     | {
       item: {
@@ -615,21 +773,36 @@ declare namespace Ende {
       };
     };
 
-  interface BrowserWindowResizeDetail {
+  /** The `detail` of a {@linkcode BrowserWindow} `resize` event: the window's
+   * new size.
+   *
+   * @category Desktop */
+  export interface BrowserWindowResizeDetail {
     width: number;
     height: number;
   }
 
-  interface BrowserWindowMoveDetail {
+  /** The `detail` of a {@linkcode BrowserWindow} `move` event: the window's new
+   * position.
+   *
+   * @category Desktop */
+  export interface BrowserWindowMoveDetail {
     x: number;
     y: number;
   }
 
-  interface MenuClickDetail {
+  /** The `detail` of a `menuclick` or `contextmenuclick` event: the `id` of the
+   * clicked {@linkcode MenuItem}.
+   *
+   * @category Desktop */
+  export interface MenuClickDetail {
     id: string;
   }
 
-  interface BrowserWindowEventMap {
+  /** Events a {@linkcode BrowserWindow} fires, by type.
+   *
+   * @category Desktop */
+  export interface BrowserWindowEventMap {
     keydown: KeyboardEvent;
     keyup: KeyboardEvent;
     mousedown: MouseEvent;
@@ -668,15 +841,29 @@ declare namespace Ende {
     contextmenuclick: CustomEvent<MenuClickDetail>;
   }
 
-  type BrowserWindowEventHandlers = {
+  /** The `on<event>` handler properties of a {@linkcode BrowserWindow}, one for
+   * each event in {@linkcode BrowserWindowEventMap}.
+   *
+   * @category Desktop */
+  export type BrowserWindowEventHandlers = {
     [K in keyof BrowserWindowEventMap as `on${K}`]:
       | ((this: BrowserWindow, ev: BrowserWindowEventMap[K]) => any)
       | null;
   };
 
+  /** Adds the {@linkcode BrowserWindowEventHandlers} properties to
+   * {@linkcode BrowserWindow}.
+   *
+   * @category Desktop */
   export interface BrowserWindow<T extends ValidBindings<T> = WindowBindings>
     extends BrowserWindowEventHandlers {}
 
+  /** A native app window. It shows a web page, except with the `raw` backend,
+   * which draws to a WebGPU surface instead (see
+   * {@linkcode BrowserWindow.getNativeWindow}). Only available in apps compiled
+   * with `ende desktop`.
+   *
+   * @category Desktop */
   export class BrowserWindow<
     T extends ValidBindings<T> = WindowBindings,
   > extends EventTarget {
@@ -830,21 +1017,34 @@ declare namespace Ende {
     ): void;
   }
 
-  interface DockReopenDetail {
+  /** The `detail` of a {@linkcode Dock} `reopen` event.
+   *
+   * @category Desktop */
+  export interface DockReopenDetail {
     hasVisibleWindows: boolean;
   }
 
-  interface DockEventMap {
+  /** Events a {@linkcode Dock} fires, by type.
+   *
+   * @category Desktop */
+  export interface DockEventMap {
     menuclick: CustomEvent<MenuClickDetail>;
     reopen: CustomEvent<DockReopenDetail>;
   }
 
-  type DockEventHandlers = {
+  /** The `on<event>` handler properties of a {@linkcode Dock}, one for each
+   * event in {@linkcode DockEventMap}.
+   *
+   * @category Desktop */
+  export type DockEventHandlers = {
     [K in keyof DockEventMap as `on${K}`]:
       | ((this: Dock, ev: DockEventMap[K]) => any)
       | null;
   };
 
+  /** Adds the {@linkcode DockEventHandlers} properties to {@linkcode Dock}.
+   *
+   * @category Desktop */
   export interface Dock extends DockEventHandlers {}
 
   /** App-level dock / taskbar handle.
@@ -852,6 +1052,8 @@ declare namespace Ende {
    * A `"reopen"` event fires on macOS when the user clicks the dock icon;
    * the default behavior of showing the last hidden window is swallowed,
    * so listeners decide what (if anything) to do.
+   *
+   * @category Desktop
    */
   export class Dock extends EventTarget {
     constructor();
@@ -905,12 +1107,16 @@ declare namespace Ende {
     ): void;
   }
 
-  /** App-level dock / taskbar singleton. */
+  /** App-level dock / taskbar singleton.
+   *
+   * @category Desktop */
   export const dock: Dock;
 
   /** The tray icon's bounding rectangle in screen coordinates, in the same
    * top-left-origin space as {@linkcode BrowserWindow.setPosition}. Use it to
-   * anchor a popover window under the icon. */
+   * anchor a popover window under the icon.
+   *
+   * @category Desktop */
   export interface TrayBounds {
     x: number;
     y: number;
@@ -918,6 +1124,9 @@ declare namespace Ende {
     height: number;
   }
 
+  /** Options for {@linkcode Tray.attachPanel}.
+   *
+   * @category Desktop */
   export interface TrayPanelOptions {
     /** URL to load in the panel window. */
     url?: string;
@@ -940,7 +1149,9 @@ declare namespace Ende {
   }
 
   /** Handle to a tray-attached popover window created by
-   * {@linkcode Tray.attachPanel}. */
+   * {@linkcode Tray.attachPanel}.
+   *
+   * @category Desktop */
   export interface TrayPanel {
     /** The underlying panel window — use it to `bind()`, `executeJs()`,
      * open devtools, etc. */
@@ -958,18 +1169,28 @@ declare namespace Ende {
     destroy(): void;
   }
 
-  interface TrayEventMap {
+  /** Events a {@linkcode Tray} fires, by type.
+   *
+   * @category Desktop */
+  export interface TrayEventMap {
     click: MouseEvent;
     dblclick: MouseEvent;
     menuclick: CustomEvent<MenuClickDetail>;
   }
 
-  type TrayEventHandlers = {
+  /** The `on<event>` handler properties of a {@linkcode Tray}, one for each
+   * event in {@linkcode TrayEventMap}.
+   *
+   * @category Desktop */
+  export type TrayEventHandlers = {
     [K in keyof TrayEventMap as `on${K}`]:
       | ((this: Tray, ev: TrayEventMap[K]) => any)
       | null;
   };
 
+  /** Adds the {@linkcode TrayEventHandlers} properties to {@linkcode Tray}.
+   *
+   * @category Desktop */
   export interface Tray extends TrayEventHandlers {}
 
   /** A persistent icon in the OS status area (macOS menu bar extras,
@@ -977,6 +1198,8 @@ declare namespace Ende {
    *
    * The icon is removed from the OS when {@linkcode Tray.destroy} is
    * called. Multiple trays may be created.
+   *
+   * @category Desktop
    */
   export class Tray extends EventTarget implements Disposable {
     constructor();

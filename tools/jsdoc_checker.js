@@ -18,6 +18,9 @@ const libs = [
   join(ROOT_PATH, "cli/tsc/dts/lib.ende.shared_globals.d.ts"),
   join(ROOT_PATH, "cli/tsc/dts/lib.ende.window.d.ts"),
   join(ROOT_PATH, "cli/tsc/dts/lib.ende_broadcast_channel.d.ts"),
+  join(ROOT_PATH, "cli/tsc/dts/lib.ende.worker.d.ts"),
+  join(ROOT_PATH, "cli/tsc/dts/lib.ende.desktop.d.ts"),
+  join(ROOT_PATH, "cli/tsc/dts/lib.ende_webgpu.d.ts"),
 ];
 
 const unstableLibs = [
@@ -115,23 +118,16 @@ const geometryReason =
   "Geometry Interfaces are always exposed (runtime/js/98_global_scope_shared.js)";
 const spawnReason =
   "always defined on the Ende namespace (runtime/js/90_ende_ns.js)";
-const v8Reason = "V8 built-in, available without a flag";
 const noUnstableFlag = {
   "Ende.spawn": spawnReason,
   "Ende.spawnAndWait": spawnReason,
   "Ende.spawnAndWaitSync": spawnReason,
   "Ende.errors":
     "always defined on the Ende namespace (runtime/js/90_ende_ns.js)",
-  "Ende.errors.PathEscape":
-    "always defined on Ende.errors (runtime/js/01_errors.js); only the unstable Ende.Root raises it",
   "Ende.lint":
     "types for `ende lint` plugins; `runPlugin` works under `ende test`",
   "WebSocketOptions.client":
     "accepted by `new WebSocket()` without a flag (ext/websocket/01_websocket.js)",
-  "Intl": v8Reason,
-  "RegExpConstructor": v8Reason,
-  "Uint8Array": v8Reason,
-  "Uint8ArrayConstructor": v8Reason,
   "DOMMatrix2DInit": geometryReason,
   "DOMMatrixInit": geometryReason,
   "DOMMatrix": geometryReason,
@@ -145,6 +141,7 @@ const noUnstableFlag = {
   "DOMRect": geometryReason,
   "DOMRectReadOnly": geometryReason,
 };
+const usedNoUnstableFlag = new Set();
 
 for (const file of project.getSourceFiles()) {
   for (const jsDoc of file.getDescendantsOfKind(ts.SyntaxKind.JSDoc)) {
@@ -155,8 +152,12 @@ for (const file of project.getSourceFiles()) {
     const coveredByParent = node.getAncestors().some((ancestor) =>
       Node.isJSDocable(ancestor) && ancestor.getJsDocs().some(isExperimental)
     );
+    if (coveredByParent) {
+      continue;
+    }
     const name = getQualifiedName(node);
-    if (coveredByParent || Object.hasOwn(noUnstableFlag, name)) {
+    if (Object.hasOwn(noUnstableFlag, name)) {
+      usedNoUnstableFlag.add(name);
       continue;
     }
 
@@ -178,6 +179,15 @@ for (const file of project.getSourceFiles()) {
           "(see runtime/features/data.rs)",
       );
     }
+  }
+}
+
+for (const name of Object.keys(noUnstableFlag)) {
+  if (!usedNoUnstableFlag.has(name)) {
+    errors.push(
+      `noUnstableFlag entry ${name} matches no @experimental symbol that ` +
+        "needs it; remove it",
+    );
   }
 }
 

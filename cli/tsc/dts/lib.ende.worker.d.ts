@@ -10,7 +10,7 @@
  *
  * @category Workers
  */
-declare interface WorkerGlobalScopeEventMap {
+interface WorkerGlobalScopeEventMap {
   "error": ErrorEvent;
   "unhandledrejection": PromiseRejectionEvent;
   "rejectionhandled": PromiseRejectionEvent;
@@ -32,7 +32,7 @@ declare interface WorkerGlobalScopeEventMap {
  *
  * @category Workers
  */
-declare interface WorkerGlobalScope extends EventTarget {
+interface WorkerGlobalScope extends EventTarget {
   /** The location of the worker's script, represented by a WorkerLocation object. */
   readonly location: WorkerLocation;
 
@@ -125,7 +125,7 @@ declare var WorkerGlobalScope: {
  *
  * @category Platform
  */
-declare interface WorkerNavigator {
+interface WorkerNavigator {
   /** Provides access to the WebGPU API. */
   readonly gpu: GPU;
 
@@ -171,8 +171,7 @@ declare var navigator: WorkerNavigator;
  *
  * @category Workers
  */
-declare interface DedicatedWorkerGlobalScopeEventMap
-  extends WorkerGlobalScopeEventMap {
+interface DedicatedWorkerGlobalScopeEventMap extends WorkerGlobalScopeEventMap {
   "message": MessageEvent;
   "messageerror": MessageEvent;
 }
@@ -200,7 +199,7 @@ declare interface DedicatedWorkerGlobalScopeEventMap
  *
  * @category Platform
  */
-declare interface DedicatedWorkerGlobalScope extends WorkerGlobalScope {
+interface DedicatedWorkerGlobalScope extends WorkerGlobalScope {
   /** The name given to the worker when it was created. */
   readonly name: string;
 
@@ -452,7 +451,7 @@ declare function removeEventListener(
  *
  * @category Platform
  */
-declare interface WorkerLocation {
+interface WorkerLocation {
   /** The fragment identifier of the worker's URL, including the leading '#' character or an empty string if there is no fragment identifier. */
   readonly hash: string;
 
