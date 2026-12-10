@@ -170,6 +170,23 @@
       "args": "transpile rewrite/specifiers.ts",
       "output": "rewrite_specifiers.out"
     },
+    // (Ende only.) deno_ast leaves ES module syntax in a .cts file as it is,
+    // which isn't valid CommonJS, so transpile refuses instead of writing it.
+    "cts_esm_exports": {
+      "args": "transpile cts_esm/exports.cts",
+      "output": "cts_esm.out",
+      "exitCode": 1
+    },
+    "cts_esm_mixed": {
+      "args": "transpile cts_esm/mixed.cts --outdir dist",
+      "output": "cts_esm_mixed.out",
+      "exitCode": 1
+    },
+    // Type-only imports are erased, so they're fine next to require().
+    "cts_types_only": {
+      "args": "transpile cts_esm/types_only.cts",
+      "output": "cts_types_only.out"
+    },
     "rewrite_require_cts": {
       "args": "transpile rewrite/require.cts",
       "output": "rewrite_require.out"

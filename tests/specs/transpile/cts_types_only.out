@@ -1,0 +1,6 @@
+[WILDCARD]ende transpile is experimental and subject to changes
+const fs = require("node:fs");
+const stats = fs.statSync(".");
+module.exports = {
+  isDirectory: stats.isDirectory()
+};

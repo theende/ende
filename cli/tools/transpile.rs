@@ -211,6 +211,10 @@ pub async fn transpile(
       },
     )?;
 
+    if *media_type == MediaType::Cts {
+      check_cts_is_commonjs(&parsed_source, file_path)?;
+    }
+
     // Use transpile options from ende.json, with source map overridden by CLI flag
     let transpile_and_emit_options = compiler_options_resolver
       .for_specifier(specifier)
@@ -772,6 +776,60 @@ fn rewrite_relative_specifier(specifier: &str) -> Option<String> {
   let stem = &path[..path.rfind('.')?];
   let ext = js_extension_for_media_type(media_type);
   Some(format!("{stem}.{ext}{suffix}"))
+}
+
+/// (Ende only.) deno_ast emits a .cts file as CommonJS only when it is a
+/// script: `import x = require()` and `export =` are converted, but `import`
+/// and `export` statements are left as they are, and so is
+/// `import x = require()` once a type-only import makes the file a module.
+/// The result would be a .cjs file that isn't valid JavaScript, so refuse.
+/// Type-only imports and exports alone are erased and are fine.
+fn check_cts_is_commonjs(
+  parsed_source: &deno_ast::ParsedSource,
+  file_path: &Path,
+) -> Result<(), AnyError> {
+  let deno_ast::ProgramRef::Module(module) = parsed_source.program_ref() else {
+    return Ok(());
+  };
+  let mut has_value_esm = false;
+  let mut has_type_esm = false;
+  let mut has_ts_commonjs = false;
+  for item in &module.body {
+    let ast::ModuleItem::ModuleDecl(decl) = item else {
+      continue;
+    };
+    let is_type_only = match decl {
+      ast::ModuleDecl::Import(import) => Some(import.type_only),
+      ast::ModuleDecl::ExportNamed(export) => Some(export.type_only),
+      ast::ModuleDecl::ExportAll(export) => Some(export.type_only),
+      ast::ModuleDecl::ExportDecl(export) => Some(matches!(
+        export.decl,
+        ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)
+      )),
+      ast::ModuleDecl::ExportDefaultDecl(export) => {
+        Some(matches!(export.decl, ast::DefaultDecl::TsInterfaceDecl(_)))
+      }
+      ast::ModuleDecl::ExportDefaultExpr(_) => Some(false),
+      ast::ModuleDecl::TsImportEquals(_)
+      | ast::ModuleDecl::TsExportAssignment(_) => {
+        has_ts_commonjs = true;
+        None
+      }
+      ast::ModuleDecl::TsNamespaceExport(_) => None,
+    };
+    match is_type_only {
+      Some(true) => has_type_esm = true,
+      Some(false) => has_value_esm = true,
+      None => {}
+    }
+  }
+  if has_value_esm || (has_type_esm && has_ts_commonjs) {
+    anyhow::bail!(
+      "{} uses ES module syntax (`import` or `export` statements), which can't be emitted as CommonJS. In a .cts file, use `import x = require()` or `require()` with `module.exports`, or rename the file to .ts to emit an ES module.",
+      file_path.display()
+    );
+  }
+  Ok(())
 }
 
 fn js_extension_for_media_type(media_type: MediaType) -> &'static str {

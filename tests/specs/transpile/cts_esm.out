@@ -1,0 +1,1 @@
+[WILDCARD]error: [WILDLINE]exports.cts uses ES module syntax (`import` or `export` statements), which can't be emitted as CommonJS. In a .cts file, use `import x = require()` or `require()` with `module.exports`, or rename the file to .ts to emit an ES module.
