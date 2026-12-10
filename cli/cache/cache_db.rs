@@ -440,9 +440,14 @@ fn open_connection(
   // instead; if another process creates the folder and file in between, the
   // connection ends up read-only and every write to it fails.
   if let Some(parent) = path.and_then(Path::parent)
-    && let Err(err) = std::fs::create_dir_all(parent)
+    && !parent.is_dir()
   {
-    log::debug!("Failed creating the cache db parent dir: {:#}", err);
+    match std::fs::create_dir_all(parent) {
+      Ok(()) => log::debug!("Created parent directory for cache db."),
+      Err(err) => {
+        log::debug!("Failed creating the cache db parent dir: {:#}", err);
+      }
+    }
   }
 
   // Success on first try? We hope that this is the case.
