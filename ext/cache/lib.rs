@@ -89,6 +89,13 @@ pub enum CacheError {
     source: std::io::Error,
   },
   #[class(generic)]
+  #[error("Failed to open cache database {}: {source}", .path.display())]
+  CacheDatabase {
+    path: PathBuf,
+    #[source]
+    source: rusqlite::Error,
+  },
+  #[class(generic)]
   #[error("cache {method} request failed: {status}")]
   RequestFailed {
     method: &'static str,

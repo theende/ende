@@ -102,24 +102,29 @@ impl SqliteBackedCache {
     };
 
     let connection = if matches!(mode, Mode::InMemory) {
-      rusqlite::Connection::open_in_memory()
-        .unwrap_or_else(|_| panic!("failed to open in-memory cache db"))
+      // (Ende only.) Failing to open the database rejects the Cache API call
+      // instead of panicking.
+      rusqlite::Connection::open_in_memory()?
     } else {
       create_cache_storage_dir(&cache_storage_dir)?;
 
       let path = cache_storage_dir.join("cache_metadata.db");
-      let connection = rusqlite::Connection::open(&path).unwrap_or_else(|_| {
-        panic!("failed to open cache db at {}", path.display())
-      });
-      // Enable write-ahead-logging mode.
-      let initial_pragmas = "
-        -- enable write-ahead-logging mode
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA optimize;
-      ";
-      connection.execute_batch(initial_pragmas)?;
-      connection
+      let open = || {
+        let connection = rusqlite::Connection::open(&path)?;
+        // Enable write-ahead-logging mode.
+        let initial_pragmas = "
+          -- enable write-ahead-logging mode
+          PRAGMA journal_mode=WAL;
+          PRAGMA synchronous=NORMAL;
+          PRAGMA optimize;
+        ";
+        connection.execute_batch(initial_pragmas)?;
+        Ok(connection)
+      };
+      open().map_err(|source| CacheError::CacheDatabase {
+        path: path.clone(),
+        source,
+      })?
     };
 
     connection.execute(
@@ -533,6 +538,23 @@ mod tests {
     };
     assert_eq!(dir, cache_storage_dir);
     assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+  }
+
+  #[test]
+  fn unopenable_cache_db_returns_an_error() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let cache_storage_dir = temp_dir.path().join("cache");
+    let db_path = cache_storage_dir.join("cache_metadata.db");
+    // A folder where the database file should be can't be opened as one.
+    std::fs::create_dir_all(&db_path).unwrap();
+
+    let Err(error) = SqliteBackedCache::new(cache_storage_dir) else {
+      panic!("opening a folder as the cache database succeeded");
+    };
+    let CacheError::CacheDatabase { path, .. } = error else {
+      panic!("unexpected cache database error: {error}");
+    };
+    assert_eq!(path, db_path);
   }
 
   #[test]
