@@ -13,6 +13,7 @@
 declare interface WorkerGlobalScopeEventMap {
   "error": ErrorEvent;
   "unhandledrejection": PromiseRejectionEvent;
+  "rejectionhandled": PromiseRejectionEvent;
 }
 
 /**
@@ -45,6 +46,14 @@ declare interface WorkerGlobalScope extends EventTarget {
    * Event handler for unhandled promise rejections in the worker.
    */
   onunhandledrejection:
+    | ((this: WorkerGlobalScope, ev: PromiseRejectionEvent) => any)
+    | null;
+
+  /**
+   * Event handler for a promise in the worker that got a rejection handler
+   * after `unhandledrejection` was dispatched for it.
+   */
+  onrejectionhandled:
     | ((this: WorkerGlobalScope, ev: PromiseRejectionEvent) => any)
     | null;
 
@@ -360,6 +369,16 @@ declare var onerror:
  * @category Observability
  */
 declare var onunhandledrejection:
+  | ((this: DedicatedWorkerGlobalScope, ev: PromiseRejectionEvent) => any)
+  | null;
+
+/**
+ * Event handler for a promise in the worker that got a rejection handler
+ * after `unhandledrejection` was dispatched for it.
+ *
+ * @category Observability
+ */
+declare var onrejectionhandled:
   | ((this: DedicatedWorkerGlobalScope, ev: PromiseRejectionEvent) => any)
   | null;
 

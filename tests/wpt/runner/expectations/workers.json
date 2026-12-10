@@ -13,12 +13,7 @@
   "WorkerNavigator.any.worker.html": false,
   "constructors": {
     "Worker": {
-      "DedicatedWorkerGlobalScope-members.worker.html": {
-        "expectedFailures": [
-          "existence of onoffline",
-          "existence of ononline"
-        ]
-      },
+      "DedicatedWorkerGlobalScope-members.worker.html": true,
       "expected-self-properties.worker.html": {
         "expectedFailures": [
           "existence of XMLHttpRequest"

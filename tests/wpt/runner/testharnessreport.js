@@ -1,6 +1,22 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+// Some WPTs change prototypes in the global object's prototype chain, which
+// breaks the runtime's own event dispatch and brand checks. The global
+// object's own prototype can't be changed (Ende only.), but the interface
+// prototype objects in its chain can, so each test's changes are undone.
+const globalPrototypeChain = [];
+for (
+  let object = Object.getPrototypeOf(globalThis);
+  object !== null;
+  object = Object.getPrototypeOf(object)
+) {
+  globalPrototypeChain.push([object, Object.getPrototypeOf(object)]);
+}
+
 window.add_result_callback(({ message, name, stack, status }) => {
+  for (const [object, prototype] of globalPrototypeChain) {
+    Object.setPrototypeOf(object, prototype);
+  }
   const data = new TextEncoder().encode(
     `${JSON.stringify({ name, status, message, stack })}\n`,
   );
@@ -18,12 +34,6 @@ window.add_completion_callback((_tests, harnessStatus) => {
   while (bytesWritten < data.byteLength) {
     bytesWritten += Deno.stderr.writeSync(data.subarray(bytesWritten));
   }
-
-  // TODO(cjihrig): Restore the prototype of globalThis to be an EventTarget
-  // again. There are WPTs that change the prototype, which causes brand
-  // checking to fail. Once the globalThis prototype is frozen properly, this
-  // line can be removed.
-  Object.setPrototypeOf(globalThis, EventTarget.prototype);
 
   Deno.exit(harnessStatus.status === 0 ? 0 : 1);
 });

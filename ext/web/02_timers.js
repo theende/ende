@@ -56,6 +56,11 @@ function checkThis(thisArg) {
  */
 function setTimeout(callback, timeout = 0, ...args) {
   checkThis(this);
+  webidl.requiredArguments(
+    arguments.length,
+    1,
+    "Failed to execute 'setTimeout'",
+  );
   if (typeof callback !== "function") {
     const unboundCallback = webidl.converters.DOMString(callback);
     callback = () => indirectEval(unboundCallback);
@@ -89,6 +94,11 @@ function setTimeout(callback, timeout = 0, ...args) {
  */
 function setInterval(callback, timeout = 0, ...args) {
   checkThis(this);
+  webidl.requiredArguments(
+    arguments.length,
+    1,
+    "Failed to execute 'setInterval'",
+  );
   if (typeof callback !== "function") {
     const unboundCallback = webidl.converters.DOMString(callback);
     callback = () => indirectEval(unboundCallback);

@@ -47,7 +47,6 @@ const {
   ObjectPreventExtensions,
   ObjectPrototype,
   ObjectPrototypeIsPrototypeOf,
-  ObjectSetPrototypeOf,
   Promise,
   PromisePrototypeThen,
   PromiseResolve,
@@ -115,6 +114,8 @@ const {
   QuotaExceededError,
 } = core.loadExtScript("ext:ende_web/01_dom_exception.js");
 import {
+  assertGlobalReceiver,
+  globalOperation,
   readonlyGlobalAttribute,
   registerCryptoBrand,
   replaceableGlobalAttribute,
@@ -126,10 +127,13 @@ import {
   memoizeLazy,
 } from "ext:runtime/98_global_scope_window.js";
 import {
-  installWorkerGlobalScopeAttributes,
+  installWorkerGlobalScopeMembers,
   workerRuntimeGlobalProperties,
 } from "ext:runtime/98_global_scope_worker.js";
 const { SymbolMetadata } = core.loadExtScript("ext:ende_web/00_infra.js");
+const globalInterfaces = core.loadExtScript(
+  "ext:ende_web/04_global_interfaces.js",
+);
 // Telemetry (~2000 LOC, ~70 KB of bytecode + V8 heap) is only needed when an
 // OTEL config flag is set, but it was being loaded unconditionally at snapshot
 // build time. Skip the load on the cold-start path; only enter the module
@@ -239,7 +243,15 @@ function workerClose() {
   op_worker_close();
 }
 
+// DedicatedWorkerGlobalScope's close(). Like its other operations, it
+// requires the global object as receiver.
+function close() {
+  assertGlobalReceiver(this);
+  workerClose();
+}
+
 function postMessage(message, transferOrOptions = undefined) {
+  assertGlobalReceiver(this);
   const prefix =
     "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope'";
   webidl.requiredArguments(arguments.length, 1, prefix);
@@ -1157,21 +1169,23 @@ function bootstrapMainRuntime(runtimeOptions, warmup = false) {
       location.setLocationHref(location_);
     }
 
-    // Use defineGlobalProperties so the lazy-loaded descriptors (alert,
-    // confirm, prompt, Storage) get their `lazyNameSym` stamped with the
+    // Use defineGlobalProperties so the lazy-loaded descriptors (Storage,
+    // ...) get their `lazyNameSym` stamped with the
     // property name. Without this, the setter calls
     // `Object.defineProperty(this, undefined, ...)` which fails because the
     // global `undefined` is non-configurable on `globalThis`.
     core.defineGlobalProperties(globalThis, mainRuntimeGlobalProperties);
     ObjectDefineProperties(globalThis, {
-      close: core.propWritable(windowClose),
+      close: core.propWritable(
+        globalOperation("close", 0, false, () => windowClose),
+      ),
       closed: readonlyGlobalAttribute("closed", () => windowIsClosing),
     });
     if (disableOffscreenCanvas) {
       delete globalThis.OffscreenCanvas;
     }
     exposeUnstableFeaturesForWindowOrWorkerGlobalScope(unstableFeatures);
-    ObjectSetPrototypeOf(globalThis, Window.prototype);
+    globalInterfaces.installGlobalPrototype(globalInterfaces.Window);
 
     bootstrapOtel(otelConfig);
 
@@ -1267,8 +1281,7 @@ function bootstrapWorkerRuntime(
       // Worker's `name` option. DedicatedWorkerGlobalScope is [Global], so
       // its members are on the global object itself.
       name: replaceableGlobalAttribute("name", () => name),
-      // TODO(bartlomieju): should be readonly?
-      close: core.propNonEnumerable(workerClose),
+      close: core.propWritable(close),
       postMessage: core.propWritable(postMessage),
     });
     if (disableOffscreenCanvas) {
@@ -1282,23 +1295,28 @@ function bootstrapWorkerRuntime(
       delete globalThis.Cache;
       delete globalThis.BroadcastChannel;
     }
-    installWorkerGlobalScopeAttributes();
     if (enableTestingFeaturesFlag) {
       ObjectDefineProperty(
         globalThis,
         "importScripts",
-        core.propWritable(importScripts),
+        core.propWritable(
+          globalOperation("importScripts", 0, false, () => importScripts),
+        ),
       );
     }
+    installWorkerGlobalScopeMembers();
     exposeUnstableFeaturesForWindowOrWorkerGlobalScope(unstableFeatures);
-    ObjectSetPrototypeOf(globalThis, DedicatedWorkerGlobalScope.prototype);
+    globalInterfaces.installGlobalPrototype(
+      globalInterfaces.DedicatedWorkerGlobalScope,
+    );
 
     bootstrapOtel(otelConfig);
 
     core.wrapConsole(globalThis.console, core.v8Console);
 
+    // DedicatedWorkerGlobalScope includes MessageEventTarget.
     event.defineEventHandler(globalThis, "message");
-    event.defineEventHandler(globalThis, "error", undefined, true);
+    event.defineEventHandler(globalThis, "messageerror");
 
     // `Ende.exit()` closes the worker using the internal worker close
     // operation. Setting an exit code using an op in worker context is a no-op.
@@ -1355,6 +1373,7 @@ globalThis.bootstrap = {
 event.setEventTargetData(globalThis);
 event.saveGlobalThisReference(globalThis);
 event.defineEventHandler(globalThis, "unhandledrejection");
+event.defineEventHandler(globalThis, "rejectionhandled");
 
 // Nothing listens to this, but it warms up the code paths for event dispatch
 (new event.EventTarget()).dispatchEvent(new event.Event("warmup"));

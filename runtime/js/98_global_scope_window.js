@@ -8,6 +8,7 @@ import {
 } from "ext:core/ops";
 import {
   assertGlobalReceiver,
+  globalOperation,
   readonlyGlobalAttribute,
   windowSelfDescriptor,
 } from "ext:runtime/98_global_scope_shared.js";
@@ -266,9 +267,17 @@ const mainRuntimeGlobalProperties = {
   Navigator: core.propNonEnumerable(Navigator),
   navigator: readonlyGlobalAttribute("navigator", () => navigator),
   NavigatorUAData: core.propNonEnumerable(NavigatorUAData),
-  alert: core.propWritableLazyLoaded((p) => p.alert, lazyPrompt),
-  confirm: core.propWritableLazyLoaded((p) => p.confirm, lazyPrompt),
-  prompt: core.propWritableLazyLoaded((p) => p.prompt, lazyPrompt),
+  // (Ende only.) Data properties, which check their receiver, though the
+  // implementation loads lazily.
+  alert: core.propWritable(
+    globalOperation("alert", 0, false, () => lazyPrompt().alert),
+  ),
+  confirm: core.propWritable(
+    globalOperation("confirm", 0, false, () => lazyPrompt().confirm),
+  ),
+  prompt: core.propWritable(
+    globalOperation("prompt", 0, false, () => lazyPrompt().prompt),
+  ),
   localStorage: readonlyGlobalAttribute(
     "localStorage",
     () => lazyWebStorage().localStorage(),

@@ -4,7 +4,9 @@ import { core, primordials } from "ext:core/mod.js";
 const {
   ObjectDefineProperty,
   ObjectGetOwnPropertyDescriptor,
-  SafeArrayIterator,
+  PromiseReject,
+  queueMicrotask,
+  ReflectApply,
   TypeError,
 } = primordials;
 
@@ -24,6 +26,7 @@ const performance = core.loadExtScript("ext:ende_web/15_performance.js");
 // instance lazily (see the `crypto` attribute below).
 const crypto = core.loadExtScript("ext:ende_crypto/00_crypto.js");
 const url = core.loadExtScript("ext:ende_web/00_url.js");
+const location = core.loadExtScript("ext:ende_web/12_location.js");
 const loadUrlPattern = () =>
   core.loadExtScript("ext:ende_web/01_urlpattern.js");
 const loadHeaders = () => core.loadExtScript("ext:ende_fetch/20_headers.js");
@@ -107,6 +110,31 @@ function assertGlobalReceiver(receiver) {
   }
 }
 
+// (Ende only.) A Web IDL operation of an interface the global object
+// implements, named `name`, with the given `length`. Like such an operation
+// does, it uses the global object for a nullish receiver and rejects any
+// other, throwing a TypeError, or returning a promise rejected with one if
+// `returnsPromise`. It calls the function `getImplementation` returns, so
+// that function can load lazily on the first call.
+function globalOperation(name, length, returnsPromise, getImplementation) {
+  const operation = {
+    [name](...args) {
+      if (this !== undefined && this !== null && this !== globalThis) {
+        const error = new TypeError("Illegal invocation");
+        if (returnsPromise) return PromiseReject(error);
+        throw error;
+      }
+      return ReflectApply(getImplementation(), globalThis, args);
+    },
+  }[name];
+  ObjectDefineProperty(operation, "length", {
+    __proto__: null,
+    value: length,
+    configurable: true,
+  });
+  return operation;
+}
+
 // (Ende only.) The descriptor of a Web IDL readonly attribute of the global
 // object: a getter named "get <name>" and no setter, so assigning to it
 // throws in strict mode.
@@ -154,6 +182,13 @@ const windowSelfDescriptor = replaceableGlobalAttribute(
   () => globalThis,
 );
 const workerSelfDescriptor = readonlyGlobalAttribute("self", () => globalThis);
+
+// (Ende only.) The origin of the program or worker is that of its `location`:
+// "null" without one, or when it is opaque, as for a file: or data: URL.
+function locationOrigin() {
+  const href = location.getLocationHref();
+  return href === undefined ? "null" : new url.URL(href).origin;
+}
 
 // https://developer.mozilla.org/en-US/docs/Web/API/WindowOrWorkerGlobalScope
 const windowOrWorkerGlobalScope = {
@@ -323,14 +358,35 @@ const windowOrWorkerGlobalScope = {
     (s) => s.TransformStreamDefaultController,
     lazyStreams,
   ),
-  atob: core.propWritableLazyLoaded((m) => m.atob, loadBase64),
-  btoa: core.propWritableLazyLoaded((m) => m.btoa, loadBase64),
-  createImageBitmap: core.propWritableLazyLoaded(
-    (image) => image.createImageBitmap,
-    loadImage,
+  // (Ende only.) Operations are data properties holding methods, which aren't
+  // constructors, also when they load lazily (see globalOperation).
+  atob: core.propWritable(
+    globalOperation("atob", 1, false, () => loadBase64().atob),
   ),
-  clearInterval: core.propWritable(timers.clearInterval),
-  clearTimeout: core.propWritable(timers.clearTimeout),
+  btoa: core.propWritable(
+    globalOperation("btoa", 1, false, () => loadBase64().btoa),
+  ),
+  // (Ende only.) Ende has no insecure contexts, and every program can share
+  // memory with its workers and read precise times, as only a cross-origin
+  // isolated page can.
+  crossOriginIsolated: readonlyGlobalAttribute(
+    "crossOriginIsolated",
+    () => true,
+  ),
+  createImageBitmap: core.propWritable(
+    globalOperation(
+      "createImageBitmap",
+      1,
+      true,
+      () => loadImage().createImageBitmap,
+    ),
+  ),
+  clearInterval: core.propWritable(
+    globalOperation("clearInterval", 0, false, () => timers.clearInterval),
+  ),
+  clearTimeout: core.propWritable(
+    globalOperation("clearTimeout", 0, false, () => timers.clearTimeout),
+  ),
   caches: readonlyGlobalAttribute("caches", () => lazyCache().cacheStorage()),
   CacheStorage: core.propNonEnumerableLazyLoaded(
     (c) => c.CacheStorage,
@@ -351,22 +407,41 @@ const windowOrWorkerGlobalScope = {
   // reads `descriptor.value` and rejects accessor descriptors as
   // non-mockable. The wrapper forwards to the real implementation, lazily
   // loading 26_fetch on first call.
-  fetch: core.propWritable(function fetch(...args) {
-    return lazyFetch().fetch(...new SafeArrayIterator(args));
-  }),
+  fetch: core.propWritable(
+    globalOperation("fetch", 1, true, () => lazyFetch().fetch),
+  ),
   EventSource: core.propWritableLazyLoaded(
     (e) => e.EventSource,
     lazyEventSource,
   ),
+  isSecureContext: readonlyGlobalAttribute("isSecureContext", () => true),
+  origin: replaceableGlobalAttribute("origin", locationOrigin),
   // (Ende only.) A [Replaceable] attribute, not a data property.
   performance: replaceableGlobalAttribute(
     "performance",
     () => performance.performance,
   ),
-  reportError: core.propWritable(event.reportError),
-  setInterval: core.propWritable(timers.setInterval),
-  setTimeout: core.propWritable(timers.setTimeout),
-  structuredClone: core.propWritable(messagePort.structuredClone),
+  reportError: core.propWritable(
+    globalOperation("reportError", 1, false, () => event.reportError),
+  ),
+  setInterval: core.propWritable(
+    globalOperation("setInterval", 1, false, () => timers.setInterval),
+  ),
+  setTimeout: core.propWritable(
+    globalOperation("setTimeout", 1, false, () => timers.setTimeout),
+  ),
+  structuredClone: core.propWritable(
+    globalOperation(
+      "structuredClone",
+      1,
+      false,
+      () => messagePort.structuredClone,
+    ),
+  ),
+  // Replaces the one libs/core/01_core.js puts on the global object.
+  queueMicrotask: core.propWritable(
+    globalOperation("queueMicrotask", 1, false, () => queueMicrotask),
+  ),
   // Branding as a WebIDL object
   [webidl.brand]: core.propNonEnumerable(webidl.brand),
 
@@ -612,6 +687,7 @@ function registerCryptoBrand() {
 
 export {
   assertGlobalReceiver,
+  globalOperation,
   readonlyGlobalAttribute,
   registerCryptoBrand,
   replaceableGlobalAttribute,

@@ -1205,7 +1205,7 @@ function isOwnPrototypeObject(value, sym) {
 // Fetch types (Headers / Request / Response) call `markNotSerializable`
 // themselves at the bottom of their respective modules.
 
-function structuredClone(value, options) {
+function structuredClone(value, options = undefined) {
   // Fast path for primitives that StructuredSerialize returns by reference:
   // null, undefined, boolean, number, string, bigint. These don't need the
   // StructuredSerializeOptions dictionary conversion, the not-serializable

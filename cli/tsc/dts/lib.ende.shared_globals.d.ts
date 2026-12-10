@@ -481,6 +481,27 @@ interface VoidFunction {
  */
 declare function queueMicrotask(func: VoidFunction): void;
 
+/** The serialized origin of the program or worker: that of `location`, or
+ * `"null"` when there is none or it is opaque, as for a `file:` or `data:`
+ * URL.
+ *
+ * @category Platform
+ */
+declare var origin: string;
+
+/** Always `true`: Ende has no insecure contexts.
+ *
+ * @category Platform
+ */
+declare var isSecureContext: boolean;
+
+/** Always `true`: every program can share memory with its workers, as a
+ * cross-origin isolated page can.
+ *
+ * @category Platform
+ */
+declare var crossOriginIsolated: boolean;
+
 /** Dispatches an event in the global scope, synchronously invoking any
  * registered event listeners for this event in the appropriate order. Returns
  * false if event is cancelable and at least one of the event handlers which

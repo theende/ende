@@ -117,11 +117,14 @@ function expectedForeignReceivers(names: string[]) {
 const windowGetters = [
   "caches",
   "closed",
+  "crossOriginIsolated",
   "crypto",
+  "isSecureContext",
   "localStorage",
   "location",
   "name",
   "navigator",
+  "origin",
   "performance",
   "sessionStorage",
 ];
@@ -136,10 +139,13 @@ Deno.test(function globalGettersCheckReceiver() {
 Deno.test(async function globalGettersCheckReceiverInWorker() {
   const workerGetters = [
     "caches",
+    "crossOriginIsolated",
     "crypto",
+    "isSecureContext",
     "location",
     "name",
     "navigator",
+    "origin",
     "performance",
   ];
   const source = `${globalAttributeDescriptor.toString()}
@@ -173,22 +179,28 @@ Deno.test(function globalAttributeAccessorsAreNamed() {
     globalAttributeAccessorNames([
       "caches",
       "closed",
+      "crossOriginIsolated",
       "crypto",
+      "isSecureContext",
       "location",
       "name",
       "navigator",
       "onload",
+      "origin",
       "performance",
       "self",
     ]),
     {
       caches: ["get caches", null],
       closed: ["get closed", null],
+      crossOriginIsolated: ["get crossOriginIsolated", null],
       crypto: ["get crypto", null],
+      isSecureContext: ["get isSecureContext", null],
       location: ["get location", "set location"],
       name: ["get name", "set name"],
       navigator: ["get navigator", null],
       onload: ["get onload", "set onload"],
+      origin: ["get origin", "set origin"],
       performance: ["get performance", "set performance"],
       self: ["get self", "set self"],
     },
@@ -211,11 +223,14 @@ Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
     postMessage(globalAttributeAccessorNames(${
     JSON.stringify([
       "caches",
+      "crossOriginIsolated",
       "crypto",
+      "isSecureContext",
       "location",
       "name",
       "navigator",
       "onmessage",
+      "origin",
       "performance",
       "self",
     ])
@@ -228,11 +243,14 @@ Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
   worker.onmessage = (e) => resolve(e.data);
   assertEquals(await promise, {
     caches: ["get caches", null],
+    crossOriginIsolated: ["get crossOriginIsolated", null],
     crypto: ["get crypto", null],
+    isSecureContext: ["get isSecureContext", null],
     location: ["get location", null],
     name: ["get name", "set name"],
     navigator: ["get navigator", null],
     onmessage: ["get onmessage", "set onmessage"],
+    origin: ["get origin", "set origin"],
     performance: ["get performance", "set performance"],
     self: ["get self", null],
   });
@@ -242,7 +260,16 @@ Deno.test(async function globalAttributeAccessorsAreNamedInWorker() {
 // (Ende only.) Assigning to a readonly attribute of the global object throws
 // in strict mode, as there is no setter.
 Deno.test(function readonlyGlobalAttributesRejectAssignment() {
-  for (const name of ["caches", "closed", "crypto", "navigator"]) {
+  for (
+    const name of [
+      "caches",
+      "closed",
+      "crossOriginIsolated",
+      "crypto",
+      "isSecureContext",
+      "navigator",
+    ]
+  ) {
     // deno-lint-ignore no-explicit-any
     const before = (globalThis as any)[name];
     assertThrows(() => {
@@ -257,7 +284,7 @@ Deno.test(function readonlyGlobalAttributesRejectAssignment() {
 // (Ende only.) Assigning to a [Replaceable] attribute of the global object
 // replaces it with an own data property holding the value.
 Deno.test(function replaceableGlobalAttributesAreReplaced() {
-  for (const name of ["performance", "self"]) {
+  for (const name of ["origin", "performance", "self"]) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name)!;
     try {
       // deno-lint-ignore no-explicit-any
@@ -301,9 +328,12 @@ Deno.test(function locationAssignmentForwardsToHref() {
 function workerGlobalScopeAttributes() {
   const names = [
     "caches",
+    "crossOriginIsolated",
     "crypto",
+    "isSecureContext",
     "location",
     "navigator",
+    "origin",
     "performance",
     "self",
   ];
@@ -342,9 +372,12 @@ Deno.test(async function workerGlobalScopeAttributesOnPrototype() {
   assertEquals(await promise, {
     placement: [
       ["caches", false, true],
+      ["crossOriginIsolated", false, true],
       ["crypto", false, true],
+      ["isSecureContext", false, true],
       ["location", false, true],
       ["navigator", false, true],
+      ["origin", false, true],
       ["performance", false, true],
       ["self", false, true],
     ],
@@ -360,13 +393,22 @@ Deno.test(async function workerGlobalScopeAttributesOnPrototype() {
 });
 
 // The event handler attributes of the global object (`onerror`, `onload`,
-// ...) check their receiver like its other attributes do. For each one: what
-// its getter and setter do with foreign receivers, and whether a nullish
-// receiver means the global object.
+// ...), own or on its prototypes below EventTarget.prototype, check their
+// receiver like its other attributes do. For each one: what its getter and
+// setter do with foreign receivers, and whether a nullish receiver means the
+// global object.
 function globalEventHandlerReceivers() {
   const results: Record<string, string[]> = {};
-  for (const name of Object.getOwnPropertyNames(globalThis)) {
-    const desc = Object.getOwnPropertyDescriptor(globalThis, name)!;
+  const names: string[] = [];
+  for (
+    let object = globalThis;
+    object !== EventTarget.prototype;
+    object = Object.getPrototypeOf(object)
+  ) {
+    names.push(...Object.getOwnPropertyNames(object));
+  }
+  for (const name of names.sort()) {
+    const desc = globalAttributeDescriptor(name);
     if (!name.startsWith("on") || !desc.get || !desc.set) continue;
     results[name] = [];
     for (const receiver of [{}, 0, Object.create(globalThis)]) {
@@ -411,6 +453,7 @@ Deno.test(function globalEventHandlersCheckReceiver() {
       "onbeforeunload",
       "onerror",
       "onload",
+      "onrejectionhandled",
       "onunhandledrejection",
       "onunload",
     ]),
@@ -418,7 +461,8 @@ Deno.test(function globalEventHandlersCheckReceiver() {
 });
 
 Deno.test(async function globalEventHandlersCheckReceiverInWorker() {
-  const source = `${globalEventHandlerReceivers.toString()}
+  const source = `${globalAttributeDescriptor.toString()}
+    ${globalEventHandlerReceivers.toString()}
     postMessage(globalEventHandlerReceivers());`;
   const worker = new Worker(
     `data:application/javascript,${encodeURIComponent(source)}`,
@@ -430,11 +474,535 @@ Deno.test(async function globalEventHandlersCheckReceiverInWorker() {
     await promise,
     expectedEventHandlerReceivers([
       "onerror",
+      "onlanguagechange",
       "onmessage",
+      "onmessageerror",
+      "onoffline",
+      "ononline",
+      "onrejectionhandled",
       "onunhandledrejection",
     ]),
   );
   worker.terminate();
+});
+
+// Runs `source` in a module worker, posts `message` to it, and resolves with
+// the first message the worker posts back.
+async function messageFromWorker(
+  source: string,
+  message?: unknown,
+): Promise<unknown> {
+  const worker = new Worker(
+    `data:application/javascript,${encodeURIComponent(source)}`,
+    { type: "module" },
+  );
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  worker.onmessage = (e) => resolve(e.data);
+  if (message !== undefined) worker.postMessage(message);
+  try {
+    return await promise;
+  } finally {
+    worker.terminate();
+  }
+}
+
+// Where a member of a worker's global object is, and its shape: the holder,
+// then the getter and setter names of an attribute, or the type, length,
+// writable, enumerable and configurable of an operation.
+function workerGlobalMembers(names: string[]) {
+  // deno-lint-ignore no-explicit-any
+  const proto = (globalThis as any).WorkerGlobalScope.prototype;
+  return Object.fromEntries(names.map((name) => {
+    const holder = Object.hasOwn(globalThis, name)
+      ? "global"
+      : Object.hasOwn(proto, name)
+      ? "WorkerGlobalScope.prototype"
+      : "missing";
+    const desc = Object.getOwnPropertyDescriptor(
+      holder === "global" ? globalThis : proto,
+      name,
+    );
+    if (desc === undefined) return [name, [holder]];
+    if (desc.get) {
+      return [name, [holder, desc.get.name, desc.set?.name ?? null]];
+    }
+    return [name, [
+      holder,
+      typeof desc.value,
+      desc.value.length,
+      desc.writable,
+      desc.enumerable,
+      desc.configurable,
+    ]];
+  }));
+}
+
+// (Ende only.) In a worker, the operations and event handlers of
+// WorkerGlobalScope and of the WindowOrWorkerGlobalScope mixin are on
+// WorkerGlobalScope.prototype as Web IDL says. Those of
+// DedicatedWorkerGlobalScope, which is [Global], stay on the global object.
+Deno.test(async function workerGlobalScopeMembersOnPrototype() {
+  const operations = {
+    atob: 1,
+    btoa: 1,
+    clearInterval: 0,
+    clearTimeout: 0,
+    createImageBitmap: 1,
+    fetch: 1,
+    queueMicrotask: 1,
+    reportError: 1,
+    setInterval: 1,
+    setTimeout: 1,
+    structuredClone: 1,
+  };
+  const handlers = [
+    "onerror",
+    "onlanguagechange",
+    "onoffline",
+    "ononline",
+    "onrejectionhandled",
+    "onunhandledrejection",
+  ];
+  const names = [
+    ...Object.keys(operations),
+    ...handlers,
+    "close",
+    "onmessage",
+    "onmessageerror",
+    "postMessage",
+  ];
+  const source = `${workerGlobalMembers.toString()}
+    postMessage(workerGlobalMembers(${JSON.stringify(names)}));`;
+  assertEquals(await messageFromWorker(source), {
+    ...Object.fromEntries(
+      Object.entries(operations).map(([name, length]) => [
+        name,
+        ["WorkerGlobalScope.prototype", "function", length, true, true, true],
+      ]),
+    ),
+    ...Object.fromEntries(handlers.map((name) => [
+      name,
+      ["WorkerGlobalScope.prototype", `get ${name}`, `set ${name}`],
+    ])),
+    close: ["global", "function", 0, true, true, true],
+    onmessage: ["global", "get onmessage", "set onmessage"],
+    onmessageerror: ["global", "get onmessageerror", "set onmessageerror"],
+    postMessage: ["global", "function", 1, true, true, true],
+  });
+});
+
+// What the operations of a worker's global object do when called on a
+// receiver that isn't the global object: Web IDL throws a TypeError, or
+// rejects with one for an operation that returns a promise.
+async function workerOperationForeignReceivers() {
+  addEventListener("error", (e) => e.preventDefault());
+  const calls: [string, unknown[]][] = [
+    ["atob", ["YQ=="]],
+    ["btoa", ["a"]],
+    ["clearInterval", [0]],
+    ["clearTimeout", [0]],
+    ["createImageBitmap", [new ImageData(1, 1)]],
+    ["fetch", ["data:,x"]],
+    ["postMessage", ["posted with a foreign receiver"]],
+    ["queueMicrotask", [() => {}]],
+    ["reportError", [new Error("reported with a foreign receiver")]],
+    ["setInterval", [() => {}, 1e6]],
+    ["setTimeout", [() => {}, 1e6]],
+    ["structuredClone", [1]],
+    // Last: it would close the worker.
+    ["close", []],
+  ];
+  const results: Record<string, string> = {};
+  for (const [name, args] of calls) {
+    // deno-lint-ignore no-explicit-any
+    const operation = (globalThis as any)[name];
+    try {
+      const value = operation.apply({}, args);
+      results[name] = value instanceof Promise
+        ? await value.then(
+          () => "fulfilled",
+          (error) => `rejected ${error.name}`,
+        )
+        : "returned";
+    } catch (error) {
+      results[name] = (error as Error).name;
+    }
+  }
+  return results;
+}
+
+Deno.test(async function workerOperationsCheckReceiver() {
+  const source = `${workerOperationForeignReceivers.toString()}
+    postMessage(await workerOperationForeignReceivers());`;
+  assertEquals(await messageFromWorker(source), {
+    atob: "TypeError",
+    btoa: "TypeError",
+    clearInterval: "TypeError",
+    clearTimeout: "TypeError",
+    createImageBitmap: "rejected TypeError",
+    fetch: "rejected TypeError",
+    postMessage: "TypeError",
+    queueMicrotask: "TypeError",
+    reportError: "TypeError",
+    setInterval: "TypeError",
+    setTimeout: "TypeError",
+    structuredClone: "TypeError",
+    close: "TypeError",
+  });
+});
+
+// The operations still work when called unqualified, or on `self`: both
+// find them on WorkerGlobalScope.prototype through the global object.
+async function workerOperationsUnqualified() {
+  const results: Record<string, unknown> = {};
+  results.atob = atob("YQ==");
+  results.btoa = btoa("a");
+  results.structuredClone = structuredClone({ a: 1 });
+  results.queueMicrotask = await new Promise((resolve) =>
+    queueMicrotask(() => resolve("ran"))
+  );
+  const cleared = setTimeout(() => results.clearTimeout = "fired", 0);
+  clearTimeout(cleared);
+  results.setTimeout = await new Promise((resolve) =>
+    setTimeout((value: string) => resolve(value), 0, "fired")
+  );
+  results.setInterval = await new Promise((resolve) => {
+    const id = setInterval(() => {
+      clearInterval(id);
+      resolve("fired");
+    }, 0);
+  });
+  results.clearTimeout ??= "cleared";
+  results.selfSetTimeout = await new Promise((resolve) =>
+    self.setTimeout(() => resolve("fired"), 0)
+  );
+  results.fetch = await (await fetch("data:,fetched")).text();
+  results.reportError = await new Promise((resolve) => {
+    addEventListener("error", (e) => {
+      e.preventDefault();
+      resolve(e.error.message);
+    }, { once: true });
+    reportError(new Error("reported"));
+  });
+  results.createImageBitmap = (await createImageBitmap(new ImageData(1, 1)))
+    .width;
+  return results;
+}
+
+Deno.test(async function workerOperationsWorkUnqualified() {
+  const source = `${workerOperationsUnqualified.toString()}
+    postMessage(await workerOperationsUnqualified());`;
+  assertEquals(await messageFromWorker(source), {
+    atob: "a",
+    btoa: "YQ==",
+    structuredClone: { a: 1 },
+    queueMicrotask: "ran",
+    setTimeout: "fired",
+    setInterval: "fired",
+    clearTimeout: "cleared",
+    selfSetTimeout: "fired",
+    fetch: "fetched",
+    reportError: "reported",
+    createImageBitmap: 1,
+  });
+});
+
+// The event handlers of a worker's global object work when assigned
+// unqualified (strict mode: a module worker) or on `self`, next to listeners
+// added with addEventListener, and stop when set to null.
+async function workerEventHandlers() {
+  const log: string[] = [];
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+  // The global object's `onerror` gets the error's fields as arguments, and
+  // returning true cancels the event.
+  onerror = ((...args: [string, string, number, number, Error]) => {
+    log.push(`onerror: ${args[4].message}`);
+    return true;
+  }) as unknown as typeof onerror;
+  addEventListener("error", () => log.push("error listener"));
+  setTimeout(() => {
+    throw new Error("thrown");
+  });
+  await tick();
+  onerror = null;
+  log.push(`onerror after null: ${onerror}`);
+  self.onunhandledrejection = (e) => {
+    log.push(`onunhandledrejection: ${e.reason}`);
+    e.preventDefault();
+  };
+  onrejectionhandled = (e) => log.push(`onrejectionhandled: ${e.reason}`);
+  const rejected = Promise.reject("late");
+  await tick();
+  rejected.catch(() => {});
+  await tick();
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).onmessageerror = (e: MessageEvent) =>
+    log.push(`onmessageerror: ${e.type}`);
+  dispatchEvent(new MessageEvent("messageerror"));
+  return log;
+}
+
+Deno.test(async function workerEventHandlersWork() {
+  const source = `${workerEventHandlers.toString()}
+    onmessage = async () => postMessage(await workerEventHandlers());`;
+  assertEquals(await messageFromWorker(source, "start"), [
+    "onerror: thrown",
+    "error listener",
+    "onerror after null: null",
+    "onunhandledrejection: late",
+    "onrejectionhandled: late",
+    "onmessageerror: messageerror",
+  ]);
+});
+
+// The operations of Window and of the WindowOrWorkerGlobalScope mixin, own
+// properties of the global object as Window is [Global], with the length Web
+// IDL gives each.
+const windowOperations = {
+  alert: 0,
+  atob: 1,
+  btoa: 1,
+  clearInterval: 0,
+  clearTimeout: 0,
+  close: 0,
+  confirm: 0,
+  createImageBitmap: 1,
+  fetch: 1,
+  prompt: 0,
+  queueMicrotask: 1,
+  reportError: 1,
+  setInterval: 1,
+  setTimeout: 1,
+  structuredClone: 1,
+};
+
+// (Ende only.) Each is a data property holding a function named like it,
+// also when its implementation loads lazily, which isn't a constructor.
+Deno.test(function windowOperationsHaveWebIdlShape() {
+  // The first call finds V8's own queueMicrotask, which mustn't change the
+  // property's attributes.
+  queueMicrotask(() => {});
+  const shapes = Object.fromEntries(
+    Object.keys(windowOperations).map((name) => {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, name)!;
+      return [name, [
+        typeof desc.value,
+        desc.value?.name,
+        desc.value?.length,
+        Object.hasOwn(desc.value ?? {}, "prototype"),
+        desc.writable,
+        desc.enumerable,
+        desc.configurable,
+      ]];
+    }),
+  );
+  assertEquals(
+    shapes,
+    Object.fromEntries(
+      Object.entries(windowOperations).map(([name, length]) => [
+        name,
+        ["function", name, length, false, true, true, true],
+      ]),
+    ),
+  );
+});
+
+// (Ende only.) Like in a worker, the operations reject a receiver that isn't
+// the global object: a TypeError, or a promise rejected with one.
+Deno.test(async function windowOperationsCheckReceiver() {
+  addEventListener("error", (e) => e.preventDefault(), { once: true });
+  const calls: [string, unknown[]][] = [
+    ["alert", ["foreign receiver"]],
+    ["atob", ["YQ=="]],
+    ["btoa", ["a"]],
+    ["clearInterval", [0]],
+    ["clearTimeout", [0]],
+    ["confirm", ["foreign receiver"]],
+    ["createImageBitmap", [new ImageData(1, 1)]],
+    ["fetch", ["data:,x"]],
+    ["prompt", ["foreign receiver"]],
+    ["queueMicrotask", [() => {}]],
+    ["reportError", [new Error("reported with a foreign receiver")]],
+    ["setInterval", [() => {}, 1e6]],
+    ["setTimeout", [() => {}, 1e6]],
+    ["structuredClone", [1]],
+  ];
+  const results: Record<string, string> = {};
+  for (const [name, args] of calls) {
+    // deno-lint-ignore no-explicit-any
+    const operation = (globalThis as any)[name];
+    try {
+      const value = operation.apply({}, args);
+      results[name] = value instanceof Promise
+        ? await value.then(
+          () => "fulfilled",
+          (error) => `rejected ${error.name}`,
+        )
+        : "returned";
+    } catch (error) {
+      results[name] = (error as Error).name;
+    }
+  }
+  assertEquals(
+    results,
+    Object.fromEntries(
+      calls.map(([name]) => [
+        name,
+        name === "createImageBitmap" || name === "fetch"
+          ? "rejected TypeError"
+          : "TypeError",
+      ]),
+    ),
+  );
+});
+
+// `close` would end the test process, so it runs in a child.
+Deno.test(async function windowCloseChecksReceiver() {
+  const { stdout } = await new Deno.Command(Deno.execPath(), {
+    args: [
+      "eval",
+      "try { close.call({}); console.log('returned'); } catch (e) { console.log(e.name); }",
+    ],
+    stderr: "inherit",
+  }).output();
+  assertEquals(new TextDecoder().decode(stdout).trim(), "TypeError");
+});
+
+// (Ende only.) A proxy isn't a platform object, so the EventTarget operations
+// reject it, also as a stand-in for the global object.
+Deno.test(function eventTargetOperationsRejectProxy() {
+  const listener = () => {};
+  for (const target of [globalThis, new EventTarget()]) {
+    const proxy = new Proxy(target, {});
+    assertThrows(() => proxy.addEventListener("foo", listener), TypeError);
+    assertThrows(() => proxy.removeEventListener("foo", listener), TypeError);
+    assertThrows(() => proxy.dispatchEvent(new Event("foo")), TypeError);
+  }
+});
+
+// (Ende only.) The global object is an immutable prototype exotic object, as
+// Web IDL makes the global object of a [Global] interface: its prototype can
+// only be "set" to the one it has. For the given interface names, from the
+// global object's own one up to EventTarget, this returns what checks the
+// prototype chain and the interface objects.
+function globalPrototypeChecks(names: string[]) {
+  // deno-lint-ignore no-explicit-any
+  const global = globalThis as any;
+  const outcome = (f: () => unknown) => {
+    try {
+      return String(f());
+    } catch (error) {
+      return (error as Error).name;
+    }
+  };
+  const chain = [];
+  for (
+    let object = Object.getPrototypeOf(globalThis);
+    object !== null;
+    object = Object.getPrototypeOf(object)
+  ) {
+    chain.push(
+      object === Object.prototype ? "Object" : object.constructor.name,
+    );
+  }
+  const own = Object.getPrototypeOf(globalThis);
+  return {
+    setPrototypeOf: outcome(() => Object.setPrototypeOf(globalThis, {})),
+    reflectSetPrototypeOf: outcome(() =>
+      Reflect.setPrototypeOf(globalThis, {})
+    ),
+    setToCurrent: outcome(() => Reflect.setPrototypeOf(globalThis, own)),
+    setToNull: outcome(() => Reflect.setPrototypeOf(globalThis, null)),
+    chain,
+    instanceOf: names.map((name) => globalThis instanceof global[name]),
+    ownIsPrototype: own === global[names[0]].prototype,
+    // All but EventTarget, which has a constructor.
+    interfaces: names.slice(0, -1).map((name) => {
+      const iface = global[name];
+      const desc = Object.getOwnPropertyDescriptor(iface, "prototype")!;
+      return [
+        iface.prototype.constructor === iface,
+        desc.writable,
+        desc.enumerable,
+        desc.configurable,
+        outcome(() => new iface()),
+        outcome(() => iface()),
+      ];
+    }),
+    parents: names.slice(1).map((name, i) =>
+      Object.getPrototypeOf(global[names[i]]) === global[name]
+    ),
+    toString: Object.prototype.toString.call(globalThis),
+  };
+}
+
+function expectedGlobalPrototypeChecks(names: string[]) {
+  return {
+    setPrototypeOf: "TypeError",
+    reflectSetPrototypeOf: "false",
+    setToCurrent: "true",
+    setToNull: "false",
+    chain: [...names, "Object"],
+    instanceOf: names.map(() => true),
+    ownIsPrototype: true,
+    interfaces: names.slice(0, -1).map(() => [
+      true,
+      false,
+      false,
+      false,
+      "TypeError",
+      "TypeError",
+    ]),
+    parents: names.slice(1).map(() => true),
+    toString: `[object ${names[0]}]`,
+  };
+}
+
+Deno.test(function windowGlobalPrototypeIsImmutable() {
+  const names = ["Window", "EventTarget"];
+  assertEquals(
+    globalPrototypeChecks(names),
+    expectedGlobalPrototypeChecks(names),
+  );
+});
+
+Deno.test(async function workerGlobalPrototypeIsImmutable() {
+  const names = [
+    "DedicatedWorkerGlobalScope",
+    "WorkerGlobalScope",
+    "EventTarget",
+  ];
+  const source = `${globalPrototypeChecks.toString()}
+    postMessage(globalPrototypeChecks(${JSON.stringify(names)}));`;
+  assertEquals(
+    await messageFromWorker(source),
+    expectedGlobalPrototypeChecks(names),
+  );
+});
+
+// (Ende only.) Ende has no insecure contexts, and lets every program share
+// memory with its workers as a cross-origin isolated page may. `origin` is
+// that of `location`, "null" for an opaque one such as a data: URL's.
+Deno.test(async function windowOrWorkerGlobalScopeAttributeValues() {
+  assertEquals([origin, isSecureContext, crossOriginIsolated], [
+    "http://127.0.0.1:4545",
+    true,
+    true,
+  ]);
+  assertEquals(
+    await messageFromWorker(
+      "postMessage([origin, isSecureContext, crossOriginIsolated]);",
+    ),
+    ["null", true, true],
+  );
+});
+
+// The operations of the global object have the length Web IDL gives them.
+Deno.test(function globalOperationLengths() {
+  assertEquals(
+    [fetch.length, structuredClone.length],
+    [1, 1],
+  );
 });
 
 // https://webidl.spec.whatwg.org/#interface-prototype-object

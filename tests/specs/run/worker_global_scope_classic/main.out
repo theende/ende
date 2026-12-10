@@ -1,0 +1,18 @@
+{
+  "log": [
+    "onmessageerror: messageerror",
+    "onunhandledrejection: rejected",
+    "onerror: thrown"
+  ],
+  "onGlobal": [
+    "onmessage",
+    "onmessageerror",
+    "postMessage",
+    "close"
+  ],
+  "onWorkerGlobalScope": [
+    "importScripts",
+    "onerror",
+    "setTimeout"
+  ]
+}

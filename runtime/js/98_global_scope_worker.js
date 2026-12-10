@@ -14,6 +14,7 @@ const {
   ObjectDefineProperties,
   ObjectDefineProperty,
   ObjectGetOwnPropertyDescriptor,
+  ObjectHasOwn,
   ObjectPrototypeIsPrototypeOf,
   SafeArrayIterator,
   StringPrototypeSlice,
@@ -22,6 +23,7 @@ const {
   SymbolToStringTag,
 } = primordials;
 
+const event = core.loadExtScript("ext:ende_web/02_event.js");
 const location = core.loadExtScript("ext:ende_web/12_location.js");
 const console = core.loadExtScript("ext:ende_web/01_console.js");
 const webidl = core.loadExtScript("ext:ende_webidl/00_webidl.js");
@@ -238,20 +240,67 @@ const workerGlobalScopeAttributes = {
   self: workerSelfDescriptor,
 };
 
-// Moves the WindowOrWorkerGlobalScope attributes, which the snapshot installs
-// on the global object for both kinds of runtime, to
-// WorkerGlobalScope.prototype, next to the WorkerGlobalScope ones. Runs when a
-// worker starts, before its code, and after any of them were removed.
-function installWorkerGlobalScopeAttributes() {
+// The members of WorkerGlobalScope and of the WindowOrWorkerGlobalScope mixin
+// that the snapshot, shared with the main runtime, or the worker bootstrap
+// puts on the global object. `importScripts` is only there with testing
+// features enabled.
+const globalWorkerGlobalScopeMembers = [
+  "atob",
+  "btoa",
+  "caches",
+  "clearInterval",
+  "clearTimeout",
+  "createImageBitmap",
+  "crossOriginIsolated",
+  "crypto",
+  "fetch",
+  "importScripts",
+  "isSecureContext",
+  "onerror",
+  "onlanguagechange",
+  "onoffline",
+  "ononline",
+  "onrejectionhandled",
+  "onunhandledrejection",
+  "origin",
+  "performance",
+  "queueMicrotask",
+  "reportError",
+  "setInterval",
+  "setTimeout",
+  "structuredClone",
+];
+
+// Removes an own property of the global object, returning its descriptor.
+// V8 keeps its native `queueMicrotask` as a second own property under Ende's
+// (see libs/core/01_core.js), so this deletes until none is left.
+function takeGlobalProperty(name) {
+  const descriptor = ObjectGetOwnPropertyDescriptor(globalThis, name);
+  while (ObjectHasOwn(globalThis, name)) {
+    delete globalThis[name];
+  }
+  return descriptor;
+}
+
+// Moves the members of WorkerGlobalScope and of the WindowOrWorkerGlobalScope
+// mixin from the global object to WorkerGlobalScope.prototype, where Web IDL
+// puts them: only DedicatedWorkerGlobalScope, the global object's own
+// interface, is [Global]. Runs when a worker starts, before its code, after
+// any of them were removed, and before the global object gets its prototype.
+function installWorkerGlobalScopeMembers() {
+  event.defineEventHandler(globalThis, "error", undefined, true);
+  event.defineEventHandler(globalThis, "languagechange");
+  event.defineEventHandler(globalThis, "offline");
+  event.defineEventHandler(globalThis, "online");
+  // The capture looks for the native function on the global object.
+  core.ensureNativeQueueMicrotask();
+
   const prototype = globalInterfaces.WorkerGlobalScope.prototype;
   ObjectDefineProperties(prototype, workerGlobalScopeAttributes);
-  for (
-    const name of new SafeArrayIterator(["caches", "crypto", "performance"])
-  ) {
-    const descriptor = ObjectGetOwnPropertyDescriptor(globalThis, name);
+  for (const name of new SafeArrayIterator(globalWorkerGlobalScopeMembers)) {
+    const descriptor = takeGlobalProperty(name);
     if (descriptor === undefined) continue;
     ObjectDefineProperty(prototype, name, descriptor);
-    delete globalThis[name];
   }
 }
 
@@ -263,4 +312,4 @@ function installWorkerGlobalScopeAttributes() {
   markNotSerializable(WorkerNavigator.prototype);
 }
 
-export { installWorkerGlobalScopeAttributes, workerRuntimeGlobalProperties };
+export { installWorkerGlobalScopeMembers, workerRuntimeGlobalProperties };

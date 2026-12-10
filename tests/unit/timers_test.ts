@@ -6,6 +6,7 @@ import {
   assert,
   assertEquals,
   assertNotEquals,
+  assertThrows,
   delay,
   execCode,
   unreachable,
@@ -403,9 +404,8 @@ Deno.test(function testFunctionName() {
   assertEquals(clearInterval.name, "clearInterval");
 });
 
-// TODO(bartlomieju): this test is not valid, because Node.js timers are
-// used as the default and they have different function parameter lengths.
-Deno.test.ignore(function testFunctionParamsLength() {
+// The lengths Web IDL gives the timer operations.
+Deno.test(function testFunctionParamsLength() {
   assertEquals(setTimeout.length, 1);
   assertEquals(setInterval.length, 1);
   assertEquals(clearTimeout.length, 0);
@@ -817,4 +817,12 @@ Deno.test(async function nestedTimeoutsAreClampedTo4ms() {
   await promise;
   // The last four timeouts are clamped to 4ms each.
   assert(performance.now() - start >= 15);
+});
+
+// Web IDL requires the handler argument of setTimeout and setInterval.
+Deno.test(function timersRequireHandler() {
+  // @ts-expect-error: the handler is missing
+  assertThrows(() => setTimeout(), TypeError, "1 argument required");
+  // @ts-expect-error: the handler is missing
+  assertThrows(() => setInterval(), TypeError, "1 argument required");
 });

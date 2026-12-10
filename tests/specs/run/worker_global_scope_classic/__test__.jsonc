@@ -1,0 +1,4 @@
+{
+  "args": "run --quiet --enable-testing-features-do-not-use main.js",
+  "output": "main.out"
+}

@@ -949,6 +949,16 @@ function addEventListenerOptionsConverter(V, prefix) {
   return options;
 }
 
+// (Ende only.) Like webidl.assertBranded, and also rejects a proxy: a proxy
+// of an EventTarget passes the brand check through to it, but isn't a
+// platform object, so the Web IDL operations of EventTarget reject it.
+function assertEventTarget(self) {
+  webidl.assertBranded(self, EventTargetPrototype);
+  if (core.isProxy(self)) {
+    throw new TypeError("Illegal invocation");
+  }
+}
+
 class EventTarget {
   constructor() {
     // eventTargetData is allocated lazily on first addEventListener (or via
@@ -965,7 +975,7 @@ class EventTarget {
     options,
   ) {
     const self = this ?? globalThis_;
-    webidl.assertBranded(self, EventTargetPrototype);
+    assertEventTarget(self);
     const prefix = "Failed to execute 'addEventListener' on 'EventTarget'";
 
     webidl.requiredArguments(arguments.length, 2, prefix);
@@ -1030,7 +1040,7 @@ class EventTarget {
     options,
   ) {
     const self = this ?? globalThis_;
-    webidl.assertBranded(self, EventTargetPrototype);
+    assertEventTarget(self);
     webidl.requiredArguments(
       arguments.length,
       2,
@@ -1066,7 +1076,7 @@ class EventTarget {
     // Instead use saved reference to global scope when the script was
     // executed.
     const self = this ?? globalThis_;
-    webidl.assertBranded(self, EventTargetPrototype);
+    assertEventTarget(self);
     webidl.requiredArguments(
       arguments.length,
       1,

@@ -2710,6 +2710,15 @@ fn create_context<'s, 'i>(
     }
 
     global_object_template.set_internal_field_count(2);
+    // (Ende only.) As Web IDL makes the global object of a [Global] interface,
+    // the global object is an immutable prototype exotic object: setting its
+    // prototype to any other object fails. It keeps the prototype V8 gives it
+    // here, which bootstrap code turns into the interface prototype object
+    // (`installGlobalPrototype` in ext/web/04_global_interfaces.js). QuickJS
+    // can only express this by making the global object non-extensible, so
+    // there the prototype stays mutable.
+    #[cfg(not(feature = "quickjs"))]
+    global_object_template.set_immutable_proto();
     v8::Context::new(
       scope,
       v8::ContextOptions {

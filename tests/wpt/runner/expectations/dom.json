@@ -880,7 +880,27 @@
       "AbortController interface: operation abort(optional any)"
     ]
   },
-  "interface-objects.html": false,
+  "interface-objects.html": {
+    "expectedFailures": [
+      "Should be able to delete Node.",
+      "Should be able to delete Document.",
+      "Should be able to delete DOMImplementation.",
+      "Should be able to delete DocumentFragment.",
+      "Should be able to delete ProcessingInstruction.",
+      "Should be able to delete DocumentType.",
+      "Should be able to delete Element.",
+      "Should be able to delete Attr.",
+      "Should be able to delete CharacterData.",
+      "Should be able to delete Text.",
+      "Should be able to delete Comment.",
+      "Should be able to delete NodeIterator.",
+      "Should be able to delete TreeWalker.",
+      "Should be able to delete NodeFilter.",
+      "Should be able to delete NodeList.",
+      "Should be able to delete HTMLCollection.",
+      "Should be able to delete DOMTokenList."
+    ]
+  },
   "lists": {
     "DOMTokenList-Iterable.html": false,
     "DOMTokenList-coverage-for-attributes.html": false,

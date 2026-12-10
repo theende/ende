@@ -220,6 +220,16 @@ declare var onunhandledrejection:
   | null;
 
 /**
+ * Event handler for a `Promise` that got a rejection handler after
+ * `unhandledrejection` was dispatched for it.
+ *
+ * @category Events
+ */
+declare var onrejectionhandled:
+  | ((this: Window, ev: PromiseRejectionEvent) => any)
+  | null;
+
+/**
  * Ende's `localStorage` API provides a way to store key-value pairs in a
  * web-like environment, similar to the Web Storage API found in browsers.
  * It allows developers to persist data across sessions in an Ende application.

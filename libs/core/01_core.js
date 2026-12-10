@@ -13,6 +13,7 @@
     ObjectDefineProperty,
     ObjectFreeze,
     ObjectFromEntries,
+    ObjectGetOwnPropertyDescriptor,
     ObjectKeys,
     ObjectHasOwn,
     ObjectSetPrototypeOf,
@@ -565,11 +566,23 @@
   // reveal the native one underneath, then restore our wrapper.
   let nativeQueueMicrotask = window.queueMicrotask;
   function captureNativeQueueMicrotask() {
-    const wrapper = window.queueMicrotask;
+    // Restored by definition: assigning would keep the native property's
+    // attributes, making the wrapper non-enumerable. (Ende only.)
+    const wrapper = ObjectGetOwnPropertyDescriptor(window, "queueMicrotask");
     delete window.queueMicrotask;
     nativeQueueMicrotask = window.queueMicrotask;
-    window.queueMicrotask = wrapper;
+    if (wrapper !== undefined) {
+      ObjectDefineProperty(window, "queueMicrotask", wrapper);
+    }
     return nativeQueueMicrotask;
+  }
+
+  // (Ende only.) Captures the native function now, if it hasn't been yet. A
+  // worker calls this before it moves `queueMicrotask` from the global object
+  // to WorkerGlobalScope.prototype, as the lazy capture above looks for both
+  // functions on the global object.
+  function ensureNativeQueueMicrotask() {
+    nativeQueueMicrotask ??= captureNativeQueueMicrotask();
   }
 
   function queueMicrotask(cb) {
@@ -1262,6 +1275,7 @@
         true,
       ),
     currentUserCallSite,
+    ensureNativeQueueMicrotask,
     wrapConsole,
     v8Console,
     propReadOnly,

@@ -32,6 +32,32 @@ fn will_snapshot() {
     .unwrap();
 }
 
+// (Ende only.) The global object is an immutable prototype exotic object,
+// also in a runtime made from a snapshot: its prototype can't be set to
+// another object, only to the one it has.
+#[test]
+fn global_object_has_immutable_prototype() {
+  let _snapshot_lock = super::snapshot_test_lock();
+  let check = r#"{
+    const prototype = Object.getPrototypeOf(globalThis);
+    if (Reflect.setPrototypeOf(globalThis, {}) !== false) throw Error("set");
+    if (!Reflect.setPrototypeOf(globalThis, prototype)) throw Error("same");
+    if (Object.getPrototypeOf(globalThis) !== prototype) throw Error("kept");
+  }"#;
+  let snapshot = {
+    let mut runtime = JsRuntimeForSnapshot::new(Default::default());
+    runtime.execute_script("check.js", check).unwrap();
+    runtime.snapshot()
+  };
+
+  let snapshot = Box::leak(snapshot);
+  let mut runtime = JsRuntime::new(RuntimeOptions {
+    startup_snapshot: Some(snapshot),
+    ..Default::default()
+  });
+  runtime.execute_script("check.js", check).unwrap();
+}
+
 #[test]
 fn will_snapshot2() {
   let _snapshot_lock = super::snapshot_test_lock();
