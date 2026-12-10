@@ -93,7 +93,17 @@
       }
     },
     "put-forwards.html": false,
-    "replaceable-setter-throws-if-defineownproperty-fails.html": false,
+    "replaceable-setter-throws-if-defineownproperty-fails.html": {
+      "expectedFailures": [
+        "window.parent setter throws TypeError if called on non-configurable accessor property",
+        "window.origin setter throws TypeError if called on non-configurable accessor property",
+        "window.innerWidth setter throws TypeError if called on non-configurable accessor property",
+        "window.screen setter throws TypeError if called on non-configurable non-writable data property",
+        "window.length setter throws TypeError if called on non-configurable non-writable data property",
+        "window.event setter throws TypeError if called on non-configurable non-writable data property",
+        "window.outerHeight setter throws TypeError if called on non-configurable non-writable data property"
+      ]
+    },
     "sequence-conversion.html": false,
     "window-named-properties-object.html": false
   },

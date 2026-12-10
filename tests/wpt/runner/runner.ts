@@ -6,7 +6,13 @@ import {
   TextLineStream,
   toFileUrl,
 } from "../../../tools/util.js";
-import { assert, denoBinary, ManifestTestOptions, runPy } from "./utils.ts";
+import {
+  assert,
+  denoBinary,
+  isolatedEnv,
+  ManifestTestOptions,
+  runPy,
+} from "./utils.ts";
 import { DOMParser } from "jsr:@b-fuze/deno-dom@0.1.56/wasm";
 
 export async function runWithTestUtil<T>(
@@ -162,6 +168,7 @@ async function runSingleTestInner(
     const proc = new Deno.Command(denoBinary(), {
       args,
       env: {
+        ...isolatedEnv(),
         NO_COLOR: "1",
       },
       stdout: "null",

@@ -460,11 +460,7 @@
   "SharedWorker_dataUrl.html": false,
   "Worker-creation-happens-in-parallel.https.html": true,
   "Worker-messageport.html": true,
-  "Worker-multi-port.html": {
-    "expectedFailures": [
-      "Test postMessage on channel with previous failed postMessage calls."
-    ]
-  },
+  "Worker-multi-port.html": true,
   "Worker-nested-importScripts-error.html": false,
   "Worker-postMessage-happens-in-parallel.https.html": true,
   "Worker-simultaneous-errors.html": true,

@@ -40,6 +40,39 @@ export function denoBinary() {
   );
 }
 
+let isolatedDir: string | undefined;
+
+/**
+ * (Ende only.) Environment for the ende processes a `wpt.ts` run starts:
+ * their cache (`ENDE_DIR`) and data folder (`XDG_DATA_HOME`, which holds
+ * localStorage) go in one temp folder made for this run, so modules cached by
+ * an earlier run can't change results (dynamic-import/delay-load-event needs
+ * a slow, uncached fetch) and the user's own folders gain nothing. The folder
+ * is removed when this process exits, or is stopped with Ctrl-C.
+ */
+export function isolatedEnv(): Record<string, string> {
+  if (isolatedDir === undefined) {
+    const dir = Deno.makeTempDirSync({ prefix: "ende_wpt_" });
+    isolatedDir = dir;
+    const remove = () => {
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch {
+        // Already gone.
+      }
+    };
+    globalThis.addEventListener("unload", remove);
+    Deno.addSignalListener("SIGINT", () => {
+      remove();
+      Deno.exit(130);
+    });
+  }
+  return {
+    ENDE_DIR: join(isolatedDir, "ende_dir"),
+    XDG_DATA_HOME: join(isolatedDir, "data"),
+  };
+}
+
 /// CI SKIP CACHE
 
 async function getWptSubmoduleHash(): Promise<string> {
@@ -281,6 +314,7 @@ export async function generateRunInfo(): Promise<unknown> {
   const proc2 = await new Deno.Command(denoBinary(), {
     args: ["eval", "console.log(JSON.stringify(Deno.version))"],
     cwd: join(ROOT_PATH, "tests", "wpt", "suite"),
+    env: isolatedEnv(),
   }).output();
   const version = JSON.parse(new TextDecoder().decode(proc2.stdout));
   const runInfo = {
