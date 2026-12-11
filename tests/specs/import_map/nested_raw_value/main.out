@@ -1,0 +1,4 @@
+error: Unable to load '[WILDCARD]map.json' import map
+
+Caused by:
+    unsupported nesting of RawValue at line 1 column 122

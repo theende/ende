@@ -1,0 +1,17 @@
+{
+  // An import map nesting serde_json's private RawValue key (RUSTSEC-2026-0650)
+  // used to overflow the stack and abort the process; now it fails to load.
+  // The map is written at run time to keep a 1.7 MB fixture out of the repo.
+  "tempDir": true,
+  "steps": [
+    {
+      "args": "run -W=. write_map.js",
+      "output": ""
+    },
+    {
+      "args": "run --quiet --import-map=map.json main.js",
+      "output": "main.out",
+      "exitCode": 1
+    }
+  ]
+}
