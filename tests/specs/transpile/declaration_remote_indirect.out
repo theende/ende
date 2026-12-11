@@ -1,0 +1,3 @@
+export declare const made: import("jsr:@endetest/subset-type-graph@0.1.0").Foo;
+export declare const other: import("jsr:@endetest/module-graph@1.4.0/other").Other;
+export declare const selfTyped: import("jsr:@endetest/self-types@1.0.0").Foo;

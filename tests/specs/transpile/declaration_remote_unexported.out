@@ -1,0 +1,1 @@
+[WILDCARD]error: Cannot write [WILDLINE]unexported.d.ts: the type Foo it uses is declared in http://127.0.0.1:4250/@endetest/type-only-import/1.0.0/foo.ts, which @endetest/type-only-import@1.0.0 doesn't export, so no jsr: specifier reaches it. Annotate the declarations that use Foo with a type the package exports.

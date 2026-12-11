@@ -722,6 +722,41 @@
         }
       ]
     },
+    // (Ende only.) tsc names the modules declaring inferred types by URL, and
+    // a declaration file that imports a jsr package by URL doesn't
+    // type-check. They're written as jsr: specifiers of the package's
+    // exports instead.
+    "declaration_remote_indirect": {
+      "steps": [
+        {
+          "args": "transpile --declaration remote/indirect.ts remote/make_foo.ts --outdir dist",
+          "output": "[WILDCARD]Emit [WILDLINE]indirect.js\nEmit [WILDLINE]make_foo.js\nEmit [WILDLINE]indirect.d.ts\nEmit [WILDLINE]make_foo.d.ts\n"
+        },
+        {
+          "args": "run --allow-read remote/print_indirect.ts",
+          "output": "declaration_remote_indirect.out"
+        },
+        {
+          "args": "check remote/use_indirect.ts",
+          "output": "Check [WILDLINE]use_indirect.ts\n"
+        }
+      ]
+    },
+    // (Ende only.) No jsr: specifier reaches a module the package doesn't
+    // export, so the declaration file can't be written.
+    "declaration_remote_unexported": {
+      "steps": [
+        {
+          "args": "transpile --declaration remote/unexported.ts --outdir dist",
+          "output": "declaration_remote_unexported.out",
+          "exitCode": 1
+        },
+        {
+          "args": "run --allow-read check/list_dist.ts",
+          "output": "no dist\n"
+        }
+      ]
+    },
     // Like `ende check`, --declaration fails on imports that don't resolve
     // instead of typing them as `any`, and writes nothing.
     "declaration_graph_missing": {
@@ -769,6 +804,30 @@
         {
           "args": "run --allow-read check/list_dist.ts",
           "output": "no dist\n"
+        }
+      ]
+    },
+    // Like `ende check`, the modules type-checked may be imported from the
+    // hosts --allow-import names, and not from the ones --deny-import names.
+    "check_import_permission": {
+      "steps": [
+        {
+          "args": "transpile --check graph/remote_http.ts --outdir dist",
+          "output": "[WILDCARD]error: Requires import access to \"localhost:4545\", run again with the --allow-import flag\n    at [WILDLINE]remote_http.ts:2:27\n",
+          "exitCode": 1
+        },
+        {
+          "args": "transpile --check --allow-import=localhost:4545 graph/remote_http.ts --outdir dist",
+          "output": "[WILDCARD]Check [WILDLINE]remote_http.ts\nEmit [WILDLINE]remote_http.js\n"
+        },
+        {
+          "args": "transpile --declaration --allow-import=localhost:4545 graph/remote_http.ts --outdir dist",
+          "output": "[WILDCARD]Check [WILDLINE]remote_http.ts\nEmit [WILDLINE]remote_http.js\nEmit [WILDLINE]remote_http.d.ts\n"
+        },
+        {
+          "args": "transpile --check --allow-import --deny-import=localhost:4545 graph/remote_http.ts --outdir dist",
+          "output": "check_import_denied.out",
+          "exitCode": 1
         }
       ]
     },

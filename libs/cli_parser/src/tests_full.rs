@@ -8452,6 +8452,43 @@ fn transpile_compile_args() {
   assert!(flags.no_lock);
 }
 
+#[test]
+fn transpile_import_permissions() {
+  let flags = flags_from_vec(svec![
+    "ende",
+    "transpile",
+    "--allow-import=example.com,localhost:4545",
+    "--deny-import=example.org",
+    "--check",
+    "main.ts"
+  ])
+  .unwrap();
+  assert_eq!(
+    flags.permissions,
+    PermissionFlags {
+      allow_import: Some(svec!["example.com", "localhost:4545"]),
+      deny_import: Some(svec!["example.org"]),
+      ..Default::default()
+    }
+  );
+
+  let flags =
+    flags_from_vec(svec!["ende", "transpile", "-I", "--check", "main.ts"])
+      .unwrap();
+  assert_eq!(flags.permissions.allow_import, Some(vec![]));
+
+  let r = flags_from_vec(svec![
+    "ende",
+    "transpile",
+    "--allow-import=https://example.com",
+    "main.ts"
+  ]);
+  assert_eq!(
+    r.unwrap_err().to_string(),
+    "error: invalid value 'https://example.com': URLs are not supported, only domains and IPs"
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Tier-1 functionality-parity tests: flags that existed in clap but were
 // missing/unreachable in the new parser (see the parity audit).

@@ -2763,6 +2763,7 @@ fn transpile_parse(result: &ParseResult, flags: &mut Flags) {
     flags.type_check_mode = TypeCheckMode::Local;
   }
   compile_args_parse(result, flags);
+  allow_and_deny_import_parse(result, flags);
   let files = result
     .get_many("file")
     .map(|v| v.iter().map(|s| s.to_string()).collect())

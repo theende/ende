@@ -487,9 +487,9 @@ pub static UNSTABLE_FEATURE_ARGS: &[ArgDef] = &[
 ];
 
 /// The only permission args accepted by commands that resolve a module graph
-/// but never run it (`cache`, `check`, `doc`, `info`). Unlike the
-/// flags in `PERMISSION_ARGS` these are shown in the normal options table,
-/// since those commands have no "Permission options" section.
+/// but never run it (`cache`, `check`, `doc`, `info`, `transpile`). Unlike
+/// the flags in `PERMISSION_ARGS` these are shown in the normal options
+/// table, since those commands have no "Permission options" section.
 pub static IMPORT_PERMISSION_ARGS: &[ArgDef] = &[
   ArgDef::new("allow-import")
     .short('I')
@@ -3401,7 +3401,13 @@ pub static TRANSPILE_SUBCOMMAND: CommandDef = CommandDef {
       .value_parser(ValueParser::Choices(&["all"]))
 .help("Type-check before writing any output. This subcommand does not type-check by default (--declaration does); pass --check=all to also type-check remote modules."),
   ],
-  arg_groups: &[UNSTABLE_DEPRECATED_ARG, UNSTABLE_FEATURE_ARGS, COMPILE_ARGS],
+  arg_groups: &[
+    UNSTABLE_DEPRECATED_ARG,
+    UNSTABLE_FEATURE_ARGS,
+    COMPILE_ARGS,
+    // (Ende only.) For the modules --check and --declaration load.
+    IMPORT_PERMISSION_ARGS,
+  ],
   subcommands: &[],
   default_subcommand: None,
   trailing_var_arg: false,

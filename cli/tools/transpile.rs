@@ -1,5 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +18,11 @@ use deno_ast::swc::ecma_visit::VisitMut;
 use deno_ast::swc::ecma_visit::VisitMutWith;
 use deno_graph::GraphKind;
 use deno_graph::ModuleGraph;
+use deno_graph::source::JsrUrlProvider;
+use deno_semver::SmallStackString;
+use deno_semver::jsr::JsrPackageNvReference;
+use deno_semver::package::PackageNv;
+use deno_semver::package::PackageNvReference;
 use deno_terminal::colors;
 use ende_core::ModuleSpecifier;
 use ende_core::anyhow;
@@ -29,6 +36,8 @@ use crate::args::SourceMapMode;
 use crate::args::TranspileFlags;
 use crate::args::TypeCheckMode;
 use crate::factory::CliFactory;
+use crate::graph_util::CliJsrUrlProvider;
+use crate::jsr::JsrFetchResolver;
 use crate::util::fs::canonicalize_path;
 use crate::util::fs::canonicalize_path_maybe_not_exists;
 
@@ -427,6 +436,8 @@ async fn emit_declarations(
     }
   }
 
+  let jsr_specifiers = jsr_export_specifiers(factory, &graph).await?;
+
   let type_checker = factory.type_checker().await?;
   let result = type_checker.emit_declarations(
     Arc::new(graph),
@@ -457,7 +468,7 @@ async fn emit_declarations(
       resolve_dts_output_path(file_name, out_dir, output_base_dir.as_deref())?;
 
     let content = if MediaType::from_path(&output_path).is_declaration() {
-      rewrite_declaration_specifiers(&output_path, content)?
+      rewrite_declaration_specifiers(&output_path, content, &jsr_specifiers)?
     } else {
       content.clone()
     };
@@ -473,6 +484,62 @@ async fn emit_declarations(
   }
 
   Ok(declarations)
+}
+
+/// (Ende only.) Maps the URL of each module a jsr package in `graph`
+/// exports to the `jsr:` specifier of that export, at the version the graph
+/// resolved (`jsr:@scope/pkg@1.2.3/sub`). tsc names a module a declaration
+/// file doesn't import by its URL, and a jsr package imported by URL can't
+/// be type-checked. An export whose types come from another file of the
+/// package (`@ts-self-types`) maps that file too, since tsc names it.
+async fn jsr_export_specifiers(
+  factory: &CliFactory,
+  graph: &ModuleGraph,
+) -> Result<HashMap<ModuleSpecifier, String>, AnyError> {
+  let resolver = JsrFetchResolver::new(
+    factory.file_fetcher()?.clone(),
+    factory.jsr_version_resolver()?.clone(),
+  );
+  let mut specifiers: HashMap<ModuleSpecifier, String> = HashMap::new();
+  for (nv, _) in graph.packages.packages_with_deps() {
+    // Building the graph loaded this, so it comes from the cache.
+    let info = resolver.package_version_info(nv).await.ok_or_else(|| {
+      anyhow::anyhow!("Failed to load the metadata of jsr:{nv}")
+    })?;
+    let base_url = CliJsrUrlProvider.package_url(nv);
+    for (export_name, path) in info.exports() {
+      let Ok(url) = base_url.join(path) else {
+        continue;
+      };
+      let sub_path = export_name.strip_prefix("./").map(SmallStackString::from);
+      let specifier = JsrPackageNvReference::new(PackageNvReference {
+        nv: nv.clone(),
+        sub_path,
+      })
+      .to_string();
+      let types_url = graph
+        .get(&url)
+        .and_then(|module| module.js())
+        .and_then(|module| module.maybe_types_dependency.as_ref())
+        .and_then(|types| types.dependency.maybe_specifier())
+        .filter(|types_url| types_url.as_str().starts_with(base_url.as_str()))
+        .cloned();
+      for url in std::iter::once(url).chain(types_url) {
+        // Of the exports naming one module, use the shortest (`.` first).
+        match specifiers.entry(url) {
+          Entry::Occupied(mut entry) => {
+            if specifier.len() < entry.get().len() {
+              entry.insert(specifier.clone());
+            }
+          }
+          Entry::Vacant(entry) => {
+            entry.insert(specifier.clone());
+          }
+        }
+      }
+    }
+  }
+  Ok(specifiers)
 }
 
 fn resolve_dts_output_path(
@@ -657,14 +724,20 @@ fn restore_block_comment_newlines(input: &str) -> String {
 }
 
 /// Applies the JS emit's specifier rewrite to a declaration file tsc
-/// emitted. Only the literals are replaced, so tsc's formatting is kept.
+/// emitted, and writes the jsr modules tsc names by URL as the `jsr:`
+/// specifiers in `jsr_specifiers`. Only the literals are replaced, so tsc's
+/// formatting is kept.
 fn rewrite_declaration_specifiers(
   path: &Path,
   text: &str,
+  jsr_specifiers: &HashMap<ModuleSpecifier, String>,
 ) -> Result<String, AnyError> {
   let specifier = ModuleSpecifier::from_file_path(path)
     .map_err(|_| anyhow::anyhow!("Invalid file path: {}", path.display()))?;
-  let mut rewriter = RelativeSpecifierRewriter::default();
+  let mut rewriter = RelativeSpecifierRewriter {
+    jsr_specifiers: Some(jsr_specifiers),
+    ..Default::default()
+  };
   let parsed_source = deno_ast::parse_module_with_post_process(
     deno_ast::ParseParams {
       specifier,
@@ -680,6 +753,23 @@ fn rewrite_declaration_specifiers(
     },
   )?;
   let start = parsed_source.range().start;
+  if let Some(module) = rewriter.unexported_jsr_module {
+    let (uses, what) = match module.qualifier {
+      Some(range) => {
+        let name = &text[range.as_byte_range(start)];
+        (
+          format!("the type {name} it uses is declared in {}", module.url),
+          name,
+        )
+      }
+      None => (format!("it uses {}", module.url), "it"),
+    };
+    anyhow::bail!(
+      "Cannot write {}: {uses}, which {} doesn't export, so no jsr: specifier reaches it. Annotate the declarations that use {what} with a type the package exports.",
+      path.display(),
+      module.nv,
+    );
+  }
   let changes = rewriter
     .rewritten
     .into_iter()
@@ -694,17 +784,66 @@ fn rewrite_declaration_specifiers(
 /// Points relative import specifiers at the files `ende transpile` emits
 /// (`./util.ts` -> `./util.js`) so the output runs without the sources.
 #[derive(Default)]
-struct RelativeSpecifierRewriter {
+struct RelativeSpecifierRewriter<'a> {
   /// Original range and new source text of every rewritten literal.
   rewritten: Vec<(SourceRange, String)>,
+  /// (Ende only.) In a declaration file, the `jsr:` specifiers to write for
+  /// the jsr module URLs in `import()` types.
+  jsr_specifiers: Option<&'a HashMap<ModuleSpecifier, String>>,
+  /// (Ende only.) The first jsr module URL in an `import()` type that isn't
+  /// in `jsr_specifiers`.
+  unexported_jsr_module: Option<UnexportedJsrModule>,
 }
 
-impl RelativeSpecifierRewriter {
+/// (Ende only.) A module of a jsr package that the package doesn't export.
+struct UnexportedJsrModule {
+  url: ModuleSpecifier,
+  nv: PackageNv,
+  /// The range of the type name after the `import()`, if any.
+  qualifier: Option<SourceRange>,
+}
+
+impl RelativeSpecifierRewriter<'_> {
   fn rewrite(&mut self, str_lit: &mut ast::Str) {
     let Some(value) = str_lit.value.as_str() else {
       return;
     };
     let Some(new_value) = rewrite_relative_specifier(value) else {
+      return;
+    };
+    self.replace(str_lit, new_value);
+  }
+
+  /// (Ende only.) Writes the jsr module URL of an `import()` type as a
+  /// `jsr:` specifier. Returns false if the argument isn't a jsr module URL.
+  fn rewrite_jsr_url(&mut self, node: &mut ast::TsImportType) -> bool {
+    let Some(jsr_specifiers) = self.jsr_specifiers else {
+      return false;
+    };
+    let Some(Ok(url)) = node.arg.value.as_str().map(ModuleSpecifier::parse)
+    else {
+      return false;
+    };
+    let Some(nv) = CliJsrUrlProvider.package_url_to_nv(&url) else {
+      return false;
+    };
+    match jsr_specifiers.get(&url) {
+      Some(specifier) => self.replace(&mut node.arg, specifier.clone()),
+      None => {
+        if self.unexported_jsr_module.is_none() {
+          self.unexported_jsr_module = Some(UnexportedJsrModule {
+            url,
+            nv,
+            qualifier: node.qualifier.as_ref().map(|name| name.range()),
+          });
+        }
+      }
+    }
+    true
+  }
+
+  fn replace(&mut self, str_lit: &mut ast::Str, new_value: String) {
+    let Some(value) = str_lit.value.as_str() else {
       return;
     };
     // Keep the original quote style when the literal has no escapes.
@@ -721,7 +860,7 @@ impl RelativeSpecifierRewriter {
   }
 }
 
-impl VisitMut for RelativeSpecifierRewriter {
+impl VisitMut for RelativeSpecifierRewriter<'_> {
   fn visit_mut_import_decl(&mut self, node: &mut ast::ImportDecl) {
     self.rewrite(&mut node.src);
   }
@@ -738,7 +877,9 @@ impl VisitMut for RelativeSpecifierRewriter {
 
   fn visit_mut_ts_import_type(&mut self, node: &mut ast::TsImportType) {
     node.visit_mut_children_with(self);
-    self.rewrite(&mut node.arg);
+    if !self.rewrite_jsr_url(node) {
+      self.rewrite(&mut node.arg);
+    }
   }
 
   fn visit_mut_ts_external_module_ref(
@@ -1062,7 +1203,11 @@ mod tests {
       "export declare const d: typeof import(\"./d.tsx\").d;\n",
       "export type { E } from \"./e.d.ts\";\n",
       "export type { F } from \"jsr:@scope/f\";\n",
-    );
+      "export declare const g: import(\"{jsr}@scope/g/1.0.0/sub.ts\").G;\n",
+      "export declare const h: import(\"{jsr}@scope/g/1.0.0/mod.ts\").H;\n",
+      "export declare const i: import(\"https://example.com/i.ts\").I;\n",
+    )
+    .replace("{jsr}", crate::args::jsr_url().as_str());
     let expected = concat!(
       "/// <reference path=\"./ref.ts\" />\n",
       "export type { A } from \"./a.js\";\n",
@@ -1071,15 +1216,45 @@ mod tests {
       "export declare const d: typeof import(\"./d.js\").d;\n",
       "export type { E } from \"./e.d.ts\";\n",
       "export type { F } from \"jsr:@scope/f\";\n",
+      "export declare const g: import(\"jsr:@scope/g@1.0.0/sub\").G;\n",
+      "export declare const h: import(\"jsr:@scope/g@1.0.0\").H;\n",
+      "export declare const i: import(\"https://example.com/i.ts\").I;\n",
     );
+    let jsr_specifiers = [
+      ("@scope/g/1.0.0/sub.ts", "jsr:@scope/g@1.0.0/sub"),
+      ("@scope/g/1.0.0/mod.ts", "jsr:@scope/g@1.0.0"),
+    ]
+    .into_iter()
+    .map(|(path, specifier)| {
+      (
+        crate::args::jsr_url().join(path).unwrap(),
+        specifier.to_string(),
+      )
+    })
+    .collect();
     let path = if cfg!(windows) {
       Path::new("C:\\out\\main.d.ts")
     } else {
       Path::new("/out/main.d.ts")
     };
     assert_eq!(
-      rewrite_declaration_specifiers(path, text).unwrap(),
+      rewrite_declaration_specifiers(path, &text, &jsr_specifiers).unwrap(),
       expected
+    );
+
+    let text = format!(
+      "export declare const g: import(\"{}@scope/g/1.0.0/foo.ts\").G.H;\n",
+      crate::args::jsr_url()
+    );
+    let err = rewrite_declaration_specifiers(path, &text, &jsr_specifiers)
+      .unwrap_err()
+      .to_string();
+    assert!(
+      err.contains("the type G.H it uses is declared in ")
+        && err.contains(
+          "/@scope/g/1.0.0/foo.ts, which @scope/g@1.0.0 doesn't export"
+        ),
+      "{err}"
     );
   }
 }
