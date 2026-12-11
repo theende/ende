@@ -35,6 +35,7 @@ fn create_cli_snapshot(
     ts_version: shared::TS_VERSION.to_string(),
     v8_version: ende_runtime::ende_core::v8::VERSION_STRING,
     target: std::env::var("TARGET").unwrap(),
+    snapshotting: true,
   };
 
   let output = ende_runtime::snapshot::create_runtime_snapshot(

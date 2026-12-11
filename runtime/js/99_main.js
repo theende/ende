@@ -955,6 +955,7 @@ const {
   tsVersion,
   v8Version,
   target,
+  snapshotting,
 } = op_snapshot_options();
 
 const executionModes = {
@@ -1378,7 +1379,13 @@ event.defineEventHandler(globalThis, "rejectionhandled");
 // Nothing listens to this, but it warms up the code paths for event dispatch
 (new event.EventTarget()).dispatchEvent(new event.Event("warmup"));
 
-removeImportedOps();
+// (Ende only.) Only while building the snapshot: without one (the `hmr`
+// feature) this runs in every new isolate, where it would also delete the ops
+// of extensions added after the runtime, such as the type checker's. The
+// bootstrap functions remove the imported ops for scripts and workers anyway.
+if (snapshotting) {
+  removeImportedOps();
+}
 
 // Run the warmup path through the runtime/worker bootstrap functions
 bootstrapMainRuntime(undefined, true);

@@ -43,6 +43,10 @@ pub struct SnapshotOptions {
   pub ts_version: String,
   pub v8_version: &'static str,
   pub target: String,
+  /// (Ende only.) True while the startup snapshot is being built. The
+  /// runtime's top-level JS runs then, or, in builds without a snapshot (the
+  /// `hmr` feature), in every new isolate; this tells the two apart.
+  pub snapshotting: bool,
 }
 
 struct IsFromUnconfiguredRuntime(bool);
@@ -62,6 +66,7 @@ impl Default for SnapshotOptions {
       ts_version: "n/a".to_owned(),
       v8_version: ende_core::v8::VERSION_STRING,
       target,
+      snapshotting: false,
     }
   }
 }
