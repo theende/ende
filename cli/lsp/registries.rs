@@ -1356,6 +1356,25 @@ mod tests {
     }
   }
 
+  #[test]
+  fn test_base_url_nested_blob_does_not_overflow() {
+    // url 2.5.7 recursed once per nested `blob:` prefix in `Url::origin()`
+    // (RUSTSEC-2026-0592). (Ende only.)
+    let specifier = format!("{}https://example.com/", "blob:".repeat(10_000));
+    let url = Url::parse(&specifier).unwrap();
+    let origin = std::thread::Builder::new()
+      .stack_size(2 * 1024 * 1024)
+      .spawn(move || base_url(&url))
+      .unwrap()
+      .join()
+      .unwrap();
+    assert_eq!(origin, "null");
+    assert_eq!(
+      base_url(&Url::parse("blob:https://example.com/id").unwrap()),
+      "https://example.com"
+    );
+  }
+
   #[tokio::test]
   async fn test_registry_rejects_unsupported_endpoint_schemes() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

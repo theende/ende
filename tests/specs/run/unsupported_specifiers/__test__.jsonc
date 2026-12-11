@@ -45,6 +45,11 @@
       "output": "import_map_npm.out",
       "exitCode": 1
     },
+    "run_import_map_npm_subpath": {
+      "args": "run --import-map=import_map.json import_map_npm_subpath.ts",
+      "output": "import_map_npm_subpath.out",
+      "exitCode": 1
+    },
     "worker_node_fs": {
       "args": "run --allow-read worker_main.ts",
       "output": "worker.out"

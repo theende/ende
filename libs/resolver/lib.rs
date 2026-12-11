@@ -58,7 +58,9 @@ pub fn check_specifier_supported(
     "node" => Err(UnsupportedSpecifierError::NodeBuiltin(
       specifier.to_string(),
     )),
-    "npm" => Err(UnsupportedSpecifierError::Npm(specifier.to_string())),
+    "npm" => Err(UnsupportedSpecifierError::Npm(npm_specifier_text(
+      specifier,
+    ))),
     _ => {
       if matches!(
         deno_media_type::MediaType::from_specifier(specifier),
@@ -70,6 +72,25 @@ pub fn check_specifier_supported(
       }
     }
   }
+}
+
+/// `specifier`, an `npm:` URL, as text for messages. Url percent-encodes `^`
+/// in hierarchical paths, so an import-mapped `npm:/chalk@^5/x.js` would show
+/// as `npm:/chalk@%5E5/x.js`; print the package reference unencoded instead.
+/// (Ende only.)
+pub fn npm_specifier_text(specifier: &Url) -> String {
+  if specifier.path().starts_with('/')
+    && specifier.as_str().contains('%')
+    && let Ok(req_ref) =
+      deno_semver::npm::NpmPackageReqReference::from_specifier(specifier)
+  {
+    let mut text = format!("npm:/{}", req_ref.into_inner());
+    if specifier.path().ends_with('/') && !text.ends_with('/') {
+      text.push('/');
+    }
+    return text;
+  }
+  specifier.to_string()
 }
 
 /// Node.js built-in module names, used only to give bare imports of them
@@ -457,5 +478,21 @@ pub fn patch_react_cves<'a>(
   match modified {
     Cow::Borrowed(_) => stage1,
     Cow::Owned(s) => Cow::Owned(s),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn npm_specifier_text_decodes_the_version_requirement() {
+    let mapped = Url::parse("npm:/chalk@^5/source/index.js").unwrap();
+    assert_eq!(mapped.as_str(), "npm:/chalk@%5E5/source/index.js");
+    assert_eq!(npm_specifier_text(&mapped), "npm:/chalk@^5/source/index.js");
+    let scoped = Url::parse("npm:/@scope/pkg@^1.2/").unwrap();
+    assert_eq!(npm_specifier_text(&scoped), "npm:/@scope/pkg@^1.2/");
+    let opaque = Url::parse("npm:chalk@^5").unwrap();
+    assert_eq!(npm_specifier_text(&opaque), "npm:chalk@^5");
   }
 }

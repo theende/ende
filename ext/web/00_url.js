@@ -996,11 +996,22 @@ class URL {
 
     if (scheme === "blob") {
       // TODO(@littledivy): Fast path.
+      let pathURL;
       try {
-        return new URL(this.pathname).origin;
+        pathURL = new URL(this.pathname);
       } catch {
         return "null";
       }
+      // The URL Standard takes the inner URL's origin only for these
+      // schemes; anything else, nested blob: included, is opaque. (Ende only.)
+      const pathScheme = pathURL.protocol;
+      if (
+        pathScheme === "http:" || pathScheme === "https:" ||
+        pathScheme === "file:"
+      ) {
+        return pathURL.origin;
+      }
+      return "null";
     }
 
     return "null";

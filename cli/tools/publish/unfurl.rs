@@ -22,6 +22,7 @@ use deno_graph::analysis::DependencyDescriptor;
 use deno_graph::analysis::DynamicTemplatePart;
 use deno_graph::analysis::StaticDependencyKind;
 use deno_graph::analysis::TypeScriptReference;
+use deno_semver::jsr::JsrPackageReqReference;
 use ende_core::ModuleSpecifier;
 use ende_resolver::workspace::MappedResolution;
 use ende_resolver::workspace::WorkspaceResolver;
@@ -363,7 +364,7 @@ impl<TSys: SpecifierUnfurlerSys> SpecifierUnfurler<TSys> {
     };
     if resolved.scheme() == "npm" {
       return Err(UnfurlSpecifierError::UnsupportedNpmSpecifier {
-        npm_specifier: resolved.to_string(),
+        npm_specifier: ende_resolver::npm_specifier_text(&resolved),
       });
     }
     // TODO(lucacasonato): this requires integration in deno_graph first
@@ -698,6 +699,16 @@ fn relative_url(
     } else {
       format!("./{relative}")
     }
+  } else if resolved.path().starts_with('/') && resolved.as_str().contains('%')
+  {
+    // Url percent-encodes characters like `^` in the version requirement of
+    // `jsr:/` specifiers, so write the package reference back out unencoded.
+    // Upstream also handles `npm:/`; Ende rejects npm: specifiers before
+    // this point. (Ende only.)
+    match JsrPackageReqReference::from_specifier(resolved) {
+      Ok(req_ref) => format!("jsr:/{}", req_ref.into_inner()),
+      Err(_) => resolved.to_string(),
+    }
   } else {
     resolved.to_string()
   }
@@ -1016,6 +1027,35 @@ import.meta.resolve("jsr:@scope/package/path\"double");
     parse_ast(
       &ModuleSpecifier::from_file_path(cwd.join("mod.ts")).unwrap(),
       &unfurled_source,
+    );
+  }
+
+  #[tokio::test]
+  async fn test_unfurling_keeps_jsr_version_req_unencoded() {
+    // url 2.5.9 percent-encodes `^` in hierarchical paths like `jsr:/...`.
+    let cwd = get_cwd();
+    let memory_sys = InMemorySys::new_with_cwd(&cwd);
+    memory_sys.fs_insert_json(
+      cwd.join("ende.json"),
+      json!({
+        "imports": {
+          "fs": "jsr:/@std/fs@^1",
+          "fs/": "jsr:/@std/fs@^1/",
+        }
+      }),
+    );
+    let unfurler = build_unfurler(memory_sys, &cwd).await;
+
+    let source_code = r#"import fs from "fs";
+import { walk } from "fs/walk.ts";
+"#;
+    let unfurled_source =
+      unfurl_text(&cwd.join("mod.ts"), source_code, &unfurler);
+    assert_eq!(
+      unfurled_source,
+      r#"import fs from "jsr:/@std/fs@^1";
+import { walk } from "jsr:/@std/fs@^1/walk.ts";
+"#
     );
   }
 

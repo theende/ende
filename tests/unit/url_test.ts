@@ -361,8 +361,8 @@ Deno.test(function urlDriveLetter() {
   // but not the behavior of rust-url.
   // assertEquals(new URL("file:////C:/..").href, "file:///");
 
-  // Drop the hostname if a drive letter is parsed.
-  assertEquals(new URL("file://foo/C:").href, "file:///C:");
+  // Keep the hostname when a drive letter is parsed.
+  assertEquals(new URL("file://foo/C:").href, "file://foo/C:");
 
   // Don't recognise drive letters in non-file protocols.
   // FIXME(nayeemrmn): This is true according to
@@ -529,6 +529,16 @@ Deno.test(function protocolNotHttpOrFile() {
   assertEquals(url.href, "about:blank");
   assertEquals(url.protocol, "about:");
   assertEquals(url.origin, "null");
+});
+
+Deno.test(function blobUrlOrigin() {
+  assertEquals(new URL("blob:https://x/").origin, "https://x");
+  assertEquals(new URL("blob:ftp://x/").origin, "null");
+  assertEquals(new URL("blob:blob:https://x/").origin, "null");
+  assertEquals(
+    new URL("blob:".repeat(10_000) + "https://example.com/").origin,
+    "null",
+  );
 });
 
 Deno.test(function throwForInvalidPortConstructor() {
