@@ -70,6 +70,14 @@ interface KeyboardEventInit extends UIEventInit {
  */
 declare class KeyboardEvent extends UIEvent {
   constructor(type: string, init?: KeyboardEventInit);
+  static readonly DOM_KEY_LOCATION_STANDARD: 0;
+  static readonly DOM_KEY_LOCATION_LEFT: 1;
+  static readonly DOM_KEY_LOCATION_RIGHT: 2;
+  static readonly DOM_KEY_LOCATION_NUMPAD: 3;
+  readonly DOM_KEY_LOCATION_STANDARD: 0;
+  readonly DOM_KEY_LOCATION_LEFT: 1;
+  readonly DOM_KEY_LOCATION_RIGHT: 2;
+  readonly DOM_KEY_LOCATION_NUMPAD: 3;
   readonly key: string;
   readonly code: string;
   readonly location: number;
@@ -135,6 +143,12 @@ interface WheelEventInit extends MouseEventInit {
  */
 declare class WheelEvent extends MouseEvent {
   constructor(type: string, init?: WheelEventInit);
+  static readonly DOM_DELTA_PIXEL: 0;
+  static readonly DOM_DELTA_LINE: 1;
+  static readonly DOM_DELTA_PAGE: 2;
+  readonly DOM_DELTA_PIXEL: 0;
+  readonly DOM_DELTA_LINE: 1;
+  readonly DOM_DELTA_PAGE: 2;
   readonly deltaX: number;
   readonly deltaY: number;
   readonly deltaZ: number;
@@ -342,6 +356,15 @@ interface PermissionDescriptor {
 interface Permissions {
   query(descriptor: PermissionDescriptor): Promise<PermissionStatus>;
 }
+
+/** `Permissions` has no constructor: the only instance is
+ * {@linkcode Navigator.permissions}.
+ *
+ * @category Permissions
+ */
+declare var Permissions: {
+  prototype: Permissions;
+};
 
 /** Read from and write plain text to the system clipboard. A subset of the
  * web [Clipboard API](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard);

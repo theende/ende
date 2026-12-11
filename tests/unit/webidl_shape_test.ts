@@ -202,3 +202,128 @@ Deno.test(async function interfaceMembersHaveWebIdlShapeInWorker() {
   assertEquals(await promise, []);
   worker.terminate();
 });
+
+// What webidlShapeViolations doesn't check, for the interfaces the desktop
+// runtime defines: @@toStringTag, the prototype chain, constructors that
+// throw, attributes stored as data properties, Window operations that are
+// constructors, and IDL constants. Sent to a child as source, so it must not
+// use anything from outside its own body.
+function desktopWebidlShapeViolations(): string[] {
+  // deno-lint-ignore no-explicit-any
+  const global = globalThis as any;
+  const violations: string[] = [];
+  const isConstructor = (f: object) => {
+    try {
+      new (new Proxy(f as new () => object, { construct: () => ({}) }))();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const throwsTypeError = (f: () => unknown) => {
+    try {
+      f();
+      return false;
+    } catch (e) {
+      return e instanceof TypeError;
+    }
+  };
+  for (
+    const name of [
+      "UIEvent",
+      "FocusEvent",
+      "KeyboardEvent",
+      "MouseEvent",
+      "WheelEvent",
+      "Notification",
+      "PermissionStatus",
+      "Permissions",
+      "Clipboard",
+    ]
+  ) {
+    const tag = Object.prototype.toString.call(global[name]?.prototype);
+    if (tag !== `[object ${name}]`) {
+      violations.push(`${name}.prototype is ${tag}`);
+    }
+  }
+  for (const name of ["PermissionStatus", "Permissions", "Clipboard"]) {
+    if (!throwsTypeError(() => new global[name]())) {
+      violations.push(`new ${name}() doesn't throw a TypeError`);
+    }
+  }
+  const { Notification } = global;
+  if (Object.getPrototypeOf(Notification) !== EventTarget) {
+    violations.push("Notification doesn't inherit from EventTarget");
+  }
+  if (!Object.hasOwn(Notification.prototype, "title")) {
+    violations.push("Notification.prototype has no title");
+  }
+  if (!throwsTypeError(() => Notification("title"))) {
+    violations.push("Notification() without new doesn't throw a TypeError");
+  }
+  const maxActions = Object.getOwnPropertyDescriptor(
+    Notification,
+    "maxActions",
+  );
+  if (maxActions?.get?.name !== "get maxActions") {
+    violations.push("Notification.maxActions has no getter");
+  }
+  if (Object.hasOwn(navigator, "permissions")) {
+    violations.push("navigator has an own permissions property");
+  }
+  if (!Object.getOwnPropertyDescriptor(Navigator.prototype, "permissions")) {
+    violations.push("Navigator.prototype has no permissions");
+  }
+  for (
+    const event of [
+      new global.FocusEvent("focus"),
+      new global.KeyboardEvent("keydown"),
+      new global.WheelEvent("wheel"),
+    ]
+  ) {
+    const own = Object.getOwnPropertyNames(event);
+    if (own.length > 0) {
+      violations.push(`${event.constructor.name} has own properties ${own}`);
+    }
+  }
+  for (const name of ["alert", "confirm", "prompt"]) {
+    if (isConstructor(global[name])) {
+      violations.push(`${name} is a constructor`);
+    }
+  }
+  if (global.KeyboardEvent.DOM_KEY_LOCATION_NUMPAD !== 3) {
+    violations.push("KeyboardEvent has no DOM_KEY_LOCATION_ constants");
+  }
+  if (global.WheelEvent.DOM_DELTA_PAGE !== 2) {
+    violations.push("WheelEvent has no DOM_DELTA_ constants");
+  }
+  return violations;
+}
+
+// The desktop runtime defines more interfaces (DESKTOP_JS in
+// cli/rt/desktop.rs). This runs that script in a child that isn't a desktop
+// app: the ops it reads are in every runtime, but a Dock can only be
+// constructed in an app, so a stand-in replaces it.
+Deno.test(async function desktopInterfaceMembersHaveWebIdlShape() {
+  const desktopRs = new URL("../../cli/rt/desktop.rs", import.meta.url);
+  const source = `${webidlShapeViolations.toString()}
+    ${desktopWebidlShapeViolations.toString()}
+    const rust = Deno.readTextFileSync(new URL(${
+    JSON.stringify(desktopRs.href)
+  }));
+    const desktopJs = rust
+      .split('pub const DESKTOP_JS: &str = r#"')[1]
+      .split('\\n"#;')[0];
+    Deno[Deno.internal].core.ops.Dock = class Dock {};
+    (0, eval)(desktopJs);
+    console.log(JSON.stringify([
+      ...webidlShapeViolations(),
+      ...desktopWebidlShapeViolations(),
+    ]));`;
+  const { success, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["eval", source],
+  }).output();
+  const decoder = new TextDecoder();
+  assertEquals(success, true, decoder.decode(stderr));
+  assertEquals(JSON.parse(decoder.decode(stdout)), []);
+});

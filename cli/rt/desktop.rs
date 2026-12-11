@@ -43,7 +43,11 @@ pub const DESKTOP_JS: &str = r#"
   Object.setPrototypeOf(BrowserWindowPrototype, EventTarget.prototype);
   const privateDesktopBind = Symbol.for("Deno_privateDesktopBind");
   const privateDesktopUnbind = Symbol.for("Deno_privateDesktopUnbind");
+  const webidl = internals.webidl;
 
+  // `webidl.configureInterface` gives the interfaces defined here the shape
+  // Web IDL has: enumerable attributes and operations, and a
+  // `Symbol.toStringTag`. (Ende only.)
   class UIEvent extends Event {
     #detail = 0;
     #view = null;
@@ -57,6 +61,7 @@ pub const DESKTOP_JS: &str = r#"
       this.#view = init.view ?? null;
     }
   }
+  webidl.configureInterface(UIEvent);
 
   class FocusEvent extends UIEvent {
     #relatedTarget = null;
@@ -68,6 +73,7 @@ pub const DESKTOP_JS: &str = r#"
       this.#relatedTarget = init.relatedTarget ?? null;
     }
   }
+  webidl.configureInterface(FocusEvent);
 
   class KeyboardEvent extends UIEvent {
     #key = "";
@@ -113,6 +119,13 @@ pub const DESKTOP_JS: &str = r#"
       }
     }
   }
+  webidl.configureInterface(KeyboardEvent);
+  webidl.defineConstants(KeyboardEvent, {
+    DOM_KEY_LOCATION_STANDARD: 0,
+    DOM_KEY_LOCATION_LEFT: 1,
+    DOM_KEY_LOCATION_RIGHT: 2,
+    DOM_KEY_LOCATION_NUMPAD: 3,
+  });
 
   class MouseEvent extends UIEvent {
     #button = 0;
@@ -154,6 +167,7 @@ pub const DESKTOP_JS: &str = r#"
       }
     }
   }
+  webidl.configureInterface(MouseEvent);
 
   class WheelEvent extends MouseEvent {
     #deltaX = 0;
@@ -174,11 +188,30 @@ pub const DESKTOP_JS: &str = r#"
       this.#deltaMode = init.deltaMode ?? 0;
     }
   }
+  webidl.configureInterface(WheelEvent);
+  webidl.defineConstants(WheelEvent, {
+    DOM_DELTA_PIXEL: 0,
+    DOM_DELTA_LINE: 1,
+    DOM_DELTA_PAGE: 2,
+  });
 
   op_desktop_init(
     internals.webidlBrand,
     internals.setEventTargetData,
   );
+
+  // The constructors below wrap a native one, which constructs the instances,
+  // so each wrapper takes over the native prototype: then an instance is an
+  // instance of the wrapper, and its `constructor` is the wrapper.
+  function adoptPrototype(wrapper, native) {
+    Object.defineProperty(wrapper, "prototype", { value: native.prototype });
+    Object.defineProperty(native.prototype, "constructor", {
+      value: wrapper,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
 
   // Window registry: windowId -> BrowserWindow instance.
   const windows = new Map();
@@ -190,7 +223,7 @@ pub const DESKTOP_JS: &str = r#"
     return instance;
   };
   Object.setPrototypeOf(OrigBW, nativeConstructor);
-  Object.setPrototypeOf(OrigBW.prototype, nativeConstructor.prototype);
+  adoptPrototype(OrigBW, nativeConstructor);
   Ende.BrowserWindow = OrigBW;
 
   internals.defineEventHandler(BrowserWindowPrototype, "keydown");
@@ -291,18 +324,34 @@ pub const DESKTOP_JS: &str = r#"
     BrowserWindowPrototype[privateDesktopUnbind].call(this, name);
   };
 
-  function alert(message = "Alert") {
-    op_desktop_alert("", String(message));
+  // Like any Web IDL operation of the global object, these use the global
+  // object for a nullish receiver and reject any other, as the main runtime's
+  // versions do.
+  function assertGlobalReceiver(receiver) {
+    if (receiver !== undefined && receiver !== null && receiver !== globalThis) {
+      throw new TypeError("Illegal invocation");
+    }
   }
 
-  function confirm(message = "Confirm") {
-    return op_desktop_confirm(String(message));
-  }
+  // Window operations: method syntax, so they aren't constructors. This
+  // script isn't strict, so `this` is the global object for a nullish
+  // receiver and an object for a primitive one.
+  const { alert, confirm, prompt } = {
+    alert(message = "Alert") {
+      assertGlobalReceiver(this);
+      op_desktop_alert("", String(message));
+    },
 
-  function prompt(message = "Prompt", defaultValue) {
-    return op_desktop_prompt(String(message), defaultValue != null ? String(defaultValue) : null);
-  }
+    confirm(message = "Confirm") {
+      assertGlobalReceiver(this);
+      return op_desktop_confirm(String(message));
+    },
 
+    prompt(message = "Prompt", defaultValue) {
+      assertGlobalReceiver(this);
+      return op_desktop_prompt(String(message), defaultValue != null ? String(defaultValue) : null);
+    },
+  };
 
   Object.defineProperties(globalThis, {
     alert: internals.core.propWritable(alert),
@@ -326,7 +375,7 @@ pub const DESKTOP_JS: &str = r#"
     return instance;
   };
   Object.setPrototypeOf(OrigDock, nativeDockConstructor);
-  Object.setPrototypeOf(OrigDock.prototype, nativeDockConstructor.prototype);
+  adoptPrototype(OrigDock, nativeDockConstructor);
   Ende.Dock = OrigDock;
 
   internals.defineEventHandler(DockPrototype, "menuclick");
@@ -349,7 +398,7 @@ pub const DESKTOP_JS: &str = r#"
     return instance;
   };
   Object.setPrototypeOf(OrigTray, nativeTrayConstructor);
-  Object.setPrototypeOf(OrigTray.prototype, nativeTrayConstructor.prototype);
+  adoptPrototype(OrigTray, nativeTrayConstructor);
   Ende.Tray = OrigTray;
 
   TrayPrototype.destroy = function() {
@@ -499,7 +548,12 @@ pub const DESKTOP_JS: &str = r#"
   // and shows the notification immediately. The native constructor takes
   // a third arg for pre-decoded icon bytes so the icon URL → bytes step
   // happens on the JS side (sync data: URL decoding only).
-  const Notification = function Notification(title, options) {
+  const Notification = function Notification(title, options = undefined) {
+    if (new.target === undefined) {
+      throw new TypeError(
+        "Class constructor Notification cannot be invoked without 'new'",
+      );
+    }
     if (arguments.length < 1) {
       throw new TypeError(
         "Failed to construct 'Notification': 1 argument required, but only 0 present.",
@@ -519,9 +573,18 @@ pub const DESKTOP_JS: &str = r#"
     }
     return instance;
   };
-  Object.setPrototypeOf(Notification, NotificationNative);
-  Object.setPrototypeOf(Notification.prototype, NotificationPrototype);
-  Notification.prototype.constructor = Notification;
+  // Notification.prototype is the native prototype, which holds the
+  // attributes and `close`, as Web IDL has them; it isn't writable, and the
+  // interface object inherits from EventTarget. (Ende only.)
+  Object.setPrototypeOf(Notification, EventTarget);
+  adoptPrototype(Notification, NotificationNative);
+  Object.defineProperty(Notification, "prototype", { writable: false });
+  Object.defineProperty(NotificationPrototype, Symbol.toStringTag, {
+    value: "Notification",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
 
   // Cache of the last status the OS reported. `Notification.permission`
   // is a *synchronous* getter per spec, but the underlying laufey call is
@@ -562,19 +625,12 @@ pub const DESKTOP_JS: &str = r#"
   // alerts). The catch is logged via console.error so a regression is
   // visible but doesn't take the whole desktop runtime down with it.
   try {
-    Object.defineProperties(Notification, {
-      // (Ende only.) Named "get permission", like Web IDL attribute getters.
-      permission: {
-        ...Object.getOwnPropertyDescriptor({
-          get permission() { return cachedNotificationPermission; },
-        }, "permission"),
-        enumerable: true,
-        configurable: true,
-      },
-      maxActions: internals.core.propReadOnly(0),
-      requestPermission: internals.core.propWritable(function requestPermission(
-        cb,
-      ) {
+    // (Ende only.) The static members as Web IDL has them: getters named
+    // "get <name>" and an operation that isn't a constructor, all enumerable.
+    Object.defineProperties(Notification, Object.getOwnPropertyDescriptors({
+      get permission() { return cachedNotificationPermission; },
+      get maxActions() { return 0; },
+      requestPermission(cb = undefined) {
         // The Web Notifications spec gates `requestPermission` on a
         // transient user activation. The desktop runtime can't observe
         // renderer activations cleanly (the OS-level UN dialog lives
@@ -602,8 +658,8 @@ pub const DESKTOP_JS: &str = r#"
           );
         }
         return promise;
-      }),
-    });
+      },
+    }));
   } catch (e) {
     console.error("[ende desktop] failed to install Notification permission API:", e);
   }
@@ -632,11 +688,16 @@ pub const DESKTOP_JS: &str = r#"
   // Note: we don't fire `change` events. laufey has no change-notification
   // channel for permissions, and the cached decision only flips when the
   // user goes through System Settings (rare, manual, not worth polling).
+  //
+  // Neither PermissionStatus nor Permissions has a constructor in Web IDL, so
+  // only this script can construct a PermissionStatus, with the key.
+  const illegalConstructorKey = Symbol("illegalConstructorKey");
   class PermissionStatus extends EventTarget {
     #name;
     #state;
     #onchange = null;
-    constructor(name, state) {
+    constructor(key = undefined, name = undefined, state = undefined) {
+      if (key !== illegalConstructorKey) webidl.illegalConstructor();
       super();
       this.#name = name;
       this.#state = state;
@@ -647,6 +708,7 @@ pub const DESKTOP_JS: &str = r#"
     get onchange() { return this.#onchange; }
     set onchange(v) { this.#onchange = typeof v === "function" ? v : null; }
   }
+  webidl.configureInterface(PermissionStatus);
 
   function laufeyToPermissionsApiState(s) {
     // Spec maps "prompt" through verbatim; "unsupported" has no spec
@@ -660,8 +722,13 @@ pub const DESKTOP_JS: &str = r#"
     }
   }
 
-  const permissionsImpl = {
+  class Permissions {
+    constructor() {
+      webidl.illegalConstructor();
+    }
+
     async query(descriptor) {
+      webidl.assertBranded(this, PermissionsPrototype);
       if (descriptor == null || typeof descriptor !== "object") {
         throw new TypeError(
           "Failed to execute 'query' on 'Permissions': descriptor required",
@@ -677,13 +744,19 @@ pub const DESKTOP_JS: &str = r#"
         if (s !== "unsupported") {
           cachedNotificationPermission = laufeyToNotificationPermission(s);
         }
-        return new PermissionStatus(name, laufeyToPermissionsApiState(s));
+        return new PermissionStatus(
+          illegalConstructorKey,
+          name,
+          laufeyToPermissionsApiState(s),
+        );
       }
       // Unknown / unrouted name. Chrome returns "denied" for descriptors
       // it doesn't recognize; mimic that rather than throwing.
-      return new PermissionStatus(name, "denied");
-    },
-  };
+      return new PermissionStatus(illegalConstructorKey, name, "denied");
+    }
+  }
+  webidl.configureInterface(Permissions);
+  const PermissionsPrototype = Permissions.prototype;
 
   // Plug into globalThis.navigator. The base Ende runtime defines
   // `navigator` without a `permissions` slot — add ours, but don't
@@ -691,19 +764,26 @@ pub const DESKTOP_JS: &str = r#"
   // future-Ende changes). Wrapped: a failure here must not abort the
   // event-loop IIFE below, because that's what drives all input.
   try {
+    const permissions = webidl.createBranded(Permissions);
     if (typeof navigator === "object" && navigator != null) {
-      Object.defineProperty(navigator, "permissions", {
-        value: permissionsImpl,
-        writable: true,
+      // A prototype getter, as in browsers, asserting the receiver is a real
+      // Navigator. (Ende only.) Named "get permissions", like Web IDL
+      // attribute getters.
+      const NavigatorPrototype = Object.getPrototypeOf(navigator);
+      Object.defineProperty(NavigatorPrototype, "permissions", {
+        ...Object.getOwnPropertyDescriptor({
+          get permissions() {
+            webidl.assertBranded(this, NavigatorPrototype);
+            return permissions;
+          },
+        }, "permissions"),
         enumerable: true,
         configurable: true,
       });
     }
-    Object.defineProperty(globalThis, "PermissionStatus", {
-      value: PermissionStatus,
-      writable: true,
-      enumerable: false,
-      configurable: true,
+    Object.defineProperties(globalThis, {
+      Permissions: internals.core.propNonEnumerable(Permissions),
+      PermissionStatus: internals.core.propNonEnumerable(PermissionStatus),
     });
   } catch (e) {
     console.error("[ende desktop] failed to install navigator.permissions:", e);
@@ -726,7 +806,6 @@ pub const DESKTOP_JS: &str = r#"
   // permissions, but laufey has no clipboard permission model, so access
   // isn't gated here (mirroring how the desktop Notification surface
   // degrades).
-  const webidl = internals.webidl;
   class Clipboard extends EventTarget {
     constructor() {
       super();

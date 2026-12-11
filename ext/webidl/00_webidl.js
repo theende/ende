@@ -1702,6 +1702,7 @@ internals.webidl = ObjectFreeze({
   assertBranded,
   configureInterface,
   createBranded,
+  defineConstants,
   illegalConstructor,
   requiredArguments,
   converters: ObjectFreeze({
