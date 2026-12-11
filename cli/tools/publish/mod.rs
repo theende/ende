@@ -61,6 +61,7 @@ use crate::util::git::check_if_git_repo_dirty;
 mod auth;
 
 mod diagnostics;
+mod global_types;
 mod graph;
 mod module_content;
 mod paths;
@@ -490,23 +491,48 @@ impl PublishPreparer {
         )?;
         // ignore unused (type) parameter diagnostics that may occur due to fast
         // check not having function body implementations
+        let mut failed = None;
         for result in diagnostics_by_folder.by_ref() {
           let check_diagnostics = result?;
           let check_diagnostics =
             check_diagnostics.filter(|d| d.include_when_remote());
           if check_diagnostics.has_diagnostic() {
-            bail!(
-              concat!(
-                "Failed ensuring public API type output is valid.\n\n",
-                "{:#}\n\n",
-                "You may have discovered a bug in Ende. Please open an issue at: ",
-                "https://github.com/theende/ende/issues/"
-              ),
-              check_diagnostics
-            );
+            failed = Some(check_diagnostics);
+            break;
           }
         }
-        Ok(diagnostics_by_folder.into_graph())
+        let graph = diagnostics_by_folder.into_graph();
+        if let Some(check_diagnostics) = failed {
+          // (Ende only.) A name that only a global declaration provides is
+          // not a bug in Ende, so explain it.
+          let types_imports =
+            self.module_graph_creator.compiler_options_types_imports();
+          let files =
+            global_types::collect_candidate_files(&graph, &types_imports);
+          let globals = global_types::collect_global_names(&files);
+          if let Some(global_diagnostics) =
+            global_types::global_type_diagnostics(
+              &check_diagnostics,
+              &graph,
+              &globals,
+            )
+          {
+            for diagnostic in global_diagnostics {
+              diagnostics_collector.push(diagnostic);
+            }
+            return Ok(graph);
+          }
+          bail!(
+            concat!(
+              "Failed ensuring public API type output is valid.\n\n",
+              "{:#}\n\n",
+              "You may have discovered a bug in Ende. Please open an issue at: ",
+              "https://github.com/theende/ende/issues/"
+            ),
+            check_diagnostics
+          );
+        }
+        Ok(graph)
       }
     }
   }

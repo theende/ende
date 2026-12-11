@@ -472,6 +472,16 @@ impl ModuleGraphCreator {
     }
   }
 
+  /// (Ende only.) The `compilerOptions.types` imports, for explaining
+  /// publish type errors.
+  pub fn compiler_options_types_imports(
+    &self,
+  ) -> Vec<deno_graph::ReferrerImports> {
+    self
+      .module_graph_builder
+      .resolve_compiler_options_types_imports(deno_graph::GraphKind::All)
+  }
+
   pub async fn create_graph(
     &self,
     graph_kind: GraphKind,
@@ -1302,7 +1312,7 @@ impl ModuleGraphBuilder {
     .collect()
   }
 
-  fn resolve_compiler_options_types_imports(
+  pub fn resolve_compiler_options_types_imports(
     &self,
     graph_kind: GraphKind,
   ) -> Vec<deno_graph::ReferrerImports> {

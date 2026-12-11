@@ -1,0 +1,10 @@
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
+Check [WILDCARD]mod.ts
+Checking for slow types in the public API...
+Check [WILDCARD]mod.ts
+Simulating publish of @foo/bar@1.0.0 with files:
+  [WILDCARD]LICENSE ([WILDCARD])
+  [WILDCARD]ende.json ([WILDCARD])
+  [WILDCARD]globals.d.ts ([WILDCARD])
+  [WILDCARD]mod.ts ([WILDCARD])
+Success Dry run complete

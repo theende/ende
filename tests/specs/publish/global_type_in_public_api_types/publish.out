@@ -1,0 +1,17 @@
+Registry: 127.0.0.1:4250 (from JSR_URL), not jsr.io
+Check [WILDCARD]mod.ts
+Checking for slow types in the public API...
+Check [WILDCARD]mod.ts
+error[global-type-in-public-api]: the public API uses 'WhatwgThing', which is only declared globally
+ --> [WILDLINE]mod.ts:1:26
+  | 
+1 | export function thing(): WhatwgThing {
+  |                          ^^^^^^^^^^^ the global type
+  | 
+  = hint: export the type from a module and `import type` it where the public API uses it, keep the global out of exported signatures, or publish with --allow-slow-types
+
+  info: the global is declared in '[WILDLINE]globals.d.ts'
+  info: users of the package type check the published output, which does not include that declaration
+  info: --allow-slow-types publishes the source, so users type check it with the package's globals, which lets the package change their globals
+
+error: Found 1 problem

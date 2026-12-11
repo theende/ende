@@ -139,6 +139,14 @@ pub enum PublishDiagnostic {
     maybe_referrer: Option<RelativePackageImportDiagnosticReferrer>,
   },
   SyntaxError(ParseDiagnostic),
+  /// (Ende only.) The public API names a type that only a global declaration
+  /// provides.
+  GlobalTypeInPublicApi {
+    name: String,
+    declared_in: Url,
+    text_info: SourceTextInfo,
+    referrer: deno_graph::Range,
+  },
   MissingLicense {
     config_specifier: Url,
   },
@@ -191,6 +199,7 @@ impl Diagnostic for PublishDiagnostic {
       BannedTripleSlashDirectives { .. } => DiagnosticLevel::Error,
       RelativePackageImport { .. } => DiagnosticLevel::Error,
       SyntaxError { .. } => DiagnosticLevel::Error,
+      GlobalTypeInPublicApi { .. } => DiagnosticLevel::Error,
       MissingLicense { .. } => DiagnosticLevel::Error,
       UnstableRawImport { .. } => DiagnosticLevel::Error,
     }
@@ -212,6 +221,9 @@ impl Diagnostic for PublishDiagnostic {
       }
       RelativePackageImport { .. } => Cow::Borrowed("relative-package-import"),
       SyntaxError { .. } => Cow::Borrowed("syntax-error"),
+      GlobalTypeInPublicApi { .. } => {
+        Cow::Borrowed("global-type-in-public-api")
+      }
       MissingLicense { .. } => Cow::Borrowed("missing-license"),
       UnstableRawImport { .. } => Cow::Borrowed("unstable-raw-import"),
     }
@@ -251,6 +263,9 @@ impl Diagnostic for PublishDiagnostic {
         from_package_name, to_package_name,
       )),
       SyntaxError(diagnostic) => diagnostic.message(),
+      GlobalTypeInPublicApi { name, .. } => Cow::Owned(format!(
+        "the public API uses '{name}', which is only declared globally"
+      )),
       MissingLicense { .. } => Cow::Borrowed("missing license field or file"),
       UnstableRawImport { .. } => {
         Cow::Borrowed("bytes imports have not been stabilized")
@@ -325,6 +340,11 @@ impl Diagnostic for PublishDiagnostic {
         },
       },
       SyntaxError(diagnostic) => diagnostic.location(),
+      GlobalTypeInPublicApi {
+        referrer,
+        text_info,
+        ..
+      } => from_referrer_range(referrer, text_info),
       MissingLicense { config_specifier } => DiagnosticLocation::Module {
         specifier: Cow::Borrowed(config_specifier),
       },
@@ -401,6 +421,27 @@ impl Diagnostic for PublishDiagnostic {
         })
       }
       SyntaxError(diagnostic) => diagnostic.snippet(),
+      GlobalTypeInPublicApi {
+        referrer,
+        text_info,
+        ..
+      } => Some(DiagnosticSnippet {
+        source: Cow::Borrowed(text_info),
+        highlights: vec![DiagnosticSnippetHighlight {
+          style: DiagnosticSnippetHighlightStyle::Error,
+          range: DiagnosticSourceRange {
+            start: DiagnosticSourcePos::LineAndCol {
+              line: referrer.range.start.line,
+              column: referrer.range.start.character,
+            },
+            end: DiagnosticSourcePos::LineAndCol {
+              line: referrer.range.end.line,
+              column: referrer.range.end.character,
+            },
+          },
+          description: Some("the global type".into()),
+        }],
+      }),
       MissingLicense { .. } => None,
     }
   }
@@ -442,6 +483,9 @@ impl Diagnostic for PublishDiagnostic {
         to_package_name
       ))),
       SyntaxError(diagnostic) => diagnostic.hint(),
+      GlobalTypeInPublicApi { .. } => Some(Cow::Borrowed(
+        "export the type from a module and `import type` it where the public API uses it, keep the global out of exported signatures, or publish with --allow-slow-types",
+      )),
       MissingLicense { .. } => Some(Cow::Borrowed(
         "add a \"license\" field. Alternatively, add a LICENSE file to the package and ensure it is not ignored from being published",
       )),
@@ -485,6 +529,7 @@ impl Diagnostic for PublishDiagnostic {
       | ExcludedModule { .. }
       | MissingConstraint { .. }
       | BannedTripleSlashDirectives { .. }
+      | GlobalTypeInPublicApi { .. }
       | MissingLicense { .. }
       | UnstableRawImport { .. } => None,
     }
@@ -539,6 +584,15 @@ impl Diagnostic for PublishDiagnostic {
         "importing modules in another package using a relative import won't work once the packages are published",
       )]),
       SyntaxError(diagnostic) => diagnostic.info(),
+      GlobalTypeInPublicApi { declared_in, .. } => Cow::Owned(vec![
+        Cow::Owned(format!("the global is declared in '{}'", declared_in)),
+        Cow::Borrowed(
+          "users of the package type check the published output, which does not include that declaration",
+        ),
+        Cow::Borrowed(
+          "--allow-slow-types publishes the source, so users type check it with the package's globals, which lets the package change their globals",
+        ),
+      ]),
       MissingLicense { .. } => Cow::Borrowed(&[]),
       UnstableRawImport { .. } => Cow::Borrowed(&[]),
     }
@@ -574,6 +628,7 @@ impl Diagnostic for PublishDiagnostic {
         Some(Cow::Borrowed("https://jsr.io/go/relative-package-import"))
       }
       SyntaxError(diagnostic) => diagnostic.docs_url(),
+      GlobalTypeInPublicApi { .. } => None,
       MissingLicense { .. } => {
         Some(Cow::Borrowed("https://jsr.io/go/missing-license"))
       }
