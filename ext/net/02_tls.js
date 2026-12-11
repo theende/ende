@@ -204,33 +204,13 @@ async function startTls(
     unsafelyDisableHostnameVerification = false,
   } = EMPTY_OPTIONS,
 ) {
-  return startTlsInternal(conn, {
-    hostname,
-    caCerts,
-    alpnProtocols,
-    unsafelyDisableHostnameVerification,
-  });
-}
-
-function startTlsInternal(
-  conn,
-  {
-    hostname = "127.0.0.1",
-    caCerts = [],
-    alpnProtocols = undefined,
-    keyPair = null,
-    rejectUnauthorized,
-    unsafelyDisableHostnameVerification,
-  },
-) {
   const { 0: rid, 1: localAddr, 2: remoteAddr } = op_tls_start({
     rid: conn[internalRidSymbol],
     hostname,
     caCerts,
     alpnProtocols,
-    rejectUnauthorized,
     unsafelyDisableHostnameVerification,
-  }, keyPair);
+  }, null);
   return new TlsConn(rid, remoteAddr, localAddr);
 }
 
@@ -274,7 +254,6 @@ return {
   listenTls,
   loadTlsKeyPair,
   startTls,
-  startTlsInternal,
   TlsConn,
   TlsListener,
 };

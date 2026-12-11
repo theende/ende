@@ -73,28 +73,34 @@ ende_core::extension!(
   },
 );
 
+/// Wraps the verifier that applies when no allowlist is set, and skips it for
+/// the hosts on `--unsafely-ignore-certificate-errors`. An empty list means
+/// all hosts. Every other host gets exactly what `inner` decides.
+///
+/// (Ende only.) Upstream builds this wrapper from the default root store,
+/// which drops `--cert`, `caCerts` and hostname-verification settings for
+/// hosts that are not on the list.
 #[derive(Debug)]
 pub struct NoCertificateVerification {
   pub ic_allowlist: Vec<String>,
-  default_verifier: Arc<WebPkiServerVerifier>,
+  inner: Arc<dyn ServerCertVerifier>,
 }
 
 impl NoCertificateVerification {
-  pub fn new(ic_allowlist: Vec<String>) -> Self {
+  pub fn new(
+    ic_allowlist: Vec<String>,
+    inner: Arc<dyn ServerCertVerifier>,
+  ) -> Self {
     Self {
       ic_allowlist,
-      default_verifier: WebPkiServerVerifier::builder(
-        create_default_root_cert_store().into(),
-      )
-      .build()
-      .unwrap(),
+      inner,
     }
   }
 }
 
 impl ServerCertVerifier for NoCertificateVerification {
   fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-    self.default_verifier.supported_verify_schemes()
+    self.inner.supported_verify_schemes()
   }
 
   fn verify_server_cert(
@@ -124,7 +130,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     if self.ic_allowlist.contains(&dns_name_or_ip_address) {
       Ok(ServerCertVerified::assertion())
     } else {
-      self.default_verifier.verify_server_cert(
+      self.inner.verify_server_cert(
         end_entity,
         intermediates,
         server_name,
@@ -144,9 +150,7 @@ impl ServerCertVerifier for NoCertificateVerification {
       return Ok(HandshakeSignatureValid::assertion());
     }
     filter_invalid_encoding_err(
-      self
-        .default_verifier
-        .verify_tls12_signature(message, cert, dss),
+      self.inner.verify_tls12_signature(message, cert, dss),
     )
   }
 
@@ -160,9 +164,7 @@ impl ServerCertVerifier for NoCertificateVerification {
       return Ok(HandshakeSignatureValid::assertion());
     }
     filter_invalid_encoding_err(
-      self
-        .default_verifier
-        .verify_tls13_signature(message, cert, dss),
+      self.inner.verify_tls13_signature(message, cert, dss),
     )
   }
 }
@@ -303,29 +305,6 @@ pub fn create_client_config(
     cert_chain_and_key: maybe_cert_chain_and_key,
     socket_use,
   } = options;
-  if let Some(ic_allowlist) = unsafely_ignore_certificate_errors {
-    let client_config = ClientConfig::builder()
-      .dangerous()
-      .with_custom_certificate_verifier(Arc::new(
-        NoCertificateVerification::new(ic_allowlist),
-      ));
-
-    // NOTE(bartlomieju): this if/else is duplicated at the end of the body of this function.
-    // However it's not really feasible to deduplicate it as the `client_config` instances
-    // are not type-compatible - one wants "client cert", the other wants "transparency policy
-    // or client cert".
-    let mut client = match maybe_cert_chain_and_key {
-      TlsKeys::Static(TlsKey(cert_chain, private_key)) => client_config
-        .with_client_auth_cert(cert_chain, private_key.clone_key())?,
-      TlsKeys::Null => client_config.with_no_client_auth(),
-      TlsKeys::Resolver(_) => unimplemented!(),
-    };
-
-    client.key_log = get_ssl_key_log();
-    add_alpn(&mut client, socket_use);
-    return Ok(client);
-  }
-
   let mut root_cert_store =
     root_cert_store.unwrap_or_else(create_default_root_cert_store);
   // If custom certs are specified, add them to the store
@@ -344,8 +323,24 @@ pub fn create_client_config(
     }
   }
 
-  let client_config =
-    ClientConfig::builder().with_root_certificates(root_cert_store.clone());
+  // The verifier for every host that is not on the ignore list.
+  let mut verifier: Arc<dyn ServerCertVerifier> = {
+    let inner = WebPkiServerVerifier::builder(Arc::new(root_cert_store))
+      .build()
+      .expect("Failed to create WebPkiServerVerifier");
+    if unsafely_disable_hostname_verification {
+      Arc::new(NoServerNameVerification::new(inner))
+    } else {
+      inner
+    }
+  };
+  if let Some(ic_allowlist) = unsafely_ignore_certificate_errors {
+    verifier = Arc::new(NoCertificateVerification::new(ic_allowlist, verifier));
+  }
+
+  let client_config = ClientConfig::builder()
+    .dangerous()
+    .with_custom_certificate_verifier(verifier);
 
   let mut client = match maybe_cert_chain_and_key {
     TlsKeys::Static(TlsKey(cert_chain, private_key)) => client_config
@@ -356,15 +351,6 @@ pub fn create_client_config(
 
   client.key_log = get_ssl_key_log();
   add_alpn(&mut client, socket_use);
-
-  if unsafely_disable_hostname_verification {
-    let inner =
-      rustls::client::WebPkiServerVerifier::builder(Arc::new(root_cert_store))
-        .build()
-        .expect("Failed to create WebPkiServerVerifier");
-    let verifier = Arc::new(NoServerNameVerification::new(inner));
-    client.dangerous().set_certificate_verifier(verifier);
-  }
 
   Ok(client)
 }
@@ -456,4 +442,113 @@ pub fn load_private_keys(
   }
 
   Ok(keys)
+}
+
+#[cfg(test)]
+mod client_config_tests {
+  use rustls::ClientConnection;
+  use rustls::ServerConfig;
+  use rustls::ServerConnection;
+
+  use super::*;
+
+  const ROOT_CA: &[u8] = include_bytes!("../../tests/testdata/tls/RootCA.pem");
+  const LOCALHOST_CRT: &[u8] =
+    include_bytes!("../../tests/testdata/tls/localhost.crt");
+  const LOCALHOST_KEY: &[u8] =
+    include_bytes!("../../tests/testdata/tls/localhost.key");
+
+  fn root_store() -> RootCertStore {
+    let mut store = RootCertStore::empty();
+    for cert in load_certs(&mut BufReader::new(ROOT_CA)).unwrap() {
+      store.add(cert).unwrap();
+    }
+    store
+  }
+
+  /// Runs an in-memory handshake against a server presenting the
+  /// `localhost` certificate signed by `RootCA.pem`.
+  fn handshake(
+    options: TlsClientConfigOptions,
+    server_name: &'static str,
+  ) -> Result<(), rustls::Error> {
+    let certs = load_certs(&mut BufReader::new(LOCALHOST_CRT)).unwrap();
+    let key = load_private_keys(LOCALHOST_KEY).unwrap().remove(0);
+    let server_config = ServerConfig::builder()
+      .with_no_client_auth()
+      .with_single_cert(certs, key)
+      .unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut client = ClientConnection::new(
+      Arc::new(create_client_config(options).unwrap()),
+      ServerName::try_from(server_name).unwrap(),
+    )
+    .unwrap();
+
+    while client.is_handshaking() || server.is_handshaking() {
+      let mut buf = Vec::new();
+      client.write_tls(&mut buf).unwrap();
+      server.read_tls(&mut buf.as_slice()).unwrap();
+      server.process_new_packets()?;
+      let mut buf = Vec::new();
+      server.write_tls(&mut buf).unwrap();
+      client.read_tls(&mut buf.as_slice()).unwrap();
+      client.process_new_packets()?;
+    }
+    Ok(())
+  }
+
+  fn options(allowlist: Option<&[&str]>) -> TlsClientConfigOptions {
+    TlsClientConfigOptions {
+      unsafely_ignore_certificate_errors: allowlist
+        .map(|l| l.iter().map(|s| s.to_string()).collect()),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn no_allowlist_rejects_unknown_ca() {
+    assert!(handshake(options(None), "localhost").is_err());
+  }
+
+  #[test]
+  fn allowlist_keeps_ca_certs_for_other_hosts() {
+    let mut opts = options(Some(&["foo.test"]));
+    opts.ca_certs = vec![ROOT_CA.to_vec()];
+    handshake(opts, "localhost").unwrap();
+  }
+
+  #[test]
+  fn allowlist_keeps_root_cert_store_for_other_hosts() {
+    let mut opts = options(Some(&["foo.test"]));
+    opts.root_cert_store = Some(root_store());
+    handshake(opts, "localhost").unwrap();
+  }
+
+  #[test]
+  fn allowlist_still_rejects_other_hosts_without_ca() {
+    assert!(handshake(options(Some(&["foo.test"])), "localhost").is_err());
+  }
+
+  #[test]
+  fn allowlist_ignores_errors_for_listed_host() {
+    handshake(options(Some(&["localhost"])), "localhost").unwrap();
+  }
+
+  #[test]
+  fn empty_allowlist_ignores_all() {
+    handshake(options(Some(&[])), "localhost").unwrap();
+  }
+
+  #[test]
+  fn allowlist_keeps_hostname_verification_setting_for_other_hosts() {
+    let mut opts = options(Some(&["foo.test"]));
+    opts.root_cert_store = Some(root_store());
+    assert!(handshake(opts, "wrong.test").is_err());
+
+    let mut opts = options(Some(&["foo.test"]));
+    opts.root_cert_store = Some(root_store());
+    opts.unsafely_disable_hostname_verification = true;
+    handshake(opts, "wrong.test").unwrap();
+  }
 }

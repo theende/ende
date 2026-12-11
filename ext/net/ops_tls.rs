@@ -255,7 +255,6 @@ pub struct StartTlsArgs {
   ca_certs: Vec<String>,
   hostname: String,
   alpn_protocols: Option<Vec<String>>,
-  reject_unauthorized: Option<bool>,
   unsafely_disable_hostname_verification: Option<bool>,
 }
 
@@ -329,7 +328,6 @@ pub fn op_tls_start(
   #[cppgc] key_pair: Option<&TlsKeysHolder>,
 ) -> Result<(ResourceId, IpAddr, IpAddr), NetError> {
   let rid = args.rid;
-  let reject_unauthorized = args.reject_unauthorized.unwrap_or(true);
   let hostname = match &*args.hostname {
     "" => "localhost".to_string(),
     n => n.to_string(),
@@ -344,15 +342,10 @@ pub fn op_tls_start(
   let hostname_dns = ServerName::try_from(hostname.to_string())
     .map_err(|_| NetError::InvalidHostname(hostname))?;
 
-  // --unsafely-ignore-certificate-errors overrides the `rejectUnauthorized` option.
-  let unsafely_ignore_certificate_errors = if reject_unauthorized {
-    state
-      .borrow()
-      .try_borrow::<UnsafelyIgnoreCertificateErrors>()
-      .and_then(|it| it.0.clone())
-  } else {
-    Some(Vec::new())
-  };
+  let unsafely_ignore_certificate_errors = state
+    .borrow()
+    .try_borrow::<UnsafelyIgnoreCertificateErrors>()
+    .and_then(|it| it.0.clone());
 
   let unsafely_disable_hostname_verification =
     args.unsafely_disable_hostname_verification.unwrap_or(false);

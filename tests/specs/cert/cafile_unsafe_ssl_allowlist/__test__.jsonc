@@ -1,0 +1,13 @@
+{
+  // An allowlist must only relax checks for the hosts on it. For every other
+  // host, --cert and caCerts still apply.
+  "steps": [{
+    "args": "run --quiet --reload --allow-net --allow-import --cert RootCA.pem --unsafely-ignore-certificate-errors=some.other.host cafile_ts_fetch.ts",
+    "flaky": true,
+    "output": "[WILDCARD]Hello\n"
+  }, {
+    "args": "run --quiet --reload --allow-net --allow-read --unsafely-ignore-certificate-errors=some.other.host ca_certs_fetch.ts",
+    "flaky": true,
+    "output": "[WILDCARD]Hello\n"
+  }]
+}
