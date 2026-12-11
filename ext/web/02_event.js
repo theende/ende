@@ -1311,105 +1311,216 @@ function formatForRaw(value) {
   return String(value);
 }
 
+// MessageEvent ports: iterable validation + per-element MessagePort type
+// check, converting to a sequence<MessagePort>. Matches the messages Node
+// asserts on while still being WHATWG-shaped. Returns the frozen array that
+// `ports` exposes (a FrozenArray<MessagePort> per the HTML spec).
+function convertMessagePorts(ports, prefix, name) {
+  if (
+    ports === null || typeof ports !== "object" ||
+    ports[SymbolIterator] === undefined
+  ) {
+    throw new TypeError(
+      `${prefix}: ${name} (${formatForRaw(ports)}) is not iterable.`,
+    );
+  }
+  const MessagePortProto = getMessagePortPrototype();
+  const arr = [];
+  let i = 0;
+  // Iterate using the user's own iterator so values that aren't real
+  // arrays (e.g. a `RegExp` with a custom `Symbol.iterator` -- covered
+  // by WPT's no-regexp-special-casing test) still produce the
+  // expected `ports` array. SafeArrayIterator can't be used here
+  // because it walks the value as if it were an Array.
+  // deno-lint-ignore ende-internal/prefer-primordials
+  for (const p of ports) {
+    if (
+      p === null || typeof p !== "object" ||
+      !ObjectPrototypeIsPrototypeOf(MessagePortProto, p)
+    ) {
+      throw new TypeError(
+        `${prefix}: Expected ${name}[${i}] (${
+          formatForBranded(p)
+        }) to be an instance of MessagePort.`,
+      );
+    }
+    arr[i++] = p;
+  }
+  return ObjectFreeze(arr);
+}
+
+// Converts a MessageEventSource? (null stays null).
+function convertMessageEventSource(source, prefix, name) {
+  if (source === null) return null;
+  // The Web spec types source as `MessageEventSource = MessagePort |
+  // ServiceWorker | WindowProxy`. We don't have a JS-level Window or
+  // ServiceWorker brand to gate against, so accept anything except
+  // primitives (which the node_compat tests expect to throw on,
+  // e.g. `source: 1`) and plain `Object` instances like `{}` (also
+  // checked by Node). MessagePort, Window-like globals, and
+  // user-defined classes all pass through unchanged -- matching both
+  // the WPT `messageevent-constructor.https.html` test (which
+  // assigns `window` to `source`) and node_compat
+  // `test-worker-message-event`.
+  const t = typeof source;
+  const isPrimitive = t !== "object" && t !== "function";
+  // Treat values whose prototype is exactly Object.prototype (i.e.
+  // plain object literals like `{}`) as invalid sources. Using the
+  // prototype chain rather than `.constructor` avoids the
+  // prefer-primordials lint and is more reliable since user code
+  // can override `constructor`.
+  const isPlainObject = !isPrimitive &&
+    ObjectGetPrototypeOf(source) === ObjectPrototype;
+  if (isPrimitive || isPlainObject) {
+    throw new TypeError(
+      `${prefix}: Expected ${name} (${
+        formatForBranded(source)
+      }) to be an instance of MessagePort.`,
+    );
+  }
+  return source;
+}
+
+// (Ende only.) The DOM's "initialize" an event, for the legacy init*Event
+// operations.
+// https://dom.spec.whatwg.org/#concept-event-initialize
+function initializeEvent(event, type, bubbles, cancelable) {
+  event[_stopPropagationFlag] = false;
+  event[_stopImmediatePropagationFlag] = false;
+  event[_canceledFlag] = false;
+  event[_isTrusted] = false;
+  event[_attributes].target = null;
+  event[_attributes].type = type;
+  event[_attributes].bubbles = bubbles;
+  event[_attributes].cancelable = cancelable;
+}
+
+// (Ende only.) Web IDL's conversion of an init dictionary argument:
+// undefined and null are an empty dictionary, other non-objects throw. The
+// members are then read and converted in the constructors, in the order Web
+// IDL gives (EventInit's first, then each dictionary's in lexicographic
+// order). That is by hand rather than with webidl.createDictionaryConverter,
+// which made constructing these events several times slower.
+function toEventInitDict(V, prefix) {
+  if (V === undefined || V === null) {
+    return EMPTY_EVENT_INIT;
+  }
+  if (typeof V !== "object" && typeof V !== "function") {
+    throw new TypeError(
+      `${prefix}: Argument 2 can not be converted to a dictionary`,
+    );
+  }
+  return V;
+}
+
+// (Ende only.) data, origin, lastEventId and ports are getters on the
+// prototype, as Web IDL specifies for readonly attributes, not own data
+// properties of each event.
 class MessageEvent extends Event {
+  #data = null;
+  #origin = "";
+  #lastEventId = "";
+  #ports;
   #source = null;
 
+  get data() {
+    return this.#data;
+  }
+  get origin() {
+    return this.#origin;
+  }
+  get lastEventId() {
+    return this.#lastEventId;
+  }
+  get ports() {
+    return this.#ports;
+  }
   get source() {
     return this.#source;
   }
 
-  constructor(type, eventInitDict) {
-    super(type, {
-      bubbles: eventInitDict?.bubbles ?? false,
-      cancelable: eventInitDict?.cancelable ?? false,
-      composed: eventInitDict?.composed ?? false,
-    });
+  constructor(type, eventInitDict = undefined) {
+    const prefix = "Failed to construct 'MessageEvent'";
+    eventInitDict = toEventInitDict(eventInitDict, prefix);
+    super(type, eventInitDict);
 
-    this.data = eventInitDict?.data ?? null;
-    const ports = eventInitDict?.ports;
-    if (ports == null) {
-      // `ports` is a FrozenArray<MessagePort> per the HTML spec, so the
-      // exposed array must be read-only.
-      this.ports = ObjectFreeze([]);
-    } else {
-      // MessageEvent ports: iterable validation + per-element MessagePort
-      // type check. Matches the messages Node asserts on so the
-      // node_compat tests pass while still being WHATWG-shaped.
-      if (
-        ports === null || typeof ports !== "object" ||
-        ports[SymbolIterator] === undefined
-      ) {
-        throw new TypeError(
-          `MessageEvent constructor: eventInitDict.ports (${
-            formatForRaw(ports)
-          }) is not iterable.`,
-        );
-      }
-      const MessagePortProto = getMessagePortPrototype();
-      const arr = [];
-      let i = 0;
-      // Iterate using the user's own iterator so values that aren't real
-      // arrays (e.g. a `RegExp` with a custom `Symbol.iterator` -- covered
-      // by WPT's no-regexp-special-casing test) still produce the
-      // expected `ports` array. SafeArrayIterator can't be used here
-      // because it walks the value as if it were an Array.
-      // deno-lint-ignore ende-internal/prefer-primordials
-      for (const p of ports) {
-        if (
-          p === null || typeof p !== "object" ||
-          !ObjectPrototypeIsPrototypeOf(MessagePortProto, p)
-        ) {
-          throw new TypeError(
-            `MessageEvent constructor: Expected eventInitDict.ports[${i}] (${
-              formatForBranded(p)
-            }) to be an instance of MessagePort.`,
-          );
-        }
-        arr[i++] = p;
-      }
-      // `ports` is a FrozenArray<MessagePort> per the HTML spec.
-      this.ports = ObjectFreeze(arr);
+    // MessageEventInit: any data = null, DOMString lastEventId = "",
+    // USVString origin = "", sequence<MessagePort> ports = [],
+    // MessageEventSource? source = null.
+    const data = eventInitDict.data;
+    this.#data = data === undefined ? null : data;
+    const lastEventId = eventInitDict.lastEventId;
+    if (lastEventId !== undefined) {
+      this.#lastEventId = webidl.converters.DOMString(
+        lastEventId,
+        prefix,
+        "'lastEventId' of 'MessageEventInit' (Argument 2)",
+      );
     }
-    // origin and lastEventId are USVString per spec, so coerce to string
-    // (Node's test passes numbers and expects string coercion).
-    this.origin = eventInitDict?.origin === undefined
-      ? ""
-      : String(eventInitDict.origin);
-    this.lastEventId = eventInitDict?.lastEventId === undefined
-      ? ""
-      : String(eventInitDict.lastEventId);
-    const source = eventInitDict?.source;
-    if (source != null) {
-      // The Web spec types source as `MessageEventSource = MessagePort |
-      // ServiceWorker | WindowProxy`. We don't have a JS-level Window or
-      // ServiceWorker brand to gate against, so accept anything except
-      // primitives (which the node_compat tests expect to throw on,
-      // e.g. `source: 1`) and plain `Object` instances like `{}` (also
-      // checked by Node). MessagePort, Window-like globals, and
-      // user-defined classes all pass through unchanged -- matching both
-      // the WPT `messageevent-constructor.https.html` test (which
-      // assigns `window` to `source`) and node_compat
-      // `test-worker-message-event`.
-      const t = typeof source;
-      const isPrimitive = t !== "object" && t !== "function";
-      // Treat values whose prototype is exactly Object.prototype (i.e.
-      // plain object literals like `{}`) as invalid sources. Using the
-      // prototype chain rather than `.constructor` avoids the
-      // prefer-primordials lint and is more reliable since user code
-      // can override `constructor`.
-      const isPlainObject = !isPrimitive &&
-        ObjectGetPrototypeOf(source) === ObjectPrototype;
-      if (isPrimitive || isPlainObject) {
-        throw new TypeError(
-          `MessageEvent constructor: Expected eventInitDict.source (${
-            formatForBranded(source)
-          }) to be an instance of MessagePort.`,
-        );
-      }
-      this.#source = source;
-    } else {
-      this.#source = null;
+    const origin = eventInitDict.origin;
+    if (origin !== undefined) {
+      this.#origin = webidl.converters.USVString(
+        origin,
+        prefix,
+        "'origin' of 'MessageEventInit' (Argument 2)",
+      );
     }
+    const ports = eventInitDict.ports;
+    this.#ports = ports === undefined ? ObjectFreeze([]) : convertMessagePorts(
+      ports,
+      "MessageEvent constructor",
+      "eventInitDict.ports",
+    );
+    const source = eventInitDict.source;
+    if (source !== undefined) {
+      this.#source = convertMessageEventSource(
+        source,
+        "MessageEvent constructor",
+        "eventInitDict.source",
+      );
+    }
+  }
+
+  // (Ende only.)
+  // https://html.spec.whatwg.org/multipage/comms.html#dom-messageevent-initmessageevent
+  initMessageEvent(
+    type,
+    bubbles = false,
+    cancelable = false,
+    data = null,
+    origin = "",
+    lastEventId = "",
+    source = null,
+    ports = undefined,
+  ) {
+    const prefix = "Failed to execute 'initMessageEvent' on 'MessageEvent'";
+    if (!(#data in this)) {
+      throw new TypeError(`${prefix}: Illegal invocation`);
+    }
+    webidl.requiredArguments(arguments.length, 1, prefix);
+    type = webidl.converters.DOMString(type, prefix, "Argument 1");
+    bubbles = webidl.converters.boolean(bubbles);
+    cancelable = webidl.converters.boolean(cancelable);
+    origin = webidl.converters.USVString(origin, prefix, "Argument 5");
+    lastEventId = webidl.converters.DOMString(
+      lastEventId,
+      prefix,
+      "Argument 6",
+    );
+    source = convertMessageEventSource(source, prefix, "Argument 7");
+    ports = ports === undefined
+      ? ObjectFreeze([])
+      : convertMessagePorts(ports, prefix, "Argument 8");
+
+    if (getDispatched(this)) {
+      return;
+    }
+    initializeEvent(this, type, bubbles, cancelable);
+    this.#data = data;
+    this.#origin = origin;
+    this.#lastEventId = lastEventId;
+    this.#source = source;
+    this.#ports = ports;
   }
 
   [SymbolFor("Deno.privateCustomInspect")](inspect, inspectOptions) {
@@ -1489,13 +1600,48 @@ ReflectDefineProperty(CustomEvent.prototype, "detail", {
 
 // ProgressEvent could also be used in other DOM progress event emits.
 // Current use is for FileReader.
+// (Ende only.) lengthComputable, loaded and total are getters on the
+// prototype, as Web IDL specifies for readonly attributes, not own data
+// properties of each event.
 class ProgressEvent extends Event {
-  constructor(type, eventInitDict = EMPTY_EVENT_INIT) {
+  #lengthComputable = false;
+  #loaded = 0;
+  #total = 0;
+
+  get lengthComputable() {
+    return this.#lengthComputable;
+  }
+  get loaded() {
+    return this.#loaded;
+  }
+  get total() {
+    return this.#total;
+  }
+
+  constructor(type, eventInitDict = undefined) {
+    const prefix = "Failed to construct 'ProgressEvent'";
+    eventInitDict = toEventInitDict(eventInitDict, prefix);
     super(type, eventInitDict);
 
-    this.lengthComputable = eventInitDict?.lengthComputable ?? false;
-    this.loaded = eventInitDict?.loaded ?? 0;
-    this.total = eventInitDict?.total ?? 0;
+    // ProgressEventInit: boolean lengthComputable = false, double loaded = 0,
+    // double total = 0.
+    this.#lengthComputable = !!eventInitDict.lengthComputable;
+    const loaded = eventInitDict.loaded;
+    if (loaded !== undefined) {
+      this.#loaded = webidl.converters.double(
+        loaded,
+        prefix,
+        "'loaded' of 'ProgressEventInit' (Argument 2)",
+      );
+    }
+    const total = eventInitDict.total;
+    if (total !== undefined) {
+      this.#total = webidl.converters.double(
+        total,
+        prefix,
+        "'total' of 'ProgressEventInit' (Argument 2)",
+      );
+    }
   }
 
   [SymbolFor("Deno.privateCustomInspect")](inspect, inspectOptions) {
@@ -1515,14 +1661,8 @@ class ProgressEvent extends Event {
   }
 }
 
-const ProgressEventPrototype = ProgressEvent.prototype;
-ObjectDefineProperty(ProgressEventPrototype, SymbolToStringTag, {
-  __proto__: null,
-  value: "ProgressEvent",
-  writable: false,
-  enumerable: false,
-  configurable: true,
-});
+// (Ende only.) Its attributes are enumerable, as Web IDL specifies.
+webidl.configureInterface(ProgressEvent);
 
 class PromiseRejectionEvent extends Event {
   #promise = null;

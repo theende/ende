@@ -350,7 +350,7 @@ class Worker extends EventTarget {
       data: message,
       // Skip the transferables filter for the common no-transferables case.
       // Passing `undefined` lets the MessageEvent constructor take its cheap
-      // `ports == null` branch (a single frozen empty array, no iterator
+      // default `ports` branch (a frozen empty array, no iterator
       // validation) instead of allocating a filtered array per message.
       ports: transferables.length === 0 ? undefined : ArrayPrototypeFilter(
         transferables,

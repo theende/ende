@@ -234,12 +234,6 @@
       "FormData interface: operation append(USVString, Blob, optional USVString)",
       "FormData interface: operation set(USVString, USVString)",
       "FormData interface: operation set(USVString, Blob, optional USVString)",
-      "ProgressEvent interface: attribute lengthComputable",
-      "ProgressEvent interface: attribute loaded",
-      "ProgressEvent interface: attribute total",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"lengthComputable\" with the proper type",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"loaded\" with the proper type",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"total\" with the proper type",
       "idl_test setup"
     ]
   },
@@ -354,13 +348,7 @@
       "FormData interface: operation append(USVString, USVString)",
       "FormData interface: operation append(USVString, Blob, optional USVString)",
       "FormData interface: operation set(USVString, USVString)",
-      "FormData interface: operation set(USVString, Blob, optional USVString)",
-      "ProgressEvent interface: attribute lengthComputable",
-      "ProgressEvent interface: attribute loaded",
-      "ProgressEvent interface: attribute total",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"lengthComputable\" with the proper type",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"loaded\" with the proper type",
-      "ProgressEvent interface: new ProgressEvent(\"type\") must inherit property \"total\" with the proper type"
+      "FormData interface: operation set(USVString, Blob, optional USVString)"
     ]
   },
   "json.any.html": false,
@@ -497,17 +485,10 @@
   },
   "progressevent-constructor.html": {
     "expectedFailures": [
-      "Default event values.",
-      "ECMAScript value conversion test."
+      "Default event values."
     ]
   },
-  "progressevent-interface.html": {
-    "expectedFailures": [
-      "The ProgressEvent interface 1",
-      "The ProgressEvent interface 2",
-      "The ProgressEvent interface 3"
-    ]
-  },
+  "progressevent-interface.html": true,
   "responseText-status.html": false,
   "responseType-document-in-worker.html": false,
   "responseXML-unavailable-in-worker.html": false,
