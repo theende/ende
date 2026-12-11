@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 
-use elliptic_curve::sec1::ToEncodedPoint;
+use elliptic_curve::sec1::ToSec1Point;
 use ende_core::JsBuffer;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
-use p256::pkcs8::DecodePrivateKey;
+use pkcs8::DecodePrivateKey;
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPublicKey;
@@ -321,49 +321,43 @@ impl RawKeyData {
     }
   }
 
-  pub fn as_ec_public_key_p256(
-    &self,
-  ) -> Result<p256::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p256(&self) -> Result<p256::Sec1Point, SharedError> {
     match self {
       RawKeyData::Public(data) => p256::PublicKey::from_sec1_bytes(data)
-        .map(|p| p.to_encoded_point(false))
+        .map(|p| p.to_sec1_point(false))
         .map_err(|_| SharedError::ExpectedValidPublicECKey),
       RawKeyData::Private(data) => {
         let signing_key = p256::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       _ => Err(SharedError::ExpectedValidPublicECKey),
     }
   }
 
-  pub fn as_ec_public_key_p384(
-    &self,
-  ) -> Result<p384::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p384(&self) -> Result<p384::Sec1Point, SharedError> {
     match self {
       RawKeyData::Public(data) => p384::PublicKey::from_sec1_bytes(data)
-        .map(|p| p.to_encoded_point(false))
+        .map(|p| p.to_sec1_point(false))
         .map_err(|_| SharedError::ExpectedValidPublicECKey),
       RawKeyData::Private(data) => {
         let signing_key = p384::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       _ => Err(SharedError::ExpectedValidPublicECKey),
     }
   }
 
-  pub fn as_ec_public_key_p521(
-    &self,
-  ) -> Result<p521::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p521(&self) -> Result<p521::Sec1Point, SharedError> {
     match self {
       RawKeyData::Public(data) => p521::PublicKey::from_sec1_bytes(data)
-        .map(|p| p.to_encoded_point(false))
+        .map(|p| p.to_sec1_point(false))
         .map_err(|_| SharedError::ExpectedValidPublicECKey),
       RawKeyData::Private(data) => {
         let signing_key = p521::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       _ => Err(SharedError::ExpectedValidPublicECKey),
     }
@@ -460,54 +454,48 @@ impl V8RawKeyData {
     }
   }
 
-  pub fn as_ec_public_key_p256(
-    &self,
-  ) -> Result<p256::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p256(&self) -> Result<p256::Sec1Point, SharedError> {
     match self {
       V8RawKeyData::Public(data) => p256::PublicKey::from_sec1_bytes(data)
-        .map(|p| p.to_encoded_point(false))
+        .map(|p| p.to_sec1_point(false))
         .map_err(|_| SharedError::ExpectedValidPublicECKey),
       V8RawKeyData::Private(data) => {
         let signing_key = p256::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       // Should never reach here.
       V8RawKeyData::Secret(_) => unreachable!(),
     }
   }
 
-  pub fn as_ec_public_key_p384(
-    &self,
-  ) -> Result<p384::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p384(&self) -> Result<p384::Sec1Point, SharedError> {
     match self {
       V8RawKeyData::Public(data) => p384::PublicKey::from_sec1_bytes(data)
-        .map(|p| p.to_encoded_point(false))
+        .map(|p| p.to_sec1_point(false))
         .map_err(|_| SharedError::ExpectedValidPublicECKey),
       V8RawKeyData::Private(data) => {
         let signing_key = p384::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       // Should never reach here.
       V8RawKeyData::Secret(_) => unreachable!(),
     }
   }
 
-  pub fn as_ec_public_key_p521(
-    &self,
-  ) -> Result<p521::EncodedPoint, SharedError> {
+  pub fn as_ec_public_key_p521(&self) -> Result<p521::Sec1Point, SharedError> {
     match self {
       V8RawKeyData::Public(data) => {
-        // public_key is a serialized EncodedPoint
+        // public_key is a serialized Sec1Point
         p521::PublicKey::from_sec1_bytes(data)
-          .map(|p| p.to_encoded_point(false))
+          .map(|p| p.to_sec1_point(false))
           .map_err(|_| SharedError::ExpectedValidPublicECKey)
       }
       V8RawKeyData::Private(data) => {
         let signing_key = p521::SecretKey::from_pkcs8_der(data)
           .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
-        Ok(signing_key.public_key().to_encoded_point(false))
+        Ok(signing_key.public_key().to_sec1_point(false))
       }
       // Should never reach here.
       V8RawKeyData::Secret(_) => unreachable!(),

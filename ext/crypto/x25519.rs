@@ -89,13 +89,13 @@ pub(crate) fn export_spki_x25519(
 
 pub(crate) fn export_pkcs8_x25519(pkey: &[u8]) -> Result<Vec<u8>, X25519Error> {
   use spki::der::Encode;
-  let pk_info = p256::pkcs8::PrivateKeyInfo {
+  let pk_info = pkcs8::PrivateKeyInfoRef {
     public_key: None,
-    algorithm: p256::pkcs8::AlgorithmIdentifierRef {
+    algorithm: pkcs8::AlgorithmIdentifierRef {
       oid: X25519_OID,
       parameters: None,
     },
-    private_key: pkey,
+    private_key: spki::der::asn1::OctetStringRef::new(pkey)?,
   };
   let mut buf = Vec::new();
   pk_info.encode_to_vec(&mut buf)?;

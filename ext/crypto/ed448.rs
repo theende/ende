@@ -72,13 +72,13 @@ pub(crate) fn export_spki_ed448(pubkey: &[u8]) -> Result<Vec<u8>, Ed448Error> {
 
 pub(crate) fn export_pkcs8_ed448(pkey: &[u8]) -> Result<Vec<u8>, Ed448Error> {
   use spki::der::Encode;
-  let pk_info = p256::pkcs8::PrivateKeyInfo {
+  let pk_info = pkcs8::PrivateKeyInfoRef {
     public_key: None,
-    algorithm: p256::pkcs8::AlgorithmIdentifierRef {
+    algorithm: pkcs8::AlgorithmIdentifierRef {
       oid: ED448_OID,
       parameters: None,
     },
-    private_key: pkey,
+    private_key: spki::der::asn1::OctetStringRef::new(pkey)?,
   };
   let mut buf = Vec::new();
   pk_info.encode_to_vec(&mut buf)?;

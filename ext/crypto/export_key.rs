@@ -4,10 +4,10 @@ use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use const_oid::AssociatedOid;
 use const_oid::ObjectIdentifier;
-use elliptic_curve::sec1::ToEncodedPoint;
+use elliptic_curve::sec1::ToSec1Point;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
-use p256::pkcs8::DecodePrivateKey;
+use pkcs8::DecodePrivateKey;
 use rsa::pkcs1::UintRef;
 use rsa::pkcs1::der::Decode;
 use serde::Deserialize;
@@ -183,20 +183,18 @@ pub(crate) fn export_key_rsa(
 
       // version is 0 when publickey is None
 
-      let pk_info = p256::pkcs8::PrivateKeyInfo {
+      let pk_info = pkcs8::PrivateKeyInfoRef {
         public_key: None,
-        algorithm: p256::pkcs8::AlgorithmIdentifierRef {
+        algorithm: pkcs8::AlgorithmIdentifierRef {
           // rsaEncryption(1)
-          oid: p256::pkcs8::ObjectIdentifier::new_unwrap(
-            "1.2.840.113549.1.1.1",
-          ),
+          oid: pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
           // parameters field should not be omitted (None).
           // It MUST have ASN.1 type NULL as per defined in RFC 3279 Section 2.3.1
           parameters: Some(spki::der::asn1::AnyRef::from(
             spki::der::asn1::Null,
           )),
         },
-        private_key,
+        private_key: spki::der::asn1::OctetStringRef::new(private_key)?,
       };
 
       // Infallible because we know the private key is valid.
@@ -391,7 +389,7 @@ pub(crate) fn export_key_ec(
           let ec_key = p256::SecretKey::from_pkcs8_der(private_key)
             .map_err(|_| SharedError::FailedDecodePrivateKey)?;
 
-          let point = ec_key.public_key().to_encoded_point(false);
+          let point = ec_key.public_key().to_sec1_point(false);
           if let elliptic_curve::sec1::Coordinates::Uncompressed { x, y } =
             point.coordinates()
           {
@@ -409,7 +407,7 @@ pub(crate) fn export_key_ec(
           let ec_key = p384::SecretKey::from_pkcs8_der(private_key)
             .map_err(|_| SharedError::FailedDecodePrivateKey)?;
 
-          let point = ec_key.public_key().to_encoded_point(false);
+          let point = ec_key.public_key().to_sec1_point(false);
           if let elliptic_curve::sec1::Coordinates::Uncompressed { x, y } =
             point.coordinates()
           {
@@ -426,7 +424,7 @@ pub(crate) fn export_key_ec(
           let ec_key = p521::SecretKey::from_pkcs8_der(private_key)
             .map_err(|_| SharedError::FailedDecodePrivateKey)?;
 
-          let point = ec_key.public_key().to_encoded_point(false);
+          let point = ec_key.public_key().to_sec1_point(false);
           if let elliptic_curve::sec1::Coordinates::Uncompressed { x, y } =
             point.coordinates()
           {

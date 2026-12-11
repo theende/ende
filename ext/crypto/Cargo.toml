@@ -40,6 +40,7 @@ ocb3.workspace = true
 p256 = { workspace = true, features = ["ecdh", "ecdsa"] }
 p384 = { workspace = true, features = ["ecdsa"] }
 p521.workspace = true
+pkcs8.workspace = true
 rand.workspace = true
 rsa.workspace = true
 # (Ende only.) `rsa` 0.10 is on digest 0.11, so the hashes it signs with are

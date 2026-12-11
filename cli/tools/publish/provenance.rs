@@ -437,6 +437,20 @@ struct SigningCertificateResponse {
   signed_certificate_detached_sct: Option<SignedCertificate>,
 }
 
+/// The PEM `SubjectPublicKeyInfo` of an ECDSA P-256 public key, given as an
+/// uncompressed SEC1 point, as Fulcio expects it.
+fn public_key_pem(subject_public_key: &[u8]) -> Result<String, AnyError> {
+  let algorithm = spki::AlgorithmIdentifier {
+    oid: elliptic_curve::ALGORITHM_OID,
+    parameters: Some((&p256::NistP256::OID).into()),
+  };
+  let spki = spki::SubjectPublicKeyInfoRef {
+    algorithm,
+    subject_public_key: asn1::BitStringRef::from_bytes(subject_public_key)?,
+  };
+  Ok(spki.to_pem(LineEnding::LF)?)
+}
+
 struct FulcioSigner<'a> {
   // The ephemeral key pair used to sign.
   ephemeral_signer: EcdsaKeyPair,
@@ -472,15 +486,7 @@ impl<'a> FulcioSigner<'a> {
       self.ephemeral_signer.sign(&self.rng, subject.as_bytes())?;
 
     let subject_public_key = self.ephemeral_signer.public_key().as_ref();
-    let algorithm = spki::AlgorithmIdentifier {
-      oid: elliptic_curve::ALGORITHM_OID,
-      parameters: Some((&p256::NistP256::OID).into()),
-    };
-    let spki = spki::SubjectPublicKeyInfoRef {
-      algorithm,
-      subject_public_key: asn1::BitStringRef::from_bytes(subject_public_key)?,
-    };
-    let pem = spki.to_pem(LineEnding::LF)?;
+    let pem = public_key_pem(subject_public_key)?;
 
     // Create signing certificate
     let certificates =
@@ -733,6 +739,31 @@ mod tests {
   use super::SubjectDigest;
   use super::extract_jwt_subject;
   use super::first_certificate;
+  use super::public_key_pem;
+
+  // The PEM is what `openssl ec -pubout` writes for the same key, so a change
+  // in the SPKI encoding (algorithm OID, curve parameter, bit string) shows.
+  #[test]
+  fn public_key_pem_matches_openssl() {
+    let point = hex_literal_point(
+      "04ce89309d538f52aababc768ba7055b6931cd71e0215ed7b03ed740d9f9aac97a\
+       fe8ce4a0419fe40632eafd14c173f457530c9476b8d68d24988bb5db317a0027",
+    );
+    assert_eq!(
+      public_key_pem(&point).unwrap(),
+      "-----BEGIN PUBLIC KEY-----\n\
+       MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEzokwnVOPUqq6vHaLpwVbaTHNceAh\n\
+       XtewPtdA2fmqyXr+jOSgQZ/kBjLq/RTBc/RXUwyUdrjWjSSYi7XbMXoAJw==\n\
+       -----END PUBLIC KEY-----\n"
+    );
+  }
+
+  fn hex_literal_point(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+      .step_by(2)
+      .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+      .collect()
+  }
 
   // The token comes from the CI provider's token endpoint; its shape is not
   // ours to assume.

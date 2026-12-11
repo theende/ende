@@ -4,8 +4,7 @@ use deno_error::JsErrorBox;
 use fips205::traits::SerDes;
 use fips205::traits::Signer;
 use fips205::traits::Verifier;
-use p256::pkcs8;
-use p256::pkcs8::der::Decode;
+use pkcs8::der::Decode;
 use spki::der::Encode;
 use spki::der::asn1::BitString;
 
@@ -229,13 +228,14 @@ pub(crate) fn import_pkcs8(
   expected: SlhDsaVariantId,
   data: &[u8],
 ) -> Result<Vec<u8>, SlhDsaError> {
-  let info = pkcs8::PrivateKeyInfo::from_der(data)
+  let info = pkcs8::PrivateKeyInfoRef::from_der(data)
     .map_err(|_| SlhDsaError::InvalidKeyData)?;
   if variant_from_oid(&info.algorithm.oid) != Some(expected) {
     return Err(SlhDsaError::InvalidKeyData);
   }
-  let private_key = spki::der::asn1::OctetStringRef::from_der(info.private_key)
-    .map_err(|_| SlhDsaError::InvalidKeyData)?;
+  let private_key =
+    <&spki::der::asn1::OctetStringRef>::from_der(info.private_key.as_bytes())
+      .map_err(|_| SlhDsaError::InvalidKeyData)?;
   let private_key = private_key.as_bytes();
   if private_key.len() != params(expected).private_key_len {
     return Err(SlhDsaError::InvalidKeyData);
@@ -245,7 +245,7 @@ pub(crate) fn import_pkcs8(
   // upstream ignored it. It must be the key of the private key.
   if info
     .public_key
-    .is_some_and(|embedded| embedded != public_key.as_slice())
+    .is_some_and(|embedded| embedded.as_bytes() != Some(public_key.as_slice()))
   {
     return Err(SlhDsaError::InvalidKeyData);
   }
@@ -284,12 +284,13 @@ pub(crate) fn export_pkcs8(
     .map_err(|_| SlhDsaError::InvalidKeyData)?
     .to_der()
     .map_err(|_| SlhDsaError::OperationFailed)?;
-  let info = pkcs8::PrivateKeyInfo {
+  let info = pkcs8::PrivateKeyInfoRef {
     algorithm: pkcs8::AlgorithmIdentifierRef {
       oid: p.oid,
       parameters: None,
     },
-    private_key: &inner,
+    private_key: spki::der::asn1::OctetStringRef::new(&inner)
+      .map_err(|_| SlhDsaError::OperationFailed)?,
     public_key: None,
   };
   info.to_der().map_err(|_| SlhDsaError::OperationFailed)

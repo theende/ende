@@ -13,14 +13,14 @@ use ende_core::op2;
 use p256::ecdsa::Signature as P256Signature;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
-use p256::elliptic_curve::sec1::FromEncodedPoint;
-use p256::pkcs8::DecodePrivateKey;
+use p256::elliptic_curve::sec1::FromSec1Point;
 use p384::ecdsa::Signature as P384Signature;
 use p384::ecdsa::SigningKey as P384SigningKey;
 use p384::ecdsa::VerifyingKey as P384VerifyingKey;
 use p521::ecdsa::Signature as P521Signature;
 use p521::ecdsa::SigningKey as P521SigningKey;
 use p521::ecdsa::VerifyingKey as P521VerifyingKey;
+use pkcs8::DecodePrivateKey;
 pub use rand;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -132,7 +132,7 @@ ende_core::extension!(ende_crypto,
   },
 );
 
-fn rsa_signature_error_source(error: &rsa::signature::Error) -> String {
+fn signature_error_source(error: &signature::Error) -> String {
   std::error::Error::source(error)
     .map(|source| format!(": {source}"))
     .unwrap_or_default()
@@ -181,21 +181,17 @@ pub enum CryptoError {
   #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Pkcs1(#[from] rsa::pkcs1::Error),
-  // (Ende only.) `rsa` 0.10 is on `signature` 3, so its errors are not the
-  // `signature` 2 error `P256Ecdsa` takes. `signature` 3 no longer prints
-  // its source ("message too long"), so the message adds it back.
+  // (Ende only.) `signature` 3 no longer prints its source ("message too
+  // long"), so the message adds it back. RSA and ECDSA share this error.
   #[class("DOMExceptionOperationError")]
-  #[error("signature error{}", rsa_signature_error_source(.0))]
-  RsaSignature(#[from] rsa::signature::Error),
+  #[error("signature error{}", signature_error_source(.0))]
+  Signature(#[from] signature::Error),
   #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Unspecified(#[from] aws_lc_rs::error::Unspecified),
   #[class("DOMExceptionOperationError")]
   #[error("Invalid key format")]
   InvalidKeyFormat,
-  #[class("DOMExceptionOperationError")]
-  #[error(transparent)]
-  P256Ecdsa(#[from] p256::ecdsa::Error),
   #[class("DOMExceptionOperationError")]
   #[error("Unexpected error decoding private key")]
   DecodePrivateKey,
@@ -795,10 +791,10 @@ pub(crate) fn derive_bits_sync(
                 .public_key()
             }
             KeyType::Public => {
-              let point = p256::EncodedPoint::from_bytes(public_key.data)
+              let point = p256::Sec1Point::from_bytes(public_key.data)
                 .map_err(|_| CryptoError::DecodePrivateKey)?;
 
-              let pk = p256::PublicKey::from_encoded_point(&point);
+              let pk = p256::PublicKey::from_sec1_point(&point);
               // pk is a constant time Option.
               if pk.is_some().into() {
                 pk.unwrap()
@@ -828,10 +824,10 @@ pub(crate) fn derive_bits_sync(
                 .public_key()
             }
             KeyType::Public => {
-              let point = p384::EncodedPoint::from_bytes(public_key.data)
+              let point = p384::Sec1Point::from_bytes(public_key.data)
                 .map_err(|_| CryptoError::DecodePrivateKey)?;
 
-              let pk = p384::PublicKey::from_encoded_point(&point);
+              let pk = p384::PublicKey::from_sec1_point(&point);
               // pk is a constant time Option.
               if pk.is_some().into() {
                 pk.unwrap()
@@ -861,10 +857,10 @@ pub(crate) fn derive_bits_sync(
                 .public_key()
             }
             KeyType::Public => {
-              let point = p521::EncodedPoint::from_bytes(public_key.data)
+              let point = p521::Sec1Point::from_bytes(public_key.data)
                 .map_err(|_| CryptoError::DecodePrivateKey)?;
 
-              let pk = p521::PublicKey::from_encoded_point(&point);
+              let pk = p521::PublicKey::from_sec1_point(&point);
               // pk is a constant time Option.
               if pk.is_some().into() {
                 pk.unwrap()
@@ -1306,5 +1302,43 @@ mod rsa_blinding_tests {
     )
     .unwrap_err();
     assert_eq!(err.to_string(), "signature error: message too long");
+  }
+}
+
+// ECDSA signing takes no RNG: the nonce is RFC 6979's, so a signature over
+// the same message is always the same one. This is the RFC 6979 A.2.5 vector
+// for P-256 with SHA-256 over "sample", signed the way `op_crypto_sign_key`
+// signs.
+#[cfg(test)]
+mod ecdsa_tests {
+  use sha2::Digest;
+
+  use super::*;
+
+  #[test]
+  fn p256_signing_is_deterministic_rfc6979() {
+    let secret_key = p256::SecretKey::from_slice(&hex(
+      "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+    ))
+    .unwrap();
+    let signing_key = P256SigningKey::from(secret_key);
+    let prehash = sha2::Sha256::digest(b"sample");
+
+    let signature: P256Signature = signing_key.sign_prehash(&prehash).unwrap();
+
+    let expected = hex(concat!(
+      "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+      "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+    ));
+    assert_eq!(signature.to_bytes().as_slice(), expected.as_slice());
+    let again: P256Signature = signing_key.sign_prehash(&prehash).unwrap();
+    assert_eq!(again, signature);
+  }
+
+  fn hex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+      .step_by(2)
+      .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+      .collect()
   }
 }

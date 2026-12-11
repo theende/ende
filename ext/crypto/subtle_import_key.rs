@@ -1518,15 +1518,15 @@ impl OkpKind {
     }
   }
   fn import_pkcs8(self, key_data: &[u8], out: &mut [u8]) -> bool {
-    use elliptic_curve::pkcs8::PrivateKeyInfo;
-    use elliptic_curve::pkcs8::der::Decode;
+    use pkcs8::PrivateKeyInfoRef;
+    use pkcs8::der::Decode;
     let oid = match self {
       Self::Ed25519 => crate::ed25519::ED25519_OID,
       Self::Ed448 => crate::ed448::ED448_OID,
       Self::X25519 => crate::x25519::X25519_OID,
       Self::X448 => crate::x448::X448_OID,
     };
-    let Ok(pk_info) = PrivateKeyInfo::from_der(key_data) else {
+    let Ok(pk_info) = PrivateKeyInfoRef::from_der(key_data) else {
       return false;
     };
     if pk_info.algorithm.oid != oid || pk_info.algorithm.parameters.is_some() {
@@ -1536,22 +1536,29 @@ impl OkpKind {
     // octet-string header followed by the raw private key bytes.
     let want_inner = out.len();
     let want_total = want_inner + 2;
-    if pk_info.private_key.len() != want_total {
+    let private_key = pk_info.private_key.as_bytes();
+    if private_key.len() != want_total {
       return false;
     }
     // (Ende only.) Upstream skipped the two header bytes without reading
     // them; require the OCTET STRING tag and length.
-    if pk_info.private_key[..2] != [0x04, want_inner as u8] {
+    if private_key[..2] != [0x04, want_inner as u8] {
       return false;
     }
-    out.copy_from_slice(&pk_info.private_key[2..]);
+    out.copy_from_slice(&private_key[2..]);
     // (Ende only.) A OneAsymmetricKey v2 (RFC 5958) may carry the public key;
     // upstream ignored it. It must be the key of the private key.
-    if let Some(public_key) = pk_info.public_key
-      && self.jwk_x_from_d(out)
+    if let Some(public_key) = pk_info.public_key {
+      // An embedded key with unused bits is not a key; pkcs8 0.10 rejected
+      // it while decoding.
+      let Some(public_key) = public_key.as_bytes() else {
+        return false;
+      };
+      if self.jwk_x_from_d(out)
         != Some(BASE64_URL_SAFE_NO_PAD.encode(public_key))
-    {
-      return false;
+      {
+        return false;
+      }
     }
     true
   }

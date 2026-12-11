@@ -2,8 +2,8 @@
 
 use aws_lc_rs::rand::SecureRandom;
 use aws_lc_rs::signature::EcdsaKeyPair;
-use elliptic_curve::pkcs8::EncodePrivateKey;
-use elliptic_curve::rand_core::OsRng;
+use elliptic_curve::Generate;
+use pkcs8::EncodePrivateKey;
 use rsa::BoxedUint;
 use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
@@ -106,8 +106,8 @@ fn generate_key_rsa(
 }
 
 fn generate_key_ec_p521() -> Result<Vec<u8>, GenerateKeyError> {
-  let mut rng = OsRng;
-  let key = p521::SecretKey::random(&mut rng);
+  let key = p521::SecretKey::try_generate_from_rng(&mut getrandom::SysRng)
+    .map_err(|_| GenerateKeyError::FailedECKeyGeneration)?;
   let pkcs8 = key
     .to_pkcs8_der()
     .map_err(|_| GenerateKeyError::FailedECKeyGeneration)?;

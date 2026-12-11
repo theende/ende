@@ -1,14 +1,13 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use base64::Engine;
-use elliptic_curve::pkcs8::PrivateKeyInfo;
-use elliptic_curve::sec1::ToEncodedPoint;
+use elliptic_curve::sec1::ToSec1Point;
 use ende_core::JsBuffer;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
-use p256::pkcs8::EncodePrivateKey;
+use pkcs8::EncodePrivateKey;
+use pkcs8::PrivateKeyInfoRef;
 use rsa::pkcs1::UintRef;
-use rsa::pkcs1::der::Decode as _;
 use rsa::pkcs1::der::Encode as _;
 use serde::Deserialize;
 use spki::der::Decode;
@@ -85,9 +84,6 @@ pub enum ImportKeyError {
   Spki(#[from] spki::Error),
   #[error(transparent)]
   Der(#[from] spki::der::Error),
-  // (Ende only.) `rsa` 0.10's pkcs1 is on der 0.8, the rest on der 0.7.
-  #[error(transparent)]
-  Pkcs1Der(#[from] rsa::pkcs1::der::Error),
 }
 
 #[derive(Deserialize)]
@@ -458,7 +454,7 @@ fn import_key_rsassa(
     }
     KeyData::Pkcs8(data) => {
       // 2-3.
-      let pk_info = PrivateKeyInfo::from_der(&data)?;
+      let pk_info = PrivateKeyInfoRef::from_der(&data)?;
 
       // 4-5.
       let alg = pk_info.algorithm.oid;
@@ -470,18 +466,16 @@ fn import_key_rsassa(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key.as_bytes())?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
-      if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
-      {
+      if bytes_consumed != pk_info.private_key.len() {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
 
-      let data = pk_info.private_key.to_vec().into();
+      let data = pk_info.private_key.as_bytes().to_vec().into();
       let public_exponent =
         private_key.public_exponent.as_bytes().to_vec().into();
       let modulus_length = private_key.modulus.as_bytes().len() * 8;
@@ -544,7 +538,7 @@ fn import_key_rsapss(
     }
     KeyData::Pkcs8(data) => {
       // 2-3.
-      let pk_info = PrivateKeyInfo::from_der(&data)?;
+      let pk_info = PrivateKeyInfoRef::from_der(&data)?;
 
       // 4-5.
       let alg = pk_info.algorithm.oid;
@@ -556,18 +550,16 @@ fn import_key_rsapss(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key.as_bytes())?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
-      if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
-      {
+      if bytes_consumed != pk_info.private_key.len() {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
 
-      let data = pk_info.private_key.to_vec().into();
+      let data = pk_info.private_key.as_bytes().to_vec().into();
       let public_exponent =
         private_key.public_exponent.as_bytes().to_vec().into();
       let modulus_length = private_key.modulus.as_bytes().len() * 8;
@@ -630,7 +622,7 @@ fn import_key_rsaoaep(
     }
     KeyData::Pkcs8(data) => {
       // 2-3.
-      let pk_info = PrivateKeyInfo::from_der(&data)?;
+      let pk_info = PrivateKeyInfoRef::from_der(&data)?;
 
       // 4-5.
       let alg = pk_info.algorithm.oid;
@@ -642,18 +634,16 @@ fn import_key_rsaoaep(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key.as_bytes())?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
-      if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
-      {
+      if bytes_consumed != pk_info.private_key.len() {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
 
-      let data = pk_info.private_key.to_vec().into();
+      let data = pk_info.private_key.as_bytes().to_vec().into();
       let public_exponent =
         private_key.public_exponent.as_bytes().to_vec().into();
       let modulus_length = private_key.modulus.as_bytes().len() * 8;
@@ -719,19 +709,19 @@ fn import_key_ec_jwk_to_point(
       let x = decode_b64url_to_field_bytes::<p256::NistP256>(&x)?;
       let y = decode_b64url_to_field_bytes::<p256::NistP256>(&y)?;
 
-      p256::EncodedPoint::from_affine_coordinates(&x, &y, false).to_bytes()
+      p256::Sec1Point::from_affine_coordinates(&x, &y, false).to_bytes()
     }
     EcNamedCurve::P384 => {
       let x = decode_b64url_to_field_bytes::<p384::NistP384>(&x)?;
       let y = decode_b64url_to_field_bytes::<p384::NistP384>(&y)?;
 
-      p384::EncodedPoint::from_affine_coordinates(&x, &y, false).to_bytes()
+      p384::Sec1Point::from_affine_coordinates(&x, &y, false).to_bytes()
     }
     EcNamedCurve::P521 => {
       let x = decode_b64url_to_field_bytes::<p521::NistP521>(&x)?;
       let y = decode_b64url_to_field_bytes::<p521::NistP521>(&y)?;
 
-      p521::EncodedPoint::from_affine_coordinates(&x, &y, false).to_bytes()
+      p521::Sec1Point::from_affine_coordinates(&x, &y, false).to_bytes()
     }
   };
 
@@ -763,7 +753,7 @@ fn import_key_ec_jwk(
         EcNamedCurve::P256 => {
           let d = decode_b64url_to_field_bytes::<p256::NistP256>(&d)?;
           let pk = p256::SecretKey::from_bytes(&d)?;
-          if pk.public_key().to_encoded_point(false).as_bytes()
+          if pk.public_key().to_sec1_point(false).as_bytes()
             != point_bytes.as_slice()
           {
             return Err(ImportKeyError::KeyPairMismatch);
@@ -775,7 +765,7 @@ fn import_key_ec_jwk(
         EcNamedCurve::P384 => {
           let d = decode_b64url_to_field_bytes::<p384::NistP384>(&d)?;
           let pk = p384::SecretKey::from_bytes(&d)?;
-          if pk.public_key().to_encoded_point(false).as_bytes()
+          if pk.public_key().to_sec1_point(false).as_bytes()
             != point_bytes.as_slice()
           {
             return Err(ImportKeyError::KeyPairMismatch);
@@ -787,7 +777,7 @@ fn import_key_ec_jwk(
         EcNamedCurve::P521 => {
           let d = decode_b64url_to_field_bytes::<p521::NistP521>(&d)?;
           let pk = p521::SecretKey::from_bytes(&d)?;
-          if pk.public_key().to_encoded_point(false).as_bytes()
+          if pk.public_key().to_sec1_point(false).as_bytes()
             != point_bytes.as_slice()
           {
             return Err(ImportKeyError::KeyPairMismatch);
@@ -878,14 +868,18 @@ impl EcPrivateKeyFields {
     let fields = reader.sequence(|r| {
       // ecPrivkeyVer1
       if <u8 as spki::der::Decode>::decode(r)? != 1 {
-        return Err(spki::der::Tag::Integer.value_error());
+        return Err(spki::der::Error::from(
+          spki::der::Tag::Integer.value_error(),
+        ));
       }
-      let private_key = OctetStringRef::decode(r)?.as_bytes().to_vec();
+      let private_key = <&OctetStringRef as spki::der::Decode>::decode(r)?
+        .as_bytes()
+        .to_vec();
       let parameters =
-        ContextSpecific::<ObjectIdentifier>::decode_explicit(r, TagNumber::N0)?
+        ContextSpecific::<ObjectIdentifier>::decode_explicit(r, TagNumber(0))?
           .map(|field| field.value);
       let public_key =
-        ContextSpecific::<BitStringRef<'_>>::decode_explicit(r, TagNumber::N1)?
+        ContextSpecific::<BitStringRef<'_>>::decode_explicit(r, TagNumber(1))?
           .map(|field| field.value.raw_bytes().to_vec());
       Ok(Self {
         private_key,
@@ -893,7 +887,8 @@ impl EcPrivateKeyFields {
         public_key,
       })
     })?;
-    reader.finish(fields)
+    reader.finish()?;
+    Ok(fields)
   }
 }
 
@@ -924,7 +919,7 @@ fn import_key_ec(
       match named_curve {
         EcNamedCurve::P256 => {
           // 1-2.
-          let point = p256::EncodedPoint::from_bytes(&data)
+          let point = p256::Sec1Point::from_bytes(&data)
             .map_err(|_| ImportKeyError::InvalidP256ECPoint)?;
           // 3.
           if point.is_identity() {
@@ -933,7 +928,7 @@ fn import_key_ec(
         }
         EcNamedCurve::P384 => {
           // 1-2.
-          let point = p384::EncodedPoint::from_bytes(&data)
+          let point = p384::Sec1Point::from_bytes(&data)
             .map_err(|_| ImportKeyError::InvalidP384ECPoint)?;
           // 3.
           if point.is_identity() {
@@ -942,7 +937,7 @@ fn import_key_ec(
         }
         EcNamedCurve::P521 => {
           // 1-2.
-          let point = p521::EncodedPoint::from_bytes(&data)
+          let point = p521::Sec1Point::from_bytes(&data)
             .map_err(|_| ImportKeyError::InvalidP521ECPoint)?;
           // 3.
           if point.is_identity() {
@@ -958,7 +953,7 @@ fn import_key_ec(
       })
     }
     KeyData::Pkcs8(data) => {
-      let pk = PrivateKeyInfo::from_der(data.as_ref())
+      let pk = PrivateKeyInfoRef::from_der(data.as_ref())
         .map_err(|_| ImportKeyError::ExpectedValidPkcs8Data)?;
       let named_curve_alg = pk
         .algorithm
@@ -980,7 +975,11 @@ fn import_key_ec(
       if pk_named_curve != Some(named_curve) {
         return Err(ImportKeyError::CurveMismatch);
       }
-      validate_ec_private_key(pk.private_key, named_curve, named_curve_alg)?;
+      validate_ec_private_key(
+        pk.private_key.as_bytes(),
+        named_curve,
+        named_curve_alg,
+      )?;
 
       Ok(ImportKeyResult::Ec {
         raw_data: RustRawKeyData::Private(data.to_vec().into()),
@@ -1028,7 +1027,7 @@ fn import_key_ec(
 
         let bytes_consumed = match named_curve {
           EcNamedCurve::P256 => {
-            let point = p256::EncodedPoint::from_bytes(&*encoded_key)
+            let point = p256::Sec1Point::from_bytes(&*encoded_key)
               .map_err(|_| ImportKeyError::InvalidP256ECSPKIData)?;
             if point.is_identity() {
               return Err(ImportKeyError::InvalidP256ECPoint);
@@ -1037,7 +1036,7 @@ fn import_key_ec(
             point.as_bytes().len()
           }
           EcNamedCurve::P384 => {
-            let point = p384::EncodedPoint::from_bytes(&*encoded_key)
+            let point = p384::Sec1Point::from_bytes(&*encoded_key)
               .map_err(|_| ImportKeyError::InvalidP384ECSPKIData)?;
 
             if point.is_identity() {
@@ -1047,7 +1046,7 @@ fn import_key_ec(
             point.as_bytes().len()
           }
           EcNamedCurve::P521 => {
-            let point = p521::EncodedPoint::from_bytes(&*encoded_key)
+            let point = p521::Sec1Point::from_bytes(&*encoded_key)
               .map_err(|_| ImportKeyError::InvalidP521ECSPKIData)?;
 
             if point.is_identity() {
