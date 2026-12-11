@@ -169,6 +169,50 @@ impl ServerCertVerifier for NoCertificateVerification {
   }
 }
 
+/// The verifier for an empty root store, such as `ENDE_TLS_CA_STORE=system`
+/// on a system with no certificates. rustls refuses to build a webpki
+/// verifier without roots; with none, every certificate has an unknown
+/// issuer, as with `ClientConfig::with_root_certificates`.
+#[derive(Debug)]
+struct NoRootsVerifier(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for NoRootsVerifier {
+  fn verify_server_cert(
+    &self,
+    _end_entity: &CertificateDer<'_>,
+    _intermediates: &[CertificateDer<'_>],
+    _server_name: &ServerName<'_>,
+    _ocsp: &[u8],
+    _now: rustls::pki_types::UnixTime,
+  ) -> Result<ServerCertVerified, rustls::Error> {
+    Err(rustls::Error::InvalidCertificate(
+      rustls::CertificateError::UnknownIssuer,
+    ))
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+    self.0.supported_schemes()
+  }
+}
+
 #[derive(Debug)]
 pub struct NoServerNameVerification {
   inner: Arc<WebPkiServerVerifier>,
@@ -323,8 +367,17 @@ pub fn create_client_config(
     }
   }
 
+  let client_config = ClientConfig::builder();
+
   // The verifier for every host that is not on the ignore list.
-  let mut verifier: Arc<dyn ServerCertVerifier> = {
+  let mut verifier: Arc<dyn ServerCertVerifier> = if root_cert_store.is_empty()
+  {
+    Arc::new(NoRootsVerifier(
+      client_config
+        .crypto_provider()
+        .signature_verification_algorithms,
+    ))
+  } else {
     let inner = WebPkiServerVerifier::builder(Arc::new(root_cert_store))
       .build()
       .expect("Failed to create WebPkiServerVerifier");
@@ -338,7 +391,7 @@ pub fn create_client_config(
     verifier = Arc::new(NoCertificateVerification::new(ic_allowlist, verifier));
   }
 
-  let client_config = ClientConfig::builder()
+  let client_config = client_config
     .dangerous()
     .with_custom_certificate_verifier(verifier);
 
@@ -538,6 +591,37 @@ mod client_config_tests {
   #[test]
   fn empty_allowlist_ignores_all() {
     handshake(options(Some(&[])), "localhost").unwrap();
+  }
+
+  // A webpki verifier can't be built without roots; this panicked.
+  #[test]
+  fn empty_root_store_rejects_without_panicking() {
+    for disable_hostname in [false, true] {
+      for allowlist in [None, Some(&["foo.test"][..])] {
+        let mut opts = options(allowlist);
+        opts.root_cert_store = Some(RootCertStore::empty());
+        opts.unsafely_disable_hostname_verification = disable_hostname;
+        let err = handshake(opts, "localhost").unwrap_err();
+        assert!(
+          matches!(
+            err,
+            rustls::Error::InvalidCertificate(
+              rustls::CertificateError::UnknownIssuer
+            )
+          ),
+          "{err:?}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn empty_root_store_still_honours_allowlist() {
+    for allowlist in [&["localhost"][..], &[]] {
+      let mut opts = options(Some(allowlist));
+      opts.root_cert_store = Some(RootCertStore::empty());
+      handshake(opts, "localhost").unwrap();
+    }
   }
 
   #[test]
