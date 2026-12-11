@@ -1272,6 +1272,11 @@ import {{ op_desktop_apply_patch }} from "ext:core/ops";
 
     const base = url.replace(/\/$/, "");
     const te = new TextEncoder();
+    if (_releasePublicKey === null && !publicKey) {{
+      console.warn(
+        `Ende.autoUpdate: no public key, so the app installs unsigned updates from ${{base}}. Set desktop.release.publicKey in ende.json to only take updates signed with your key.`,
+      );
+    }}
 
     const check = async () => {{
       try {{
@@ -1839,9 +1844,38 @@ mod tests {
     )
     .await;
     assert_eq!(
-      messages,
-      "Ende.autoUpdate: check failed: Auto-update state not initialized"
+      messages.lines().last(),
+      Some("Ende.autoUpdate: check failed: Auto-update state not initialized")
     );
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn auto_update_warns_when_updates_are_unsigned() {
+    // With no key built in and none passed, any manifest is taken unsigned.
+    // The build only warns when `desktop.release.baseUrl` is set, so the
+    // call says it too.
+    let unsigned = "Ende.autoUpdate: no public key, so the app installs unsigned updates from https://releases.example. Set desktop.release.publicKey in ende.json to only take updates signed with your key.";
+    let key = b64(&release_key().verifying_key().to_bytes());
+    for (pinned, call, warns) in [
+      (
+        false,
+        r#"Ende.autoUpdate("https://releases.example/")"#.to_string(),
+        true,
+      ),
+      (
+        false,
+        format!(
+          r#"Ende.autoUpdate({{ url: "https://releases.example", publicKey: "{key}" }})"#
+        ),
+        false,
+      ),
+      (true, format!(r#"Ende.autoUpdate("{RELEASE_URL}")"#), false),
+    ] {
+      let mut runtime = updater_runtime(pinned, None, "{}");
+      let messages =
+        run_js(&mut runtime, call.clone(), "messages.join('\\n')").await;
+      assert_eq!(messages.contains(unsigned), warns, "{call}: {messages}");
+    }
   }
 
   /// A runtime with the desktop ops and `AutoUpdateState` for a trial
