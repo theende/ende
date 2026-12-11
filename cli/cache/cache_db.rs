@@ -37,12 +37,10 @@ impl CacheDBHash {
 }
 
 impl rusqlite::types::ToSql for CacheDBHash {
-  fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-    Ok(rusqlite::types::ToSqlOutput::Owned(
-      // sqlite doesn't support u64, but it does support i64 so store
-      // this value "incorrectly" as i64 then convert back to u64 on read
-      rusqlite::types::Value::Integer(self.0 as i64),
-    ))
+  fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+    // sqlite doesn't support u64, but it does support i64 so store
+    // this value "incorrectly" as i64 then convert back to u64 on read
+    a.assign_int(self.0 as i64)
   }
 }
 
@@ -1404,22 +1402,13 @@ mod tests {
   }
 
   fn assert_same_serialize_deserialize(original_hash: CacheDBHash) {
-    use rusqlite::ToSql;
-    use rusqlite::types::FromSql;
-    use rusqlite::types::ValueRef;
-
-    let value = original_hash.to_sql().unwrap();
-    match value {
-      rusqlite::types::ToSqlOutput::Owned(rusqlite::types::Value::Integer(
-        value,
-      )) => {
-        let value_ref = ValueRef::Integer(value);
-        assert_eq!(
-          original_hash,
-          CacheDBHash::column_result(value_ref).unwrap()
-        );
-      }
-      _ => unreachable!(),
-    }
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let (stored, read_back): (i64, CacheDBHash) = conn
+      .query_row("SELECT ?1, ?1", [original_hash], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+      })
+      .unwrap();
+    assert_eq!(stored, original_hash.0 as i64);
+    assert_eq!(read_back, original_hash);
   }
 }
