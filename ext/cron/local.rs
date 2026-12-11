@@ -244,7 +244,7 @@ impl CronHandler for LocalCronHandler {
 
     let mut runtime_state = self.runtime_state.borrow_mut();
 
-    if runtime_state.crons.len() > MAX_CRONS {
+    if runtime_state.crons.len() >= MAX_CRONS {
       return Err(CronError::TooManyCrons);
     }
     if runtime_state.crons.contains_key(&spec.name) {

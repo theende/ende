@@ -123,10 +123,11 @@ Deno.test(function invalidBackoffScheduleTest() {
   );
 });
 
+// At most 100 crons can be registered.
 Deno.test(async function tooManyCrons() {
   const crons: Promise<void>[] = [];
   const ac = new AbortController();
-  for (let i = 0; i <= 100; i++) {
+  for (let i = 0; i < 100; i++) {
     const c = Deno.cron(
       `abc_${i}`,
       "*/1 * * * *",
