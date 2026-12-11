@@ -559,6 +559,41 @@ mod client_config_tests {
     }
   }
 
+  // (Ende only.) rustls's `prefer-post-quantum` feature puts the hybrid
+  // X25519MLKEM768 first; without it the group is offered last and the
+  // handshake settles on X25519.
+  #[test]
+  fn handshake_prefers_post_quantum_key_exchange() {
+    let certs = load_certs(&mut BufReader::new(LOCALHOST_CRT)).unwrap();
+    let key = load_private_keys(LOCALHOST_KEY).unwrap().remove(0);
+    let server_config = ServerConfig::builder()
+      .with_no_client_auth()
+      .with_single_cert(certs, key)
+      .unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut opts = options(None);
+    opts.root_cert_store = Some(root_store());
+    let mut client = ClientConnection::new(
+      Arc::new(create_client_config(opts).unwrap()),
+      ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    while client.is_handshaking() || server.is_handshaking() {
+      let mut buf = Vec::new();
+      client.write_tls(&mut buf).unwrap();
+      server.read_tls(&mut buf.as_slice()).unwrap();
+      server.process_new_packets().unwrap();
+      let mut buf = Vec::new();
+      server.write_tls(&mut buf).unwrap();
+      client.read_tls(&mut buf.as_slice()).unwrap();
+      client.process_new_packets().unwrap();
+    }
+    assert_eq!(
+      client.negotiated_key_exchange_group().map(|g| g.name()),
+      Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+  }
+
   #[test]
   fn no_allowlist_rejects_unknown_ca() {
     assert!(handshake(options(None), "localhost").is_err());
