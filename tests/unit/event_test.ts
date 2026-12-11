@@ -522,7 +522,6 @@ Deno.test(function initMessageEventInitializesTheEvent() {
   }
 
   assertThrows(
-    // deno-lint-ignore no-explicit-any
     () =>
       event.initMessageEvent(
         "x",
@@ -532,6 +531,7 @@ Deno.test(function initMessageEventInitializesTheEvent() {
         "",
         "",
         null,
+        // deno-lint-ignore no-explicit-any
         null as any,
       ),
     TypeError,
