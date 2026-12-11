@@ -13,13 +13,17 @@ use super::cache_db::CacheFailure;
 /// of the type checker's embedded sources (lib .d.ts files and the compiler),
 /// so that changing them empties the cache even when the version string stays
 /// the same, as in debug builds. See `emit_tsc_sources_hash` in cli/build.rs.
+/// Under the `hmr` feature the type checker reads those sources from disk at
+/// run time, so the hash is computed from them then.
 pub static TYPE_CHECK_CACHE_VERSION: std::sync::LazyLock<String> =
   std::sync::LazyLock::new(|| {
-    format!(
-      "{}+tsc.{}",
-      ende_lib::version::ENDE_VERSION_INFO.ende,
-      env!("ENDE_TSC_SOURCES_HASH")
-    )
+    #[cfg(not(feature = "hmr"))]
+    let hash = env!("ENDE_TSC_SOURCES_HASH").to_string();
+    #[cfg(feature = "hmr")]
+    let hash = crate::tsc::sources_hash::tsc_sources_hash(
+      std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    format!("{}+tsc.{hash}", ende_lib::version::ENDE_VERSION_INFO.ende)
   });
 
 pub static TYPE_CHECK_CACHE_DB: CacheDBConfiguration = CacheDBConfiguration {
@@ -148,6 +152,18 @@ mod test {
     assert_eq!(
       version,
       format!("{}+tsc.{hash}", ende_lib::version::ENDE_VERSION_INFO.ende)
+    );
+  }
+
+  // (Ende only.) Under the `hmr` feature the hash is computed at run time
+  // from the files on disk; it has to agree with the build-time one.
+  #[test]
+  fn sources_hash_at_run_time_matches_the_build() {
+    assert_eq!(
+      crate::tsc::sources_hash::tsc_sources_hash(std::path::Path::new(env!(
+        "CARGO_MANIFEST_DIR"
+      ))),
+      env!("ENDE_TSC_SOURCES_HASH")
     );
   }
 

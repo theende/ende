@@ -33,6 +33,9 @@ use crate::args::TypeCheckMode;
 use crate::util::path::mapped_specifier_for_tsc;
 
 mod diagnostics;
+// (Ende only.)
+#[cfg(any(test, feature = "hmr"))]
+pub mod sources_hash;
 pub mod tsc7;
 
 pub use self::diagnostics::Diagnostic;

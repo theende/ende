@@ -10,6 +10,9 @@ use ende_runtime::*;
 // (Ende only.)
 #[path = "standalone/runtime_sums.rs"]
 mod runtime_sums;
+// (Ende only.)
+#[path = "tsc/sources_hash.rs"]
+mod sources_hash;
 
 /// The lib .d.ts files (in tsc/dts/) that release builds compress into the
 /// binary.
@@ -564,41 +567,18 @@ fn embed_runtime_sums(out_dir: &Path) {
   .unwrap();
 }
 
-/// (Ende only.) Hashes everything the type checker embeds (the lib .d.ts
-/// files and the TypeScript compiler sources) into `ENDE_TSC_SOURCES_HASH`.
-/// The type-check cache uses it as part of its version, so a change to any of
-/// them empties the cache even when Ende's version string stays the same, as
-/// in debug builds. tsc's incremental build info reports the built-in libs as
-/// version "1", so without this it keeps reusing results from the old types.
+/// (Ende only.) Hashes everything the type checker embeds into
+/// `ENDE_TSC_SOURCES_HASH`; see cli/tsc/sources_hash.rs.
 fn emit_tsc_sources_hash() {
-  use sha2::Digest;
-  let mut files = Vec::new();
-  for entry in std::fs::read_dir("tsc/dts").unwrap() {
-    let path = entry.unwrap().path();
-    if path.is_file() {
-      files.push(path);
-    }
-  }
-  files.sort();
-  for js in [
-    "tsc/00_typescript.js",
-    "tsc/97_ts_host.js",
-    "tsc/98_lsp.js",
-    "tsc/99_main_compiler.js",
-  ] {
-    files.push(PathBuf::from(js));
-  }
+  let cli_dir = Path::new(".");
   println!("cargo:rerun-if-changed=tsc/dts");
-  let mut hasher = sha2::Sha256::new();
-  for path in &files {
+  for path in sources_hash::tsc_source_files(cli_dir) {
     println!("cargo:rerun-if-changed={}", path.display());
-    let contents = std::fs::read(path).unwrap();
-    hasher.update(path.to_string_lossy().as_bytes());
-    hasher.update((contents.len() as u64).to_le_bytes());
-    hasher.update(&contents);
   }
-  let hash = format!("{:x}", hasher.finalize());
-  println!("cargo:rustc-env=ENDE_TSC_SOURCES_HASH={}", &hash[..16]);
+  println!(
+    "cargo:rustc-env=ENDE_TSC_SOURCES_HASH={}",
+    sources_hash::tsc_sources_hash(cli_dir)
+  );
 }
 
 fn emit_dts_rerun_if_changed() {
