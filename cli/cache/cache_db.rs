@@ -450,22 +450,50 @@ fn open_connection(
     }
   }
 
-  // Success on first try? We hope that this is the case.
-  let err = match open_connection_and_init(path) {
-    Ok(conn) => return Ok(ConnectionState::Connected(conn)),
-    Err(err) => err,
+  let Some(path) = path else {
+    return match open_connection_and_init(None) {
+      Ok(conn) => Ok(ConnectionState::Connected(conn)),
+      Err(err) => {
+        // If an in-memory DB fails, that's game over
+        log::error!("Failed to initialize in-memory cache database.");
+        Err(err.into())
+      }
+    };
   };
 
-  let Some(path) = path.as_ref() else {
-    // If an in-memory DB fails, that's game over
-    log::error!("Failed to initialize in-memory cache database.");
-    return Err(err.into());
+  // (Ende only.) Open under a shared lock on the recovery lock, which a
+  // recovery takes exclusively, so the file can't be replaced between
+  // SQLite opening it and first reading it. SQLite finds the WAL and
+  // shared-memory files by name: a connection opened on the old file could
+  // read the new database's pages from the new WAL, succeed, and fail later
+  // ("file is not a database") once the WAL was written back into the new
+  // main file. The lock is released before any recovery, which takes it
+  // exclusively.
+  let err = {
+    let _shared_lock = lock_recovery_lock(path, LockMode::Shared);
+    // Success on first try? We hope that this is the case.
+    match open_connection_and_init(Some(path)) {
+      Ok(conn) => return Ok(ConnectionState::Connected(conn)),
+      Err(err) if is_read_only_error(&err) => err,
+      // (Ende only.) Retry every failure before giving up, and delete the
+      // file only when SQLite says it is corrupt. Errors such as SQLITE_BUSY
+      // come from other processes opening the same database at the same
+      // moment. Upstream Deno deleted the file when its second attempt met
+      // them: in a fresh cache folder the first open failed with
+      // SQLITE_CANTOPEN, and the retry then got SQLITE_BUSY. Deleting the
+      // file under other processes breaks their connections: the new main
+      // file shares the old one's WAL and shared-memory files, and
+      // connections on either file can lose tables ("no such table:
+      // codecache").
+      Err(err) => match retry_open(path, err, &open_connection_and_init) {
+        Ok(conn) => return Ok(ConnectionState::Connected(conn)),
+        Err(err) => err,
+      },
+    }
   };
 
   // reduce logging for readonly file system
-  if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err
-    && ffi_err.code == rusqlite::ErrorCode::ReadOnly
-  {
+  if is_read_only_error(&err) {
     log::debug!(
       "Failed creating cache db. Folder readonly: {}",
       path.display()
@@ -484,20 +512,6 @@ fn open_connection(
     return handle_failure_mode(config, err, open_connection_and_init);
   }
 
-  // (Ende only.) Retry every failure before giving up, and delete the file
-  // only when SQLite says it is corrupt. Errors such as SQLITE_BUSY come from
-  // other processes opening the same database at the same moment. Upstream
-  // Deno deleted the file when its second attempt met them: in a fresh cache
-  // folder the first open failed with SQLITE_CANTOPEN, and the retry then
-  // got SQLITE_BUSY. Deleting the file under other processes breaks their
-  // connections: the new main file shares the old one's WAL and
-  // shared-memory files, and connections on either file can lose tables
-  // ("no such table: codecache").
-  let err = match retry_open(path, err, &open_connection_and_init) {
-    Ok(conn) => return Ok(ConnectionState::Connected(conn)),
-    Err(err) => err,
-  };
-
   let is_tty = std::io::stderr().is_terminal();
   if let Some(conn) = recover_database(path, is_tty, &open_connection_and_init)
   {
@@ -506,6 +520,14 @@ fn open_connection(
 
   log_failure_mode(path, is_tty, config);
   handle_failure_mode(config, err, open_connection_and_init)
+}
+
+fn is_read_only_error(err: &rusqlite::Error) -> bool {
+  matches!(
+    err,
+    rusqlite::Error::SqliteFailure(ffi_err, _)
+      if ffi_err.code == rusqlite::ErrorCode::ReadOnly
+  )
 }
 
 /// Returns whether the error is transient lock contention that just means
@@ -565,23 +587,7 @@ fn recover_database(
     Option<&Path>,
   ) -> Result<Connection, rusqlite::Error>,
 ) -> Option<Connection> {
-  let mut lock_path = path.as_os_str().to_owned();
-  lock_path.push(".recover.lock");
-  let lock_file = std::fs::OpenOptions::new()
-    .create(true)
-    .truncate(false)
-    .write(true)
-    .open(&lock_path)
-    .inspect_err(|err| {
-      log::debug!("Could not open cache recovery lock: {err:#}");
-    })
-    .ok()?;
-  lock_file
-    .lock()
-    .inspect_err(|err| {
-      log::debug!("Could not lock cache recovery lock: {err:#}");
-    })
-    .ok()?;
+  let _lock_file = lock_recovery_lock(path, LockMode::Exclusive)?;
 
   // Another process may still be setting the new database up, so contention
   // is retried here as on any other open.
@@ -607,8 +613,41 @@ fn recover_database(
   );
   remove_database_files_with_retry(path).ok()?;
   open_connection_and_init(Some(path)).ok()
-  // `lock_file` is dropped, and the lock released, after the new database
+  // `_lock_file` is dropped, and the lock released, after the new database
   // is created and initialized.
+}
+
+#[derive(Clone, Copy)]
+enum LockMode {
+  Shared,
+  Exclusive,
+}
+
+/// (Ende only.) Locks `<path>.recover.lock`: exclusively to replace a corrupt
+/// database, shared to open one. Returns `None`, after logging why, if the
+/// lock file can't be created or locked, as in a read-only folder; the
+/// caller then goes on without it.
+fn lock_recovery_lock(path: &Path, mode: LockMode) -> Option<std::fs::File> {
+  let mut lock_path = path.as_os_str().to_owned();
+  lock_path.push(".recover.lock");
+  let lock_file = std::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(&lock_path)
+    .inspect_err(|err| {
+      log::debug!("Could not open cache recovery lock: {err:#}");
+    })
+    .ok()?;
+  match mode {
+    LockMode::Shared => lock_file.lock_shared(),
+    LockMode::Exclusive => lock_file.lock(),
+  }
+  .inspect_err(|err| {
+    log::debug!("Could not lock cache recovery lock: {err:#}");
+  })
+  .ok()?;
+  Some(lock_file)
 }
 
 /// (Ende only.) On Windows, a file can't be deleted while another process has
@@ -1104,6 +1143,64 @@ mod tests {
         assert_eq!(count, 1, "a connection is on a deleted database");
       }
     }
+  }
+
+  // (Ende only.) A process that opens the corrupt file just before another
+  // replaces it must not end up on the deleted file. SQLite opens the main
+  // file at once but reads it only when queried, and finds the WAL and
+  // shared-memory files by name. So the first process's queries could read
+  // the new database's pages from the new WAL and succeed, and once the WAL
+  // was written back into the new main file, it read the deleted one ("file
+  // is not a database"). Here thread A has opened the file and not yet
+  // queried it when the main thread recovers the database.
+  #[test]
+  fn open_just_before_a_recovery_does_not_use_the_deleted_file() {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    let temp_dir = TempDir::new();
+    let path = temp_dir.path().join("data").to_path_buf();
+    std::fs::write(&path, vec![0xAB; 4096]).unwrap();
+    let (opened_tx, opened_rx) = mpsc::channel::<()>();
+    let (recovered_tx, recovered_rx) = mpsc::channel::<()>();
+    let a = {
+      let path = path.clone();
+      std::thread::spawn(move || {
+        let first = Cell::new(true);
+        let state = open_connection(&TEST_DB, Some(&path), |maybe_path| {
+          let conn = Connection::open(maybe_path.unwrap())?;
+          if first.replace(false) {
+            opened_tx.send(()).unwrap();
+            // Without the fix the recovery finishes in this pause; with it,
+            // the recovery waits for this open to finish.
+            let _ = recovered_rx.recv_timeout(Duration::from_millis(500));
+          }
+          CacheDB::initialize_connection(&TEST_DB, &conn, "1.0")?;
+          Ok(conn)
+        })
+        .unwrap();
+        let ConnectionState::Connected(conn) = state else {
+          panic!("expected a connection");
+        };
+        conn
+      })
+    };
+    opened_rx.recv().unwrap();
+    let state = open_connection(&TEST_DB, Some(&path), |maybe_path| {
+      open_and_init_test_db(maybe_path.unwrap())
+    })
+    .unwrap();
+    let _ = recovered_tx.send(());
+    let ConnectionState::Connected(b) = state else {
+      panic!("expected a connection");
+    };
+    let a = a.join().unwrap();
+    b.execute("insert into test values ('shared')", []).unwrap();
+    b.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let count: i64 = a
+      .query_row("select count(*) from test", [], |r| r.get(0))
+      .unwrap();
+    assert_eq!(count, 1, "the connection is on a deleted database");
   }
 
   // (Ende only.) On Windows a file another process still has open can't be
