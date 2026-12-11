@@ -81,12 +81,28 @@ pub(crate) fn decrypt_rsa_oaep(
 ) -> Result<Vec<u8>, DecryptError> {
   let key = key.as_rsa_private_key()?;
 
-  let private_key = rsa::RsaPrivateKey::from_pkcs1_der(key)?;
-  let padding = rsa_oaep_padding(hash, &label);
+  let private_key = rsa::PrivateKey::from_pkcs1_der(key)?;
+  rsa_oaep_decrypt(&private_key, &mut getrandom::SysRng, hash, label, data)
+}
 
-  private_key
-    .decrypt(padding, data)
-    .map_err(DecryptError::Rsa)
+/// (Ende only.) OAEP decryption with the private-key operation blinded by
+/// `rng` (RUSTSEC-2023-0071). `PrivateKey::decrypt` blinds only when `rsa`'s
+/// `getrandom` feature is on, so the blinded call is made explicitly.
+pub(crate) fn rsa_oaep_decrypt<R: rsa::rand_core::TryCryptoRng + ?Sized>(
+  private_key: &rsa::PrivateKey,
+  rng: &mut R,
+  hash: ShaHash,
+  label: Vec<u8>,
+  data: &[u8],
+) -> Result<Vec<u8>, DecryptError> {
+  rsa_hash_dispatch!(ShaHash, hash, D => {
+    private_key.decrypt_blinded(
+      rng,
+      rsa::Oaep::<D>::new_with_label(label),
+      data,
+    )
+  })
+  .map_err(DecryptError::Rsa)
 }
 
 pub(crate) fn decrypt_aes_cbc(

@@ -7,39 +7,32 @@ use ende_core::JsBuffer;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
 use p256::pkcs8::DecodePrivateKey;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use serde::Deserialize;
 use serde::Serialize;
-use sha1::Sha1;
-use sha2::Digest;
-use sha2::Sha256;
-use sha2::Sha384;
-use sha2::Sha512;
-use sha3::Sha3_256;
-use sha3::Sha3_384;
-use sha3::Sha3_512;
 
 pub const RSA_ENCRYPTION_OID: const_oid::ObjectIdentifier =
   const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 
 /// (Ende only.) The largest RSA modulus, in bits, that Ende imports,
 /// generates and uses: the browsers' limit. `RsaPublicKey::new` (and so
-/// `from_pkcs1_der`) stops at 4096 bits.
+/// `from_pkcs1_der`) stops at 8192 bits.
 pub const RSA_MAX_MODULUS_BITS: usize = 16384;
 
 /// (Ende only.) An RSA public key from its big-endian modulus and exponent,
 /// checked as `rsa` checks every key (odd n, odd e with 2 < e < 2^33 and
-/// e < n), up to [`RSA_MAX_MODULUS_BITS`].
+/// e < n), up to [`RSA_MAX_MODULUS_BITS`]. No minimum size: `rsa` 0.10
+/// refuses moduli under 1024 bits by default, which 0.9 and WebCrypto accept.
 pub fn rsa_public_key(
   modulus: &[u8],
   public_exponent: &[u8],
-) -> rsa::Result<rsa::RsaPublicKey> {
-  rsa::RsaPublicKey::new_with_max_size(
-    rsa::BigUint::from_bytes_be(modulus),
-    rsa::BigUint::from_bytes_be(public_exponent),
-    RSA_MAX_MODULUS_BITS,
+) -> rsa::Result<rsa::PublicKey> {
+  rsa::PublicKey::new_with_size_limits(
+    rsa::BoxedUint::from_be_slice_vartime(modulus),
+    rsa::BoxedUint::from_be_slice_vartime(public_exponent),
+    0..=RSA_MAX_MODULUS_BITS,
   )
 }
 
@@ -47,9 +40,9 @@ pub fn rsa_public_key(
 /// a public key is stored in.
 pub fn rsa_public_key_from_pkcs1_der(
   der: &[u8],
-) -> rsa::Result<rsa::RsaPublicKey> {
+) -> rsa::Result<rsa::PublicKey> {
   use rsa::pkcs1::der::Decode;
-  let key = rsa::pkcs1::RsaPublicKey::from_der(der)
+  let key = rsa::pkcs1::RsaPublicKeyRef::from_der(der)
     .map_err(|e| rsa::Error::from(rsa::pkcs1::Error::from(e)))?;
   rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
 }
@@ -79,33 +72,57 @@ pub enum ShaHash {
   Sha3_512,
 }
 
-fn rsa_oaep_padding_for_digest<D>(label: &[u8]) -> rsa::Oaep
-where
-  D: Digest + sha2::digest::DynDigest + Default + Send + Sync + 'static,
-{
-  let mut digest = D::default();
-  Digest::update(&mut digest, label);
-
-  // `rsa::Oaep` only accepts string labels. Preloading the label bytes into
-  // the label digest and passing an empty label preserves arbitrary bytes.
-  rsa::Oaep {
-    digest: Box::new(digest),
-    mgf_digest: Box::<D>::default(),
-    label: None,
-  }
+/// (Ende only.) The hashes `rsa` 0.10 signs and pads with. It is on digest
+/// 0.11, so they are not the `sha1`/`sha2`/`sha3` types the rest of the crate
+/// uses (digest 0.10): a `Sha256` from `crate::shared` does not satisfy `rsa`'s
+/// bounds.
+pub(crate) mod rsa_hash {
+  pub use rsa::sha2::Sha256;
+  pub use rsa::sha2::Sha384;
+  pub use rsa::sha2::Sha512;
+  pub use rsa_sha1::Sha1;
+  pub use rsa_sha3::Sha3_256;
+  pub use rsa_sha3::Sha3_384;
+  pub use rsa_sha3::Sha3_512;
 }
 
-pub(crate) fn rsa_oaep_padding(hash: ShaHash, label: &[u8]) -> rsa::Oaep {
-  match hash {
-    ShaHash::Sha1 => rsa_oaep_padding_for_digest::<Sha1>(label),
-    ShaHash::Sha256 => rsa_oaep_padding_for_digest::<Sha256>(label),
-    ShaHash::Sha384 => rsa_oaep_padding_for_digest::<Sha384>(label),
-    ShaHash::Sha512 => rsa_oaep_padding_for_digest::<Sha512>(label),
-    ShaHash::Sha3_256 => rsa_oaep_padding_for_digest::<Sha3_256>(label),
-    ShaHash::Sha3_384 => rsa_oaep_padding_for_digest::<Sha3_384>(label),
-    ShaHash::Sha3_512 => rsa_oaep_padding_for_digest::<Sha3_512>(label),
-  }
+/// (Ende only.) Runs `$body` with the type `$D` bound to the `rsa_hash` type
+/// for `$hash`, an `$enum` (`ShaHash` or `CryptoHash`) value.
+macro_rules! rsa_hash_dispatch {
+  ($enum:ident, $hash:expr, $D:ident => $body:expr) => {
+    match $hash {
+      $enum::Sha1 => {
+        type $D = $crate::shared::rsa_hash::Sha1;
+        $body
+      }
+      $enum::Sha256 => {
+        type $D = $crate::shared::rsa_hash::Sha256;
+        $body
+      }
+      $enum::Sha384 => {
+        type $D = $crate::shared::rsa_hash::Sha384;
+        $body
+      }
+      $enum::Sha512 => {
+        type $D = $crate::shared::rsa_hash::Sha512;
+        $body
+      }
+      $enum::Sha3_256 => {
+        type $D = $crate::shared::rsa_hash::Sha3_256;
+        $body
+      }
+      $enum::Sha3_384 => {
+        type $D = $crate::shared::rsa_hash::Sha3_384;
+        $body
+      }
+      $enum::Sha3_512 => {
+        type $D = $crate::shared::rsa_hash::Sha3_512;
+        $body
+      }
+    }
+  };
 }
+pub(crate) use rsa_hash_dispatch;
 
 #[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq)]
 pub enum EcNamedCurve {

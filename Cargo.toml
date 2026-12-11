@@ -368,7 +368,11 @@ ocb3 = "0.1.0"
 p256 = { version = "0.13.2", features = ["ecdh", "jwk"] }
 p384 = { version = "0.13.0", features = ["ecdh", "jwk"] }
 p521 = { version = "0.13.3", features = ["ecdh", "ecdsa", "jwk", "pkcs8"] }
-rsa = { version = "0.9.9", default-features = false, features = ["std", "pem", "hazmat"] }
+# (Ende only.) 0.10 for constant-time, blinded private-key operations
+# (RUSTSEC-2023-0071). `encoding` is PKCS#1/PKCS#8/SPKI and PEM; `pkcs1v15` is
+# RSASSA-PKCS1-v1_5; `hazmat` keeps small-modulus key generation that WebCrypto
+# accepted under 0.9.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "hazmat"] }
 sha1 = { version = "0.10.6", features = ["oid"] }
 sha2 = { version = "0.10.8", features = ["oid"] }
 sha3 = "0.10.8"
@@ -443,7 +447,11 @@ codegen-units = 128
 lto = "thin"
 
 # Key generation is too slow on `debug`
-[profile.dev.package.num-bigint-dig]
+# (Ende only.) `rsa` 0.10 does its arithmetic in crypto-bigint and
+# generates primes with crypto-primes, not num-bigint-dig.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 # rusty-v8 needs at least -O1 to not miscompile
@@ -513,7 +521,9 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.miniz_oxide]
 opt-level = 3
-[profile.release.package.num-bigint-dig]
+[profile.release.package.crypto-bigint]
+opt-level = 3
+[profile.release.package.crypto-primes]
 opt-level = 3
 [profile.release.package.rand]
 opt-level = 3

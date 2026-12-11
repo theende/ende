@@ -4,10 +4,8 @@ use aws_lc_rs::rand::SecureRandom;
 use aws_lc_rs::signature::EcdsaKeyPair;
 use elliptic_curve::pkcs8::EncodePrivateKey;
 use elliptic_curve::rand_core::OsRng;
-use num_traits::FromPrimitive;
-use once_cell::sync::Lazy;
-use rsa::BigUint;
-use rsa::RsaPrivateKey;
+use rsa::BoxedUint;
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 
 use crate::shared::*;
@@ -41,10 +39,8 @@ pub enum GenerateKeyError {
 }
 
 // Allowlist for RSA public exponents.
-static PUB_EXPONENT_1: Lazy<BigUint> =
-  Lazy::new(|| BigUint::from_u64(3).unwrap());
-static PUB_EXPONENT_2: Lazy<BigUint> =
-  Lazy::new(|| BigUint::from_u64(65537).unwrap());
+const PUB_EXPONENT_1: u64 = 3;
+const PUB_EXPONENT_2: u64 = 65537;
 
 /// Rust-callable view of the RSA keygen path. Returns raw PKCS#1 DER
 /// bytes ready to feed [`crate::shared::RawKeyData::Private`].
@@ -79,8 +75,10 @@ fn generate_key_rsa(
   modulus_length: u32,
   public_exponent: &[u8],
 ) -> Result<Vec<u8>, GenerateKeyError> {
-  let exponent = BigUint::from_bytes_be(public_exponent);
-  if exponent != *PUB_EXPONENT_1 && exponent != *PUB_EXPONENT_2 {
+  let exponent = BoxedUint::from_be_slice_vartime(public_exponent);
+  if exponent != BoxedUint::from(PUB_EXPONENT_1)
+    && exponent != BoxedUint::from(PUB_EXPONENT_2)
+  {
     return Err(GenerateKeyError::BadPublicExponent);
   }
   // (Ende only.) No larger key than import takes: "If generation of the key
@@ -89,11 +87,16 @@ fn generate_key_rsa(
     return Err(GenerateKeyError::FailedRSAKeyGeneration);
   }
 
-  let mut rng = OsRng;
+  let mut rng = getrandom::SysRng;
 
-  let private_key =
-    RsaPrivateKey::new_with_exp(&mut rng, modulus_length as usize, &exponent)
-      .map_err(|_| GenerateKeyError::FailedRSAKeyGeneration)?;
+  // (Ende only.) `new_with_exp` refuses a modulus under 1024 bits, which
+  // 0.9 and WebCrypto accept; `hazmat` has the unchecked form.
+  let private_key = PrivateKey::new_with_exp_unchecked(
+    &mut rng,
+    modulus_length as usize,
+    exponent,
+  )
+  .map_err(|_| GenerateKeyError::FailedRSAKeyGeneration)?;
 
   let private_key = private_key
     .to_pkcs1_der()

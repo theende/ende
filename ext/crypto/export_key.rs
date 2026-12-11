@@ -8,12 +8,12 @@ use elliptic_curve::sec1::ToEncodedPoint;
 use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
 use p256::pkcs8::DecodePrivateKey;
+use rsa::pkcs1::UintRef;
 use rsa::pkcs1::der::Decode;
-use rsa::pkcs8::der::Encode;
-use rsa::pkcs8::der::asn1::UintRef;
 use serde::Deserialize;
 use spki::AlgorithmIdentifier;
 use spki::AlgorithmIdentifierOwned;
+use spki::der::Encode;
 use spki::der::asn1;
 use spki::der::asn1::BitString;
 
@@ -183,15 +183,17 @@ pub(crate) fn export_key_rsa(
 
       // version is 0 when publickey is None
 
-      let pk_info = rsa::pkcs8::PrivateKeyInfo {
+      let pk_info = p256::pkcs8::PrivateKeyInfo {
         public_key: None,
-        algorithm: rsa::pkcs8::AlgorithmIdentifierRef {
+        algorithm: p256::pkcs8::AlgorithmIdentifierRef {
           // rsaEncryption(1)
-          oid: rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+          oid: p256::pkcs8::ObjectIdentifier::new_unwrap(
+            "1.2.840.113549.1.1.1",
+          ),
           // parameters field should not be omitted (None).
           // It MUST have ASN.1 type NULL as per defined in RFC 3279 Section 2.3.1
-          parameters: Some(rsa::pkcs8::der::asn1::AnyRef::from(
-            rsa::pkcs8::der::asn1::Null,
+          parameters: Some(spki::der::asn1::AnyRef::from(
+            spki::der::asn1::Null,
           )),
         },
         private_key,

@@ -33,16 +33,19 @@ ende_crypto_provider.workspace = true
 fips203 = { workspace = true, features = ["ml-kem-512", "ml-kem-768", "ml-kem-1024"] }
 fips204.workspace = true
 fips205.workspace = true
+getrandom = { version = "0.4", features = ["sys_rng"] }
 ghash.workspace = true
 hmac.workspace = true
-num-traits.workspace = true
 ocb3.workspace = true
-once_cell.workspace = true
 p256 = { workspace = true, features = ["ecdh", "ecdsa"] }
 p384 = { workspace = true, features = ["ecdsa"] }
 p521.workspace = true
 rand.workspace = true
 rsa.workspace = true
+# (Ende only.) `rsa` 0.10 is on digest 0.11, so the hashes it signs with are
+# the 0.11 line (`rsa::sha2` is its SHA-2). The rest of Ende stays on 0.10.
+rsa_sha1 = { package = "sha1", version = "0.11.0", features = ["oid"] }
+rsa_sha3 = { package = "sha3", version = "0.12.0", features = ["oid"] }
 serde.workspace = true
 serde_bytes.workspace = true
 sha1.workspace = true

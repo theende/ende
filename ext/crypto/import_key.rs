@@ -8,7 +8,8 @@ use ende_core::ToV8;
 use ende_core::convert::Uint8Array;
 use p256::pkcs8::EncodePrivateKey;
 use rsa::pkcs1::UintRef;
-use rsa::pkcs8::der::Encode;
+use rsa::pkcs1::der::Decode as _;
+use rsa::pkcs1::der::Encode as _;
 use serde::Deserialize;
 use spki::der::Decode;
 
@@ -83,7 +84,10 @@ pub enum ImportKeyError {
   #[error(transparent)]
   Spki(#[from] spki::Error),
   #[error(transparent)]
-  Der(#[from] rsa::pkcs1::der::Error),
+  Der(#[from] spki::der::Error),
+  // (Ende only.) `rsa` 0.10's pkcs1 is on der 0.8, the rest on der 0.7.
+  #[error(transparent)]
+  Pkcs1Der(#[from] rsa::pkcs1::der::Error),
 }
 
 #[derive(Deserialize)]
@@ -286,9 +290,9 @@ macro_rules! jwt_b64_int_or_err {
 /// and that the CRT values match p, q and d. Multi-prime keys are refused,
 /// as aws-lc and the sign/decrypt paths don't support them.
 fn validate_rsa_private_key(
-  key: &rsa::pkcs1::RsaPrivateKey,
+  key: &rsa::pkcs1::RsaPrivateKeyRef<'_>,
 ) -> Result<(), ImportKeyError> {
-  use rsa::BigUint;
+  use rsa::BoxedUint;
   use rsa::traits::PrivateKeyParts;
 
   if key.other_prime_infos.is_some() {
@@ -298,8 +302,8 @@ fn validate_rsa_private_key(
   // the modulus at 16384 bits.
   rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
     .map_err(|_| ImportKeyError::InvalidRSAPrivateKey)?;
-  let int = |value: UintRef| BigUint::from_bytes_be(value.as_bytes());
-  let private_key = rsa::RsaPrivateKey::from_components(
+  let int = |value: UintRef| BoxedUint::from_be_slice_vartime(value.as_bytes());
+  let private_key = rsa::PrivateKey::from_components(
     int(key.modulus),
     int(key.public_exponent),
     int(key.private_exponent),
@@ -322,7 +326,7 @@ fn validate_rsa_private_key(
 /// the modulus capped at 16384 bits. Upstream imported such keys, which then
 /// failed in verify and encrypt.
 fn validate_rsa_public_key(
-  key: &rsa::pkcs1::RsaPublicKey,
+  key: &rsa::pkcs1::RsaPublicKeyRef<'_>,
 ) -> Result<(), ImportKeyError> {
   rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
     .map_err(|_| ImportKeyError::InvalidRSAPublicKey)?;
@@ -426,7 +430,7 @@ fn import_key_rsassa(
       }
 
       // 8-9.
-      let public_key = rsa::pkcs1::RsaPublicKey::from_der(
+      let public_key = rsa::pkcs1::RsaPublicKeyRef::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
       validate_rsa_public_key(&public_key)?;
@@ -435,7 +439,7 @@ fn import_key_rsassa(
 
       if bytes_consumed
         != rsa::pkcs1::der::Length::new(
-          pk_info.subject_public_key.raw_bytes().len() as u16,
+          pk_info.subject_public_key.raw_bytes().len() as u32,
         )
       {
         return Err(ImportKeyError::PublicKeyTooLong);
@@ -466,13 +470,13 @@ fn import_key_rsassa(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
       if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u16)
+        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
       {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
@@ -512,7 +516,7 @@ fn import_key_rsapss(
       }
 
       // 8-9.
-      let public_key = rsa::pkcs1::RsaPublicKey::from_der(
+      let public_key = rsa::pkcs1::RsaPublicKeyRef::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
       validate_rsa_public_key(&public_key)?;
@@ -521,7 +525,7 @@ fn import_key_rsapss(
 
       if bytes_consumed
         != rsa::pkcs1::der::Length::new(
-          pk_info.subject_public_key.raw_bytes().len() as u16,
+          pk_info.subject_public_key.raw_bytes().len() as u32,
         )
       {
         return Err(ImportKeyError::PublicKeyTooLong);
@@ -552,13 +556,13 @@ fn import_key_rsapss(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
       if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u16)
+        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
       {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
@@ -598,7 +602,7 @@ fn import_key_rsaoaep(
       }
 
       // 8-9.
-      let public_key = rsa::pkcs1::RsaPublicKey::from_der(
+      let public_key = rsa::pkcs1::RsaPublicKeyRef::from_der(
         pk_info.subject_public_key.raw_bytes(),
       )?;
       validate_rsa_public_key(&public_key)?;
@@ -607,7 +611,7 @@ fn import_key_rsaoaep(
 
       if bytes_consumed
         != rsa::pkcs1::der::Length::new(
-          pk_info.subject_public_key.raw_bytes().len() as u16,
+          pk_info.subject_public_key.raw_bytes().len() as u32,
         )
       {
         return Err(ImportKeyError::PublicKeyTooLong);
@@ -638,13 +642,13 @@ fn import_key_rsaoaep(
 
       // 8-9.
       let private_key =
-        rsa::pkcs1::RsaPrivateKey::from_der(pk_info.private_key)?;
+        rsa::pkcs1::RsaPrivateKeyRef::from_der(pk_info.private_key)?;
       validate_rsa_private_key(&private_key)?;
 
       let bytes_consumed = private_key.encoded_len()?;
 
       if bytes_consumed
-        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u16)
+        != rsa::pkcs1::der::Length::new(pk_info.private_key.len() as u32)
       {
         return Err(ImportKeyError::PrivateKeyTooLong);
       }
@@ -873,7 +877,7 @@ impl EcPrivateKeyFields {
     let mut reader = SliceReader::new(der)?;
     let fields = reader.sequence(|r| {
       // ecPrivkeyVer1
-      if u8::decode(r)? != 1 {
+      if <u8 as spki::der::Decode>::decode(r)? != 1 {
         return Err(spki::der::Tag::Integer.value_error());
       }
       let private_key = OctetStringRef::decode(r)?.as_bytes().to_vec();

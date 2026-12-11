@@ -71,10 +71,10 @@ pub(crate) fn export_spki_ed448(pubkey: &[u8]) -> Result<Vec<u8>, Ed448Error> {
 }
 
 pub(crate) fn export_pkcs8_ed448(pkey: &[u8]) -> Result<Vec<u8>, Ed448Error> {
-  use rsa::pkcs1::der::Encode;
-  let pk_info = rsa::pkcs8::PrivateKeyInfo {
+  use spki::der::Encode;
+  let pk_info = p256::pkcs8::PrivateKeyInfo {
     public_key: None,
-    algorithm: rsa::pkcs8::AlgorithmIdentifierRef {
+    algorithm: p256::pkcs8::AlgorithmIdentifierRef {
       oid: ED448_OID,
       parameters: None,
     },

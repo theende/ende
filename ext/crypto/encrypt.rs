@@ -20,7 +20,6 @@ use aws_lc_rs::aead::UnboundKey;
 use ctr::Ctr32BE;
 use ctr::Ctr64BE;
 use ctr::Ctr128BE;
-use rand::rngs::OsRng;
 
 use crate::aes_ctr;
 use crate::gcm;
@@ -76,11 +75,11 @@ pub(crate) fn encrypt_rsa_oaep(
   let public_key = key.as_rsa_public_key()?;
   let public_key = rsa_public_key_from_pkcs1_der(&public_key)
     .map_err(|_| SharedError::FailedDecodePublicKey)?;
-  let mut rng = OsRng;
-  let padding = rsa_oaep_padding(hash, &label);
-  let encrypted = public_key
-    .encrypt(&mut rng, padding, data)
-    .map_err(|_| EncryptError::Failed)?;
+  let mut rng = getrandom::SysRng;
+  let encrypted = rsa_hash_dispatch!(ShaHash, hash, D => {
+    public_key.encrypt(&mut rng, rsa::Oaep::<D>::new_with_label(label), data)
+  })
+  .map_err(|_| EncryptError::Failed)?;
   Ok(encrypted)
 }
 

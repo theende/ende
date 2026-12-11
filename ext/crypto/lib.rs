@@ -23,22 +23,17 @@ use p521::ecdsa::SigningKey as P521SigningKey;
 use p521::ecdsa::VerifyingKey as P521VerifyingKey;
 pub use rand;
 use rand::SeedableRng;
-use rand::rngs::OsRng;
 use rand::rngs::StdRng;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::Pss;
-use rsa::RsaPrivateKey;
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::sha2::Digest as RsaDigest;
 use rsa::signature::SignatureEncoding;
-use rsa::signature::Signer;
 use rsa::signature::Verifier;
 use rsa::traits::SignatureScheme;
 use serde::Deserialize;
-use sha1::Sha1;
 use sha2::Digest;
-use sha2::Sha256;
-use sha2::Sha384;
-use sha2::Sha512;
 use sha3::Sha3_256;
 use sha3::Sha3_384;
 use sha3::Sha3_512;
@@ -98,6 +93,7 @@ pub use crate::mldsa::MlDsaError;
 pub use crate::mlkem::MlKemError;
 pub use crate::shared::RawKeyData;
 pub use crate::shared::SharedError;
+use crate::shared::rsa_hash_dispatch;
 pub use crate::x448::X448Error;
 pub use crate::x25519::X25519Error;
 
@@ -135,6 +131,12 @@ ende_core::extension!(ende_crypto,
     key_clone::register(state);
   },
 );
+
+fn rsa_signature_error_source(error: &rsa::signature::Error) -> String {
+  std::error::Error::source(error)
+    .map(|source| format!(": {source}"))
+    .unwrap_or_default()
+}
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
 pub enum CryptoError {
@@ -179,6 +181,12 @@ pub enum CryptoError {
   #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Pkcs1(#[from] rsa::pkcs1::Error),
+  // (Ende only.) `rsa` 0.10 is on `signature` 3, so its errors are not the
+  // `signature` 2 error `P256Ecdsa` takes. `signature` 3 no longer prints
+  // its source ("message too long"), so the message adds it back.
+  #[class("DOMExceptionOperationError")]
+  #[error("signature error{}", rsa_signature_error_source(.0))]
+  RsaSignature(#[from] rsa::signature::Error),
   #[class("DOMExceptionOperationError")]
   #[error(transparent)]
   Unspecified(#[from] aws_lc_rs::error::Unspecified),
@@ -332,41 +340,9 @@ pub(crate) fn sign_key_sync(
 
     let signature = match algorithm {
       Algorithm::RsassaPkcs1v15 => {
-        use rsa::pkcs1v15::SigningKey;
         let private_key = RsaPrivateKey::from_pkcs1_der(&key.data)?;
-        // (Ende only.) `try_sign`, not `sign`, which panics when the key is
-        // too short for the hash.
-        match args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)? {
-          CryptoHash::Sha1 => {
-            let signing_key = SigningKey::<Sha1>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha256 => {
-            let signing_key = SigningKey::<Sha256>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha384 => {
-            let signing_key = SigningKey::<Sha384>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha512 => {
-            let signing_key = SigningKey::<Sha512>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha3_256 => {
-            let signing_key = SigningKey::<Sha3_256>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha3_384 => {
-            let signing_key = SigningKey::<Sha3_384>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-          CryptoHash::Sha3_512 => {
-            let signing_key = SigningKey::<Sha3_512>::new(private_key);
-            signing_key.try_sign(data)?
-          }
-        }
-        .to_vec()
+        let hash = args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)?;
+        rsa_sign_pkcs1v15(private_key, &mut getrandom::SysRng, hash, data)?
       }
       Algorithm::RsaPss => {
         let private_key = RsaPrivateKey::from_pkcs1_der(&key.data)?;
@@ -375,46 +351,14 @@ pub(crate) fn sign_key_sync(
           .salt_length
           .ok_or_else(|| CryptoError::MissingArgumentSaltLength)?
           as usize;
-
-        let mut rng = OsRng;
-        match args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)? {
-          CryptoHash::Sha1 => {
-            let signing_key = Pss::new_with_salt::<Sha1>(salt_len);
-            let hashed = Sha1::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha256 => {
-            let signing_key = Pss::new_with_salt::<Sha256>(salt_len);
-            let hashed = Sha256::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha384 => {
-            let signing_key = Pss::new_with_salt::<Sha384>(salt_len);
-            let hashed = Sha384::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha512 => {
-            let signing_key = Pss::new_with_salt::<Sha512>(salt_len);
-            let hashed = Sha512::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha3_256 => {
-            let signing_key = Pss::new_with_salt::<Sha3_256>(salt_len);
-            let hashed = Sha3_256::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha3_384 => {
-            let signing_key = Pss::new_with_salt::<Sha3_384>(salt_len);
-            let hashed = Sha3_384::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-          CryptoHash::Sha3_512 => {
-            let signing_key = Pss::new_with_salt::<Sha3_512>(salt_len);
-            let hashed = Sha3_512::digest(data);
-            signing_key.sign(Some(&mut rng), &private_key, &hashed)?
-          }
-        }
-        .to_vec()
+        let hash = args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)?;
+        rsa_sign_pss(
+          &private_key,
+          &mut getrandom::SysRng,
+          hash,
+          salt_len,
+          data,
+        )?
       }
       Algorithm::Ecdsa => {
         let hash = args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)?;
@@ -594,37 +538,22 @@ pub(crate) fn verify_key_sync(
         use rsa::pkcs1v15::Signature;
         use rsa::pkcs1v15::VerifyingKey;
         let public_key = read_rsa_public_key(key)?;
-        let signature: Signature = (&*args.signature).try_into()?;
-        match args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)? {
-          CryptoHash::Sha1 => {
-            let verifying_key = VerifyingKey::<Sha1>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha256 => {
-            let verifying_key = VerifyingKey::<Sha256>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha384 => {
-            let verifying_key = VerifyingKey::<Sha384>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha512 => {
-            let verifying_key = VerifyingKey::<Sha512>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha3_256 => {
-            let verifying_key = VerifyingKey::<Sha3_256>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha3_384 => {
-            let verifying_key = VerifyingKey::<Sha3_384>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-          CryptoHash::Sha3_512 => {
-            let verifying_key = VerifyingKey::<Sha3_512>::new(public_key);
-            verifying_key.verify(data, &signature).is_ok()
-          }
-        }
+        // (Ende only.) `Signature::try_from` refuses more than 1024 bytes
+        // (8192-bit keys); Ende takes keys up to `RSA_MAX_MODULUS_BITS`.
+        // A signature too long to be one is a failed verification, as under
+        // `rsa` 0.9, not an error.
+        let Ok(signature) = Signature::from_bytes_with_max_len(
+          &args.signature,
+          crate::shared::RSA_MAX_MODULUS_BITS.div_ceil(8),
+        ) else {
+          return Ok(false);
+        };
+        let hash = args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)?;
+        rsa_hash_dispatch!(CryptoHash, hash, D => {
+          VerifyingKey::<D>::new(public_key)
+            .verify(data, &signature)
+            .is_ok()
+        })
       }
       Algorithm::RsaPss => {
         let public_key = read_rsa_public_key(key)?;
@@ -635,43 +564,13 @@ pub(crate) fn verify_key_sync(
           .ok_or_else(|| CryptoError::MissingArgumentSaltLength)?
           as usize;
 
-        match args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)? {
-          CryptoHash::Sha1 => {
-            let pss = Pss::new_with_salt::<Sha1>(salt_len);
-            let hashed = Sha1::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha256 => {
-            let pss = Pss::new_with_salt::<Sha256>(salt_len);
-            let hashed = Sha256::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha384 => {
-            let pss = Pss::new_with_salt::<Sha384>(salt_len);
-            let hashed = Sha384::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha512 => {
-            let pss = Pss::new_with_salt::<Sha512>(salt_len);
-            let hashed = Sha512::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha3_256 => {
-            let pss = Pss::new_with_salt::<Sha3_256>(salt_len);
-            let hashed = Sha3_256::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha3_384 => {
-            let pss = Pss::new_with_salt::<Sha3_384>(salt_len);
-            let hashed = Sha3_384::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-          CryptoHash::Sha3_512 => {
-            let pss = Pss::new_with_salt::<Sha3_512>(salt_len);
-            let hashed = Sha3_512::digest(data);
-            pss.verify(&public_key, &hashed, signature).is_ok()
-          }
-        }
+        let hash = args.hash.ok_or_else(|| CryptoError::MissingArgumentHash)?;
+        rsa_hash_dispatch!(CryptoHash, hash, D => {
+          let hashed = <D as RsaDigest>::digest(data);
+          Pss::<D>::new_with_salt(salt_len)
+            .verify(&public_key, &hashed, signature)
+            .is_ok()
+        })
       }
       Algorithm::Hmac => {
         let hash = args.hash.ok_or_else(JsErrorBox::not_supported)?;
@@ -1105,6 +1004,40 @@ where
   Some(okm)
 }
 
+/// (Ende only.) RSASSA-PKCS1-v1_5 signing with the private-key operation
+/// blinded by `rng` (RUSTSEC-2023-0071). `SigningKey::try_sign` blinds only when
+/// `rsa`'s `getrandom` feature is on, so the randomized form is called
+/// explicitly. `try_sign_with_rng`, not `sign_with_rng`, which panics when the
+/// key is too short for the hash.
+pub(crate) fn rsa_sign_pkcs1v15<R: rsa::rand_core::TryCryptoRng + ?Sized>(
+  private_key: RsaPrivateKey,
+  rng: &mut R,
+  hash: CryptoHash,
+  data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+  use rsa::pkcs1v15::SigningKey;
+  use rsa::signature::RandomizedSigner;
+  let signature = rsa_hash_dispatch!(CryptoHash, hash, D => {
+    SigningKey::<D>::new(private_key).try_sign_with_rng(rng, data)
+  })?;
+  Ok(signature.to_vec())
+}
+
+/// (Ende only.) RSASSA-PSS signing with the private-key operation blinded by
+/// `rng`; `Pss::new_with_salt` is blinded, and PSS needs `rng` for the salt.
+pub(crate) fn rsa_sign_pss<R: rsa::rand_core::TryCryptoRng + ?Sized>(
+  private_key: &RsaPrivateKey,
+  rng: &mut R,
+  hash: CryptoHash,
+  salt_len: usize,
+  data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+  Ok(rsa_hash_dispatch!(CryptoHash, hash, D => {
+    let hashed = <D as RsaDigest>::digest(data);
+    private_key.sign_with_rng(rng, Pss::<D>::new_with_salt(salt_len), &hashed)
+  })?)
+}
+
 fn read_rsa_public_key(key_data: KeyData) -> Result<RsaPublicKey, CryptoError> {
   let public_key = match key_data.r#type {
     KeyType::Private => {
@@ -1234,4 +1167,144 @@ fn malformed_key_errors_are_dom_exceptions() {
       .get_class(),
     "DOMExceptionNotSupportedError"
   );
+}
+
+// (Ende only.) RUSTSEC-2023-0071 (Marvin): every RSA private-key operation
+// must be blinded. `rsa` 0.10 blinds only through an RNG, and its RNG-less
+// `decrypt`/`try_sign` are unblinded unless its `getrandom` feature is on, so
+// these draw the RNG through counting wrappers and fail if an operation
+// stops asking for randomness.
+#[cfg(test)]
+mod rsa_blinding_tests {
+  use rsa::rand_core::TryCryptoRng;
+  use rsa::rand_core::TryRng;
+
+  use super::*;
+  use crate::shared::ShaHash;
+
+  struct CountingRng {
+    draws: usize,
+  }
+
+  impl TryRng for CountingRng {
+    type Error = getrandom::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+      self.draws += 1;
+      getrandom::SysRng.try_next_u32()
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+      self.draws += 1;
+      getrandom::SysRng.try_next_u64()
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+      self.draws += 1;
+      getrandom::SysRng.try_fill_bytes(dst)
+    }
+  }
+
+  impl TryCryptoRng for CountingRng {}
+
+  fn key() -> RsaPrivateKey {
+    let der = crate::generate_key::generate_rsa(1024, &[1, 0, 1]).unwrap();
+    RsaPrivateKey::from_pkcs1_der(&der).unwrap()
+  }
+
+  #[test]
+  fn pkcs1v15_sign_is_blinded() {
+    let key = key();
+    let mut rng = CountingRng { draws: 0 };
+    let signature =
+      rsa_sign_pkcs1v15(key.clone(), &mut rng, CryptoHash::Sha256, b"data")
+        .unwrap();
+    assert!(
+      rng.draws > 0,
+      "PKCS#1 v1.5 signing drew no blinding randomness"
+    );
+
+    use rsa::pkcs1v15::VerifyingKey;
+    VerifyingKey::<rsa::sha2::Sha256>::new(key.to_public_key())
+      .verify(b"data", &(&*signature).try_into().unwrap())
+      .unwrap();
+  }
+
+  #[test]
+  fn pss_sign_is_blinded() {
+    let key = key();
+    let mut rng = CountingRng { draws: 0 };
+    // A zero-length salt takes no randomness, so any draw is the blinding.
+    let signature =
+      rsa_sign_pss(&key, &mut rng, CryptoHash::Sha256, 0, b"data").unwrap();
+    assert!(rng.draws > 0, "PSS signing drew no blinding randomness");
+
+    let hashed = <rsa::sha2::Sha256 as RsaDigest>::digest(b"data");
+    key
+      .to_public_key()
+      .verify(
+        Pss::<rsa::sha2::Sha256>::new_with_salt(0),
+        &hashed,
+        &signature,
+      )
+      .unwrap();
+  }
+
+  #[test]
+  fn oaep_decrypt_is_blinded() {
+    let key = key();
+    let ciphertext = key
+      .to_public_key()
+      .encrypt(
+        &mut getrandom::SysRng,
+        rsa::Oaep::<rsa::sha2::Sha256>::new_with_label(b"label".to_vec()),
+        b"secret",
+      )
+      .unwrap();
+    let mut rng = CountingRng { draws: 0 };
+    let plaintext = crate::decrypt::rsa_oaep_decrypt(
+      &key,
+      &mut rng,
+      ShaHash::Sha256,
+      b"label".to_vec(),
+      &ciphertext,
+    )
+    .unwrap();
+    assert_eq!(plaintext, b"secret");
+    assert!(rng.draws > 0, "OAEP decryption drew no blinding randomness");
+  }
+
+  #[test]
+  fn pkcs1v15_verify_of_an_oversized_signature_is_false() {
+    let key = key();
+    let public = KeyData {
+      r#type: KeyType::Public,
+      data: rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&key.to_public_key())
+        .unwrap()
+        .as_bytes()
+        .into(),
+    };
+    let args = VerifyArg::new(
+      Algorithm::RsassaPkcs1v15,
+      None,
+      Some(CryptoHash::Sha256),
+      vec![0; 3000],
+      None,
+    );
+    assert!(!verify_key_sync(public, args, b"data").unwrap());
+  }
+
+  #[test]
+  fn pkcs1v15_sign_with_a_key_too_short_for_the_hash_says_why() {
+    let der = crate::generate_key::generate_rsa(512, &[1, 0, 1]).unwrap();
+    let key = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
+    let err = rsa_sign_pkcs1v15(
+      key,
+      &mut getrandom::SysRng,
+      CryptoHash::Sha512,
+      b"data",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "signature error: message too long");
+  }
 }

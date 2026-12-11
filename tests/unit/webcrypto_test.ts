@@ -6396,6 +6396,35 @@ Deno.test(async function ecJwkImportRejectsMissingOrWrongCrv() {
   }
 });
 
+// (Ende only.) The rsa crate refuses a two-prime private key whose larger
+// prime is wider than half the modulus, rounded up; this one splits 1024 bits
+// into 520 + 504. Standard tools always generate equal-width primes.
+const rsaUnbalancedPrimesJwk: JsonWebKey = {
+  kty: "RSA",
+  n: "jD0HWck65luYAf423EDRu0cNsUe_wv3aVcV0XAIhD4-uKtl3PLP34CR6sYBPNB-27uYRgaEyTRIgkkW6ylQ8R8roVDgi3xrMAjmIuEr6XMkF5Y7lBRgiUscvkIG3x_ilGT607CmCJa9khuInkuTVyAN7OSOVnOYhcWbYv9ok4_0",
+  e: "AQAB",
+  d: "QnYNzMRsUI2p_Y_PyhRCEUI8P_8j5zJNTgbU_WHY7zoFrbMAKlmUKLrBFuwbHTXGiXOpakjNwO7NVuULACZpS0cw7_TSZhupyUN1VzGUJtuweilgZUqPktTFLPzmEfAk7cyrBLc7WQAZ_j3Cv6HYRmzuUqWaHgnQrq_nd2rGqsE",
+  p: "wayO_c1i4y4NmHEwxMLH7Noktmr6dgDt6n1biG69wBq7NU06T6BjhT6Ht7DUPFE90DHTyt9gCtuQ-s-iOzEv_jE",
+  q: "uV5IPpIzBOku2VnrZCS26T8VDxNOlhv6RdPqbpRMeEDSW3O99gO9x8v0mIV-2SvX2Ju1ENqIlZX7JoiZDFON",
+  dp:
+    "pl7_rtMCgbmMAEor5LqWV8bFBtc7NKdzuZ3aRYcsBZxw-UbQMprLIykmGQwUJYR8nx5Om9XrgShAkNRQvpxwZ-E",
+  dq:
+    "N0jxTwgXg01wlY6F7_YrP2F7DGX7uDVb7VuIvbYpIGxk0LWyYB85iM9BggO-k1LKK2Y1GHO07LgwkYuH6e85",
+  qi:
+    "r0Q6hldzjaNs3TDDiMwoGv2aKlKGXn9uC9FaNsctgNVWzxKA2ue-JTcW4WSU9Y4ETF36GptyfOiq4QEeTiuuSjk",
+};
+
+Deno.test(async function rsaImportRejectsUnbalancedPrimes() {
+  const cases: [RsaHashedImportParams, KeyUsage[]][] = [
+    [{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, ["sign"]],
+    [{ name: "RSA-PSS", hash: "SHA-256" }, ["sign"]],
+    [{ name: "RSA-OAEP", hash: "SHA-256" }, ["decrypt"]],
+  ];
+  for (const [algorithm, usages] of cases) {
+    await assertImportDataError(rsaUnbalancedPrimesJwk, algorithm, usages);
+  }
+});
+
 // (Ende only.) A private EC JWK whose x/y are not the public key of d is
 // rejected rather than silently ignoring x/y.
 Deno.test(async function ecJwkImportRejectsMismatchedKeyPair() {
