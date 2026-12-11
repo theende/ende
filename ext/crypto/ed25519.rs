@@ -62,7 +62,9 @@ pub(crate) fn ed25519_verify(
 ) -> bool {
   // (Ende only.) Per the Ed25519 verify operation of WebCrypto, return false
   // if the public key or the point R (the first half of the signature) is an
-  // invalid point or a small-order element.
+  // invalid point or a small-order element. A non-canonical encoding counts
+  // as invalid, as for Ed448. Mixed-order points still verify, as the spec
+  // and WPT require; Ed448 rejects those too (see libs/crypto/ed448.rs).
   if is_invalid_or_small_order(pubkey)
     || is_invalid_or_small_order(signature.get(..32).unwrap_or_default())
   {
@@ -77,14 +79,16 @@ pub(crate) fn ed25519_verify(
 }
 
 /// Whether `point` doesn't decode to a point of the Ed25519 curve, or decodes
-/// to one of its eight small-order points.
+/// to one of its eight small-order points. curve25519-dalek decodes y modulo
+/// p; RFC 8032 section 5.1.3 says decoding fails when y >= p, or when x is 0
+/// and its sign bit is set, so an encoding that doesn't round-trip is invalid.
 fn is_invalid_or_small_order(point: &[u8]) -> bool {
   let Ok(compressed) = CompressedEdwardsY::from_slice(point) else {
     return true;
   };
-  compressed
-    .decompress()
-    .is_none_or(|point| point.is_small_order())
+  compressed.decompress().is_none_or(|decoded| {
+    decoded.is_small_order() || decoded.compress() != compressed
+  })
 }
 
 // id-Ed25519 OBJECT IDENTIFIER ::= { 1 3 101 112 }
@@ -128,3 +132,42 @@ pub(crate) fn jwk_x_ed25519(pkey: &[u8]) -> Result<String, Ed25519Error> {
 
 // 'x' from Section 2 of RFC 8037
 // https://www.rfc-editor.org/rfc/rfc8037#section-2
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn from_hex(value: &str) -> Vec<u8> {
+    (0..value.len())
+      .step_by(2)
+      .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+      .collect()
+  }
+
+  // y = 3 is a point of the curve outside the small-order subgroup; encoded
+  // as y + p, as RFC 8032 section 5.1.3 forbids, it decodes to the same point.
+  #[test]
+  fn rejects_non_canonical_encodings() {
+    let canonical = from_hex(
+      "0300000000000000000000000000000000000000000000000000000000000000",
+    );
+    let non_canonical = from_hex(
+      "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    );
+    assert!(!is_invalid_or_small_order(&canonical));
+    assert!(is_invalid_or_small_order(&non_canonical));
+  }
+
+  // Every encoding with y >= p, with either sign bit.
+  #[test]
+  fn rejects_every_encoding_with_y_at_least_p() {
+    for offset in 0u8..19 {
+      for sign in [0x00, 0x80] {
+        let mut point = [0xff; 32];
+        point[0] = 0xed + offset;
+        point[31] = 0x7f | sign;
+        assert!(is_invalid_or_small_order(&point), "{offset} {sign}");
+      }
+    }
+  }
+}
