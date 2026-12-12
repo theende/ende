@@ -9245,10 +9245,8 @@ mod tests {
     let modes: std::collections::HashMap<String, u16> = filesystem
       .files()
       .map(|node| {
-        (
-          node.fullpath.to_string_lossy().into_owned(),
-          node.header.permissions,
-        )
+        // backhand joins `fullpath` with the host's separator.
+        (linux_package_path(&node.fullpath), node.header.permissions)
       })
       .collect();
     assert!(modes.contains_key("/resources/data/a.txt"), "{modes:?}");
