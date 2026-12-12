@@ -938,6 +938,28 @@ struct SerializedDesktopMacOSConfig {
   pub codesign_identity: Option<String>,
 }
 
+/// (Ende only.) An entry of `desktop.resources`.
+#[derive(Clone, Debug, PartialEq)]
+enum SerializedDesktopResource {
+  Glob(String),
+  Copy(SerializedDesktopResourceCopy),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SerializedDesktopResourceCopy {
+  pub from: String,
+  pub to: String,
+}
+
+/// (Ende only.) An entry of `desktop.sidecars`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SerializedDesktopSidecarConfig {
+  pub path: String,
+  pub targets: Option<BTreeMap<String, String>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SerializedDesktopInitialWindowConfig {
   pub width: Option<NonZeroU16>,
@@ -1113,6 +1135,77 @@ fn parse_release_public_key(public_key: &str) -> Result<[u8; 32], String> {
   }
 }
 
+/// (Ende only.) `desktop.resources`: globs, or `{ "from", "to" }` objects.
+fn deserialize_desktop_resources<'de, D: Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<Vec<SerializedDesktopResource>>, D::Error> {
+  use serde::de::Error;
+
+  let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)?
+  else {
+    return Ok(None);
+  };
+  let serde_json::Value::Array(items) = value else {
+    return Err(D::Error::custom(format!(
+      "\"resources\" must be an array, got {value}"
+    )));
+  };
+  items
+    .into_iter()
+    .enumerate()
+    .map(|(i, item)| match item {
+      serde_json::Value::String(glob) => Ok(SerializedDesktopResource::Glob(glob)),
+      item @ serde_json::Value::Object(_) => {
+        SerializedDesktopResourceCopy::deserialize(item)
+          .map(SerializedDesktopResource::Copy)
+          .map_err(|err| {
+            D::Error::custom(format!("invalid \"resources[{i}]\": {err}"))
+          })
+      }
+      item => Err(D::Error::custom(format!(
+        "invalid \"resources[{i}]\": expected a glob, or an object with \"from\" and \"to\", got {item}"
+      ))),
+    })
+    .collect::<Result<_, _>>()
+    .map(Some)
+}
+
+/// (Ende only.) `desktop.sidecars`: name to `{ "path", "targets"? }`, so an
+/// error names the sidecar.
+fn deserialize_desktop_sidecars<'de, D: Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<IndexMap<String, SerializedDesktopSidecarConfig>>, D::Error>
+{
+  use serde::de::Error;
+
+  let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)?
+  else {
+    return Ok(None);
+  };
+  let serde_json::Value::Object(sidecars) = value else {
+    return Err(D::Error::custom(format!(
+      "\"sidecars\" must be an object, got {value}"
+    )));
+  };
+  sidecars
+    .into_iter()
+    .map(|(name, sidecar)| {
+      if !sidecar.is_object() {
+        return Err(D::Error::custom(format!(
+          "\"sidecars.{name}\" must be an object, got {sidecar}"
+        )));
+      }
+      match SerializedDesktopSidecarConfig::deserialize(sidecar) {
+        Ok(sidecar) => Ok((name, sidecar)),
+        Err(err) => Err(D::Error::custom(format!(
+          "invalid \"sidecars.{name}\": {err}"
+        ))),
+      }
+    })
+    .collect::<Result<_, _>>()
+    .map(Some)
+}
+
 fn deserialize_desktop_error_reporting<'de, D: Deserializer<'de>>(
   deserializer: D,
 ) -> Result<Option<SerializedDesktopErrorReportingConfig>, D::Error> {
@@ -1148,11 +1241,25 @@ struct SerializedDesktopConfig {
     deserialize_with = "deserialize_initial_window"
   )]
   pub initial_window: Option<SerializedDesktopInitialWindowConfig>,
+  #[serde(deserialize_with = "deserialize_desktop_resources")]
+  pub resources: Option<Vec<SerializedDesktopResource>>,
+  #[serde(deserialize_with = "deserialize_desktop_sidecars")]
+  pub sidecars: Option<IndexMap<String, SerializedDesktopSidecarConfig>>,
 }
 
 impl SerializedDesktopConfig {
-  pub fn into_resolved(self) -> DesktopConfig {
-    DesktopConfig {
+  /// `config_file_specifier` is the config file's, which the paths in
+  /// `resources` and `sidecars` are relative to.
+  pub fn into_resolved(
+    self,
+    config_file_specifier: &Url,
+  ) -> Result<DesktopConfig, IntoResolvedError> {
+    let config_dir = if self.resources.is_some() || self.sidecars.is_some() {
+      url_to_file_path(&url_parent(config_file_specifier))?
+    } else {
+      PathBuf::new()
+    };
+    Ok(DesktopConfig {
       app: self.app.map(|a| DesktopAppConfig {
         name: a.name,
         identifier: a.identifier,
@@ -1210,7 +1317,43 @@ impl SerializedDesktopConfig {
         transparent: w.transparent.unwrap_or(false),
         show_on_first_load: w.show_on_first_load.unwrap_or(true),
       }),
-    }
+      resources: self.resources.map(|resources| {
+        resources
+          .into_iter()
+          .map(|resource| match resource {
+            SerializedDesktopResource::Glob(pattern) => {
+              DesktopResourceConfig::Glob {
+                base: config_dir.clone(),
+                pattern,
+              }
+            }
+            SerializedDesktopResource::Copy(copy) => {
+              DesktopResourceConfig::Copy {
+                from: config_dir.join(copy.from),
+                to: copy.to,
+              }
+            }
+          })
+          .collect()
+      }),
+      sidecars: self.sidecars.map(|sidecars| {
+        sidecars
+          .into_iter()
+          .map(|(name, sidecar)| {
+            let sidecar = DesktopSidecarConfig {
+              path: config_dir.join(sidecar.path),
+              targets: sidecar
+                .targets
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(target, path)| (target, config_dir.join(path)))
+                .collect(),
+            };
+            (name, sidecar)
+          })
+          .collect()
+      }),
+    })
   }
 }
 
@@ -1288,6 +1431,32 @@ pub struct DesktopConfig {
   pub error_reporting: Option<DesktopErrorReportingConfig>,
   pub macos: Option<DesktopMacOSConfig>,
   pub initial_window: Option<DesktopInitialWindowConfig>,
+  /// (Ende only.) `resources`, files the app ships with.
+  pub resources: Option<Vec<DesktopResourceConfig>>,
+  /// (Ende only.) `sidecars`, executables the app ships with, by name.
+  pub sidecars: Option<IndexMap<String, DesktopSidecarConfig>>,
+}
+
+/// (Ende only.) An entry of `desktop.resources`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DesktopResourceConfig {
+  /// A glob, or a file or directory path, relative to `base` (the config
+  /// file's directory). The files it matches keep their path relative to
+  /// `base`.
+  Glob { base: PathBuf, pattern: String },
+  /// `{ "from", "to" }`: a file or directory, `from` (absolute), copied to
+  /// `to`, a path relative to the app's resources as written.
+  Copy { from: PathBuf, to: String },
+}
+
+/// (Ende only.) An entry of `desktop.sidecars`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopSidecarConfig {
+  /// `path`, absolute: the file for a target is `<path>-<target triple>`,
+  /// with `.exe` for a Windows target.
+  pub path: PathBuf,
+  /// `targets`: per-target-triple files that override `path`, absolute.
+  pub targets: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -2352,7 +2521,12 @@ impl ConfigFile {
               source: error,
             }
           })?;
-        Ok(serialized.into_resolved())
+        serialized.into_resolved(&self.specifier).map_err(|error| {
+          ToInvalidConfigError::InvalidConfig {
+            config: "desktop",
+            source: error,
+          }
+        })
       }
       None => Ok(DesktopConfig::default()),
     }
@@ -4033,6 +4207,116 @@ mod tests {
     );
   }
 
+  // (Ende only.) `desktop.resources` and `desktop.sidecars` are read with
+  // their paths resolved against the config file's directory, so a workspace
+  // member's entries stay relative to the member.
+  #[test]
+  fn desktop_resources_and_sidecars() {
+    let config = ConfigFile::new(
+      r#"{
+        "desktop": {
+          "resources": ["assets/**/*.png", { "from": "data/", "to": "data/" }],
+          "sidecars": {
+            "ffmpeg": {
+              "path": "bin/ffmpeg",
+              "targets": { "x86_64-pc-windows-msvc": "vendor/ffmpeg.exe" }
+            },
+            "helper": { "path": "bin/helper" }
+          }
+        }
+      }"#,
+      root_url().join("ende.json").unwrap(),
+    )
+    .unwrap();
+    let config_dir = url_to_file_path(&root_url()).unwrap();
+
+    let desktop = config.to_desktop_config().unwrap();
+    assert_eq!(
+      desktop.resources,
+      Some(vec![
+        DesktopResourceConfig::Glob {
+          base: config_dir.clone(),
+          pattern: "assets/**/*.png".to_string(),
+        },
+        DesktopResourceConfig::Copy {
+          from: config_dir.join("data/"),
+          to: "data/".to_string(),
+        },
+      ])
+    );
+    let sidecars = desktop.sidecars.unwrap();
+    assert_eq!(
+      sidecars.keys().collect::<Vec<_>>(),
+      vec!["ffmpeg", "helper"]
+    );
+    assert_eq!(
+      sidecars["ffmpeg"],
+      DesktopSidecarConfig {
+        path: config_dir.join("bin/ffmpeg"),
+        targets: BTreeMap::from([(
+          "x86_64-pc-windows-msvc".to_string(),
+          config_dir.join("vendor/ffmpeg.exe"),
+        )]),
+      }
+    );
+    assert_eq!(sidecars["helper"].targets, BTreeMap::new());
+  }
+
+  #[test]
+  fn desktop_resources_and_sidecars_errors_name_the_key() {
+    fn error(desktop: &str) -> String {
+      let config = ConfigFile::new(
+        &format!(r#"{{ "desktop": {desktop} }}"#),
+        root_url().join("ende.json").unwrap(),
+      )
+      .unwrap();
+      let err = config.to_desktop_config().unwrap_err();
+      std::error::Error::source(&err).unwrap().to_string()
+    }
+
+    for (desktop, expected) in [
+      (
+        r#"{ "resources": "assets/*" }"#,
+        r#""resources" must be an array, got "assets/*""#,
+      ),
+      (
+        r#"{ "resources": ["a.txt", 5] }"#,
+        r#"invalid "resources[1]": expected a glob, or an object with "from" and "to", got 5"#,
+      ),
+      (
+        r#"{ "resources": [{ "from": "data/" }] }"#,
+        "missing field `to`",
+      ),
+      (
+        r#"{ "resources": [{ "from": "a", "to": "b", "mode": 1 }] }"#,
+        "unknown field `mode`",
+      ),
+      (
+        r#"{ "sidecars": ["bin/ffmpeg"] }"#,
+        r#""sidecars" must be an object"#,
+      ),
+      (
+        r#"{ "sidecars": { "ffmpeg": "bin/ffmpeg" } }"#,
+        r#""sidecars.ffmpeg" must be an object, got "bin/ffmpeg""#,
+      ),
+      (
+        r#"{ "sidecars": { "ffmpeg": {} } }"#,
+        r#"invalid "sidecars.ffmpeg": missing field `path`"#,
+      ),
+      (
+        r#"{ "sidecars": { "ffmpeg": { "path": "a", "target": {} } } }"#,
+        r#"invalid "sidecars.ffmpeg": unknown field `target`"#,
+      ),
+      (
+        r#"{ "sidecars": { "ffmpeg": { "path": "a", "targets": ["b"] } } }"#,
+        r#"invalid "sidecars.ffmpeg""#,
+      ),
+    ] {
+      let message = error(desktop);
+      assert!(message.contains(expected), "{desktop}: {message}");
+    }
+  }
+
   #[test]
   fn config_schema_has_every_desktop_key() {
     // The schema sets `additionalProperties: false`, so editors flag any
@@ -4077,8 +4361,13 @@ mod tests {
       match value {
         Value::Object(map) => {
           for (key, value) in map {
+            // A map, such as `sidecars`, takes any key and gives its
+            // values' schema in `additionalProperties`.
             let property = schema["properties"]
               .get(key)
+              .or_else(|| {
+                schema.get("additionalProperties").filter(|s| s.is_object())
+              })
               .unwrap_or_else(|| panic!("{path}.{key} isn't in the schema"));
             check(defs, property, value, &format!("{path}.{key}"));
           }
@@ -4122,6 +4411,13 @@ mod tests {
         },
         "errorReporting": { "url": "https://example.com/errors" },
         "macos": { "codesignIdentity": "-" },
+        "resources": ["assets/**/*.png", { "from": "data/", "to": "data/" }],
+        "sidecars": {
+          "ffmpeg": {
+            "path": "bin/ffmpeg",
+            "targets": { "x86_64-pc-windows-msvc": "vendor/ffmpeg.exe" },
+          },
+        },
         "initialWindow": {
           "width": 320,
           "height": 220,
@@ -4147,13 +4443,15 @@ mod tests {
   #[test]
   fn desktop_objects_null_is_unset() {
     let config = ConfigFile::new(
-      r#"{ "desktop": { "app": null, "macos": null } }"#,
+      r#"{ "desktop": { "app": null, "macos": null, "resources": null, "sidecars": null } }"#,
       root_url().join("ende.json").unwrap(),
     )
     .unwrap();
     let desktop = config.to_desktop_config().unwrap();
     assert_eq!(desktop.app, None);
     assert_eq!(desktop.macos, None);
+    assert_eq!(desktop.resources, None);
+    assert_eq!(desktop.sidecars, None);
   }
 
   #[test]

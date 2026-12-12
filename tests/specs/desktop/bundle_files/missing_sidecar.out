@@ -1,0 +1,1 @@
+[WILDCARD]error: sidecar "ffmpeg" has no file for x86_64-pc-windows-msvc: expected [WILDCARD]ffmpeg-x86_64-pc-windows-msvc.exe. Add it, or set "desktop.sidecars.ffmpeg.targets" for "x86_64-pc-windows-msvc" to the file to use

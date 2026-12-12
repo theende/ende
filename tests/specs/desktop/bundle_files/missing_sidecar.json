@@ -1,0 +1,7 @@
+{
+  "desktop": {
+    "sidecars": {
+      "ffmpeg": { "path": "bin/ffmpeg" }
+    }
+  }
+}

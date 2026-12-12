@@ -1,0 +1,38 @@
+// Copyright 2026 the Ende authors. MIT license.
+
+// (Ende only.) `desktop.resources` and `desktop.sidecars` are checked before
+// `ende desktop` fetches anything: a sidecar missing for a target, a bad
+// destination or a glob that matches nothing fails the build up front.
+{
+  "tempDir": true,
+  "tests": {
+    // bin/ has ffmpeg for every --all-targets target but Windows.
+    "missing_sidecar": {
+      "args": "desktop --config missing_sidecar.json --target x86_64-pc-windows-msvc main.ts",
+      "output": "missing_sidecar.out",
+      "exitCode": 1
+    },
+    "all_targets_missing_sidecar": {
+      "args": "desktop --config missing_sidecar.json --all-targets main.ts",
+      "output": "missing_sidecar.out",
+      "exitCode": 1
+    },
+    "bad_destination": {
+      "args": "desktop --config bad_destination.json main.ts",
+      "output": "bad_destination.out",
+      "exitCode": 1
+    },
+    "glob_matches_nothing": {
+      "args": "desktop --config glob_matches_nothing.json main.ts",
+      "output": "glob_matches_nothing.out",
+      "exitCode": 1
+    },
+    // Valid resources pass; the invalid identifier then stops the build
+    // before it fetches anything.
+    "valid": {
+      "args": "desktop --config valid.json main.ts",
+      "output": "valid.out",
+      "exitCode": 1
+    }
+  }
+}

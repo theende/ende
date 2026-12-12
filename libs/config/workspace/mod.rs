@@ -2185,6 +2185,8 @@ impl WorkspaceDirectory {
       initial_window: member_config
         .initial_window
         .or(root_config.initial_window),
+      resources: member_config.resources.or(root_config.resources),
+      sidecars: member_config.sidecars.or(root_config.sidecars),
     })
   }
 

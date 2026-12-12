@@ -20,6 +20,7 @@ use crate::args::EndeSubcommand;
 use crate::args::Flags;
 use crate::factory::CliFactory;
 use crate::http_util::HttpClientProvider;
+use crate::tools::desktop_bundle_files::resolve_bundle_files;
 use crate::util::progress_bar::ProgressBar;
 use crate::util::progress_bar::ProgressBarStyle;
 use crate::util::sha256sum::parse_sha256sum;
@@ -39,6 +40,14 @@ const LAUFEY_NATIVE_TARGET: &str = env!("TARGET");
 /// previously rested on TOFU against the GitHub releases page. See
 /// `cli/laufey_sums.lock` for the format.
 const LAUFEY_PINNED_SUMS: &str = include_str!("../laufey_sums.lock");
+
+/// The targets `--all-targets` builds.
+const DESKTOP_ALL_TARGETS: [&str; 4] = [
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+];
 
 pub async fn desktop(
   flags: Flags,
@@ -62,6 +71,15 @@ pub async fn desktop(
     .root_ende_json()
     .and_then(|c| c.json.version.clone());
   check_release_config(&desktop_config, app_version.as_deref())?;
+  // (Ende only.) A bad `desktop.resources` or `desktop.sidecars`, or a
+  // sidecar missing for a target, fails before anything is fetched.
+  if all_targets {
+    for target in DESKTOP_ALL_TARGETS {
+      resolve_bundle_files(&desktop_config, target)?;
+    }
+  } else {
+    resolve_bundle_files(&desktop_config, laufey_target_for(&desktop_flags))?;
+  }
   let laufey_resolver = Arc::new(LaufeyBackendResolver::new(&factory)?);
   let ende_dir_root = factory.ende_dir()?.root.clone();
 
@@ -72,13 +90,7 @@ pub async fn desktop(
   )?;
 
   if all_targets {
-    let targets = [
-      "aarch64-apple-darwin",
-      "x86_64-unknown-linux-gnu",
-      "aarch64-unknown-linux-gnu",
-      "x86_64-pc-windows-msvc",
-    ];
-    for target in targets {
+    for target in DESKTOP_ALL_TARGETS {
       log::info!("Building for target: {}", target);
       let mut desktop_flags = desktop_flags.clone();
       desktop_flags.target = Some(target.to_string());

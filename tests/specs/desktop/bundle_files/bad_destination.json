@@ -1,0 +1,5 @@
+{
+  "desktop": {
+    "resources": [{ "from": "assets/logo.png", "to": "../logo.png" }]
+  }
+}

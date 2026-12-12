@@ -1,0 +1,1 @@
+[WILDCARD]error: "desktop.resources" entry { "from": "[WILDCARD]logo.png", "to": "../logo.png" }: "to" can't contain "..", got "../logo.png"

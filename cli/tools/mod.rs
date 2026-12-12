@@ -7,6 +7,7 @@ pub mod clean;
 pub mod compile;
 pub mod coverage;
 pub mod desktop;
+pub mod desktop_bundle_files;
 pub mod desktop_devtools;
 pub mod doc;
 pub mod fmt;

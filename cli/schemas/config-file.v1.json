@@ -365,6 +365,59 @@
               "default": true
             }
           }
+        },
+        "resources": {
+          "type": "array",
+          "description": "Files the app ships with. A glob (or a file or directory path) relative to this config file copies the files it matches, which keep their path relative to it; an object copies a file or directory to a destination of its own.",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "description": "A glob, or a file or directory path, relative to this config file, e.g. \"assets/**/*.png\"."
+              },
+              {
+                "type": "object",
+                "description": "A file or directory copied to a destination of its own.",
+                "additionalProperties": false,
+                "required": ["from", "to"],
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "description": "The file or directory to copy, relative to this config file."
+                  },
+                  "to": {
+                    "type": "string",
+                    "description": "Where to copy it, relative to the app's resources. A file copied to a path ending in \"/\" keeps its name inside that directory. Can't be absolute or contain \"..\"."
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sidecars": {
+          "type": "object",
+          "description": "Executables the app ships with, by name. A name is letters, digits, \".\", \"_\" and \"-\", not starting with \".\".",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "The executable's path relative to this config file, without the target suffix: the build for a target uses <path>-<target triple>, with \".exe\" for a Windows target (e.g. bin/ffmpeg-aarch64-apple-darwin)."
+              },
+              "targets": {
+                "type": "object",
+                "description": "Files to use for specific target triples instead of the one named after `path`, relative to this config file.",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     },
