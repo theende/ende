@@ -1,0 +1,1 @@
+[WILDCARD]error: sidecar "tool": [WILDCARD]tool-x86_64-unknown-linux-gnu isn't a native executable for x86_64-unknown-linux-gnu (ELF). Ship a script under "desktop.resources" instead, and run it through an interpreter

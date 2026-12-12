@@ -21,12 +21,12 @@ use ende_core::anyhow::Context;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 
+use super::desktop::is_macho_magic;
 use crate::sys::CliSys;
 
 /// The files `desktop.resources` and `desktop.sidecars` put in an app for a
 /// target.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "the bundle staging reads these")]
 pub struct BundleFiles {
   /// Sorted by destination.
   pub resources: Vec<BundleResource>,
@@ -35,7 +35,6 @@ pub struct BundleFiles {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "the bundle staging reads these")]
 pub struct BundleResource {
   /// The file to copy, absolute. A symlink is copied as its target's contents.
   pub source: PathBuf,
@@ -44,7 +43,6 @@ pub struct BundleResource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "the bundle staging reads these")]
 pub struct BundleSidecar {
   pub name: String,
   /// The executable for the target, absolute.
@@ -123,6 +121,7 @@ pub fn resolve_bundle_files(
     if !source.is_file() {
       bail!("sidecar \"{name}\": {} isn't a file", source.display());
     }
+    check_native_executable(name, &source, target_triple)?;
     sidecars.push(BundleSidecar {
       name: name.clone(),
       source,
@@ -138,6 +137,250 @@ pub fn resolve_bundle_files(
     resources,
     sidecars,
   })
+}
+
+/// Errors unless the sidecar `name`'s file `source` starts as an executable
+/// for `target_triple` does: Mach-O, ELF or PE. A script isn't bundled as a
+/// sidecar: macOS can't sign one in Contents/MacOS, and Windows can't start
+/// one by itself. Reads only the first bytes; the CPU architecture isn't
+/// checked.
+fn check_native_executable(
+  name: &str,
+  source: &Path,
+  target_triple: &str,
+) -> Result<(), AnyError> {
+  use std::io::Read;
+
+  let mut header = Vec::with_capacity(4);
+  std::fs::File::open(source)
+    .and_then(|file| file.take(4).read_to_end(&mut header))
+    .with_context(|| {
+      format!("sidecar \"{name}\": can't read {}", source.display())
+    })?;
+  let (format, native) = if target_triple.contains("apple-darwin") {
+    (
+      "Mach-O",
+      header.as_slice().try_into().is_ok_and(is_macho_magic),
+    )
+  } else if target_triple.contains("windows") {
+    ("PE", header.starts_with(b"MZ"))
+  } else {
+    ("ELF", header == b"\x7fELF")
+  };
+  if !native {
+    bail!(
+      "sidecar \"{name}\": {} isn't a native executable for {target_triple} \
+       ({format}). Ship a script under \"desktop.resources\" instead, and run \
+       it through an interpreter",
+      source.display()
+    );
+  }
+  Ok(())
+}
+
+/// The folder `desktop.resources` go in, in a Windows or Linux app dir and
+/// next to the runtime library of a dev run.
+pub const FLAT_RESOURCES_DIR: &str = "resources";
+
+/// Copies `files` into a macOS `.app`: resources to
+/// `Contents/Resources/<destination>`, sidecars to `Contents/MacOS/<name>`.
+/// Returns the sidecars' paths, relative to `app_bundle`.
+pub fn stage_macos_bundle_files(
+  app_bundle: &Path,
+  files: &BundleFiles,
+) -> Result<Vec<PathBuf>, AnyError> {
+  let contents = app_bundle.join("Contents");
+  stage_bundle_files(
+    files,
+    &contents.join("Resources"),
+    &contents.join("MacOS"),
+    &[],
+  )?;
+  Ok(
+    files
+      .sidecars
+      .iter()
+      .map(|s| Path::new("Contents").join("MacOS").join(&s.file_name))
+      .collect(),
+  )
+}
+
+/// Copies `files` into a Windows or Linux app dir: resources to
+/// `resources/<destination>`, sidecars next to the launcher. `reserved` names
+/// files the packaging adds to the app dir later, which a sidecar can't take.
+/// Returns the sidecars' paths, relative to `app_dir`.
+pub fn stage_flat_bundle_files(
+  app_dir: &Path,
+  files: &BundleFiles,
+  reserved: &[String],
+) -> Result<Vec<PathBuf>, AnyError> {
+  if !files.resources.is_empty()
+    && let Some(existing) = entry_named(app_dir, FLAT_RESOURCES_DIR)
+  {
+    bail!(
+      "\"desktop.resources\" go in {}, but the app already has {}",
+      app_dir.join(FLAT_RESOURCES_DIR).display(),
+      existing.display()
+    );
+  }
+  stage_bundle_files(
+    files,
+    &app_dir.join(FLAT_RESOURCES_DIR),
+    app_dir,
+    reserved,
+  )?;
+  Ok(
+    files
+      .sidecars
+      .iter()
+      .map(|s| PathBuf::from(&s.file_name))
+      .collect(),
+  )
+}
+
+/// Copies `files` next to the runtime library of a dev run (`--hmr`,
+/// `--inspect`), laid out as in a Windows or Linux app dir: resources to
+/// `resources/<destination>`, sidecars next to the library. Replaces the
+/// copies an earlier run left.
+pub fn stage_dev_bundle_files(
+  runtime_library: &Path,
+  files: &BundleFiles,
+) -> Result<(), AnyError> {
+  let dev_dir = runtime_library.parent().unwrap_or(Path::new("."));
+  let library_name = runtime_library
+    .file_name()
+    .map(|name| name.to_string_lossy())
+    .unwrap_or_default();
+  for sidecar in &files.sidecars {
+    if sidecar.file_name.eq_ignore_ascii_case(&library_name) {
+      bail!(
+        "sidecar \"{}\" would replace the app's runtime library {}. Rename \
+         the sidecar in \"desktop.sidecars\"",
+        sidecar.name,
+        runtime_library.display()
+      );
+    }
+    // What can't be removed is reported by the staging below.
+    let _ = std::fs::remove_file(dev_dir.join(&sidecar.file_name));
+  }
+  let resources_dir = dev_dir.join(FLAT_RESOURCES_DIR);
+  match std::fs::remove_dir_all(&resources_dir) {
+    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+      return Err(err).with_context(|| {
+        format!("failed to clear {}", resources_dir.display())
+      });
+    }
+    _ => {}
+  }
+  stage_flat_bundle_files(dev_dir, files, &[])?;
+  Ok(())
+}
+
+/// Copies each resource to `resources_dir/<destination>` and each sidecar to
+/// `sidecar_dir/<file_name>`. Checks first that none would replace a file the
+/// app has (sidecar names ignoring case, as macOS and Windows file systems
+/// do) or take a name in `reserved`, so a failed check copies nothing.
+fn stage_bundle_files(
+  files: &BundleFiles,
+  resources_dir: &Path,
+  sidecar_dir: &Path,
+  reserved: &[String],
+) -> Result<(), AnyError> {
+  for sidecar in &files.sidecars {
+    let takes_resources_dir = !files.resources.is_empty()
+      && resources_dir.parent() == Some(sidecar_dir)
+      && resources_dir.file_name().is_some_and(|name| {
+        name
+          .to_string_lossy()
+          .eq_ignore_ascii_case(&sidecar.file_name)
+      });
+    if takes_resources_dir
+      || reserved
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&sidecar.file_name))
+      || entry_named(sidecar_dir, &sidecar.file_name).is_some()
+    {
+      bail!(
+        "sidecar \"{}\" would be bundled as {}, a name the app already uses. \
+         Rename the sidecar in \"desktop.sidecars\"",
+        sidecar.name,
+        sidecar_dir.join(&sidecar.file_name).display()
+      );
+    }
+  }
+  for resource in &files.resources {
+    let destination = resources_dir.join(&resource.destination);
+    if std::fs::symlink_metadata(&destination).is_ok() {
+      bail!(
+        "\"desktop.resources\" copies {} to \"{}\", which would replace {}, \
+         part of the app. Choose another destination",
+        resource.source.display(),
+        destination_display(&resource.destination),
+        destination.display()
+      );
+    }
+  }
+
+  for resource in &files.resources {
+    let destination = resources_dir.join(&resource.destination);
+    if let Some(parent) = destination.parent() {
+      std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    copy_file(&resource.source, &destination, 0o644)?;
+  }
+  for sidecar in &files.sidecars {
+    copy_file(
+      &sidecar.source,
+      &sidecar_dir.join(&sidecar.file_name),
+      0o755,
+    )?;
+  }
+  Ok(())
+}
+
+/// The entry of `dir` named `name`, ignoring ASCII case.
+fn entry_named(dir: &Path, name: &str) -> Option<PathBuf> {
+  std::fs::read_dir(dir)
+    .ok()?
+    .flatten()
+    .find(|entry| {
+      entry
+        .file_name()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(name)
+    })
+    .map(|entry| entry.path())
+}
+
+/// Copies `source` (a symlink's target, never the link) to `destination`,
+/// with the Unix mode `mode`.
+fn copy_file(
+  source: &Path,
+  destination: &Path,
+  mode: u32,
+) -> Result<(), AnyError> {
+  std::fs::copy(source, destination).with_context(|| {
+    format!(
+      "failed to copy {} to {}",
+      source.display(),
+      destination.display()
+    )
+  })?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      destination,
+      std::fs::Permissions::from_mode(mode),
+    )
+    .with_context(|| {
+      format!("failed to set the mode of {}", destination.display())
+    })?;
+  }
+  #[cfg(not(unix))]
+  let _ = mode;
+  Ok(())
 }
 
 /// The files a `desktop.resources` entry copies, and where to.
@@ -374,9 +617,29 @@ mod tests {
   const WINDOWS: &str = "x86_64-pc-windows-msvc";
 
   fn write(dir: &Path, path: &str) {
+    write_bytes(dir, path, b"x");
+  }
+
+  fn write_bytes(dir: &Path, path: &str, contents: &[u8]) {
     let path = dir.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, "x").unwrap();
+    std::fs::write(path, contents).unwrap();
+  }
+
+  const LINUX: &str = "x86_64-unknown-linux-gnu";
+
+  /// The start of an executable for `target`, which is all the checks read.
+  fn native_header(target: &str) -> &'static [u8] {
+    match target {
+      MAC => b"\xcf\xfa\xed\xfefake",
+      WINDOWS => b"MZfake",
+      _ => b"\x7fELFfake",
+    }
+  }
+
+  /// A sidecar file for `target` at `path`.
+  fn write_exe(dir: &Path, path: &str, target: &str) {
+    write_bytes(dir, path, native_header(target));
   }
 
   fn glob(base: &Path, pattern: &str) -> DesktopResourceConfig {
@@ -656,8 +919,8 @@ mod tests {
   fn sidecar_file_is_named_after_the_target() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    write(dir, "bin/ffmpeg-aarch64-apple-darwin");
-    write(dir, "bin/ffmpeg-x86_64-pc-windows-msvc.exe");
+    write_exe(dir, "bin/ffmpeg-aarch64-apple-darwin", MAC);
+    write_exe(dir, "bin/ffmpeg-x86_64-pc-windows-msvc.exe", WINDOWS);
 
     assert_eq!(
       sidecars(vec![("ffmpeg", sidecar(dir, "bin/ffmpeg"))], MAC).unwrap(),
@@ -681,7 +944,7 @@ mod tests {
   fn sidecar_target_override() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    write(dir, "vendor/ffmpeg.exe");
+    write_exe(dir, "vendor/ffmpeg.exe", WINDOWS);
     let mut ffmpeg = sidecar(dir, "bin/ffmpeg");
     ffmpeg
       .targets
@@ -707,7 +970,7 @@ mod tests {
   fn sidecar_missing_for_the_target() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    write(dir, "bin/ffmpeg-aarch64-apple-darwin");
+    write_exe(dir, "bin/ffmpeg-aarch64-apple-darwin", MAC);
 
     let message =
       sidecars(vec![("ffmpeg", sidecar(dir, "bin/ffmpeg"))], WINDOWS)
@@ -733,7 +996,7 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     for name in ["ffmpeg", "FFmpeg", "a.b_c-1"] {
-      write(dir, &format!("bin/{name}-aarch64-apple-darwin"));
+      write_exe(dir, &format!("bin/{name}-aarch64-apple-darwin"), MAC);
     }
 
     assert_eq!(
@@ -762,5 +1025,294 @@ mod tests {
       message.contains(r#"has both "ffmpeg" and "FFmpeg""#),
       "{message}"
     );
+  }
+
+  /// The start of a 64-bit Mach-O file, which is all the macOS staging checks.
+  const MACH_O: &[u8] = b"\xcf\xfa\xed\xfefake";
+
+  /// `data/a.txt` as a resource and `sidecar` as the sidecar `ffmpeg`, both
+  /// written under `src` (the sidecar not executable).
+  fn bundle_files(src: &Path, sidecar: &[u8], file_name: &str) -> BundleFiles {
+    write(src, "data/a.txt");
+    std::fs::write(src.join("ffmpeg-bin"), sidecar).unwrap();
+    BundleFiles {
+      resources: vec![BundleResource {
+        source: src.join("data/a.txt"),
+        destination: Path::new("data").join("a.txt"),
+      }],
+      sidecars: vec![BundleSidecar {
+        name: "ffmpeg".to_string(),
+        source: src.join("ffmpeg-bin"),
+        file_name: file_name.to_string(),
+      }],
+    }
+  }
+
+  /// A Linux app dir as packaging leaves it before the bundle files go in.
+  fn flat_app(parent: &Path) -> PathBuf {
+    let app = parent.join("MyApp");
+    write(&app, "MyApp");
+    write(&app, "MyApp.so");
+    write(&app, "libcef.so");
+    write(&app, "AppIcon.png");
+    app
+  }
+
+  /// A macOS app as packaging leaves it before the bundle files go in.
+  fn macos_app(parent: &Path) -> PathBuf {
+    let app = parent.join("MyApp.app");
+    write(&app, "Contents/MacOS/laufey_webview");
+    write(&app, "Contents/MacOS/libruntime.dylib");
+    write(&app, "Contents/Resources/AppIcon.icns");
+    app
+  }
+
+  #[cfg(unix)]
+  fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+      .unwrap()
+      .permissions()
+      .mode()
+      & 0o7777
+  }
+
+  #[test]
+  fn stages_resources_and_sidecars_in_a_flat_app_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = flat_app(dir.path());
+    let files = bundle_files(&dir.path().join("src"), b"\x7fELF", "ffmpeg");
+
+    let sidecars = stage_flat_bundle_files(&app, &files, &[]).unwrap();
+    assert_eq!(sidecars, vec![PathBuf::from("ffmpeg")]);
+    assert_eq!(
+      std::fs::read(app.join("resources/data/a.txt")).unwrap(),
+      b"x"
+    );
+    assert_eq!(std::fs::read(app.join("ffmpeg")).unwrap(), b"\x7fELF");
+    #[cfg(unix)]
+    {
+      assert_eq!(mode(&app.join("ffmpeg")), 0o755);
+      assert_eq!(mode(&app.join("resources/data/a.txt")), 0o644);
+    }
+  }
+
+  #[test]
+  fn stages_resources_and_sidecars_in_a_macos_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = macos_app(dir.path());
+    let files = bundle_files(&dir.path().join("src"), MACH_O, "ffmpeg");
+
+    let sidecars = stage_macos_bundle_files(&app, &files).unwrap();
+    assert_eq!(sidecars, vec![Path::new("Contents/MacOS/ffmpeg")]);
+    assert_eq!(
+      std::fs::read(app.join("Contents/Resources/data/a.txt")).unwrap(),
+      b"x"
+    );
+    assert_eq!(
+      std::fs::read(app.join("Contents/MacOS/ffmpeg")).unwrap(),
+      MACH_O
+    );
+    #[cfg(unix)]
+    assert_eq!(mode(&app.join("Contents/MacOS/ffmpeg")), 0o755);
+  }
+
+  #[test]
+  fn sidecars_must_be_native_executables() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    for (target, format) in [(MAC, "Mach-O"), (LINUX, "ELF"), (WINDOWS, "PE")] {
+      let exe = if target == WINDOWS { ".exe" } else { "" };
+      write_bytes(
+        dir,
+        &format!("script-{target}{exe}"),
+        b"#!/bin/sh\necho hi\n",
+      );
+      let message =
+        sidecars(vec![("script", sidecar(dir, "script"))], target).unwrap_err();
+      let file = dir.join(format!("script-{target}{exe}"));
+      assert!(
+        message.contains(r#"sidecar "script""#)
+          && message.contains(&file.display().to_string())
+          && message.contains(&format!("for {target} ({format})"))
+          && message.contains(r#""desktop.resources""#)
+          && message.contains("interpreter"),
+        "{target}: {message}"
+      );
+
+      write_exe(dir, &format!("native-{target}{exe}"), target);
+      assert_eq!(
+        sidecars(vec![("native", sidecar(dir, "native"))], target)
+          .unwrap()
+          .len(),
+        1,
+        "{target}"
+      );
+    }
+
+    // The format must be the target's.
+    write_bytes(dir, &format!("elf-{MAC}"), native_header(LINUX));
+    let message =
+      sidecars(vec![("elf", sidecar(dir, "elf"))], MAC).unwrap_err();
+    assert!(message.contains("(Mach-O)"), "{message}");
+
+    // Thin 32- and 64-bit and fat Mach-O, either endian.
+    for magic in [
+      0xfeedface_u32,
+      0xcefaedfe,
+      0xfeedfacf,
+      0xcffaedfe,
+      0xcafebabe,
+      0xbebafeca,
+      0xcafebabf,
+      0xbfbafeca,
+    ] {
+      write_bytes(dir, &format!("m-{MAC}"), &magic.to_be_bytes());
+      assert!(
+        sidecars(vec![("m", sidecar(dir, "m"))], MAC).is_ok(),
+        "{magic:x}"
+      );
+    }
+
+    // A file too short to have a header.
+    write_bytes(dir, &format!("empty-{LINUX}"), b"");
+    let message =
+      sidecars(vec![("empty", sidecar(dir, "empty"))], LINUX).unwrap_err();
+    assert!(message.contains("(ELF)"), "{message}");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn symlinked_sources_are_copied_as_files() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = flat_app(dir.path());
+    let src = dir.path().join("src");
+    let mut files = bundle_files(&src, b"\x7fELF", "ffmpeg");
+    symlink(src.join("data/a.txt"), src.join("link.txt")).unwrap();
+    symlink(src.join("ffmpeg-bin"), src.join("ffmpeg-link")).unwrap();
+    files.resources[0].source = src.join("link.txt");
+    files.sidecars[0].source = src.join("ffmpeg-link");
+
+    stage_flat_bundle_files(&app, &files, &[]).unwrap();
+    for (path, contents) in [
+      (app.join("resources/data/a.txt"), &b"x"[..]),
+      (app.join("ffmpeg"), &b"\x7fELF"[..]),
+    ] {
+      assert!(!std::fs::symlink_metadata(&path).unwrap().is_symlink());
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+    assert_eq!(mode(&app.join("ffmpeg")), 0o755);
+  }
+
+  #[test]
+  fn refuses_to_replace_what_the_app_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let stage = |name: &str, reserved: &[String]| {
+      let app =
+        flat_app(&dir.path().join(format!("{name}-{}", reserved.len())));
+      let files = bundle_files(&src, b"\x7fELF", name);
+      let result = stage_flat_bundle_files(&app, &files, reserved)
+        .map_err(|err| format!("{err:#}"));
+      (app, result)
+    };
+
+    // A laufey file, the launcher (whatever the case: macOS and Windows file
+    // systems ignore it), the resources folder, or a file packaging adds
+    // later.
+    for name in ["libcef.so", "myapp", "MyApp.so", "Resources", "AppRun"] {
+      let (app, result) = stage(name, &["AppRun".to_string()]);
+      let message = result.unwrap_err();
+      assert!(
+        message.contains(r#"sidecar "ffmpeg""#)
+          && message.contains(&app.join(name).display().to_string())
+          && message.contains("\"desktop.sidecars\""),
+        "{name}: {message}"
+      );
+      // Nothing is copied when a check fails.
+      assert!(!app.join("resources").exists(), "{name}");
+    }
+    let (app, _) = stage("libcef.so", &[]);
+    assert_eq!(std::fs::read(app.join("libcef.so")).unwrap(), b"x");
+
+    // A laufey folder called `resources`.
+    let app = flat_app(&dir.path().join("laufey-resources"));
+    write(&app, "Resources/laufey.pak");
+    let files = bundle_files(&src, b"\x7fELF", "ffmpeg");
+    let message = format!(
+      "{:#}",
+      stage_flat_bundle_files(&app, &files, &[]).unwrap_err()
+    );
+    assert!(
+      message.contains("\"desktop.resources\"")
+        && message.contains(&app.join("Resources").display().to_string()),
+      "{message}"
+    );
+    assert!(!app.join("ffmpeg").exists());
+
+    // A resource on a file the app has.
+    let app = macos_app(&dir.path().join("macos"));
+    let mut files = bundle_files(&src, MACH_O, "ffmpeg");
+    files.resources[0].destination = PathBuf::from("AppIcon.icns");
+    let message =
+      format!("{:#}", stage_macos_bundle_files(&app, &files).unwrap_err());
+    assert!(
+      message.contains(r#"to "AppIcon.icns""#)
+        && message.contains(
+          &app
+            .join("Contents")
+            .join("Resources")
+            .join("AppIcon.icns")
+            .display()
+            .to_string()
+        ),
+      "{message}"
+    );
+    assert_eq!(
+      std::fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap(),
+      b"x"
+    );
+    assert!(!app.join("Contents/MacOS/ffmpeg").exists());
+  }
+
+  #[test]
+  fn dev_runs_get_the_flat_layout_and_replace_earlier_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev = dir.path().join("dev");
+    write(&dev, "libapp.dylib");
+    let library = dev.join("libapp.dylib");
+    let src = dir.path().join("src");
+    let mut files = bundle_files(&src, b"one", "ffmpeg");
+    write(&src, "data/b.txt");
+    files.resources.push(BundleResource {
+      source: src.join("data/b.txt"),
+      destination: Path::new("data").join("b.txt"),
+    });
+
+    stage_dev_bundle_files(&library, &files).unwrap();
+    assert!(dev.join("resources/data/a.txt").is_file());
+    assert!(dev.join("resources/data/b.txt").is_file());
+    assert_eq!(std::fs::read(dev.join("ffmpeg")).unwrap(), b"one");
+
+    // The next run replaces them, and drops a resource no longer configured.
+    std::fs::write(src.join("ffmpeg-bin"), b"two").unwrap();
+    files.resources.pop();
+    stage_dev_bundle_files(&library, &files).unwrap();
+    assert!(dev.join("resources/data/a.txt").is_file());
+    assert!(!dev.join("resources/data/b.txt").exists());
+    assert_eq!(std::fs::read(dev.join("ffmpeg")).unwrap(), b"two");
+    #[cfg(unix)]
+    assert_eq!(mode(&dev.join("ffmpeg")), 0o755);
+
+    // A sidecar can't take the runtime library's name.
+    files.sidecars[0].file_name = "LibApp.dylib".to_string();
+    let message = format!(
+      "{:#}",
+      stage_dev_bundle_files(&library, &files).unwrap_err()
+    );
+    assert!(message.contains(r#"sidecar "ffmpeg""#), "{message}");
+    assert_eq!(std::fs::read(&library).unwrap(), b"x");
   }
 }

@@ -1,0 +1,7 @@
+{
+  "desktop": {
+    "sidecars": {
+      "tool": { "path": "bin/tool" }
+    }
+  }
+}

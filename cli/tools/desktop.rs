@@ -1,5 +1,6 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,7 +21,11 @@ use crate::args::EndeSubcommand;
 use crate::args::Flags;
 use crate::factory::CliFactory;
 use crate::http_util::HttpClientProvider;
+use crate::tools::desktop_bundle_files::BundleFiles;
 use crate::tools::desktop_bundle_files::resolve_bundle_files;
+use crate::tools::desktop_bundle_files::stage_dev_bundle_files;
+use crate::tools::desktop_bundle_files::stage_flat_bundle_files;
+use crate::tools::desktop_bundle_files::stage_macos_bundle_files;
 use crate::util::progress_bar::ProgressBar;
 use crate::util::progress_bar::ProgressBarStyle;
 use crate::util::sha256sum::parse_sha256sum;
@@ -73,13 +78,17 @@ pub async fn desktop(
   check_release_config(&desktop_config, app_version.as_deref())?;
   // (Ende only.) A bad `desktop.resources` or `desktop.sidecars`, or a
   // sidecar missing for a target, fails before anything is fetched.
-  if all_targets {
-    for target in DESKTOP_ALL_TARGETS {
-      resolve_bundle_files(&desktop_config, target)?;
-    }
+  let bundle_files = if all_targets {
+    DESKTOP_ALL_TARGETS
+      .iter()
+      .map(|target| resolve_bundle_files(&desktop_config, target))
+      .collect::<Result<Vec<_>, _>>()?
   } else {
-    resolve_bundle_files(&desktop_config, laufey_target_for(&desktop_flags))?;
-  }
+    vec![resolve_bundle_files(
+      &desktop_config,
+      laufey_target_for(&desktop_flags),
+    )?]
+  };
   let laufey_resolver = Arc::new(LaufeyBackendResolver::new(&factory)?);
   let ende_dir_root = factory.ende_dir()?.root.clone();
 
@@ -90,7 +99,8 @@ pub async fn desktop(
   )?;
 
   if all_targets {
-    for target in DESKTOP_ALL_TARGETS {
+    for (target, bundle_files) in DESKTOP_ALL_TARGETS.iter().zip(&bundle_files)
+    {
       log::info!("Building for target: {}", target);
       let mut desktop_flags = desktop_flags.clone();
       desktop_flags.target = Some(target.to_string());
@@ -102,6 +112,7 @@ pub async fn desktop(
         cli_options,
         &laufey_resolver,
         &ende_dir_root,
+        bundle_files,
       ))
       .await?;
     }
@@ -114,6 +125,7 @@ pub async fn desktop(
       cli_options,
       &laufey_resolver,
       &ende_dir_root,
+      &bundle_files[0],
     ))
     .await
   }
@@ -239,6 +251,7 @@ async fn compile_desktop(
   cli_options: &Arc<CliOptions>,
   laufey_resolver: &LaufeyBackendResolver,
   ende_dir_root: &Path,
+  bundle_files: &BundleFiles,
 ) -> Result<(), AnyError> {
   // If the user asked for a `.dmg` (macOS) installer via `--output`, strip
   // the extension for the intermediate compile/bundle step and remember the
@@ -449,6 +462,9 @@ async fn compile_desktop(
   .await?;
 
   if desktop_flags.hmr || inspector_requested {
+    // (Ende only.) The dev run loads the library from the dev dir, so the
+    // app's resources and sidecars go next to it.
+    stage_dev_bundle_files(&output_path, bundle_files)?;
     let backend = desktop_flags.backend.as_deref().unwrap_or("webview");
     run_desktop_hmr(
       &output_path,
@@ -461,11 +477,15 @@ async fn compile_desktop(
     .await?;
   } else {
     // Package the dylib into a platform-specific app bundle.
-    let bundle_path = package_desktop_app(
+    let StagedApp {
+      path: bundle_path,
+      executables,
+    } = package_desktop_app(
       &output_path,
       &desktop_flags,
       cli_options,
       laufey_resolver,
+      bundle_files,
     )
     .await?;
 
@@ -475,7 +495,7 @@ async fn compile_desktop(
     // on first run). Done before any .dmg/.deb/.AppImage wrapping so the
     // installer wraps the compact, self-extracting app.
     if let Some(format) = desktop_flags.compress.as_deref() {
-      make_self_extracting(&bundle_path, format, &desktop_flags)?;
+      make_self_extracting(&bundle_path, format, &desktop_flags, &executables)?;
     }
 
     // If the user requested a .dmg, wrap the .app in one and report the DMG.
@@ -493,6 +513,7 @@ async fn compile_desktop(
         desktop_flags.display_name.as_deref(),
         desktop_flags.target.as_deref(),
         desktop_id.as_deref(),
+        &executables,
       )?;
       appimage_abs
     } else if let Some(deb) = deb_output.as_deref() {
@@ -503,6 +524,7 @@ async fn compile_desktop(
         &desktop_flags,
         desktop_flags.target.as_deref(),
         config_package_version(cli_options).as_deref(),
+        &executables,
       )?;
       deb_abs
     } else if let Some(rpm) = rpm_output.as_deref() {
@@ -514,6 +536,7 @@ async fn compile_desktop(
         desktop_flags.target.as_deref(),
         config_package_version(cli_options).as_deref(),
         config_package_license(cli_options).as_deref(),
+        &executables,
       )?;
       rpm_abs
     } else if let Some(msi) = msi_output.as_deref() {
@@ -561,10 +584,18 @@ fn make_self_extracting(
   bundle_path: &Path,
   format: &str,
   desktop_flags: &DesktopFlags,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   match desktop_target_os(desktop_flags.target.as_deref()) {
-    "macos" => make_self_extracting_macos(bundle_path, format, desktop_flags),
-    "windows" => make_self_extracting_dir(bundle_path, format, true, None),
+    "macos" => make_self_extracting_macos(
+      bundle_path,
+      format,
+      desktop_flags,
+      executables,
+    ),
+    "windows" => {
+      make_self_extracting_dir(bundle_path, format, true, None, executables)
+    }
     _ => {
       // Export the same reverse-DNS app id the packaged formats use so a launch
       // through the self-extract script gets the intended window app_id rather
@@ -577,6 +608,7 @@ fn make_self_extracting(
         format,
         false,
         desktop_id.as_deref(),
+        executables,
       )
     }
   }
@@ -828,13 +860,19 @@ fn write_tar_compressed(
   entry_name: &str,
   dest_file: &Path,
   format: &str,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(u64, u64), AnyError> {
   use std::io::Write;
   let mut tar_buf = Vec::new();
   {
     let mut builder = tar::Builder::new(&mut tar_buf);
     builder.follow_symlinks(false);
-    builder.append_dir_all(entry_name, parent.join(entry_name))?;
+    append_app_to_tar(
+      &mut builder,
+      &parent.join(entry_name),
+      entry_name,
+      executables,
+    )?;
     builder.finish()?;
   }
   let raw_len = tar_buf.len() as u64;
@@ -860,6 +898,46 @@ fn write_tar_compressed(
   }
   let comp_len = std::fs::metadata(dest_file).map(|m| m.len()).unwrap_or(0);
   Ok((raw_len, comp_len))
+}
+
+/// Appends the tree at `app` to `builder` as `name`, symlinks as symlinks,
+/// with each entry's mode, except that the app's `executables` (relative to
+/// `app`) get 0o755 whatever the build host's modes say.
+fn append_app_to_tar<W: std::io::Write>(
+  builder: &mut tar::Builder<W>,
+  app: &Path,
+  name: &str,
+  executables: &BTreeSet<PathBuf>,
+) -> Result<(), AnyError> {
+  builder.append_dir(name, app)?;
+  let mut stack = vec![app.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    let mut entries: Vec<_> =
+      std::fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+      let path = entry.path();
+      let rel = path.strip_prefix(app)?;
+      let arc_path = Path::new(name).join(rel);
+      let meta = std::fs::symlink_metadata(&path)?;
+      if meta.is_dir() {
+        builder.append_dir(&arc_path, &path)?;
+        stack.push(path);
+      } else if meta.is_file() && executables.contains(rel) {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        header.set_mode(0o755);
+        builder.append_data(
+          &mut header,
+          &arc_path,
+          std::fs::File::open(&path)?,
+        )?;
+      } else {
+        builder.append_path_with_name(&path, &arc_path)?;
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Short, stable cache key derived from the payload bytes — bumps the
@@ -891,6 +969,7 @@ fn make_self_extracting_macos(
   bundle_path: &Path,
   format: &str,
   desktop_flags: &DesktopFlags,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   let app_name = bundle_path
     .file_stem()
@@ -949,8 +1028,13 @@ fn make_self_extracting_macos(
 
   let payload_name = format!("payload.{}", payload_ext(format));
   let payload = resources_dir.join(&payload_name);
-  let (raw, comp) =
-    write_tar_compressed(staging.path(), &inner_name, &payload, format)?;
+  let (raw, comp) = write_tar_compressed(
+    staging.path(),
+    &inner_name,
+    &payload,
+    format,
+    executables,
+  )?;
   let hash = payload_hash(&payload)?;
 
   let launcher_path = macos_dir.join(&app_name);
@@ -1013,6 +1097,7 @@ fn make_self_extracting_dir(
   format: &str,
   windows: bool,
   desktop_id: Option<&str>,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   let app_name = bundle_path
     .file_name()
@@ -1031,8 +1116,13 @@ fn make_self_extracting_dir(
   std::fs::create_dir_all(bundle_path)?;
   let payload_name = format!("payload.{}", payload_ext(format));
   let payload = bundle_path.join(&payload_name);
-  let (raw, comp) =
-    write_tar_compressed(staging.path(), &app_name, &payload, format)?;
+  let (raw, comp) = write_tar_compressed(
+    staging.path(),
+    &app_name,
+    &payload,
+    format,
+    executables,
+  )?;
   let hash = payload_hash(&payload)?;
 
   if windows {
@@ -1456,13 +1546,24 @@ fn reserve_app_dir(app_dir: &Path) -> Result<(), AnyError> {
   Ok(())
 }
 
+/// A packaged app, before any installer wraps it.
+struct StagedApp {
+  /// The `.app` bundle or the app dir.
+  path: PathBuf,
+  /// The files in it, relative to `path`, that installers mark executable
+  /// (0o755) whatever modes the build host gives them: the launcher and the
+  /// sidecars. A Windows host has no Unix modes to give.
+  executables: BTreeSet<PathBuf>,
+}
+
 /// Package a compiled desktop dylib into a platform-specific app bundle.
 async fn package_desktop_app(
   dylib_path: &Path,
   desktop_flags: &DesktopFlags,
   cli_options: &CliOptions,
   laufey_resolver: &LaufeyBackendResolver,
-) -> Result<PathBuf, AnyError> {
+  bundle_files: &BundleFiles,
+) -> Result<StagedApp, AnyError> {
   let target = desktop_flags.target.as_deref();
   let is_darwin = match target {
     Some(target) => target.contains("darwin"),
@@ -1479,6 +1580,7 @@ async fn package_desktop_app(
       desktop_flags,
       cli_options,
       laufey_resolver,
+      bundle_files,
     )
     .await
   } else if is_windows {
@@ -1487,6 +1589,7 @@ async fn package_desktop_app(
       desktop_flags,
       cli_options,
       laufey_resolver,
+      bundle_files,
     )
     .await
   } else {
@@ -1495,6 +1598,7 @@ async fn package_desktop_app(
       desktop_flags,
       cli_options,
       laufey_resolver,
+      bundle_files,
     )
     .await
   }
@@ -1518,7 +1622,8 @@ async fn package_windows_app_dir(
   desktop_flags: &DesktopFlags,
   cli_options: &CliOptions,
   laufey_resolver: &LaufeyBackendResolver,
-) -> Result<PathBuf, AnyError> {
+  bundle_files: &BundleFiles,
+) -> Result<StagedApp, AnyError> {
   let parts = dylib_parts(dylib_path)?;
   let app_name = parts.app_name;
   let app_dir = parts.parent.join(&app_name);
@@ -1620,13 +1725,23 @@ async fn package_windows_app_dir(
     embed_icon_in_windows_exe(&launcher_path, &app_icon_ico)?;
   }
 
+  // (Ende only.) `desktop.resources` and `desktop.sidecars`.
+  let mut executables: BTreeSet<PathBuf> =
+    stage_flat_bundle_files(&app_dir, bundle_files, &[])?
+      .into_iter()
+      .collect();
+  executables.insert(PathBuf::from(format!("{app_name}.exe")));
+
   // Drop the deep-link registration script next to the launcher.
   register_deep_links(&app_dir, desktop_flags)?;
 
   // Remove the standalone dylib (it's now inside the app dir).
   let _ = std::fs::remove_file(dylib_path);
 
-  Ok(app_dir)
+  Ok(StagedApp {
+    path: app_dir,
+    executables,
+  })
 }
 
 /// Embed an `.ico` into a Windows launcher `.exe`, so Explorer, the taskbar and
@@ -1681,7 +1796,8 @@ async fn package_linux_app_dir(
   desktop_flags: &DesktopFlags,
   cli_options: &CliOptions,
   laufey_resolver: &LaufeyBackendResolver,
-) -> Result<PathBuf, AnyError> {
+  bundle_files: &BundleFiles,
+) -> Result<StagedApp, AnyError> {
   let parts = dylib_parts(dylib_path)?;
   // `file_stem` on "libendert.so" returns "libendert" — strip the "lib" prefix
   // so the app directory is named after the app, not the runtime library.
@@ -1830,13 +1946,30 @@ async fn package_linux_app_dir(
     );
   }
 
+  // (Ende only.) `desktop.resources` and `desktop.sidecars`. A sidecar can't
+  // take a name an AppImage adds at its root.
+  let appimage_root_files = [
+    "AppRun".to_string(),
+    format!("{app_name}.desktop"),
+    format!("{app_name}.png"),
+    "AppIcon.png".to_string(),
+  ];
+  let mut executables: BTreeSet<PathBuf> =
+    stage_flat_bundle_files(&app_dir, bundle_files, &appimage_root_files)?
+      .into_iter()
+      .collect();
+  executables.insert(PathBuf::from(&app_name));
+
   // Merge any deep-link schemes into the `.desktop` entry written above.
   register_deep_links(&app_dir, desktop_flags)?;
 
   // Remove the standalone dylib (it's now inside the app dir).
   let _ = std::fs::remove_file(dylib_path);
 
-  Ok(app_dir)
+  Ok(StagedApp {
+    path: app_dir,
+    executables,
+  })
 }
 
 /// `.desktop` entry written inside the Linux app dir. `display_name` is the
@@ -2951,10 +3084,23 @@ fn macos_signing_plan(
   // notification permission to — without it, UN sees `laufey` requesting
   // permission for `com.example.app` and rejects with
   // `UNErrorCodeNotificationsNotAllowed`.
+  //
+  // The bundle executable goes last: codesign won't sign it while another
+  // Mach-O next to it (a sidecar) is unsigned.
   let macos_dir = app_bundle.join("Contents/MacOS");
+  let executable = read_plist_string(
+    &app_bundle.join("Contents/Info.plist"),
+    "CFBundleExecutable",
+  );
   if let Ok(entries) = std::fs::read_dir(&macos_dir) {
-    for entry in entries.flatten() {
-      let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort_by_cached_key(|path| {
+      let is_executable = executable
+        .as_deref()
+        .is_some_and(|exe| path.file_name() == Some(exe.as_ref()));
+      (is_executable, path.clone())
+    });
+    for path in paths {
       if !path.is_file() {
         continue;
       }
@@ -3072,6 +3218,12 @@ fn is_macho_file(path: &Path) -> bool {
   if f.read_exact(&mut magic).is_err() {
     return false;
   }
+  is_macho_magic(magic)
+}
+
+/// Whether a file starting with `magic` is Mach-O: thin 32- or 64-bit, or fat
+/// (universal), either endian.
+pub(crate) fn is_macho_magic(magic: [u8; 4]) -> bool {
   matches!(
     u32::from_be_bytes(magic),
     // FAT_MAGIC / FAT_CIGAM / FAT_MAGIC_64 / FAT_CIGAM_64
@@ -3546,7 +3698,8 @@ async fn package_macos_app_bundle(
   desktop_flags: &DesktopFlags,
   cli_options: &CliOptions,
   laufey_resolver: &LaufeyBackendResolver,
-) -> Result<PathBuf, AnyError> {
+  bundle_files: &BundleFiles,
+) -> Result<StagedApp, AnyError> {
   let parts = dylib_parts(dylib_path)?;
   let app_name = parts.app_name.clone();
   // app_name (from the --output stem) flows unescaped into the Info.plist XML
@@ -3694,6 +3847,18 @@ async fn package_macos_app_bundle(
     }
   }
 
+  // (Ende only.) `desktop.resources` and `desktop.sidecars`, before signing
+  // seals them.
+  let mut executables: BTreeSet<PathBuf> =
+    stage_macos_bundle_files(&app_bundle, bundle_files)?
+      .into_iter()
+      .collect();
+  executables.insert(
+    Path::new("Contents")
+      .join("MacOS")
+      .join(&laufey_executable_name),
+  );
+
   // Register any deep-link URL schemes before signing: codesign seals the
   // bundle contents, so mutating `Info.plist` afterwards would invalidate
   // the signature and the app would be rejected on launch.
@@ -3731,7 +3896,10 @@ async fn package_macos_app_bundle(
   // Remove the standalone dylib (it's now inside the .app).
   let _ = std::fs::remove_file(dylib_path);
 
-  Ok(app_bundle)
+  Ok(StagedApp {
+    path: app_bundle,
+    executables,
+  })
 }
 
 /// The macOS `CFBundleIdentifier`: `desktop.app.identifier`, or the
@@ -4003,6 +4171,22 @@ fn unix_mode_of(meta: &std::fs::Metadata) -> u16 {
   }
 }
 
+/// The Unix mode a Linux package gives the staged file `rel`: 0o755 for one
+/// of the app's `executables` (the launcher and the sidecars) whatever the
+/// build host says, as a Windows host has no Unix modes, otherwise the
+/// file's own.
+fn package_mode(
+  meta: &std::fs::Metadata,
+  rel: &Path,
+  executables: &BTreeSet<PathBuf>,
+) -> u16 {
+  if meta.is_file() && executables.contains(rel) {
+    0o755
+  } else {
+    unix_mode_of(meta)
+  }
+}
+
 fn node_header(mode: u16) -> backhand::NodeHeader {
   backhand::NodeHeader {
     permissions: mode,
@@ -4034,6 +4218,7 @@ fn linux_package_path(path: &Path) -> String {
 fn push_dir_contents_to_squashfs(
   writer: &mut backhand::FilesystemWriter<'_, '_, '_>,
   fs_root: &Path,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   let mut stack: Vec<PathBuf> = vec![fs_root.to_path_buf()];
   while let Some(dir) = stack.pop() {
@@ -4048,7 +4233,7 @@ fn push_dir_contents_to_squashfs(
       }
       let arc_path = Path::new("/").join(rel);
       let meta = std::fs::symlink_metadata(&path)?;
-      let mode = unix_mode_of(&meta);
+      let mode = package_mode(&meta, rel, executables);
       let ft = meta.file_type();
       if ft.is_symlink() {
         let target = linux_package_path(&std::fs::read_link(&path)?);
@@ -4120,6 +4305,7 @@ fn create_linux_appimage(
   display_name: Option<&str>,
   target: Option<&str>,
   desktop_id: Option<&str>,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   use std::io::Cursor;
   use std::io::Write as _;
@@ -4141,7 +4327,7 @@ fn create_linux_appimage(
   writer.set_compressor(compressor);
 
   // Pack everything from the staged app dir into the SquashFS root.
-  push_dir_contents_to_squashfs(&mut writer, app_dir)?;
+  push_dir_contents_to_squashfs(&mut writer, app_dir, executables)?;
 
   // AppRun is what the AppImage invokes on launch. Thin shell shim that
   // exports the window app_id, then execs `<app>` (the renamed backend,
@@ -4471,11 +4657,12 @@ fn create_linux_deb(
   desktop_flags: &DesktopFlags,
   target: Option<&str>,
   config_version: Option<&str>,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   let meta = linux_package_meta(app_dir, desktop_flags, config_version)?;
   let arch = debian_arch_for_target(target)?;
 
-  let data_tar_gz = build_deb_data_tar(app_dir, &meta)?;
+  let data_tar_gz = build_deb_data_tar(app_dir, &meta, executables)?;
   let installed_size_kib = data_tar_gz.installed_size_kib;
 
   let depends = CEF_RUNTIME_DEPS
@@ -4559,6 +4746,7 @@ struct DebDataTar {
 fn build_deb_data_tar(
   app_dir: &Path,
   meta: &LinuxPackageMeta,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<DebDataTar, AnyError> {
   use flate2::Compression;
   use flate2::write::GzEncoder;
@@ -4625,7 +4813,7 @@ fn build_deb_data_tar(
       let rel = path.strip_prefix(app_dir)?;
       let arc_path = format!("{}/{}", lib_prefix, linux_package_path(rel));
       let meta_fs = std::fs::symlink_metadata(&path)?;
-      let mode = unix_mode_of(&meta_fs) as u32;
+      let mode = package_mode(&meta_fs, rel, executables) as u32;
       let mut h = tar::Header::new_gnu();
       h.set_uid(0);
       h.set_gid(0);
@@ -4770,6 +4958,7 @@ fn create_linux_rpm(
   target: Option<&str>,
   config_version: Option<&str>,
   config_license: Option<&str>,
+  executables: &BTreeSet<PathBuf>,
 ) -> Result<(), AnyError> {
   let meta = linux_package_meta(app_dir, desktop_flags, config_version)?;
   let arch = rpm_arch_for_target(target)?;
@@ -4804,12 +4993,29 @@ fn create_linux_rpm(
   builder
     .with_dir_entry(rpm::FileOptions::dir(&lib_dir))
     .context("failed to add app directory to rpm")?;
+  // The launcher and the sidecars are 0o755 whatever the build host's modes
+  // say. `with_dir` below skips a file added already.
+  for rel in executables {
+    let path = app_dir.join(rel);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+      continue;
+    }
+    builder
+      .with_file(
+        &path,
+        rpm::FileOptions::new(format!("{lib_dir}/{}", linux_package_path(rel)))
+          .permissions(0o755),
+      )
+      .with_context(|| format!("failed to add {} to rpm", path.display()))?;
+  }
   let mut entries: Vec<_> =
     std::fs::read_dir(app_dir)?.collect::<Result<_, _>>()?;
   entries.sort_by_key(|e| e.file_name());
   for entry in entries {
     let name = entry.file_name();
-    if is_unpackaged_app_dir_file(Path::new(&name)) {
+    if is_unpackaged_app_dir_file(Path::new(&name))
+      || executables.contains(Path::new(&name))
+    {
       continue;
     }
     let path = entry.path();
@@ -6620,6 +6826,97 @@ mod tests {
   }
 
   #[test]
+  fn signing_plan_signs_the_bundle_executable_after_its_neighbors() {
+    // codesign refuses to sign a bundle's main executable while another
+    // Mach-O in Contents/MacOS (a sidecar) is unsigned.
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("MyApp.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(
+      app.join("Contents/Info.plist"),
+      render_macos_info_plist(
+        "MyApp",
+        "com.acme.app",
+        "laufey_webview",
+        false,
+        None,
+      ),
+    )
+    .unwrap();
+    for name in ["aa", "laufey_webview", "libruntime.dylib", "zz"] {
+      std::fs::write(macos.join(name), b"\xcf\xfa\xed\xfe").unwrap();
+    }
+
+    let plan = macos_signing_plan(&app, "com.acme.app", None);
+    let paths: Vec<&Path> = plan.iter().map(|c| c.path.as_path()).collect();
+    assert_eq!(
+      &paths[paths.len() - 2..],
+      [macos.join("laufey_webview").as_path(), app.as_path()],
+      "{plan:?}"
+    );
+    assert_eq!(paths.len(), 5, "{plan:?}");
+  }
+
+  #[test]
+  #[cfg(target_os = "macos")]
+  fn ad_hoc_signing_seals_sidecars_and_resources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("MyApp.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(
+      app.join("Contents/Info.plist"),
+      render_macos_info_plist(
+        "MyApp",
+        "com.acme.app",
+        "laufey_webview",
+        false,
+        None,
+      ),
+    )
+    .unwrap();
+    std::fs::copy("/usr/bin/true", macos.join("laufey_webview")).unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy("/usr/bin/false", src.join("zz")).unwrap();
+    std::fs::copy("/usr/bin/true", src.join("tool")).unwrap();
+    std::fs::write(src.join("a.txt"), b"text").unwrap();
+    let files = BundleFiles {
+      resources: vec![
+        crate::tools::desktop_bundle_files::BundleResource {
+          source: src.join("a.txt"),
+          destination: PathBuf::from("a.txt"),
+        },
+        // An unsigned Mach-O under Resources is sealed as a plain resource.
+        crate::tools::desktop_bundle_files::BundleResource {
+          source: src.join("tool"),
+          destination: Path::new("bin").join("tool"),
+        },
+      ],
+      // Sorts after the bundle executable.
+      sidecars: vec![crate::tools::desktop_bundle_files::BundleSidecar {
+        name: "zz".to_string(),
+        source: src.join("zz"),
+        file_name: "zz".to_string(),
+      }],
+    };
+    stage_macos_bundle_files(&app, &files).unwrap();
+
+    codesign_macos_bundle(&app, "-").unwrap();
+    let out = std::process::Command::new("codesign")
+      .args(["--verify", "--deep", "--strict", "--verbose=2"])
+      .arg(&app)
+      .output()
+      .unwrap();
+    assert!(
+      out.status.success(),
+      "{}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+  }
+
+  #[test]
   #[cfg(target_os = "macos")]
   fn harmonize_skips_the_bundleless_raw_backend() {
     // The raw archive is a bare `laufey_winit` binary with no `.app`, so
@@ -7106,6 +7403,7 @@ mod tests {
       "zstd",
       false,
       Some("sh.ende.desktop.myapp"),
+      &BTreeSet::new(),
     )
     .unwrap();
     // The generated launcher is the `<app>` script in the bundle dir.
@@ -7162,7 +7460,13 @@ mod tests {
   fn self_extract_macos_thin_bundle_runs_the_compiled_launcher() {
     let tmp = tempfile::tempdir().unwrap();
     let bundle = fake_built_macos_app(tmp.path(), &tmp.path().join("ran"));
-    make_self_extracting_macos(&bundle, "xz", &empty_desktop_flags()).unwrap();
+    make_self_extracting_macos(
+      &bundle,
+      "xz",
+      &empty_desktop_flags(),
+      &BTreeSet::new(),
+    )
+    .unwrap();
     // A universal Mach-O, not a script: LaunchServices must start a real
     // executable for the tray to work, and notarization expects one.
     let launcher = std::fs::read(bundle.join("Contents/MacOS/MyApp")).unwrap();
@@ -7222,7 +7526,13 @@ mod tests {
     let tmp = tempfile::tempdir().unwrap();
     let ran = tmp.path().join("ran");
     let bundle = fake_built_macos_app(tmp.path(), &ran);
-    make_self_extracting_macos(&bundle, "xz", &empty_desktop_flags()).unwrap();
+    make_self_extracting_macos(
+      &bundle,
+      "xz",
+      &empty_desktop_flags(),
+      &BTreeSet::new(),
+    )
+    .unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let launch = |args: &[&str]| {
@@ -7268,7 +7578,13 @@ mod tests {
     let tmp = tempfile::tempdir().unwrap();
     let bundle = fake_built_macos_app(tmp.path(), &tmp.path().join("ran"));
     // On a macOS host the thin bundle is signed ad hoc.
-    make_self_extracting_macos(&bundle, "xz", &empty_desktop_flags()).unwrap();
+    make_self_extracting_macos(
+      &bundle,
+      "xz",
+      &empty_desktop_flags(),
+      &BTreeSet::new(),
+    )
+    .unwrap();
     let out = std::process::Command::new("codesign")
       .args(["--verify", "--deep", "--strict", "--verbose=2"])
       .arg(&bundle)
@@ -8848,14 +9164,243 @@ mod tests {
     out
   }
 
+  /// Stages a resource `data/a.txt` and the sidecar `ffmpeg` (`file_name` in
+  /// the app) into the flat app dir `app_dir`, then makes every file in it
+  /// 0o644, as a build host without Unix modes (Windows) sees them. Returns
+  /// the app's executables: the launcher `launcher` and the sidecar.
+  fn stage_test_bundle_files(
+    app_dir: &Path,
+    launcher: &str,
+    file_name: &str,
+  ) -> BTreeSet<PathBuf> {
+    let src = app_dir.parent().unwrap().join("bundle-src");
+    std::fs::create_dir_all(src.join("data")).unwrap();
+    std::fs::write(src.join("data/a.txt"), b"resource").unwrap();
+    std::fs::write(src.join("ffmpeg-bin"), b"\x7fELFsidecar").unwrap();
+    let files = BundleFiles {
+      resources: vec![crate::tools::desktop_bundle_files::BundleResource {
+        source: src.join("data/a.txt"),
+        destination: Path::new("data").join("a.txt"),
+      }],
+      sidecars: vec![crate::tools::desktop_bundle_files::BundleSidecar {
+        name: "ffmpeg".to_string(),
+        source: src.join("ffmpeg-bin"),
+        file_name: file_name.to_string(),
+      }],
+    };
+    let mut executables: BTreeSet<PathBuf> =
+      stage_flat_bundle_files(app_dir, &files, &[])
+        .unwrap()
+        .into_iter()
+        .collect();
+    executables.insert(PathBuf::from(launcher));
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mut stack = vec![app_dir.to_path_buf()];
+      while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+          let path = entry.unwrap().path();
+          if path.is_dir() {
+            stack.push(path);
+          } else {
+            std::fs::set_permissions(
+              &path,
+              std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+          }
+        }
+      }
+    }
+    executables
+  }
+
+  #[test]
+  fn appimage_bundles_resources_and_executable_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = fake_linux_app_dir(tmp.path(), "MyApp");
+    let executables = stage_test_bundle_files(&app_dir, "MyApp", "ffmpeg");
+    let appimage_path = tmp.path().join("MyApp.AppImage");
+    let target = Some("x86_64-unknown-linux-gnu");
+    create_linux_appimage(
+      &app_dir,
+      &appimage_path,
+      None,
+      target,
+      None,
+      &executables,
+    )
+    .unwrap();
+
+    let runtime_offset =
+      appimage_runtime_for_target(target).unwrap().len() as u64;
+    let appimage =
+      std::io::BufReader::new(std::fs::File::open(&appimage_path).unwrap());
+    let filesystem = backhand::FilesystemReader::from_reader_with_offset(
+      appimage,
+      runtime_offset,
+    )
+    .unwrap();
+    let modes: std::collections::HashMap<String, u16> = filesystem
+      .files()
+      .map(|node| {
+        (
+          node.fullpath.to_string_lossy().into_owned(),
+          node.header.permissions,
+        )
+      })
+      .collect();
+    assert!(modes.contains_key("/resources/data/a.txt"), "{modes:?}");
+    assert_eq!(modes.get("/ffmpeg"), Some(&0o755), "{modes:?}");
+    assert_eq!(modes.get("/MyApp"), Some(&0o755), "{modes:?}");
+  }
+
+  /// The `data.tar.gz` entries of the `.deb` at `deb`, with their modes.
+  fn deb_data_modes(deb: &Path) -> std::collections::HashMap<String, u32> {
+    let bytes = std::fs::read(deb).unwrap();
+    let mut pos = 8;
+    while pos + 60 <= bytes.len() {
+      let header = &bytes[pos..pos + 60];
+      let name = String::from_utf8_lossy(&header[..16]).trim().to_string();
+      let size: usize = String::from_utf8_lossy(&header[48..58])
+        .trim()
+        .parse()
+        .unwrap();
+      let data = &bytes[pos + 60..pos + 60 + size];
+      if name == "data.tar.gz" {
+        let data_tar = gunzip(data);
+        let mut archive = tar::Archive::new(&data_tar[..]);
+        return archive
+          .entries()
+          .unwrap()
+          .map(|entry| {
+            let entry = entry.unwrap();
+            (
+              entry.path().unwrap().to_string_lossy().into_owned(),
+              entry.header().mode().unwrap(),
+            )
+          })
+          .collect();
+      }
+      pos += 60 + size + (size % 2);
+    }
+    panic!("no data.tar.gz in {}", deb.display());
+  }
+
+  #[test]
+  fn deb_bundles_resources_and_executable_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = fake_linux_app_dir(tmp.path(), "MyApp");
+    let executables = stage_test_bundle_files(&app_dir, "MyApp", "ffmpeg");
+    let deb = tmp.path().join("MyApp.deb");
+    create_linux_deb(
+      &app_dir,
+      &deb,
+      &empty_desktop_flags(),
+      Some("x86_64-unknown-linux-gnu"),
+      None,
+      &executables,
+    )
+    .unwrap();
+
+    let modes = deb_data_modes(&deb);
+    assert!(
+      modes.contains_key("usr/lib/myapp/resources/data/a.txt"),
+      "{modes:?}"
+    );
+    assert_eq!(modes.get("usr/lib/myapp/ffmpeg"), Some(&0o755), "{modes:?}");
+    assert_eq!(modes.get("usr/lib/myapp/MyApp"), Some(&0o755), "{modes:?}");
+    assert_eq!(
+      modes.get("usr/lib/myapp/MyApp.so"),
+      Some(&0o644),
+      "{modes:?}"
+    );
+  }
+
+  #[test]
+  fn rpm_bundles_resources_and_executable_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = fake_linux_app_dir(tmp.path(), "MyApp");
+    let executables = stage_test_bundle_files(&app_dir, "MyApp", "ffmpeg");
+    let rpm_path = tmp.path().join("MyApp.rpm");
+    create_linux_rpm(
+      &app_dir,
+      &rpm_path,
+      &empty_desktop_flags(),
+      Some("x86_64-unknown-linux-gnu"),
+      None,
+      None,
+      &executables,
+    )
+    .unwrap();
+
+    let bytes = std::fs::read(&rpm_path).unwrap();
+    let pkg = rpm::Package::parse(&mut &bytes[..]).unwrap();
+    let modes: std::collections::HashMap<String, u16> = pkg
+      .metadata
+      .get_file_entries()
+      .unwrap()
+      .into_iter()
+      .map(|e| (e.path().to_string_lossy().into_owned(), e.permissions()))
+      .collect();
+    assert!(
+      modes.contains_key("/usr/lib/myapp/resources/data/a.txt"),
+      "{modes:?}"
+    );
+    assert_eq!(
+      modes.get("/usr/lib/myapp/ffmpeg"),
+      Some(&0o755),
+      "{modes:?}"
+    );
+    assert_eq!(modes.get("/usr/lib/myapp/MyApp"), Some(&0o755), "{modes:?}");
+  }
+
+  #[test]
+  fn compressed_payload_keeps_sidecars_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = fake_linux_app_dir(tmp.path(), "MyApp");
+    let executables = stage_test_bundle_files(&app_dir, "MyApp", "ffmpeg");
+    make_self_extracting_dir(&app_dir, "zstd", false, None, &executables)
+      .unwrap();
+
+    let payload = std::fs::read(app_dir.join("payload.tar.zst")).unwrap();
+    let tar = zstd::stream::decode_all(&payload[..]).unwrap();
+    let mut archive = tar::Archive::new(&tar[..]);
+    let modes: std::collections::HashMap<String, u32> = archive
+      .entries()
+      .unwrap()
+      .map(|entry| {
+        let entry = entry.unwrap();
+        (
+          entry.path().unwrap().to_string_lossy().into_owned(),
+          entry.header().mode().unwrap() & 0o7777,
+        )
+      })
+      .collect();
+    assert!(
+      modes.contains_key("MyApp/resources/data/a.txt"),
+      "{modes:?}"
+    );
+    assert_eq!(modes.get("MyApp/ffmpeg"), Some(&0o755), "{modes:?}");
+    assert_eq!(modes.get("MyApp/MyApp"), Some(&0o755), "{modes:?}");
+  }
+
   #[test]
   fn appimage_uses_runtime_supported_zstd_squashfs() {
     let tmp = tempfile::tempdir().unwrap();
     let app_dir = fake_linux_app_dir(tmp.path(), "MyApp");
     let appimage_path = tmp.path().join("MyApp.AppImage");
     let target = Some("x86_64-unknown-linux-gnu");
-    create_linux_appimage(&app_dir, &appimage_path, None, target, None)
-      .unwrap();
+    create_linux_appimage(
+      &app_dir,
+      &appimage_path,
+      None,
+      target,
+      None,
+      &BTreeSet::new(),
+    )
+    .unwrap();
 
     let runtime_offset =
       appimage_runtime_for_target(target).unwrap().len() as u64;
@@ -8884,6 +9429,7 @@ mod tests {
       &flags,
       Some("x86_64-unknown-linux-gnu"),
       None,
+      &BTreeSet::new(),
     )
     .unwrap();
 
@@ -8980,6 +9526,7 @@ mod tests {
       Some("aarch64-unknown-linux-gnu"),
       None,
       None,
+      &BTreeSet::new(),
     )
     .unwrap();
 
@@ -9032,7 +9579,8 @@ mod tests {
     let target = Some("x86_64-unknown-linux-gnu");
 
     let deb = tmp.path().join("MyApp.deb");
-    create_linux_deb(&app_dir, &deb, &flags, target, None).unwrap();
+    create_linux_deb(&app_dir, &deb, &flags, target, None, &BTreeSet::new())
+      .unwrap();
     let bytes = std::fs::read(&deb).unwrap();
     let mut data_tar_gz = Vec::new();
     let mut pos = 8;
@@ -9053,7 +9601,16 @@ mod tests {
       .collect();
 
     let rpm_path = tmp.path().join("MyApp.rpm");
-    create_linux_rpm(&app_dir, &rpm_path, &flags, target, None, None).unwrap();
+    create_linux_rpm(
+      &app_dir,
+      &rpm_path,
+      &flags,
+      target,
+      None,
+      None,
+      &BTreeSet::new(),
+    )
+    .unwrap();
     let bytes = std::fs::read(&rpm_path).unwrap();
     let rpm_paths: Vec<String> = rpm::Package::parse(&mut &bytes[..])
       .unwrap()
@@ -9065,8 +9622,15 @@ mod tests {
       .collect();
 
     let appimage_path = tmp.path().join("MyApp.AppImage");
-    create_linux_appimage(&app_dir, &appimage_path, None, target, None)
-      .unwrap();
+    create_linux_appimage(
+      &app_dir,
+      &appimage_path,
+      None,
+      target,
+      None,
+      &BTreeSet::new(),
+    )
+    .unwrap();
     let runtime_offset =
       appimage_runtime_for_target(target).unwrap().len() as u64;
     let appimage =
@@ -9120,6 +9684,7 @@ mod tests {
       Some("aarch64-unknown-linux-gnu"),
       Some("2.3.4-beta.1"),
       Some("Apache-2.0"),
+      &BTreeSet::new(),
     )
     .unwrap();
     let bytes = std::fs::read(&rpm_path).unwrap();
@@ -9486,6 +10051,39 @@ mod tests {
       .read_to_end(&mut content)
       .unwrap();
     assert_eq!(content, b"MZfake-dll");
+  }
+
+  #[test]
+  fn msi_bundles_resources_and_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = fake_windows_app_dir(tmp.path(), "MyApp");
+    stage_test_bundle_files(&app_dir, "MyApp.exe", "ffmpeg.exe");
+    let msi_path = tmp.path().join("MyApp.msi");
+    create_windows_msi(
+      &app_dir,
+      &msi_path,
+      &empty_desktop_flags(),
+      Some("x86_64-pc-windows-msvc"),
+      None,
+    )
+    .unwrap();
+
+    let mut package = msi::open(&msi_path).unwrap();
+    let files: Vec<String> = package
+      .select_rows(msi::Select::table("File"))
+      .unwrap()
+      .map(|r| r["FileName"].as_str().unwrap().to_string())
+      .collect();
+    assert!(files.iter().any(|f| f.ends_with("ffmpeg.exe")), "{files:?}");
+    assert!(files.iter().any(|f| f.ends_with("a.txt")), "{files:?}");
+    let dirs: Vec<String> = package
+      .select_rows(msi::Select::table("Directory"))
+      .unwrap()
+      .map(|r| r["DefaultDir"].as_str().unwrap().to_string())
+      .collect();
+    for dir in ["resources", "data"] {
+      assert!(dirs.iter().any(|d| d.ends_with(dir)), "{dirs:?}");
+    }
   }
 
   /// Build `MyApp.msi` at `version` from a fake app dir and open it.
@@ -10366,6 +10964,7 @@ mod tests {
       Some("AI Usage"),
       target,
       Some("sh.ende.desktop.aiuse"),
+      &BTreeSet::new(),
     )
     .unwrap();
 
@@ -10409,6 +11008,7 @@ mod tests {
       &flags,
       Some("x86_64-unknown-linux-gnu"),
       None,
+      &BTreeSet::new(),
     )
     .unwrap();
 

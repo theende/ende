@@ -17,6 +17,18 @@
       "output": "missing_sidecar.out",
       "exitCode": 1
     },
+    // A sidecar must be a native executable for each target it's built for.
+    // bin/ has tool for macOS, and a script in its place for x86_64 Linux.
+    "script_sidecar": {
+      "args": "desktop --config script_sidecar.json --target x86_64-unknown-linux-gnu main.ts",
+      "output": "script_sidecar.out",
+      "exitCode": 1
+    },
+    "all_targets_script_sidecar": {
+      "args": "desktop --config script_sidecar.json --all-targets main.ts",
+      "output": "script_sidecar.out",
+      "exitCode": 1
+    },
     "bad_destination": {
       "args": "desktop --config bad_destination.json main.ts",
       "output": "bad_destination.out",
