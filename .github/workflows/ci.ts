@@ -15,6 +15,9 @@ import {
   step,
 } from "../../tools/gagen/mod.ts";
 import {
+  cacheVersion,
+  cargoHomeCacheKeyPrefix,
+  cargoHomeCachePaths,
   cloneStdSubmoduleStep,
   cloneSubmodule,
   getOsSpecificSteps,
@@ -24,11 +27,6 @@ import {
   installRustStep,
   sysRootConfig,
 } from "./common.ts";
-
-// Bump this number when you want to purge the cache.
-// Note: the tools/release/01_bump_crate_versions.ts script will update this version
-// automatically via regex, so ensure that this line maintains this format.
-const cacheVersion = 134;
 
 // Lean CI. While `fullMatrix` is false, CI only runs on pushes to and PRs
 // against `primary` (plus the weekly schedule and manual dispatch), and only
@@ -276,16 +274,8 @@ function createCargoCacheHomeStep(m: {
 }) {
   const steps = createRestoreAndSaveCacheSteps({
     name: "cargo home",
-    path: [
-      "~/.cargo/.crates.toml",
-      "~/.cargo/.crates2.json",
-      "~/.cargo/bin",
-      "~/.cargo/registry/index",
-      "~/.cargo/registry/cache",
-      "~/.cargo/git/db",
-    ],
-    cacheKeyPrefix:
-      `${cacheVersion}-cargo-home-${m.os}-${m.arch}-${m.cachePrefix}`,
+    path: cargoHomeCachePaths,
+    cacheKeyPrefix: cargoHomeCacheKeyPrefix(m.os, m.arch, m.cachePrefix),
   });
 
   return {
@@ -395,37 +385,57 @@ const endeCoreChangesCheckStep = step({
   outputs: ["skip_ende_core_test"] as const,
 });
 
-// Detects PRs that only touch the `doc/` directory. Such PRs run the `lint`
-// job alone (markdown is still formatted/linted) and skip the build, test,
-// bench and ende_core jobs. The base SHA is already fetched by the ende_core
-// changes step above.
-const docsOnlyChangesCheckStep = step({
-  id: "docs_only_changes",
+// Detects changes that only touch the `doc/` directory (docs_only) or only
+// re-pin CI's Ende in tools/ende_version.lock (lock_only, the PR post_publish
+// opens after a release). Such changes run the `lint` job alone (markdown is
+// still formatted/linted, and lint runs the pinned Ende) and skip the build,
+// test, bench, ende_core and Windows test jobs. A PR compares with its base,
+// which the ende_core changes step above already fetched. A push to `primary`
+// compares with the commit it replaced (`github.event.before`); a force push
+// skips this step, and a `before` that can't be fetched or read makes the
+// script answer false, so both run the full CI.
+const isPushToPrimary = conditions.isEvent("push").and(isMainBranch);
+const pushBeforeSha = "${{ github.event.before }}";
+const skippableChangesCheckStep = step({
+  id: "skippable_changes",
+  if: isPr.or(
+    isPushToPrimary.and(expr("github.event.forced").notEquals(true)),
+  ),
   run: [
-    `ende run -A tools/check_docs_only_changes.js \${{ github.event.pull_request.base.sha }}`,
+    `if [ "\${{ github.event_name }}" = push ]; then`,
+    `  git fetch --depth=1 origin ${pushBeforeSha} || echo "Could not fetch ${pushBeforeSha}"`,
+    `  base=${pushBeforeSha}`,
+    "else",
+    "  base=${{ github.event.pull_request.base.sha }}",
+    "fi",
+    'ende run -A tools/check_skippable_changes.js "$base"',
   ],
-  outputs: ["docs_only"] as const,
+  outputs: ["docs_only", "lock_only"] as const,
 });
 
 const preBuildJob = job("pre_build", {
   name: "pre-build",
   runsOn: "ubuntu-latest",
-  steps: step.if(isPr)(
-    cloneRepoStep,
-    installEndeStep,
-    step.if(conditions.isDraftPr())(preBuildCheckStep),
-    endeCoreChangesCheckStep,
-    docsOnlyChangesCheckStep,
+  steps: step(
+    step.if(isPr.or(isPushToPrimary))(cloneRepoStep, installEndeStep),
+    step.if(isPr)(
+      step.if(conditions.isDraftPr())(preBuildCheckStep),
+      endeCoreChangesCheckStep,
+    ),
+    skippableChangesCheckStep,
   ),
   outputs: {
     skip_build: preBuildCheckStep.outputs.skip_build,
     skip_ende_core_test: endeCoreChangesCheckStep.outputs.skip_ende_core_test,
-    docs_only: docsOnlyChangesCheckStep.outputs.docs_only,
+    docs_only: skippableChangesCheckStep.outputs.docs_only,
+    lock_only: skippableChangesCheckStep.outputs.lock_only,
   },
 });
 
-// Jobs that compile or test code should not run when a PR only edits docs.
-const notDocsOnly = preBuildJob.outputs.docs_only.notEquals("true");
+// Jobs that compile or test code should not run when a change only edits
+// docs or only re-pins CI's Ende.
+const notDocsOrLockOnly = preBuildJob.outputs.docs_only.notEquals("true")
+  .and(preBuildJob.outputs.lock_only.notEquals("true"));
 
 // === build job ===
 
@@ -624,7 +634,9 @@ const buildJobs = buildItems.map((rawBuildItem) => {
     {
       name: jobNameForJob("build"),
       needs: [preBuildJob],
-      if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOnly)
+      if: preBuildJob.outputs.skip_build.notEquals("true").and(
+        notDocsOrLockOnly,
+      )
         .and(runOnThisEvent),
       runsOn: buildItem.runner,
       timeoutMinutes: 240,
@@ -1091,7 +1103,9 @@ const buildJobs = buildItems.map((rawBuildItem) => {
     additionalJobs.push(job(jobIdForJob("build-libs"), {
       name: jobNameForJob("build libs"),
       needs: [preBuildJob],
-      if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOnly),
+      if: preBuildJob.outputs.skip_build.notEquals("true").and(
+        notDocsOrLockOnly,
+      ),
       runsOn: buildItem.runner,
       timeoutMinutes: 30,
       steps: step.if(isNotTag.and(buildItem.skip.not()))(
@@ -1207,7 +1221,7 @@ const benchJob = job(
   {
     name: `bench release ${benchProfile.os}-${benchProfile.arch}`,
     needs: [preBuildJob],
-    if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOnly),
+    if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOrLockOnly),
     runsOn: benchProfile.runner,
     timeoutMinutes: 240,
     defaults: {
@@ -1396,7 +1410,7 @@ const windowsTestJob = job("windows-tests", {
   name:
     `windows tests ${windowsTestProfile.profile} ${windowsTestProfile.os}-${windowsTestProfile.arch}`,
   needs: [preBuildJob],
-  if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOnly)
+  if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOrLockOnly)
     .and(isPr.not()),
   runsOn: windowsTestProfile.runner,
   // The weekly run builds cold.
@@ -1499,7 +1513,7 @@ const endeCoreTestJob = job("ende-core-test", {
   needs: [preBuildJob],
   if: preBuildJob.outputs.skip_build.notEquals("true")
     .and(preBuildJob.outputs.skip_ende_core_test.notEquals("true"))
-    .and(notDocsOnly),
+    .and(notDocsOrLockOnly),
   runsOn: endeCoreTestProfile.runner,
   timeoutMinutes: 60,
   defaults: {
@@ -1580,7 +1594,7 @@ const miriNightlyToolchain = "nightly-2025-11-12";
 const endeCoreMiriJob = job("ende-core-miri", {
   name: "ende_core miri linux-x86_64",
   needs: [preBuildJob],
-  if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOnly),
+  if: preBuildJob.outputs.skip_build.notEquals("true").and(notDocsOrLockOnly),
   runsOn: Runners.linuxX86.runner,
   timeoutMinutes: 60,
   defaults: {
@@ -1637,7 +1651,8 @@ const ciStatusJob = job("ci-status", {
   steps: step({
     name: "Ensure CI success",
     run: [
-      // skipped jobs (e.g. macOS on push/PR in lean CI) are not failures
+      // skipped jobs (e.g. macOS on push/PR in lean CI, or all but lint on a
+      // docs- or lock-only change) are not failures
       "if [[ \"${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}\" == \"true\" ]]; then",
       "  echo 'CI failed'",
       "  exit 1",

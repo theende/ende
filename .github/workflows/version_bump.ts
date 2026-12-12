@@ -15,11 +15,6 @@ const workflow = createWorkflow({
     name: "version bump",
     runsOn: "ubuntu-24.04",
     timeoutMinutes: 90,
-    env: {
-      CARGO_TERM_COLOR: "always",
-      RUST_BACKTRACE: "full",
-      RUSTC_FORCE_INCREMENTAL: 1,
-    },
     steps: [
       step({
         name: "Configure git",
@@ -33,9 +28,12 @@ const workflow = createWorkflow({
         uses: "actions/checkout@v6",
         with: {
           token: "${{ secrets.ENDE_RELEASE_PAT }}",
-          submodules: "recursive",
+          // Nothing here reads a submodule: the formatter skips them all.
+          submodules: false,
         },
       }),
+      // Nothing is built, but the formatter that tidies Releases.md runs
+      // rustfmt over the whole tree.
       step({ uses: "dsherret/rust-toolchain-file@v1" }),
       installEndeStep,
       step({

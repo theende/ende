@@ -5,8 +5,33 @@ import {
   type Condition,
   type ConfigValue,
   expr,
+  type ExpressionValue,
   step,
 } from "../../tools/gagen/mod.ts";
+
+// Part of every ci.ts cache key. Bump this number when you want to purge the
+// caches.
+export const cacheVersion = 134;
+
+// The cargo home cache (registry, git checkouts, installed binaries). ci.ts's
+// build jobs save it on `primary` with the key prefix below and `build-main`;
+// release.ts restores that one read-only. Saving and restoring must list the
+// same paths, or the restore misses (actions/cache#1444).
+export const cargoHomeCachePaths = [
+  "~/.cargo/.crates.toml",
+  "~/.cargo/.crates2.json",
+  "~/.cargo/bin",
+  "~/.cargo/registry/index",
+  "~/.cargo/registry/cache",
+  "~/.cargo/git/db",
+];
+export function cargoHomeCacheKeyPrefix(
+  os: ExpressionValue | string,
+  arch: ExpressionValue | string,
+  cachePrefix: string,
+) {
+  return `${cacheVersion}-cargo-home-${os}-${arch}-${cachePrefix}`;
+}
 
 // Note that you may need to add more version to the `apt-get remove` line below if you change this
 const llvmVersion = 22;

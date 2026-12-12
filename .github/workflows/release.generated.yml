@@ -104,6 +104,18 @@ jobs:
         env:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: echo $GITHUB_WORKSPACE/third_party/prebuilt/mac >> $GITHUB_PATH
+      - name: Restore CI's cargo home cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |-
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: never_saved
+          restore-keys: '134-cargo-home-${{ matrix.os }}-${{ matrix.arch }}-build-main-'
       - name: Install Ende
         if: matrix.os == 'macos' && matrix.arch == 'aarch64'
         shell: bash
@@ -387,6 +399,18 @@ jobs:
         env:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: echo $GITHUB_WORKSPACE/third_party/prebuilt/mac >> $GITHUB_PATH
+      - name: Restore CI's cargo home cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |-
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: never_saved
+          restore-keys: '134-cargo-home-${{ matrix.os }}-${{ matrix.arch }}-build-main-'
       - name: Download runtime archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -865,6 +889,7 @@ jobs:
             exit 1
           fi
 
+# gagen:pin actions/cache/restore@v5 = caa296126883cff596d87d8935842f9db880ef25
 # gagen:pin actions/checkout@v6 = d23441a48e516b6c34aea4fa41551a30e30af803
 # gagen:pin actions/download-artifact@v7 = 37930b1c2abaa49bbe596cd826c3c89aef350131
 # gagen:pin actions/setup-python@v6 = ece7cb06caefa5fff74198d8649806c4678c61a1

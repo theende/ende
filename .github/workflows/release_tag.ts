@@ -17,10 +17,10 @@ const workflow = createWorkflow({
     name: "create release tag",
     runsOn: "ubuntu-24.04",
     timeoutMinutes: 90,
-    env: {
-      CARGO_TERM_COLOR: "always",
-      RUST_BACKTRACE: "full",
-      RUSTC_FORCE_INCREMENTAL: 1,
+    // For the CI check below, which reads check runs with the default token.
+    permissions: {
+      checks: "read",
+      contents: "read",
     },
     steps: [
       step({
@@ -36,11 +36,20 @@ const workflow = createWorkflow({
         with: {
           "fetch-depth": 0,
           token: "${{ secrets.ENDE_RELEASE_PAT }}",
-          submodules: "recursive",
+          // Tagging is git and GitHub API work only: no submodules, no Rust.
+          submodules: false,
         },
       }),
-      step({ uses: "dsherret/rust-toolchain-file@v1" }),
       installEndeStep,
+      step({
+        // Refuses to tag a commit that CI hasn't passed on.
+        name: "Check CI passed on the release commit",
+        env: {
+          GITHUB_TOKEN: "${{ github.token }}",
+        },
+        run:
+          'ende run --allow-env=GITHUB_TOKEN,GITHUB_REPOSITORY --allow-net=api.github.com tools/release/check_ci_status.ts "$(git rev-parse HEAD)"',
+      }),
       step({
         name: "Create release tag and check forward commit to primary",
         env: {

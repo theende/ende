@@ -38,14 +38,19 @@ should land until the release is finished.**
 
 - [ ] Go to the "release_tag" workflow in the repo's actions:
       https://github.com/theende/ende/actions/workflows/release_tag.generated.yml
+  1. Wait for CI on that branch to pass on the merged version bump commit.
   1. Run it on the same branch that you used before and wait for it to complete.
-     It creates and pushes the `v$VERSION` tag.
+     It creates and pushes the `v$VERSION` tag, but only if `ci status` passed
+     on the commit it tags.
 
   <details>
      <summary>Failure Steps</summary>
 
-  1. The workflow is restartable. Try restarting it.
-  2. If that doesn't work, check out the release commit and manually create and
+  1. "Check CI passed on the release commit" failed: CI hasn't run, hasn't
+     finished or didn't pass on the branch's tip. Wait for it, or fix and re-run
+     it, then restart this workflow.
+  2. The workflow is restartable. Try restarting it.
+  3. If that doesn't work, check out the release commit and manually create and
      push the `v$VERSION` tag. Push it with your own credentials: a tag pushed
      with the workflow's default token does not start other workflows.
   </details>

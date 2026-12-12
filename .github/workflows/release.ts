@@ -15,6 +15,8 @@ import {
   step,
 } from "../../tools/gagen/mod.ts";
 import {
+  cargoHomeCacheKeyPrefix,
+  cargoHomeCachePaths,
   cloneStdSubmoduleStep,
   dlEndeShEnabled,
   dlS3Env,
@@ -139,6 +141,23 @@ const setupSteps = [
   }),
   cloneStdSubmoduleStep,
   setupPrebuiltMacStep,
+  step({
+    // CI's cargo home (crate registry and git checkouts), so the build jobs
+    // don't download every crate again. Restore only: a release saves no
+    // cache. A tag run can read caches saved on the default branch; with no
+    // CI cache for the target (lean CI builds no linux-aarch64), cargo
+    // downloads as before. target/ is not restored: CI builds no release
+    // profile to share.
+    name: "Restore CI's cargo home cache",
+    uses: "actions/cache/restore@v5",
+    with: {
+      path: cargoHomeCachePaths.join("\n"),
+      key: "never_saved",
+      "restore-keys": `${
+        cargoHomeCacheKeyPrefix(matrix.os, matrix.arch, "build-main")
+      }-`,
+    },
+  }),
 ];
 
 const sysrootStep = step({

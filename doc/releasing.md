@@ -11,7 +11,7 @@ workflows need. The per-release checklist is generated from
 | ---- | ------------------------ | --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | 1    | `start_release`          | manual                      | a gist with the release checklist                                                                                           |
 | 2    | `version_bump`           | manual                      | a PR setting `cli/lib/version.txt` to today's ChronVer; merge it                                                            |
-| 3    | `release_tag`            | manual                      | pushes the `v<version>` tag (with `ENDE_RELEASE_PAT`, so the push starts step 4)                                            |
+| 3    | `release_tag`            | manual                      | once CI passed on the commit, pushes the `v<version>` tag (with `ENDE_RELEASE_PAT`, so the push starts step 4)              |
 | 4    | `release` (`release.ts`) | the `v*` tag push           | builds every target and creates a **draft** GitHub release with all assets; uploads the archives to dl.ende.sh (if enabled) |
 | 5    | none                     | manual                      | review the draft's notes and assets, then **publish** it                                                                    |
 | 6    | `post_publish`           | the release being published | updates `dl.ende.sh/release-latest.txt` and opens a PR pinning CI's tooling Ende to the release (if enabled)                |
@@ -20,6 +20,14 @@ workflows need. The per-release checklist is generated from
 The tag must point at a commit whose `cli/lib/version.txt` holds the same
 version (`v` + the version); the `release` workflow's first job checks this and
 stops otherwise.
+
+`release_tag` tags the tip of the branch it runs on, and only if CI passed
+there: `tools/release/check_ci_status.ts` reads the commit's `ci status` check
+runs (ci.ts's aggregate job) with the workflow's token and refuses when there is
+none, when one hasn't finished, or when the latest didn't succeed. After merging
+the version bump PR, wait for CI on `primary` before running it. CI only runs on
+its own for pushes to `primary` and PRs against it, so before tagging from
+another branch (a patch release), run the `ci` workflow by hand on that branch.
 
 ## What users see when
 
@@ -46,7 +54,10 @@ from dl.ende.sh, checks it against both the GitHub release's
 `ende_lock_v<version>` branch that changes only the lock's version and hashes.
 It opens the PR with `ENDE_RELEASE_PAT`, since a PR opened with the default
 `GITHUB_TOKEN` wouldn't start CI. The PR's CI run installs the new Ende, so it
-tests the release on CI's tooling: merge the PR once its CI is green.
+tests the release on CI's tooling: merge the PR once its CI is green. Since only
+the lock changes, CI runs `pre-build` and `lint` alone on the PR and on its
+merge, and skips the build and test jobs (see
+[Lock-only changes](./ci.md#lock-only-changes)).
 
 If a check fails, the step writes nothing and fails the `post_publish` run; the
 version files and the CDN purge before it are already done. If the step failed,
@@ -66,10 +77,10 @@ with every workflow; see [`ci.md`](./ci.md)). Jobs:
 1. **verify** — runs `tools/release/verify_release_tag.ts`.
 2. **build_runtime** — one job per target (`aarch64-apple-darwin`,
    `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-   `x86_64-pc-windows-msvc`), with no shared cache. It builds `endert` and the
-   desktop runtime (`endert_desktop`, i.e. libendert), strips them and packages
-   them with `tools/release/package_release.sh runtime`. These zips are the
-   exact bytes that ship.
+   `x86_64-pc-windows-msvc`), with no shared build cache. It builds `endert` and
+   the desktop runtime (`endert_desktop`, i.e. libendert), strips them and
+   packages them with `tools/release/package_release.sh runtime`. These zips are
+   the exact bytes that ship.
 3. **runtime_sums** — checks each runtime zip against its `.sha256sum` and
    writes `runtime_sums.txt`: `# version: v<version>`, then `<sha256>  <zip>`
    for the 8 runtime zips.
@@ -101,6 +112,13 @@ Both build phases run `cargo build -p ende -p endert` with the same features and
 differ only in `--bin`, so Cargo resolves the same features for the crates the
 two binaries share as when one command built both. Building `endert` with
 `-p endert` alone would change them.
+
+Both build phases restore, read-only, the cargo home cache (crate registry and
+git checkouts) that `ci.ts`'s `build` jobs save on `primary`, so they don't
+download every crate again; a tag run can read the default branch's caches. Lean
+CI saves none for `aarch64-unknown-linux-gnu`, so that target downloads as
+before. They restore no `target/` cache (CI builds no release profile) and save
+no cache.
 
 Both build phases also install upstream Deno, pinned in
 `installMinifierDenoStep` (`.github/workflows/common.ts`). The builds set

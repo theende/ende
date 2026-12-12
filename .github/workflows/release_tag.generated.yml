@@ -10,11 +10,10 @@ jobs:
   build:
     name: create release tag
     runs-on: ubuntu-24.04
+    permissions:
+      checks: read
+      contents: read
     timeout-minutes: 90
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: full
-      RUSTC_FORCE_INCREMENTAL: 1
     steps:
       - name: Configure git
         run: |-
@@ -25,8 +24,7 @@ jobs:
         with:
           fetch-depth: 0
           token: '${{ secrets.ENDE_RELEASE_PAT }}'
-          submodules: recursive
-      - uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621
+          submodules: false
       - name: Install Ende
         shell: bash
         run: |-
@@ -41,6 +39,10 @@ jobs:
           "$dir/ende" --version
           if command -v cygpath > /dev/null; then dir="$(cygpath -w "$dir")"; fi
           echo "$dir" >> "$GITHUB_PATH"
+      - name: Check CI passed on the release commit
+        env:
+          GITHUB_TOKEN: '${{ github.token }}'
+        run: 'ende run --allow-env=GITHUB_TOKEN,GITHUB_REPOSITORY --allow-net=api.github.com tools/release/check_ci_status.ts "$(git rev-parse HEAD)"'
       - name: Create release tag and check forward commit to primary
         env:
           GITHUB_TOKEN: '${{ secrets.ENDE_RELEASE_PAT }}'
@@ -51,4 +53,3 @@ jobs:
           ende run -A --lock=tools/deno.lock.json ./tools/release/04_post_publish.ts
 
 # gagen:pin actions/checkout@v6 = d23441a48e516b6c34aea4fa41551a30e30af803
-# gagen:pin dsherret/rust-toolchain-file@v1 = 3551321aa44dd44a0393eb3b6bdfbc5d25ecf621

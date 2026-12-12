@@ -19,15 +19,12 @@ const workspace = EndeWorkspace.load();
 const repo = workspace.repo;
 const originalVersion = readProductVersion();
 
-await bumpCiCacheVersion();
-
 await repo.gitFetchTags("origin");
 const tags = await repo.getGitTags();
 const newVersion = nextReleaseVersion(new Date(), tags);
 $.logStep(`Setting the Ende version to ${newVersion}...`);
 writeProductVersion(newVersion);
-
-await assertEndeBinaryVersion(newVersion);
+assertProductVersion(newVersion);
 
 // try to update the Releases.md markdown text
 try {
@@ -66,34 +63,14 @@ async function getGitLog() {
   );
 }
 
-async function bumpCiCacheVersion() {
-  const generateScript = workspace.repo.folderPath.join(
-    ".github/workflows/ci.ts",
-  );
-  const fileText = generateScript.readTextSync();
-  const cacheVersionRegex = /const cacheVersion = ([0-9]+);/;
-  const version = fileText.match(cacheVersionRegex)?.[1];
-  if (version == null) {
-    throw new Error("Could not find cache version in text.");
-  }
-  const toVersion = parseInt(version, 10) + 1;
-  $.logStep(`Bumping cache version from ${version} to ${toVersion}...`);
-  const newText = fileText.replace(
-    cacheVersionRegex,
-    `const cacheVersion = ${toVersion};`,
-  );
-  generateScript.writeTextSync(newText);
-
-  // run the script, with the flags in its shebang
-  await $`${Deno.execPath()} run --check --allow-write=. --allow-read=. --lock=./tools/deno.lock.json ${generateScript}`;
-}
-
-async function assertEndeBinaryVersion(expectedVersion: string) {
-  $.logStep("Verifying Ende binary version.");
-  const text = (await $`cargo run -p ende -- -v`.text()).replace("ende ", "");
-  $.logLight("Version:", text);
-  if (text.trim() !== expectedVersion) {
-    $.logError("Error: Expected", expectedVersion, "but found", text);
+// cli/lib/build.rs embeds version.txt as the binary's version, so this reads
+// the file back instead of building Ende to ask it. The release workflow's
+// smoke test checks the built binary's version against the tag.
+function assertProductVersion(expectedVersion: string) {
+  $.logStep("Verifying cli/lib/version.txt.");
+  const version = readProductVersion();
+  if (version !== expectedVersion) {
+    $.logError("Error: Expected", expectedVersion, "but found", version);
     Deno.exit(1);
   }
 }

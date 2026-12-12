@@ -78,7 +78,7 @@ Developer and CI scripts, all run with (upstream) Deno:
 
 - `tools/format.js` — format the whole tree (dprint plus extras).
 - `tools/lint.js` — lint Rust and JS/TS; pass `--js` for JS/TS only.
-- `tools/check_ende_core_changes.js`, `tools/check_docs_only_changes.js` — CI
+- `tools/check_ende_core_changes.js`, `tools/check_skippable_changes.js` — CI
   helpers that decide which jobs to run based on the changed files.
 - `tools/release/` — release automation.
 

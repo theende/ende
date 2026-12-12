@@ -109,22 +109,34 @@ file from the list.
 
 ## How `pre-build` gates the rest
 
-`pre-build` runs a few cheap checks on PRs and publishes their results as
-outputs that downstream jobs read in their `if:` conditions:
+`pre-build` runs a few cheap checks on PRs and on pushes to `primary`, and
+publishes their results as outputs that downstream jobs read in their `if:`
+conditions:
 
 - `skip_build` — set when a draft PR has not opted into CI. When true, the
   build, test, lint, bench and `ende_core` jobs are all skipped.
 - `skip_ende_core_test` — set when no `ende_core`-related files changed, so the
   `ende_core` crate tests can be skipped (`tools/check_ende_core_changes.js`).
-- `docs_only` — set when the PR only touches the `doc/` directory
-  (`tools/check_docs_only_changes.js`).
+  PRs only.
+- `docs_only` — set when the change only touches the `doc/` directory
+  (`tools/check_skippable_changes.js`).
+- `lock_only` — set when the only changed file is `tools/ende_version.lock`
+  (same script). See [Lock-only changes](#lock-only-changes).
 
 Each gated job's `if:` combines the relevant outputs, for example:
 
 ```
 needs.pre_build.outputs.skip_build != 'true' &&
-  needs.pre_build.outputs.docs_only != 'true'
+  needs.pre_build.outputs.docs_only != 'true' &&
+  needs.pre_build.outputs.lock_only != 'true'
 ```
+
+`docs_only` and `lock_only` compare a PR with its base, and a push to `primary`
+with the commit it replaced (`github.event.before`). A force push, a push with
+no previous commit, or a `before` commit that can't be fetched leaves both
+false, so the full CI runs. On the weekly and manual runs they are always empty.
+`pre-build` is among `ci status`'s dependencies, so if it fails (for example
+because the pinned Ende can't be installed) `ci status` fails too.
 
 ## Skipping docs-only changes
 
@@ -154,8 +166,27 @@ workflow, also named `ci`, with a `ci status` job that runs on the inverse paths
 and just succeeds.
 
 The older `docs_only` output of `pre-build` still exists. With the path filter
-in place it only matters for a PR whose changes are all under `doc/` but not all
-Markdown, which runs `lint` alone.
+in place it only matters for a change whose files are all under `doc/` but not
+all Markdown, which runs `lint` alone.
+
+## Lock-only changes
+
+After each release, `post_publish` opens a PR that only changes
+`tools/ende_version.lock`, pinning the Ende that CI's tooling installs (see
+[`releasing.md`](./releasing.md#after-a-release)). Of the jobs that run on PRs
+and pushes in lean CI, only `pre-build` and `lint` run that Ende; `build`,
+`test`, `build libs`, `wpt` and `windows tests` build and test the Ende in the
+tree. So when `lock_only` is set, those jobs (and, with the full matrix, `bench`
+and the `ende_core` jobs) are skipped, on the PR and on its merge push to
+`primary`, while `pre-build` (which installs the new Ende), `lint` and
+`ci status` run. `ci status` still reports success, so the commit gets a green
+status. That is why this is not a path filter: the workflow has to start for
+`ci status` to report.
+
+The macOS jobs and `bench` also install the pinned Ende, to fetch `ld64.lld` and
+the benchmark tools. In lean CI they never run on a PR or push, and the next
+weekly run exercises the new pin on macOS; with the full matrix, a lock-only
+change skips them too.
 
 ## Caches
 
@@ -178,8 +209,13 @@ builds incrementally. The `Apply and update mtime cache` step
 (`.github/mtime_cache`) keeps restored artifacts valid by restoring source file
 modification times. Incremental builds accumulate stale artifacts, so the weekly
 scheduled run builds **cold** (the saving jobs skip the restore) and saves a
-fresh cache, which later runs then pick up. To throw all caches away, bump
-`cacheVersion` at the top of `ci.ts`.
+fresh cache, which later runs then pick up. Releases don't purge anything. To
+throw all caches away by hand, bump `cacheVersion` in
+`.github/workflows/common.ts` and regenerate.
+
+The release workflow (`release.ts`) restores the `build` jobs' cargo home cache
+read-only, so its builds don't download every crate again (see
+[`releasing.md`](./releasing.md#the-release-workflow)). It saves no cache.
 
 ## Test sharding
 

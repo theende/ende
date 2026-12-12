@@ -42,21 +42,22 @@ jobs:
     outputs:
       skip_build: '${{ steps.check.outputs.skip_build }}'
       skip_ende_core_test: '${{ steps.ende_core_changes.outputs.skip_ende_core_test }}'
-      docs_only: '${{ steps.docs_only_changes.outputs.docs_only }}'
+      docs_only: '${{ steps.skippable_changes.outputs.docs_only }}'
+      lock_only: '${{ steps.skippable_changes.outputs.lock_only }}'
     steps:
       - name: Configure git
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/primary')
         run: |-
           git config --global core.symlinks true
           git config --global fetch.parallel 32
       - name: Clone repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/primary')
         with:
           fetch-depth: 5
           submodules: false
       - name: Install Ende
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/primary')
         shell: bash
         run: |-
           case "${RUNNER_OS}-${RUNNER_ARCH}" in
@@ -81,14 +82,21 @@ jobs:
         run: |-
           git fetch --depth=1 origin ${{ github.event.pull_request.base.sha }}
           ende run -A tools/check_ende_core_changes.js ${{ github.event.pull_request.base.sha }}
-      - id: docs_only_changes
-        if: github.event_name == 'pull_request'
-        run: 'ende run -A tools/check_docs_only_changes.js ${{ github.event.pull_request.base.sha }}'
+      - id: skippable_changes
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/primary' && github.event.forced != true)
+        run: |-
+          if [ "${{ github.event_name }}" = push ]; then
+            git fetch --depth=1 origin ${{ github.event.before }} || echo "Could not fetch ${{ github.event.before }}"
+            base=${{ github.event.before }}
+          else
+            base=${{ github.event.pull_request.base.sha }}
+          fi
+          ende run -A tools/check_skippable_changes.js "$base"
   build-debug-macos-aarch64:
     name: build debug macos-aarch64
     needs:
       - pre_build
-    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && needs.pre_build.outputs.lock_only != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: macos-15
     timeout-minutes: 240
     defaults:
@@ -601,7 +609,7 @@ jobs:
     name: build debug linux-x86_64
     needs:
       - pre_build
-    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true'
+    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && needs.pre_build.outputs.lock_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     defaults:
@@ -1134,7 +1142,7 @@ jobs:
     name: build libs debug linux-x86_64
     needs:
       - pre_build
-    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true'
+    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && needs.pre_build.outputs.lock_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1431,7 +1439,7 @@ jobs:
     name: windows tests debug windows-x86_64
     needs:
       - pre_build
-    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && github.event_name != 'pull_request'
+    if: needs.pre_build.outputs.skip_build != 'true' && needs.pre_build.outputs.docs_only != 'true' && needs.pre_build.outputs.lock_only != 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 120
     defaults:
