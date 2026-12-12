@@ -958,6 +958,7 @@ struct SerializedDesktopResourceCopy {
 struct SerializedDesktopSidecarConfig {
   pub path: String,
   pub targets: Option<BTreeMap<String, String>>,
+  pub entitlements: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1348,6 +1349,9 @@ impl SerializedDesktopConfig {
                 .into_iter()
                 .map(|(target, path)| (target, config_dir.join(path)))
                 .collect(),
+              entitlements: sidecar
+                .entitlements
+                .map(|path| config_dir.join(path)),
             };
             (name, sidecar)
           })
@@ -1457,6 +1461,8 @@ pub struct DesktopSidecarConfig {
   pub path: PathBuf,
   /// `targets`: per-target-triple files that override `path`, absolute.
   pub targets: BTreeMap<String, PathBuf>,
+  /// `entitlements`: a plist the sidecar is signed with on macOS, absolute.
+  pub entitlements: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -4219,7 +4225,8 @@ mod tests {
           "sidecars": {
             "ffmpeg": {
               "path": "bin/ffmpeg",
-              "targets": { "x86_64-pc-windows-msvc": "vendor/ffmpeg.exe" }
+              "targets": { "x86_64-pc-windows-msvc": "vendor/ffmpeg.exe" },
+              "entitlements": "ffmpeg.entitlements"
             },
             "helper": { "path": "bin/helper" }
           }
@@ -4257,9 +4264,11 @@ mod tests {
           "x86_64-pc-windows-msvc".to_string(),
           config_dir.join("vendor/ffmpeg.exe"),
         )]),
+        entitlements: Some(config_dir.join("ffmpeg.entitlements")),
       }
     );
     assert_eq!(sidecars["helper"].targets, BTreeMap::new());
+    assert_eq!(sidecars["helper"].entitlements, None);
   }
 
   #[test]
@@ -4309,6 +4318,10 @@ mod tests {
       ),
       (
         r#"{ "sidecars": { "ffmpeg": { "path": "a", "targets": ["b"] } } }"#,
+        r#"invalid "sidecars.ffmpeg""#,
+      ),
+      (
+        r#"{ "sidecars": { "ffmpeg": { "path": "a", "entitlements": true } } }"#,
         r#"invalid "sidecars.ffmpeg""#,
       ),
     ] {
@@ -4416,6 +4429,7 @@ mod tests {
           "ffmpeg": {
             "path": "bin/ffmpeg",
             "targets": { "x86_64-pc-windows-msvc": "vendor/ffmpeg.exe" },
+            "entitlements": "ffmpeg.entitlements",
           },
         },
         "initialWindow": {

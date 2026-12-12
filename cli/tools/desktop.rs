@@ -22,6 +22,7 @@ use crate::args::Flags;
 use crate::factory::CliFactory;
 use crate::http_util::HttpClientProvider;
 use crate::tools::desktop_bundle_files::BundleFiles;
+use crate::tools::desktop_bundle_files::BundleSidecar;
 use crate::tools::desktop_bundle_files::resolve_bundle_files;
 use crate::tools::desktop_bundle_files::stage_dev_bundle_files;
 use crate::tools::desktop_bundle_files::stage_flat_bundle_files;
@@ -1075,7 +1076,7 @@ fn make_self_extracting_macos(
     },
   );
   if let Some(identity) = codesign_identity {
-    codesign_macos_bundle(bundle_path, identity)?;
+    codesign_macos_bundle(bundle_path, identity, &[])?;
   }
 
   log::info!(
@@ -2972,9 +2973,13 @@ fn rewrite_helper_plist_identifier(
 /// and the identity is real, the main bundle and every helper get
 /// [`WEBVIEW_ENTITLEMENTS`] instead: Ende's V8 runs in the main process, and
 /// Chromium's helpers JIT too.
+///
+/// (Ende only.) `sidecars` are the `desktop.sidecars` staged in
+/// `Contents/MacOS`, each signed as its own code; see [`macos_signing_plan`].
 fn codesign_macos_bundle(
   app_bundle: &Path,
   identity: &str,
+  sidecars: &[BundleSidecar],
 ) -> Result<(), AnyError> {
   if !cfg!(target_os = "macos") {
     bail!(
@@ -3010,6 +3015,7 @@ fn codesign_macos_bundle(
     app_bundle,
     &bundle_id,
     jit_entitlements.as_ref().map(|f| f.path()),
+    sidecars,
   );
   for call in plan {
     codesign_one(
@@ -3035,10 +3041,18 @@ struct CodesignCall {
 /// for a real identity (ad-hoc signatures get no Hardened Runtime, so they
 /// need no entitlements). Every helper `.app` and the main bundle get it
 /// unless laufey ships entitlements of its own for them.
+///
+/// (Ende only.) Code the app ships with is signed as its own, before
+/// anything that seals it: each Mach-O under `Contents/Resources` as
+/// `<bundle_id>.<file stem>`, and each of `sidecars` in `Contents/MacOS` as
+/// `<bundle_id>.<name>` with its own entitlements, if any (also ad hoc: they
+/// are the user's, and the sidecar should run the same either way). Neither
+/// gets the JIT entitlements.
 fn macos_signing_plan(
   app_bundle: &Path,
   bundle_id: &str,
   jit_entitlements: Option<&Path>,
+  sidecars: &[BundleSidecar],
 ) -> Vec<CodesignCall> {
   let mut plan = Vec::new();
   // Sign helpers first (inside → outside). The order within helpers
@@ -3078,6 +3092,31 @@ fn macos_signing_plan(
     }
   }
 
+  // (Ende only.) Mach-Os under Contents/Resources, such as a dylib the app
+  // loads with FFI: notarization refuses unsigned code anywhere in the
+  // bundle. An explicit identifier, as codesign would otherwise name an
+  // unbundled file after itself plus a hash.
+  for entry in walkdir::WalkDir::new(app_bundle.join("Contents/Resources"))
+    .sort_by_file_name()
+    .into_iter()
+    .flatten()
+  {
+    if !entry.file_type().is_file() || !is_macho_file(entry.path()) {
+      continue;
+    }
+    let stem = entry
+      .path()
+      .file_stem()
+      .unwrap_or_default()
+      .to_string_lossy();
+    let identifier = format!("{bundle_id}.{stem}");
+    plan.push(CodesignCall {
+      path: entry.into_path(),
+      entitlements: None,
+      identifier: Some(identifier),
+    });
+  }
+
   // Sign the laufey backend binary (the bundle's `CFBundleExecutable`, on
   // every backend) and the runtime dylib next to it with the bundle's id as
   // the signed identifier. This is what UN keys
@@ -3110,10 +3149,18 @@ fn macos_signing_plan(
       if !is_macho_file(&path) {
         continue;
       }
+      // (Ende only.) A sidecar is a program of its own: the app's identifier
+      // would let it pass for the app.
+      let sidecar = sidecars
+        .iter()
+        .find(|s| path.file_name() == Some(s.file_name.as_ref()));
       plan.push(CodesignCall {
+        entitlements: sidecar.and_then(|s| s.entitlements.clone()),
+        identifier: Some(match sidecar {
+          Some(sidecar) => format!("{bundle_id}.{}", sidecar.name),
+          None => bundle_id.to_string(),
+        }),
         path,
-        entitlements: None,
-        identifier: Some(bundle_id.to_string()),
       });
     }
   }
@@ -3210,27 +3257,39 @@ fn read_bundle_identifier(app_bundle: &Path) -> Result<String, AnyError> {
 /// sentinels) before passing them to `codesign(1)`, which would reject
 /// them and abort the signing pass.
 fn is_macho_file(path: &Path) -> bool {
-  let Ok(mut f) = std::fs::File::open(path) else {
-    return false;
-  };
   use std::io::Read;
-  let mut magic = [0u8; 4];
-  if f.read_exact(&mut magic).is_err() {
-    return false;
-  }
-  is_macho_magic(magic)
+  let mut header = Vec::with_capacity(8);
+  std::fs::File::open(path)
+    .and_then(|file| file.take(8).read_to_end(&mut header))
+    .is_ok_and(|_| is_macho_header(&header))
 }
 
-/// Whether a file starting with `magic` is Mach-O: thin 32- or 64-bit, or fat
-/// (universal), either endian.
-pub(crate) fn is_macho_magic(magic: [u8; 4]) -> bool {
-  matches!(
-    u32::from_be_bytes(magic),
-    // FAT_MAGIC / FAT_CIGAM / FAT_MAGIC_64 / FAT_CIGAM_64
-    0xcafebabe | 0xbebafeca | 0xcafebabf | 0xbfbafeca
-      // MH_MAGIC / MH_CIGAM (32-bit) / MH_MAGIC_64 / MH_CIGAM_64
-      | 0xfeedface | 0xcefaedfe | 0xfeedfacf | 0xcffaedfe
-  )
+/// Whether a file starting with `header` (its first 8 bytes, or all of a
+/// shorter file) is Mach-O: thin 32- or 64-bit, or fat (universal), either
+/// endian. Java class files share the fat magic `0xcafebabe`, followed by
+/// their version (45 and up) where a fat header counts its architectures,
+/// so a fat header must count fewer than 20, as file(1) checks.
+pub(crate) fn is_macho_header(header: &[u8]) -> bool {
+  let word = |at: usize| -> Option<[u8; 4]> {
+    header.get(at..at + 4).and_then(|w| w.try_into().ok())
+  };
+  let Some(magic) = word(0) else {
+    return false;
+  };
+  let nfat_arch = word(4);
+  match u32::from_be_bytes(magic) {
+    // MH_MAGIC / MH_CIGAM (32-bit) / MH_MAGIC_64 / MH_CIGAM_64
+    0xfeedface | 0xcefaedfe | 0xfeedfacf | 0xcffaedfe => true,
+    // FAT_MAGIC / FAT_MAGIC_64, then a big-endian count
+    0xcafebabe | 0xcafebabf => {
+      nfat_arch.is_some_and(|n| u32::from_be_bytes(n) < 20)
+    }
+    // FAT_CIGAM / FAT_CIGAM_64: the same, little-endian
+    0xbebafeca | 0xbfbafeca => {
+      nfat_arch.is_some_and(|n| u32::from_le_bytes(n) < 20)
+    }
+    _ => false,
+  }
 }
 
 /// Search for a per-helper entitlements plist that laufey bundled with this
@@ -3277,21 +3336,13 @@ fn codesign_one(
   entitlements: Option<&Path>,
   signing_identifier: Option<&str>,
 ) -> Result<(), AnyError> {
-  let adhoc = identity == "-";
-  let mut cmd = std::process::Command::new("codesign");
-  cmd.arg("--force");
-  if !adhoc {
-    cmd.arg("--timestamp").arg("--options").arg("runtime");
-  }
-  if let Some(ident) = signing_identifier {
-    cmd.arg("--identifier").arg(ident);
-  }
-  cmd.arg("--sign").arg(identity);
-  if let Some(ent) = entitlements {
-    cmd.arg("--entitlements").arg(ent);
-  }
-  cmd.arg(target);
-  let status = cmd
+  let status = std::process::Command::new("codesign")
+    .args(codesign_args(
+      target,
+      identity,
+      entitlements,
+      signing_identifier,
+    ))
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::inherit())
     .status()
@@ -3304,6 +3355,28 @@ fn codesign_one(
     );
   }
   Ok(())
+}
+
+/// The arguments [`codesign_one`] passes to `codesign(1)`.
+fn codesign_args(
+  target: &Path,
+  identity: &str,
+  entitlements: Option<&Path>,
+  signing_identifier: Option<&str>,
+) -> Vec<std::ffi::OsString> {
+  let mut args: Vec<std::ffi::OsString> = vec!["--force".into()];
+  if identity != "-" {
+    args.extend(["--timestamp".into(), "--options".into(), "runtime".into()]);
+  }
+  if let Some(ident) = signing_identifier {
+    args.extend(["--identifier".into(), ident.into()]);
+  }
+  args.extend(["--sign".into(), identity.into()]);
+  if let Some(ent) = entitlements {
+    args.extend(["--entitlements".into(), ent.into()]);
+  }
+  args.push(target.into());
+  args
 }
 
 /// Re-sign the cached laufey.app's binaries so the running binary's
@@ -3890,7 +3963,7 @@ async fn package_macos_app_bundle(
     },
   );
   if let Some(identity) = codesign_identity {
-    codesign_macos_bundle(&app_bundle, identity)?;
+    codesign_macos_bundle(&app_bundle, identity, &bundle_files.sidecars)?;
   }
 
   // Remove the standalone dylib (it's now inside the .app).
@@ -6799,7 +6872,7 @@ mod tests {
     let jit = tmp.path().join("jit.plist");
     std::fs::write(&jit, WEBVIEW_ENTITLEMENTS).unwrap();
 
-    let plan = macos_signing_plan(&app, "com.acme.app", Some(&jit));
+    let plan = macos_signing_plan(&app, "com.acme.app", Some(&jit), &[]);
     for helper in helpers {
       let call = plan
         .iter()
@@ -6821,7 +6894,7 @@ mod tests {
     assert_eq!(last.path, app);
     assert_eq!(last.entitlements.as_deref(), Some(jit.as_path()));
     // Ad-hoc signing has no Hardened Runtime, so no entitlements at all.
-    let adhoc = macos_signing_plan(&app, "com.acme.app", None);
+    let adhoc = macos_signing_plan(&app, "com.acme.app", None, &[]);
     assert!(adhoc.iter().all(|c| c.entitlements.is_none()), "{adhoc:?}");
   }
 
@@ -6848,7 +6921,7 @@ mod tests {
       std::fs::write(macos.join(name), b"\xcf\xfa\xed\xfe").unwrap();
     }
 
-    let plan = macos_signing_plan(&app, "com.acme.app", None);
+    let plan = macos_signing_plan(&app, "com.acme.app", None, &[]);
     let paths: Vec<&Path> = plan.iter().map(|c| c.path.as_path()).collect();
     assert_eq!(
       &paths[paths.len() - 2..],
@@ -6856,6 +6929,168 @@ mod tests {
       "{plan:?}"
     );
     assert_eq!(paths.len(), 5, "{plan:?}");
+  }
+
+  /// (Ende only.) A sidecar `name` for the signing plan, with `entitlements`.
+  fn signing_sidecar(name: &str, entitlements: Option<&Path>) -> BundleSidecar {
+    BundleSidecar {
+      name: name.to_string(),
+      source: PathBuf::new(),
+      file_name: name.to_string(),
+      entitlements: entitlements.map(Path::to_path_buf),
+    }
+  }
+
+  #[test]
+  fn signing_plan_signs_sidecars_and_resource_code_as_their_own() {
+    // A sidecar is signed `<bundle id>.<name>`, not with the app's id, which
+    // the notification permission keys on; a Mach-O under Contents/Resources
+    // is signed `<bundle id>.<file stem>`, as notarization refuses unsigned
+    // code anywhere in the bundle.
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("MyApp.app");
+    let macos = app.join("Contents/MacOS");
+    let resources = app.join("Contents/Resources");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::create_dir_all(resources.join("lib")).unwrap();
+    std::fs::write(
+      app.join("Contents/Info.plist"),
+      render_macos_info_plist(
+        "MyApp",
+        "com.acme.app",
+        "laufey_webview",
+        false,
+        None,
+      ),
+    )
+    .unwrap();
+    for name in ["ffmpeg", "laufey_webview", "libruntime.dylib", "tool"] {
+      std::fs::write(macos.join(name), b"\xcf\xfa\xed\xfe").unwrap();
+    }
+    std::fs::write(macos.join("laufey_webview.update-ok"), b"ok").unwrap();
+    std::fs::write(resources.join("lib/libfoo.1.dylib"), b"\xcf\xfa\xed\xfe")
+      .unwrap();
+    std::fs::write(resources.join("a.txt"), b"text").unwrap();
+    // A Java class file starts with the fat Mach-O magic.
+    std::fs::write(resources.join("Hello.class"), JAVA_CLASS_HEADER).unwrap();
+    let ffmpeg_entitlements = tmp.path().join("ffmpeg.entitlements");
+    let sidecars = [
+      signing_sidecar("ffmpeg", Some(&ffmpeg_entitlements)),
+      signing_sidecar("tool", None),
+    ];
+    let jit = tmp.path().join("jit.plist");
+
+    for jit in [None, Some(jit.as_path())] {
+      let plan = macos_signing_plan(&app, "com.acme.app", jit, &sidecars);
+      let call = |path: PathBuf| {
+        plan
+          .iter()
+          .position(|c| c.path == path)
+          .map(|i| (i, &plan[i]))
+          .unwrap_or_else(|| {
+            panic!("{} isn't signed: {plan:?}", path.display())
+          })
+      };
+      let signed = |path: PathBuf| {
+        let (_, call) = call(path);
+        (call.identifier.as_deref(), call.entitlements.as_deref())
+      };
+
+      // Entitlements only for the sidecar that has them, whatever the
+      // identity; never the app's JIT entitlements.
+      assert_eq!(
+        signed(macos.join("ffmpeg")),
+        (
+          Some("com.acme.app.ffmpeg"),
+          Some(ffmpeg_entitlements.as_path())
+        )
+      );
+      assert_eq!(
+        signed(macos.join("tool")),
+        (Some("com.acme.app.tool"), None)
+      );
+      assert_eq!(
+        signed(macos.join("libruntime.dylib")),
+        (Some("com.acme.app"), None)
+      );
+      assert_eq!(
+        signed(resources.join("lib/libfoo.1.dylib")),
+        (Some("com.acme.app.libfoo.1"), None)
+      );
+      assert!(
+        plan.iter().all(|c| c.path != resources.join("a.txt")
+          && c.path != resources.join("Hello.class")
+          && c.path != macos.join("laufey_webview.update-ok")),
+        "{plan:?}"
+      );
+
+      // Inside out: Resources code before Contents/MacOS, the bundle
+      // executable after its neighbors, the bundle last.
+      let (resource_code, _) = call(resources.join("lib/libfoo.1.dylib"));
+      let (first_macos, _) = call(macos.join("ffmpeg"));
+      let (executable, _) = call(macos.join("laufey_webview"));
+      assert!(resource_code < first_macos, "{plan:?}");
+      assert_eq!(executable, plan.len() - 2, "{plan:?}");
+      assert_eq!(plan.last().unwrap().path, app);
+      assert_eq!(plan.len(), 6, "{plan:?}");
+    }
+  }
+
+  /// The start of a Java class file (major version 65), which shares
+  /// `0xcafebabe` with fat Mach-O.
+  const JAVA_CLASS_HEADER: &[u8] = b"\xca\xfe\xba\xbe\x00\x00\x00\x41";
+
+  #[test]
+  fn macho_header_tells_fat_mach_o_from_java_class_files() {
+    assert!(!is_macho_header(JAVA_CLASS_HEADER));
+    assert!(is_macho_header(b"\xca\xfe\xba\xbe\x00\x00\x00\x02"));
+    assert!(is_macho_header(b"\xca\xfe\xba\xbf\x00\x00\x00\x02"));
+    // Little-endian fat headers count their architectures little-endian.
+    assert!(is_macho_header(b"\xbe\xba\xfe\xca\x02\x00\x00\x00"));
+    assert!(!is_macho_header(b"\xbe\xba\xfe\xca\x00\x00\x00\x41"));
+    // A fat magic without its count isn't enough; a thin one is.
+    assert!(!is_macho_header(b"\xca\xfe\xba\xbe"));
+    assert!(is_macho_header(b"\xcf\xfa\xed\xfe"));
+    assert!(!is_macho_header(b"\x7fELF\x02\x01\x01\x00"));
+  }
+
+  #[test]
+  fn codesign_uses_the_hardened_runtime_only_with_a_real_identity() {
+    let has = |args: &[std::ffi::OsString], pair: [&str; 2]| {
+      args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1])
+    };
+    let target = Path::new("MyApp.app/Contents/MacOS/ffmpeg");
+    let entitlements = Path::new("ffmpeg.entitlements");
+
+    let real = codesign_args(
+      target,
+      "Developer ID Application: Acme (TEAM123456)",
+      Some(entitlements),
+      Some("com.acme.app.ffmpeg"),
+    );
+    assert!(has(&real, ["--options", "runtime"]), "{real:?}");
+    assert!(real.iter().any(|a| a == "--timestamp"), "{real:?}");
+    assert!(
+      has(&real, ["--identifier", "com.acme.app.ffmpeg"]),
+      "{real:?}"
+    );
+    assert!(
+      real
+        .windows(2)
+        .any(|w| w[0] == "--entitlements" && w[1] == entitlements.as_os_str()),
+      "{real:?}"
+    );
+    assert_eq!(real.last().unwrap(), target.as_os_str());
+
+    let adhoc = codesign_args(target, "-", None, Some("com.acme.app.ffmpeg"));
+    assert!(
+      !adhoc
+        .iter()
+        .any(|a| a == "runtime" || a == "--options" || a == "--timestamp"),
+      "{adhoc:?}"
+    );
+    assert!(has(&adhoc, ["--sign", "-"]), "{adhoc:?}");
+    assert!(!adhoc.iter().any(|a| a == "--entitlements"), "{adhoc:?}");
   }
 
   #[test]
@@ -6879,19 +7114,26 @@ mod tests {
     std::fs::copy("/usr/bin/true", macos.join("laufey_webview")).unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
+    // Signed system binaries: codesign --force re-signs them.
     std::fs::copy("/usr/bin/false", src.join("zz")).unwrap();
     std::fs::copy("/usr/bin/true", src.join("tool")).unwrap();
+    std::fs::copy("/usr/bin/true", src.join("libfoo.dylib")).unwrap();
     std::fs::write(src.join("a.txt"), b"text").unwrap();
+    std::fs::write(src.join("zz.entitlements"), WEBVIEW_ENTITLEMENTS).unwrap();
     let files = BundleFiles {
       resources: vec![
         crate::tools::desktop_bundle_files::BundleResource {
           source: src.join("a.txt"),
           destination: PathBuf::from("a.txt"),
         },
-        // An unsigned Mach-O under Resources is sealed as a plain resource.
+        // Mach-Os under Resources are signed as code of their own.
         crate::tools::desktop_bundle_files::BundleResource {
           source: src.join("tool"),
           destination: Path::new("bin").join("tool"),
+        },
+        crate::tools::desktop_bundle_files::BundleResource {
+          source: src.join("libfoo.dylib"),
+          destination: Path::new("lib").join("libfoo.dylib"),
         },
       ],
       // Sorts after the bundle executable.
@@ -6899,11 +7141,12 @@ mod tests {
         name: "zz".to_string(),
         source: src.join("zz"),
         file_name: "zz".to_string(),
+        entitlements: Some(src.join("zz.entitlements")),
       }],
     };
     stage_macos_bundle_files(&app, &files).unwrap();
 
-    codesign_macos_bundle(&app, "-").unwrap();
+    codesign_macos_bundle(&app, "-", &files.sidecars).unwrap();
     let out = std::process::Command::new("codesign")
       .args(["--verify", "--deep", "--strict", "--verbose=2"])
       .arg(&app)
@@ -6913,6 +7156,46 @@ mod tests {
       out.status.success(),
       "{}",
       String::from_utf8_lossy(&out.stderr)
+    );
+
+    // codesign -dv writes to stderr.
+    let identifier = |path: PathBuf| {
+      let out = std::process::Command::new("codesign")
+        .arg("-dv")
+        .arg(&path)
+        .output()
+        .unwrap();
+      let info = String::from_utf8_lossy(&out.stderr).into_owned();
+      info
+        .lines()
+        .find_map(|l| l.strip_prefix("Identifier="))
+        .unwrap_or_else(|| panic!("{}: {info}", path.display()))
+        .to_string()
+    };
+    assert_eq!(identifier(macos.join("zz")), "com.acme.app.zz");
+    assert_eq!(identifier(macos.join("laufey_webview")), "com.acme.app");
+    let resources = app.join("Contents/Resources");
+    assert_eq!(
+      identifier(resources.join("lib/libfoo.dylib")),
+      "com.acme.app.libfoo"
+    );
+    assert_eq!(identifier(resources.join("bin/tool")), "com.acme.app.tool");
+
+    let entitlements = |name: &str| {
+      let out = std::process::Command::new("codesign")
+        .args(["-d", "--entitlements", "-", "--xml"])
+        .arg(macos.join(name))
+        .output()
+        .unwrap();
+      String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(
+      entitlements("zz").contains("com.apple.security.cs.allow-jit"),
+      "the sidecar's own entitlements are signed in"
+    );
+    assert!(
+      !entitlements("laufey_webview").contains("allow-jit"),
+      "ad-hoc signing gives the app no entitlements"
     );
   }
 
@@ -9186,6 +9469,7 @@ mod tests {
         name: "ffmpeg".to_string(),
         source: src.join("ffmpeg-bin"),
         file_name: file_name.to_string(),
+        entitlements: None,
       }],
     };
     let mut executables: BTreeSet<PathBuf> =

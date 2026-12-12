@@ -21,7 +21,7 @@ use ende_core::anyhow::Context;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 
-use super::desktop::is_macho_magic;
+use super::desktop::is_macho_header;
 use crate::sys::CliSys;
 
 /// The files `desktop.resources` and `desktop.sidecars` put in an app for a
@@ -50,6 +50,9 @@ pub struct BundleSidecar {
   /// Its file name in the app: `<name>`, or `<name>.exe` for a Windows
   /// target.
   pub file_name: String,
+  /// The entitlements plist macOS signs it with, absolute. Always `None` for
+  /// other targets.
+  pub entitlements: Option<PathBuf>,
 }
 
 /// Resolves `desktop.resources` and `desktop.sidecars` for `target_triple`,
@@ -57,7 +60,9 @@ pub struct BundleSidecar {
 /// a plain file name or differs from another only in case, a sidecar
 /// without a file for the target, a destination that is absolute, has `..`
 /// or is used twice (case-insensitively, as on macOS and Windows), a glob
-/// that matches nothing, or a symlink to a directory.
+/// that matches nothing, a symlink to a directory, or, for a macOS target, a
+/// resource inside a nested bundle or a sidecar's entitlements that aren't a
+/// plist file.
 pub fn resolve_bundle_files(
   config: &DesktopConfig,
   target_triple: &str,
@@ -67,6 +72,9 @@ pub fn resolve_bundle_files(
     resources.extend(resolve_resource(entry)?);
   }
   let resources = check_destinations(resources)?;
+  if target_triple.contains("apple-darwin") {
+    check_no_nested_bundles(&resources)?;
+  }
 
   let mut sidecars = Vec::new();
   let mut names = HashMap::new();
@@ -122,6 +130,13 @@ pub fn resolve_bundle_files(
       bail!("sidecar \"{name}\": {} isn't a file", source.display());
     }
     check_native_executable(name, &source, target_triple)?;
+    let entitlements = match &sidecar.entitlements {
+      Some(path) if target_triple.contains("apple-darwin") => {
+        check_entitlements(name, path)?;
+        Some(path.clone())
+      }
+      _ => None,
+    };
     sidecars.push(BundleSidecar {
       name: name.clone(),
       source,
@@ -130,6 +145,7 @@ pub fn resolve_bundle_files(
       } else {
         name.clone()
       },
+      entitlements,
     });
   }
 
@@ -151,21 +167,18 @@ fn check_native_executable(
 ) -> Result<(), AnyError> {
   use std::io::Read;
 
-  let mut header = Vec::with_capacity(4);
+  let mut header = Vec::with_capacity(8);
   std::fs::File::open(source)
-    .and_then(|file| file.take(4).read_to_end(&mut header))
+    .and_then(|file| file.take(8).read_to_end(&mut header))
     .with_context(|| {
       format!("sidecar \"{name}\": can't read {}", source.display())
     })?;
   let (format, native) = if target_triple.contains("apple-darwin") {
-    (
-      "Mach-O",
-      header.as_slice().try_into().is_ok_and(is_macho_magic),
-    )
+    ("Mach-O", is_macho_header(&header))
   } else if target_triple.contains("windows") {
     ("PE", header.starts_with(b"MZ"))
   } else {
-    ("ELF", header == b"\x7fELF")
+    ("ELF", header.starts_with(b"\x7fELF"))
   };
   if !native {
     bail!(
@@ -173,6 +186,73 @@ fn check_native_executable(
        ({format}). Ship a script under \"desktop.resources\" instead, and run \
        it through an interpreter",
       source.display()
+    );
+  }
+  Ok(())
+}
+
+/// Errors if a resource goes inside a folder named like a macOS bundle
+/// (`.app`, `.framework`, ...). Its code would have to be signed as a bundle,
+/// which macOS signing doesn't do for Contents/Resources yet.
+fn check_no_nested_bundles(
+  resources: &[BundleResource],
+) -> Result<(), AnyError> {
+  const BUNDLE_EXTENSIONS: [&str; 6] =
+    ["app", "framework", "bundle", "plugin", "appex", "xpc"];
+  for resource in resources {
+    let Some(folders) = resource.destination.parent() else {
+      continue;
+    };
+    let bundle = folders.components().find(|folder| {
+      Path::new(folder.as_os_str())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+          BUNDLE_EXTENSIONS.iter().any(|b| e.eq_ignore_ascii_case(b))
+        })
+    });
+    if let Some(bundle) = bundle {
+      bail!(
+        "\"desktop.resources\" puts {} ({}) inside \"{}\", a nested bundle: \
+         nested bundles under resources aren't supported yet. Sign and ship \
+         such code another way, e.g. as a sidecar",
+        destination_display(&resource.destination),
+        resource.source.display(),
+        bundle.as_os_str().to_string_lossy()
+      );
+    }
+  }
+  Ok(())
+}
+
+/// Errors unless `path`, the sidecar `name`'s
+/// `desktop.sidecars.<name>.entitlements`, is a plist file holding a
+/// dictionary, as `codesign --entitlements` takes.
+fn check_entitlements(name: &str, path: &Path) -> Result<(), AnyError> {
+  if !path.exists() {
+    bail!(
+      "sidecar \"{name}\": \"desktop.sidecars.{name}.entitlements\" names {}, \
+       which doesn't exist",
+      path.display()
+    );
+  }
+  if !path.is_file() {
+    bail!(
+      "sidecar \"{name}\": entitlements {} isn't a file",
+      path.display()
+    );
+  }
+  let value = plist::Value::from_file(path).with_context(|| {
+    format!(
+      "sidecar \"{name}\": entitlements {} isn't a valid plist",
+      path.display()
+    )
+  })?;
+  if value.as_dictionary().is_none() {
+    bail!(
+      "sidecar \"{name}\": entitlements {} isn't a dictionary of \
+       entitlements",
+      path.display()
     );
   }
   Ok(())
@@ -696,6 +776,7 @@ mod tests {
     DesktopSidecarConfig {
       path: base.join(path),
       targets: BTreeMap::new(),
+      entitlements: None,
     }
   }
 
@@ -801,6 +882,67 @@ mod tests {
         ("x.json".to_string(), dir.join("data/x.json")),
         ("y.json".to_string(), dir.join("data/n/y.json")),
       ]
+    );
+  }
+
+  #[test]
+  fn nested_bundles_are_refused_for_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    write(dir, "vendor/Helper.APP/Contents/Info.plist");
+    write(dir, "vendor/theme.app.json");
+    let config = |to: &str| DesktopConfig {
+      resources: Some(vec![copy(dir, "vendor/", to)]),
+      ..Default::default()
+    };
+
+    let message = resolve_bundle_files(&config("tools/"), MAC)
+      .map(|_| ())
+      .map_err(|err| format!("{err:#}"))
+      .unwrap_err();
+    assert!(
+      message.contains("tools/Helper.APP/Contents/Info.plist")
+        && message.contains("\"Helper.APP\"")
+        && message.contains("aren't supported yet")
+        && message.contains("sidecar"),
+      "{message}"
+    );
+    for (to, bundle) in [
+      ("Kit.framework/", "Kit.framework"),
+      ("x.Bundle/", "x.Bundle"),
+      ("x.plugin/", "x.plugin"),
+      ("x.appex/", "x.appex"),
+      ("x.xpc/", "x.xpc"),
+    ] {
+      let message = resolve_bundle_files(&config(to), MAC)
+        .map(|_| ())
+        .map_err(|err| format!("{err:#}"))
+        .unwrap_err();
+      assert!(
+        message.contains(&format!("\"{bundle}\"")),
+        "{to}: {message}"
+      );
+    }
+    // Only macOS has bundles; a file named like one isn't one.
+    for target in [LINUX, WINDOWS] {
+      assert_eq!(
+        resolve_bundle_files(&config("tools/"), target)
+          .unwrap()
+          .resources
+          .len(),
+        2
+      );
+    }
+    let only_json = DesktopConfig {
+      resources: Some(vec![copy(dir, "vendor/theme.app.json", "x.app")]),
+      ..Default::default()
+    };
+    assert_eq!(
+      resolve_bundle_files(&only_json, MAC)
+        .unwrap()
+        .resources
+        .len(),
+      1
     );
   }
 
@@ -928,6 +1070,7 @@ mod tests {
         name: "ffmpeg".to_string(),
         source: dir.join("bin/ffmpeg-aarch64-apple-darwin"),
         file_name: "ffmpeg".to_string(),
+        entitlements: None,
       }]
     );
     assert_eq!(
@@ -936,6 +1079,7 @@ mod tests {
         name: "ffmpeg".to_string(),
         source: dir.join("bin/ffmpeg-x86_64-pc-windows-msvc.exe"),
         file_name: "ffmpeg.exe".to_string(),
+        entitlements: None,
       }]
     );
   }
@@ -991,6 +1135,67 @@ mod tests {
     assert!(message.contains("isn't a file"), "{message}");
   }
 
+  const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>
+"#;
+
+  #[test]
+  fn sidecar_entitlements() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    write_exe(dir, "bin/ffmpeg-aarch64-apple-darwin", MAC);
+    write_exe(dir, "bin/ffmpeg-x86_64-unknown-linux-gnu", LINUX);
+    write_bytes(dir, "ffmpeg.entitlements", ENTITLEMENTS.as_bytes());
+    let with_entitlements = |path: &str| {
+      let mut ffmpeg = sidecar(dir, "bin/ffmpeg");
+      ffmpeg.entitlements = Some(dir.join(path));
+      vec![("ffmpeg", ffmpeg)]
+    };
+
+    assert_eq!(
+      sidecars(with_entitlements("ffmpeg.entitlements"), MAC).unwrap()[0]
+        .entitlements,
+      Some(dir.join("ffmpeg.entitlements"))
+    );
+    // Entitlements are macOS only: other targets neither check nor use them.
+    assert_eq!(
+      sidecars(with_entitlements("missing.plist"), LINUX).unwrap()[0]
+        .entitlements,
+      None
+    );
+
+    let message =
+      sidecars(with_entitlements("missing.plist"), MAC).unwrap_err();
+    assert!(
+      message.contains(r#""desktop.sidecars.ffmpeg.entitlements""#)
+        && message.contains(&dir.join("missing.plist").display().to_string())
+        && message.contains("doesn't exist"),
+      "{message}"
+    );
+    let message = sidecars(with_entitlements("bin"), MAC).unwrap_err();
+    assert!(message.contains("isn't a file"), "{message}");
+    write(dir, "broken.plist");
+    let message = sidecars(with_entitlements("broken.plist"), MAC).unwrap_err();
+    assert!(
+      message.contains(r#"sidecar "ffmpeg""#)
+        && message.contains("isn't a valid plist"),
+      "{message}"
+    );
+    write_bytes(
+      dir,
+      "array.plist",
+      br#"<plist version="1.0"><array/></plist>"#,
+    );
+    let message = sidecars(with_entitlements("array.plist"), MAC).unwrap_err();
+    assert!(message.contains("isn't a dictionary"), "{message}");
+  }
+
   #[test]
   fn sidecar_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -1044,6 +1249,7 @@ mod tests {
         name: "ffmpeg".to_string(),
         source: src.join("ffmpeg-bin"),
         file_name: file_name.to_string(),
+        entitlements: None,
       }],
     }
   }
@@ -1156,23 +1362,35 @@ mod tests {
       sidecars(vec![("elf", sidecar(dir, "elf"))], MAC).unwrap_err();
     assert!(message.contains("(Mach-O)"), "{message}");
 
-    // Thin 32- and 64-bit and fat Mach-O, either endian.
-    for magic in [
-      0xfeedface_u32,
-      0xcefaedfe,
-      0xfeedfacf,
-      0xcffaedfe,
-      0xcafebabe,
-      0xbebafeca,
-      0xcafebabf,
-      0xbfbafeca,
+    // Thin 32- and 64-bit and fat Mach-O, either endian; a fat header
+    // counts two architectures in its own byte order.
+    for (magic, count) in [
+      (0xfeedface_u32, [0; 4]),
+      (0xcefaedfe, [0; 4]),
+      (0xfeedfacf, [0; 4]),
+      (0xcffaedfe, [0; 4]),
+      (0xcafebabe, 2_u32.to_be_bytes()),
+      (0xbebafeca, 2_u32.to_le_bytes()),
+      (0xcafebabf, 2_u32.to_be_bytes()),
+      (0xbfbafeca, 2_u32.to_le_bytes()),
     ] {
-      write_bytes(dir, &format!("m-{MAC}"), &magic.to_be_bytes());
+      let header = [magic.to_be_bytes(), count].concat();
+      write_bytes(dir, &format!("m-{MAC}"), &header);
       assert!(
         sidecars(vec![("m", sidecar(dir, "m"))], MAC).is_ok(),
         "{magic:x}"
       );
     }
+
+    // A Java class file starts with the fat magic, then its version.
+    write_bytes(
+      dir,
+      &format!("java-{MAC}"),
+      b"\xca\xfe\xba\xbe\x00\x00\x00\x41",
+    );
+    let message =
+      sidecars(vec![("java", sidecar(dir, "java"))], MAC).unwrap_err();
+    assert!(message.contains("(Mach-O)"), "{message}");
 
     // A file too short to have a header.
     write_bytes(dir, &format!("empty-{LINUX}"), b"");

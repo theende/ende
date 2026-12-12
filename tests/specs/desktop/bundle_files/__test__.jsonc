@@ -29,6 +29,12 @@
       "output": "script_sidecar.out",
       "exitCode": 1
     },
+    // A sidecar's entitlements must be a plist file, for a macOS target.
+    "missing_entitlements": {
+      "args": "desktop --config missing_entitlements.json --target aarch64-apple-darwin main.ts",
+      "output": "missing_entitlements.out",
+      "exitCode": 1
+    },
     "bad_destination": {
       "args": "desktop --config bad_destination.json main.ts",
       "output": "bad_destination.out",

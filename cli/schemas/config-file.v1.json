@@ -415,6 +415,10 @@
                 "additionalProperties": {
                   "type": "string"
                 }
+              },
+              "entitlements": {
+                "type": "string",
+                "description": "macOS only: an entitlements plist to sign the sidecar with, relative to this config file. Without it the sidecar gets no entitlements; with a signing identity it runs under the hardened runtime."
               }
             }
           }
