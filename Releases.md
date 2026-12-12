@@ -5,6 +5,61 @@ https://github.com/theende/ende/releases
 
 We also have one-line install commands at: https://ende.sh
 
+### 2026.12.12 / 2026.12.12
+
+- Merge pull request #21 from theende/ende_lock_v2026.12.07
+- feat(desktop): accept and check resources and sidecars in ende.json
+- feat(desktop): bundle resources and sidecars into every app and installer
+- feat(desktop): find resources and sidecars at runtime, grant sidecars by name
+- feat(desktop): refuse auto-update patches that change bundled resources or
+  sidecars
+- feat(desktop): sign macOS sidecars and resource code as their own
+- feat(ext/crypto): support Ed448
+- feat(ext/crypto): support the ML-DSA context parameter
+- feat(ext/tls): prefer the post-quantum X25519MLKEM768 key exchange
+- feat(transpile): jsr: specifiers in declarations, and --allow-import
+- fix(cli): clear the type-check cache when hmr builds' type files change
+- fix(cli): don't delete a cache database another process is using
+- fix(cli): log the cache folder creation again
+- fix(cli): open cache databases under a shared recovery lock
+- fix(cli): recheck types after the built-in type declarations change
+- fix(cli): recover a corrupt cache database in one process at a time
+- fix(cli): retry deleting a corrupt cache database on Windows
+- fix(core): make async op stubs methods, not constructors
+- fix(deps): move the elliptic-curve crates to 0.14 (RUSTSEC-2026-0387)
+- fix(deps): update rsa to 0.10 (RUSTSEC-2023-0071)
+- fix(deps): update rusqlite to 0.44 (RUSTSEC-2026-0459)
+- fix(deps): update serde_json to 1.0.157 (RUSTSEC-2026-0650)
+- fix(deps): update url to 2.5.9 (RUSTSEC-2026-0592)
+- fix(desktop): give the desktop web interfaces their Web IDL shape
+- fix(desktop): name compile.permissions.run in the missing sidecar grant hint
+- fix(desktop): show bundle destinations with / on every host
+- fix(desktop): warn when Ende.autoUpdate takes unsigned updates
+- fix(ext/cache): reject instead of panicking when the cache database won't open
+- fix(ext/cron): allow at most 100 crons, not 101
+- fix(ext/crypto): close WebCrypto algorithm gaps found by WPT
+- fix(ext/crypto): follow the modern-algos drafts' steps and Web IDL types
+- fix(ext/crypto): reject malformed and mismatched keys on import
+- fix(ext/crypto): reject non-canonical Ed25519 points in verify, as for Ed448
+- fix(ext/crypto): reject with the error classes the WebCrypto spec names
+- fix(ext/crypto): support every AES-GCM IV and tag length NIST allows, and
+  every AES-CTR counter length
+- fix(ext/tls): don't panic on an empty root store
+- fix(ext/tls): keep custom CAs for hosts not on the ignore-certificate
+  allowlist
+- fix(ext/web): give MessageEvent and ProgressEvent their Web IDL shape
+- fix(ext/webstorage): check the quota without scanning the database
+- fix(lint): remove no-node-globals and no-process-global
+- fix(publish): explain public API types that only a global declares
+- fix(rt): refuse sidecar:<name> in ENDE_ALLOW_RUN instead of granting nothing
+- fix(runtime): give Web interfaces their Web IDL shape
+- fix(runtime): give global attributes their Web IDL accessors
+- fix(runtime): keep later extensions' ops in builds without a snapshot
+- fix(runtime): make `name` a Web IDL attribute on Window and in workers
+- fix(runtime): shape the global object as Web IDL says
+- fix(transpile): name the source map of an extensionless output <name>.map
+- fix(transpile): refuse .cts files that can't be emitted as CommonJS
+
 ### 2026.12.07 / 2026.12.07
 
 - Merge pull request #19 from theende/ende_lock_v2026.12.01
