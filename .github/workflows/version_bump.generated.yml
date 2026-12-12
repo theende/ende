@@ -18,6 +18,8 @@ jobs:
         with:
           token: '${{ secrets.ENDE_RELEASE_PAT }}'
           submodules: false
+      - name: Clone submodule ./tests/util/std
+        run: git submodule update --init --recursive --depth=1 -- ./tests/util/std
       - uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621
       - name: Install Ende
         shell: bash

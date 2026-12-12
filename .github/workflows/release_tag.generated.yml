@@ -25,6 +25,8 @@ jobs:
           fetch-depth: 0
           token: '${{ secrets.ENDE_RELEASE_PAT }}'
           submodules: false
+      - name: Clone submodule ./tests/util/std
+        run: git submodule update --init --recursive --depth=1 -- ./tests/util/std
       - name: Install Ende
         shell: bash
         run: |-

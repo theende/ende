@@ -1,7 +1,7 @@
 #!/usr/bin/env -S deno run --check --allow-write=. --allow-read=. --lock=./tools/deno.lock.json
 // Copyright 2018-2026 the Deno authors. MIT license.
 import { createWorkflow, step } from "../../tools/gagen/mod.ts";
-import { installEndeStep } from "./common.ts";
+import { cloneStdSubmoduleStep, installEndeStep } from "./common.ts";
 
 const workflow = createWorkflow({
   name: "release_tag",
@@ -36,10 +36,15 @@ const workflow = createWorkflow({
         with: {
           "fetch-depth": 0,
           token: "${{ secrets.ENDE_RELEASE_PAT }}",
-          // Tagging is git and GitHub API work only: no submodules, no Rust.
+          // Tagging is git and GitHub API work only: no Rust, and only the
+          // std submodule below.
           submodules: false,
         },
       }),
+      // 04_post_publish.ts runs with --lock=tools/deno.lock.json, whose
+      // workspace links point into tests/util/std; without it the lockfile
+      // is pruned, and a patch release's `git add .` would commit that.
+      cloneStdSubmoduleStep,
       installEndeStep,
       step({
         // Refuses to tag a commit that CI hasn't passed on.

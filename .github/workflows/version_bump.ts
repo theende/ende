@@ -1,7 +1,7 @@
 #!/usr/bin/env -S deno run --check --allow-write=. --allow-read=. --lock=./tools/deno.lock.json
 // Copyright 2018-2026 the Deno authors. MIT license.
 import { createWorkflow, step } from "../../tools/gagen/mod.ts";
-import { installEndeStep } from "./common.ts";
+import { cloneStdSubmoduleStep, installEndeStep } from "./common.ts";
 
 const workflow = createWorkflow({
   name: "version_bump",
@@ -28,10 +28,14 @@ const workflow = createWorkflow({
         uses: "actions/checkout@v6",
         with: {
           token: "${{ secrets.ENDE_RELEASE_PAT }}",
-          // Nothing here reads a submodule: the formatter skips them all.
           submodules: false,
         },
       }),
+      // The release scripts run with --lock=tools/deno.lock.json, whose
+      // workspace links point into tests/util/std: without that submodule
+      // they prune those links and the bump commits the pruned lockfile.
+      // The other submodules aren't needed.
+      cloneStdSubmoduleStep,
       // Nothing is built, but the formatter that tidies Releases.md runs
       // rustfmt over the whole tree.
       step({ uses: "dsherret/rust-toolchain-file@v1" }),
