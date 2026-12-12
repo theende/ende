@@ -328,8 +328,8 @@ pub fn check_sidecar_grants(
     .join(", ");
   bail!(
     "{subject} no run permission, so the app couldn't start {pronoun}. Build \
-     with --allow-run={allow_run_flag}, or add {grants} to the \"run\" \
-     permission in ende.json"
+     with --allow-run={allow_run_flag}, or add {grants} to \
+     \"compile.permissions.run\" in ende.json and build with -P"
   );
 }
 
@@ -1772,7 +1772,7 @@ mod tests {
       Err(
         "sidecar \"ffmpeg\" has no run permission, so the app couldn't start \
          it. Build with --allow-run=sidecar:ffmpeg, or add \"sidecar:ffmpeg\" \
-         to the \"run\" permission in ende.json"
+         to \"compile.permissions.run\" in ende.json and build with -P"
           .to_string()
       )
     );
@@ -1783,8 +1783,8 @@ mod tests {
         "sidecars \"ffmpeg\", \"tool\" have no run permission, so the app \
          couldn't start them. Build with \
          --allow-run=curl,sidecar:x,sidecar:ffmpeg,sidecar:tool, or add \
-         \"sidecar:ffmpeg\", \"sidecar:tool\" to the \"run\" permission in \
-         ende.json"
+         \"sidecar:ffmpeg\", \"sidecar:tool\" to \"compile.permissions.run\" \
+         in ende.json and build with -P"
           .to_string()
       )
     );
