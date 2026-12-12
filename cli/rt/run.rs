@@ -981,8 +981,11 @@ pub async fn run_with_options(
     resolve_sidecar_grants(&mut permissions, desktop_bundle.as_ref())?;
     // `ENDE_ALLOW_*` narrows the compiled-in allow lists for this host. This
     // runs first so the grants below still apply.
-    permissions
-      .narrow_from_env(desc_parser.as_ref(), |name| std::env::var_os(name))?;
+    narrow_permissions_from_env(
+      &mut permissions,
+      desc_parser.as_ref(),
+      |name| std::env::var_os(name),
+    )?;
 
     // grant read access to the vfs
     grant_vfs_read_access(&mut permissions, &root_path);
@@ -1324,6 +1327,33 @@ pub(crate) fn grant_vfs_read_access(
   }
 }
 
+/// Narrows a built app's permissions with `ENDE_ALLOW_*`. (Ende only.)
+/// Refuses a `sidecar:<name>` entry in `ENDE_ALLOW_RUN`: it would be taken
+/// as a program of that name, since the app's own `sidecar:` grants are
+/// already paths by then.
+pub(crate) fn narrow_permissions_from_env(
+  permissions: &mut ende_runtime::ende_permissions::PermissionsOptions,
+  parser: &dyn ende_runtime::ende_permissions::PermissionDescriptorParser,
+  get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), AnyError> {
+  let allow_run = get_env("ENDE_ALLOW_RUN");
+  let sidecar = allow_run
+    .as_ref()
+    .and_then(|value| value.to_str())
+    .and_then(|value| {
+      value
+        .split(',')
+        .find_map(|e| Some((e, sidecar_grant_name(e)?)))
+    });
+  if let Some((entry, name)) = sidecar {
+    anyhow::bail!(
+      "ENDE_ALLOW_RUN entry \"{entry}\" is invalid: give the sidecar's path, as Ende.sidecarPath(\"{name}\") returns it"
+    );
+  }
+  permissions.narrow_from_env(parser, get_env)?;
+  Ok(())
+}
+
 /// (Ende only.) Replaces each `sidecar:<name>` run grant with the path of
 /// the desktop app's sidecar `<name>`, exactly as `Ende.sidecarPath` returns
 /// it: grants match paths as written. Errors on a name the app has no
@@ -1492,6 +1522,7 @@ mod tests {
   use super::directory_url;
   use super::grant_resource_read_access;
   use super::grant_vfs_read_access;
+  use super::narrow_permissions_from_env;
   use super::resolve_sidecar_grants;
   use crate::desktop::DesktopBundlePaths;
 
@@ -1846,6 +1877,39 @@ mod tests {
     let other = dir.path().join("other").to_string_lossy().into_owned();
     let message = query(&other).unwrap_err().to_string();
     assert!(message.contains(&other), "{message}");
+  }
+
+  #[test]
+  fn env_narrowing_refuses_sidecar_grants() {
+    // (Ende only.) `ENDE_ALLOW_RUN` takes the sidecar's path. A
+    // `sidecar:<name>` there would be taken as a program of that name,
+    // whatever the app was built with.
+    use ende_runtime::ende_permissions::RuntimePermissionDescriptorParser;
+    let dir = test_util::TempDir::new();
+    dir.write("ffmpeg", "x");
+    let bundle = bundle(dir.path().as_path(), false);
+    let parser =
+      RuntimePermissionDescriptorParser::new(sys_traits::impls::RealSys);
+    for allow_run in [Some(strs(&["sidecar:ffmpeg"])), Some(vec![])] {
+      for value in ["sidecar:ffmpeg", "curl,sidecar:ffmpeg"] {
+        let mut p = PermissionsOptions {
+          allow_run: allow_run.clone(),
+          ..Default::default()
+        };
+        resolve_sidecar_grants(&mut p, Some(&bundle)).unwrap();
+        let before = p.allow_run.clone();
+        let err = narrow_permissions_from_env(&mut p, &parser, |name| {
+          (name == "ENDE_ALLOW_RUN").then(|| value.into())
+        })
+        .unwrap_err();
+        assert_eq!(
+          err.to_string(),
+          "ENDE_ALLOW_RUN entry \"sidecar:ffmpeg\" is invalid: give the sidecar's path, as Ende.sidecarPath(\"ffmpeg\") returns it",
+          "{allow_run:?} {value}"
+        );
+        assert_eq!(p.allow_run, before);
+      }
+    }
   }
 
   #[test]
