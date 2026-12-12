@@ -23,6 +23,7 @@ use crate::factory::CliFactory;
 use crate::http_util::HttpClientProvider;
 use crate::tools::desktop_bundle_files::BundleFiles;
 use crate::tools::desktop_bundle_files::BundleSidecar;
+use crate::tools::desktop_bundle_files::bundle_hash;
 use crate::tools::desktop_bundle_files::check_sidecar_grants;
 use crate::tools::desktop_bundle_files::desktop_bundle_metadata;
 use crate::tools::desktop_bundle_files::resolve_bundle_files;
@@ -462,12 +463,15 @@ async fn compile_desktop(
       .unwrap_or_else(|| "webview".to_string()),
   );
 
-  // (Ende only.) Where the app finds its resources and sidecars.
+  // (Ende only.) Where the app finds its resources and sidecars, and their
+  // hash, which the updater compares with a release's `bundleHash`.
   let dev_run = desktop_flags.hmr || inspector_requested;
+  let bundle_hash = bundle_hash(bundle_files)?;
   let desktop_bundle = desktop_bundle_metadata(
     bundle_files,
     laufey_target_for(&desktop_flags),
     dev_run,
+    bundle_hash.clone(),
   );
   let output_path = super::compile::compile_binary(
     Arc::new(temp_flags),
@@ -583,6 +587,8 @@ async fn compile_desktop(
         final_path.display().to_string()
       }
     );
+    // (Ende only.) For the `bundleHash` of this release's update manifest.
+    log::info!("{} {}", colors::green("Bundle hash"), bundle_hash);
   }
 
   Ok(())

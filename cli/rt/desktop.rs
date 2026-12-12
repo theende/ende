@@ -2059,6 +2059,7 @@ mod tests {
       rolled_back: false,
       update_trial: Some(super::UpdateTrial::new(dylib)),
       pinned: None,
+      bundle_hash: None,
     });
     runtime
       .execute_script(
@@ -2334,6 +2335,7 @@ mod tests {
           base_url: RELEASE_URL.to_string(),
           public_key: release_key().verifying_key().to_bytes(),
         }),
+        bundle_hash: None,
       };
       let latest_json = serde_json::json!({
         "signed": signed,
@@ -2362,6 +2364,56 @@ mod tests {
   }
 
   #[tokio::test(flavor = "current_thread")]
+  async fn update_changing_bundled_files_is_reported_as_a_failed_check() {
+    // (Ende only.) A release whose signed `bundleHash` isn't the app's is
+    // refused in Rust; the module reports it like any refused update.
+    use ed25519_dalek::Signer;
+    let signed = serde_json::json!({
+      "version": "2.0.0",
+      "patches": {
+        "1.0.0": {
+          "name": "p.bin",
+          "sha256": "0".repeat(64),
+          "targetSha256": "0".repeat(64),
+          "bundleHash": "1".repeat(64),
+        },
+      },
+    })
+    .to_string();
+    let dir = test_util::TempDir::new();
+    let dylib = dir.path().join("libapp.dylib");
+    dylib.write(b"\x7fELF v1");
+    let state = super::AutoUpdateState {
+      dylib_path: dylib.to_path_buf(),
+      app_version: Some("1.0.0".to_string()),
+      rolled_back: false,
+      update_trial: None,
+      pinned: Some(super::PinnedRelease {
+        base_url: RELEASE_URL.to_string(),
+        public_key: release_key().verifying_key().to_bytes(),
+      }),
+      bundle_hash: Some("2".repeat(64)),
+    };
+    let latest_json = serde_json::json!({
+      "signed": signed,
+      "signature": b64(&release_key().sign(signed.as_bytes()).to_bytes()),
+    })
+    .to_string();
+    let mut runtime = updater_runtime(true, Some(state), &latest_json);
+    let messages = run_js(
+      &mut runtime,
+      "Ende.autoUpdate(); check();".to_string(),
+      "messages.join('\\n')",
+    )
+    .await;
+    assert_eq!(
+      messages,
+      "Ende.autoUpdate: check failed: Auto-update: 2.0.0 changes the app's bundled resources or sidecars, which a patch can't update; reinstall the app to get 2.0.0"
+    );
+    assert!(!dir.path().join("libapp.dylib.update").exists());
+  }
+
+  #[tokio::test(flavor = "current_thread")]
   async fn replaced_global_fetch_does_not_reach_the_updater() {
     // With the global `fetch`, user code could serve its own manifest and
     // patch for the pinned URL. The module fetches with the internal one.
@@ -2377,6 +2429,7 @@ mod tests {
         base_url: RELEASE_URL.to_string(),
         public_key: release_key().verifying_key().to_bytes(),
       }),
+      bundle_hash: None,
     };
     let mut runtime = updater_runtime(true, Some(state), "{}");
     let result = run_js(
@@ -2577,6 +2630,7 @@ mod tests {
         name: "ffmpeg".to_string(),
         file_name: "ffmpeg.exe".to_string(),
       }],
+      bundle_hash: "0".repeat(64),
     }
   }
 

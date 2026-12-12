@@ -538,6 +538,11 @@ declare namespace Ende {
    *   Only then is it staged for the next launch. An entry without
    *   `targetSha256`, as in manifests written for older Ende versions, is
    *   not used.
+   * - A patch only replaces the native library. If its entry also gives
+   *   `bundleHash` (the `Bundle hash` that `ende desktop` prints), it must
+   *   match the app's own bundled `desktop.resources` and
+   *   `desktop.sidecars`, or the update is refused and the app must be
+   *   reinstalled to get the new version. (Ende only.)
    * - `onUpdateReady` is then invoked. The new version takes effect the
    *   next time the app starts.
    *

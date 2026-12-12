@@ -149,6 +149,10 @@ pub struct DesktopBundleMetadata {
   pub sidecar_dir: String,
   /// In the config's order.
   pub sidecars: Vec<DesktopSidecarMetadata>,
+  /// The SHA-256 of the resources and sidecars, lowercase hex, as
+  /// `ende_runtime::ops::desktop::BundleHasher` computes it. The updater
+  /// refuses a release whose manifest gives another `bundleHash`.
+  pub bundle_hash: String,
 }
 
 /// (Ende only.) A sidecar of a desktop app.
@@ -501,6 +505,7 @@ mod tests {
           file_name: "tool.exe".to_string(),
         },
       ],
+      bundle_hash: "0".repeat(64),
     };
     let json = serde_json::to_string(&bundle).unwrap();
     assert_eq!(

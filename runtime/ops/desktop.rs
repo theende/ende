@@ -1496,6 +1496,82 @@ pub struct AutoUpdateState {
   /// `desktop.release`), when it has a key. Only a manifest signed with that
   /// key can then stage an update.
   pub pinned: Option<PinnedRelease>,
+  /// (Ende only.) The [`BundleHasher`] hash of the app's resources and
+  /// sidecars, built in. `None` for an app with no record of them.
+  pub bundle_hash: Option<String>,
+}
+
+/// (Ende only.) Hashes a desktop app's bundled files (`desktop.resources`
+/// and `desktop.sidecars`) for one target, so the updater can tell whether a
+/// release changes them: a patch only updates the runtime library.
+///
+/// The hash is the SHA-256 of a sequence of fields, each its length as a
+/// little-endian `u64` followed by its bytes: first the tag
+/// `ende-desktop-bundle-v1`, then one record per file, in the order the
+/// caller feeds them (resources sorted by destination, then sidecars sorted
+/// by name; see `bundle_hash` in the CLI). A resource is the fields
+/// `resource`, its `/`-separated destination and its contents. A sidecar is
+/// `sidecar`, its name, its file name and its contents, or, with
+/// entitlements, `sidecar+entitlements`, its name, its file name, the
+/// entitlements file's contents and its contents.
+pub struct BundleHasher(sha2::Sha256);
+
+impl Default for BundleHasher {
+  fn default() -> Self {
+    use sha2::Digest;
+    let mut hasher = Self(sha2::Sha256::new());
+    hasher.field(b"ende-desktop-bundle-v1");
+    hasher
+  }
+}
+
+impl BundleHasher {
+  fn field(&mut self, bytes: &[u8]) {
+    use sha2::Digest;
+    self.0.update((bytes.len() as u64).to_le_bytes());
+    self.0.update(bytes);
+  }
+
+  pub fn resource(&mut self, destination: &str, contents: &[u8]) {
+    self.field(b"resource");
+    self.field(destination.as_bytes());
+    self.field(contents);
+  }
+
+  pub fn sidecar(
+    &mut self,
+    name: &str,
+    file_name: &str,
+    entitlements: Option<&[u8]>,
+    contents: &[u8],
+  ) {
+    match entitlements {
+      Some(entitlements) => {
+        self.field(b"sidecar+entitlements");
+        self.field(name.as_bytes());
+        self.field(file_name.as_bytes());
+        self.field(entitlements);
+      }
+      None => {
+        self.field(b"sidecar");
+        self.field(name.as_bytes());
+        self.field(file_name.as_bytes());
+      }
+    }
+    self.field(contents);
+  }
+
+  /// The hash, lowercase hex.
+  pub fn finish(self) -> String {
+    use sha2::Digest;
+    faster_hex::hex_string(&self.0.finalize())
+  }
+}
+
+/// (Ende only.) The [`BundleHasher`] hash of an app with no resources and no
+/// sidecars.
+pub fn empty_bundle_hash() -> String {
+  BundleHasher::default().finish()
 }
 
 /// ende.json `desktop.release.baseUrl` and `desktop.release.publicKey`, as
@@ -1810,6 +1886,24 @@ fn verify_manifest(
       .unwrap_or_default()
       .to_string()
   };
+  // (Ende only.) A patch only updates the runtime library, so a release
+  // whose resources or sidecars differ from the running app's needs a full
+  // install. An entry without `bundleHash` (written before it existed) isn't
+  // checked. An app with no hash built in has no bundled files, so it takes
+  // only a release that has none either.
+  if entry.get("bundleHash").is_some() {
+    let offered = manifest_sha256(
+      &hash("bundleHash"),
+      "of the bundled resources and sidecars (bundleHash)",
+    )?;
+    let running = state.bundle_hash.clone().unwrap_or_else(empty_bundle_hash);
+    if offered != running.to_ascii_lowercase() {
+      return Err(error(format!(
+        "{} changes the app's bundled resources or sidecars, which a patch can't update; reinstall the app to get {}",
+        manifest.version, manifest.version
+      )));
+    }
+  }
   Ok(Some((hash("sha256"), hash("targetSha256"))))
 }
 
@@ -3168,7 +3262,20 @@ mod tests {
           base_url: RELEASE_URL.to_string(),
           public_key,
         }),
+        bundle_hash: None,
       }
+    }
+
+    /// [`Self::manifest`] for 2.0.0, with `bundle_hash` as its patch
+    /// entry's `bundleHash`.
+    fn manifest_with_bundle_hash(
+      &self,
+      bundle_hash: ende_core::serde_json::Value,
+    ) -> String {
+      let mut manifest: ende_core::serde_json::Value =
+        ende_core::serde_json::from_str(&self.manifest("2.0.0")).unwrap();
+      manifest["patches"]["1.0.0"]["bundleHash"] = bundle_hash;
+      manifest.to_string()
     }
 
     /// A manifest offering `version` with the v1 -> v2 patch for 1.0.0.
@@ -3512,6 +3619,131 @@ mod tests {
       .unwrap_err();
     assert!(err.to_string().contains("no patch for 1.1.0"), "{err}");
     assert!(!release.staged());
+  }
+
+  // --- bundled resources and sidecars (bundleHash) ---
+
+  fn bundle_hash_of(contents: &[u8]) -> String {
+    let mut hasher = super::BundleHasher::default();
+    hasher.resource("data/a.txt", contents);
+    hasher.finish()
+  }
+
+  const RESOURCES_CHANGED: &str = "Auto-update: 2.0.0 changes the app's bundled resources or sidecars, which a patch can't update; reinstall the app to get 2.0.0";
+
+  #[test]
+  fn update_with_the_same_bundle_hash_is_staged() {
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.bundle_hash = Some(bundle_hash_of(b"a"));
+    let manifest =
+      release.manifest_with_bundle_hash(json!(bundle_hash_of(b"a")));
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn update_with_another_bundle_hash_is_refused() {
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.bundle_hash = Some(bundle_hash_of(b"a"));
+    for offered in [bundle_hash_of(b"b"), super::empty_bundle_hash()] {
+      let manifest = release.manifest_with_bundle_hash(json!(offered));
+      let err = release
+        .apply(&state, &manifest, &release.sign(&manifest), "")
+        .unwrap_err();
+      assert_eq!(err.to_string(), RESOURCES_CHANGED);
+    }
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn bundle_hash_is_covered_by_the_signature() {
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.bundle_hash = Some(bundle_hash_of(b"a"));
+    let signed = release.manifest_with_bundle_hash(json!(bundle_hash_of(b"b")));
+    let tampered = signed.replace(&bundle_hash_of(b"b"), &bundle_hash_of(b"a"));
+    let err = release
+      .apply(&state, &tampered, &release.sign(&signed), "")
+      .unwrap_err();
+    assert!(
+      err.to_string().contains("signature verification failed"),
+      "{err}"
+    );
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn update_without_a_bundle_hash_is_staged_as_before() {
+    // Manifests written before `bundleHash` existed.
+    let release = Release::new();
+    let mut state = release.state(Some(release.public_key()));
+    state.bundle_hash = Some(bundle_hash_of(b"a"));
+    let manifest = release.manifest("2.0.0");
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn invalid_bundle_hash_is_refused() {
+    let release = Release::new();
+    let mut state = release.state(None);
+    state.bundle_hash = Some(bundle_hash_of(b"a"));
+    for offered in [json!(null), json!(1), json!("abc")] {
+      let manifest = release.manifest_with_bundle_hash(offered.clone());
+      let err = release.apply(&state, &manifest, "", "").unwrap_err();
+      assert!(err.to_string().contains("bundleHash"), "{offered}: {err}");
+    }
+    assert!(!release.staged());
+  }
+
+  #[test]
+  fn app_without_a_bundle_hash_takes_only_releases_without_bundled_files() {
+    // An app built before bundle hashes has no resources or sidecars.
+    let release = Release::new();
+    let state = release.state(Some(release.public_key()));
+    assert_eq!(state.bundle_hash, None);
+    let manifest =
+      release.manifest_with_bundle_hash(json!(bundle_hash_of(b"a")));
+    let err = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap_err();
+    assert_eq!(err.to_string(), RESOURCES_CHANGED);
+    assert!(!release.staged());
+    let manifest =
+      release.manifest_with_bundle_hash(json!(super::empty_bundle_hash()));
+    let staged = release
+      .apply(&state, &manifest, &release.sign(&manifest), "")
+      .unwrap();
+    assert!(staged.is_some());
+  }
+
+  #[test]
+  fn bundle_hasher_keeps_fields_apart() {
+    let hash = |f: &dyn Fn(&mut super::BundleHasher)| {
+      let mut hasher = super::BundleHasher::default();
+      f(&mut hasher);
+      hasher.finish()
+    };
+    let hashes = [
+      super::empty_bundle_hash(),
+      hash(&|h| h.resource("ab", b"c")),
+      hash(&|h| h.resource("a", b"bc")),
+      hash(&|h| h.sidecar("tool", "tool", None, b"x")),
+      hash(&|h| h.sidecar("tool", "tool", Some(b""), b"x")),
+      hash(&|h| h.sidecar("tool", "tool.exe", None, b"x")),
+    ];
+    for (i, a) in hashes.iter().enumerate() {
+      assert_eq!(a.len(), 64);
+      for b in &hashes[i + 1..] {
+        assert_ne!(a, b);
+      }
+    }
   }
 
   #[test]

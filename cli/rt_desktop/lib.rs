@@ -2993,6 +2993,11 @@ async fn run_desktop(
       app_version: data.metadata.app_version.clone(),
       rolled_back: update_rolled_back, // from runtime_main's startup check
       pinned: pinned_release,
+      bundle_hash: data
+        .metadata
+        .desktop_bundle
+        .as_ref()
+        .map(|bundle| bundle.bundle_hash.clone()),
     }
   });
   #[cfg(not(unix))]

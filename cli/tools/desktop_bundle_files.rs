@@ -24,6 +24,7 @@ use ende_lib::standalone::binary::DesktopBundleMetadata;
 use ende_lib::standalone::binary::DesktopSidecarMetadata;
 use ende_lib::standalone::binary::SIDECAR_GRANT_PREFIX;
 use ende_lib::standalone::binary::sidecar_grant_name;
+use ende_runtime::ops::desktop::BundleHasher;
 
 use super::desktop::is_macho_header;
 use crate::sys::CliSys;
@@ -342,6 +343,7 @@ pub fn desktop_bundle_metadata(
   files: &BundleFiles,
   target_triple: &str,
   dev_run: bool,
+  bundle_hash: String,
 ) -> DesktopBundleMetadata {
   let resource_dir = if target_triple.contains("apple-darwin") && !dev_run {
     "../Resources"
@@ -360,7 +362,42 @@ pub fn desktop_bundle_metadata(
         file_name: s.file_name.clone(),
       })
       .collect(),
+    bundle_hash,
   }
+}
+
+/// The SHA-256 of `files`, which the app carries and the updater compares
+/// with a release's `bundleHash` (see [`BundleHasher`] for the encoding).
+/// Resources go in sorted by their `/`-separated destination, then sidecars
+/// sorted by name, so the hash doesn't depend on the config's order or the
+/// host.
+pub fn bundle_hash(files: &BundleFiles) -> Result<String, AnyError> {
+  let read = |path: &Path| {
+    std::fs::read(path)
+      .with_context(|| format!("failed to read {}", path.display()))
+  };
+  let mut hasher = BundleHasher::default();
+  let mut resources = files
+    .resources
+    .iter()
+    .map(|r| (destination_display(&r.destination), &r.source))
+    .collect::<Vec<_>>();
+  resources.sort();
+  for (destination, source) in resources {
+    hasher.resource(&destination, &read(source)?);
+  }
+  let mut sidecars = files.sidecars.iter().collect::<Vec<_>>();
+  sidecars.sort_by(|a, b| a.name.cmp(&b.name));
+  for sidecar in sidecars {
+    let entitlements = sidecar.entitlements.as_deref().map(read).transpose()?;
+    hasher.sidecar(
+      &sidecar.name,
+      &sidecar.file_name,
+      entitlements.as_deref(),
+      &read(&sidecar.source)?,
+    );
+  }
+  Ok(hasher.finish())
 }
 
 /// The folder `desktop.resources` go in, in a Windows or Linux app dir and
@@ -1658,7 +1695,7 @@ mod tests {
     let files = bundle_files(&src, MACH_O, "ffmpeg");
     stage_macos_bundle_files(&app, &files).unwrap();
     let library_dir = app.join("Contents").join("MacOS");
-    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    let metadata = desktop_bundle_metadata(&files, MAC, false, String::new());
     assert_eq!(metadata.resource_dir, "../Resources");
     assert!(
       bundle_dir(&library_dir, &metadata.resource_dir)
@@ -1678,7 +1715,8 @@ mod tests {
       let app = flat_app(&parent);
       let files = bundle_files(&src, b"\x7fELF", file_name);
       stage_flat_bundle_files(&app, &files, &[]).unwrap();
-      let metadata = desktop_bundle_metadata(&files, target, false);
+      let metadata =
+        desktop_bundle_metadata(&files, target, false, String::new());
       assert_eq!(metadata.resource_dir, "resources");
       assert!(
         bundle_dir(&app, &metadata.resource_dir)
@@ -1700,7 +1738,8 @@ mod tests {
     let files = bundle_files(&src, MACH_O, "ffmpeg");
     stage_dev_bundle_files(&dev.join("libapp.dylib"), &files).unwrap();
     for target in [MAC, LINUX] {
-      let metadata = desktop_bundle_metadata(&files, target, true);
+      let metadata =
+        desktop_bundle_metadata(&files, target, true, String::new());
       assert_eq!(metadata.resource_dir, "resources");
       assert!(
         bundle_dir(&dev, &metadata.resource_dir)
@@ -1720,7 +1759,7 @@ mod tests {
   fn bundle_metadata_lists_sidecars_and_whether_there_are_resources() {
     let dir = tempfile::tempdir().unwrap();
     let mut files = bundle_files(dir.path(), MACH_O, "ffmpeg");
-    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    let metadata = desktop_bundle_metadata(&files, MAC, false, String::new());
     assert!(metadata.has_resources);
     assert_eq!(
       metadata.sidecars,
@@ -1731,9 +1770,117 @@ mod tests {
     );
     files.resources.clear();
     files.sidecars.clear();
-    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    let metadata = desktop_bundle_metadata(&files, MAC, false, String::new());
     assert!(!metadata.has_resources);
     assert!(metadata.sidecars.is_empty());
+  }
+
+  #[test]
+  fn bundle_metadata_carries_the_bundle_hash() {
+    let files = BundleFiles::default();
+    let metadata = desktop_bundle_metadata(&files, MAC, false, "ab".repeat(32));
+    assert_eq!(metadata.bundle_hash, "ab".repeat(32));
+  }
+
+  /// Two resources and two sidecars, one with entitlements, under `src`.
+  fn hashed_files(src: &Path) -> BundleFiles {
+    write_bytes(src, "a.b", b"dot");
+    write_bytes(src, "a/b", b"nested");
+    write_bytes(src, "ffmpeg-bin", b"ffmpeg");
+    write_bytes(src, "tool-bin", b"tool");
+    write_bytes(src, "tool.entitlements", b"plist");
+    BundleFiles {
+      resources: vec![
+        BundleResource {
+          source: src.join("a/b"),
+          destination: Path::new("a").join("b"),
+        },
+        BundleResource {
+          source: src.join("a.b"),
+          destination: PathBuf::from("a.b"),
+        },
+      ],
+      sidecars: vec![
+        BundleSidecar {
+          name: "tool".to_string(),
+          source: src.join("tool-bin"),
+          file_name: "tool".to_string(),
+          entitlements: Some(src.join("tool.entitlements")),
+        },
+        BundleSidecar {
+          name: "ffmpeg".to_string(),
+          source: src.join("ffmpeg-bin"),
+          file_name: "ffmpeg".to_string(),
+          entitlements: None,
+        },
+      ],
+    }
+  }
+
+  #[test]
+  fn bundle_hash_is_defined_on_slash_destinations_and_sorted_names() {
+    // The definition the docs give, on every host: resources by their
+    // `/`-separated destination ("a.b" sorts before "a/b"), then sidecars
+    // by name.
+    let dir = tempfile::tempdir().unwrap();
+    let files = hashed_files(dir.path());
+    let mut hasher = BundleHasher::default();
+    hasher.resource("a.b", b"dot");
+    hasher.resource("a/b", b"nested");
+    hasher.sidecar("ffmpeg", "ffmpeg", None, b"ffmpeg");
+    hasher.sidecar("tool", "tool", Some(b"plist"), b"tool");
+    assert_eq!(bundle_hash(&files).unwrap(), hasher.finish());
+  }
+
+  #[test]
+  fn bundle_hash_ignores_the_config_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = hashed_files(dir.path());
+    let mut reversed = files.clone();
+    reversed.resources.reverse();
+    reversed.sidecars.reverse();
+    assert_eq!(
+      bundle_hash(&files).unwrap(),
+      bundle_hash(&reversed).unwrap()
+    );
+  }
+
+  #[test]
+  fn bundle_hash_changes_with_any_bundled_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = hashed_files(dir.path());
+    let hash = bundle_hash(&files).unwrap();
+    assert_ne!(hash, ende_runtime::ops::desktop::empty_bundle_hash());
+    let changed = |change: &dyn Fn(&mut BundleFiles)| {
+      let other = tempfile::tempdir().unwrap();
+      let mut files = hashed_files(other.path());
+      change(&mut files);
+      bundle_hash(&files).unwrap()
+    };
+    // Unchanged, from another folder: the sources' paths don't count.
+    assert_eq!(changed(&|_| {}), hash);
+    let changes: [&dyn Fn(&mut BundleFiles); 6] = [
+      &|f| std::fs::write(&f.resources[0].source, b"nestEd").unwrap(),
+      &|f| f.resources[0].destination = Path::new("a").join("c"),
+      &|f| std::fs::write(&f.sidecars[1].source, b"ffmpeG").unwrap(),
+      &|f| f.sidecars[1].file_name = "ffmpeg.exe".to_string(),
+      &|f| {
+        let entitlements = f.sidecars[0].entitlements.as_ref().unwrap();
+        std::fs::write(entitlements, b"plisT").unwrap();
+      },
+      &|f| f.sidecars[0].entitlements = None,
+    ];
+    for (i, change) in changes.iter().enumerate() {
+      assert_ne!(changed(change), hash, "change {i}");
+    }
+  }
+
+  #[test]
+  fn bundle_hash_of_no_files_is_the_empty_bundle_hash() {
+    assert_eq!(
+      bundle_hash(&BundleFiles::default()).unwrap(),
+      ende_runtime::ops::desktop::empty_bundle_hash()
+    );
   }
 
   fn sidecar_named(name: &str) -> BundleSidecar {
