@@ -307,13 +307,19 @@ fn parse_destination(to: &str) -> Result<PathBuf, String> {
   Ok(path)
 }
 
-/// `/`-separated and lowercased: macOS and Windows file systems ignore case.
-fn destination_key(destination: &Path) -> String {
+/// `destination` as ende.json writes it: `/`-separated on every host.
+fn destination_display(destination: &Path) -> String {
   destination
     .components()
-    .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+    .map(|c| c.as_os_str().to_string_lossy())
     .collect::<Vec<_>>()
     .join("/")
+}
+
+/// [`destination_display`], lowercased: macOS and Windows file systems ignore
+/// case.
+fn destination_key(destination: &Path) -> String {
+  destination_display(destination).to_lowercase()
 }
 
 /// Sorts `resources` by destination, drops entries that copy the same file to
@@ -331,7 +337,7 @@ fn check_destinations(
       bail!(
         "\"desktop.resources\" copies two files to \"{}\" (destinations ignore \
          case): {} and {}",
-        resource.destination.display(),
+        destination_display(&resource.destination),
         other.source.display(),
         resource.source.display()
       );
@@ -344,9 +350,9 @@ fn check_destinations(
           "\"desktop.resources\" copies {} to \"{}\", but also {} to \"{}\" \
            inside it",
           file.source.display(),
-          file.destination.display(),
+          destination_display(&file.destination),
           resource.source.display(),
-          resource.destination.display()
+          destination_display(&resource.destination)
         );
       }
     }
@@ -400,15 +406,7 @@ mod tests {
       files
         .resources
         .into_iter()
-        .map(|r| {
-          let destination = r
-            .destination
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-          (destination, r.source)
-        })
+        .map(|r| (destination_display(&r.destination), r.source))
         .collect(),
     )
   }
