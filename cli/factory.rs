@@ -1133,10 +1133,15 @@ impl CliFactory {
       .root_permissions_container
       .get_or_try_init(|| {
         let desc_parser = self.permission_desc_parser()?.clone();
-        let permissions = Permissions::from_options(
-          desc_parser.as_ref(),
-          &self.cli_options()?.permissions_options()?,
-        )?;
+        let cli_options = self.cli_options()?;
+        let mut options = cli_options.permissions_options()?;
+        // (Ende only.) Only the desktop app being built can resolve its
+        // `sidecar:<name>` grants.
+        if cli_options.is_desktop_build() {
+          options = crate::args::without_sidecar_grants(options);
+        }
+        let permissions =
+          Permissions::from_options(desc_parser.as_ref(), &options)?;
 
         Ok(PermissionsContainer::new(desc_parser, permissions))
       })

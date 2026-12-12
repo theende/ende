@@ -1418,6 +1418,48 @@ fn get_dylib_path() -> Option<PathBuf> {
   }
 }
 
+/// (Ende only.) Get the filesystem path of this DLL: the module holding this
+/// function's code, without taking a reference to it.
+#[cfg(windows)]
+fn get_dylib_path() -> Option<PathBuf> {
+  use std::os::windows::ffi::OsStringExt;
+
+  use windows_sys::Win32::Foundation::HMODULE;
+  use windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
+  use windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+  use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+  use windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW;
+
+  // The longest path Windows supports, in UTF-16 units.
+  const MAX_PATH_LEN: usize = 32_768;
+  // SAFETY: With FROM_ADDRESS, `GetModuleHandleExW` takes an address inside
+  // a module in place of a name; this function's address is one. It writes
+  // the handle to `module`, a valid out pointer. UNCHANGED_REFCOUNT takes no
+  // reference, so there's nothing to release. `GetModuleFileNameW` writes at
+  // most `buf.len()` units into `buf` and returns how many it wrote, which
+  // equals the length when the path was cut short.
+  unsafe {
+    let mut module: HMODULE = std::ptr::null_mut();
+    let addr = get_dylib_path as *const std::ffi::c_void;
+    if GetModuleHandleExW(
+      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      addr.cast::<u16>(),
+      &mut module,
+    ) == 0
+    {
+      return None;
+    }
+    let mut buf = vec![0u16; MAX_PATH_LEN];
+    let len =
+      GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    if len == 0 || len >= buf.len() {
+      return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+  }
+}
+
 /// Replaces `dylib_path` with `src`, falling back to a copy when a direct
 /// rename fails.
 ///
@@ -2967,6 +3009,17 @@ async fn run_desktop(
   let auto_update_rolled_back =
     auto_update_state.as_ref().is_some_and(|s| s.rolled_back);
 
+  // (Ende only.) Where the app's resources and sidecars are, found from this
+  // library's own path once, here.
+  let desktop_bundle =
+    data.metadata.desktop_bundle.as_ref().and_then(|bundle| {
+      let library = std::path::absolute(get_dylib_path()?).ok()?;
+      Some(endert::desktop::DesktopBundlePaths::new(
+        bundle,
+        library.parent()?,
+      ))
+    });
+
   // App name (ende.json `desktop.app.name`, baked in at compile time) used as
   // the default window title. Moved into the op_state_init closure below.
   let app_name = data.metadata.app_name.clone();
@@ -3081,6 +3134,7 @@ async fn run_desktop(
     inspect_brk,
     inspect_wait,
     is_inspecting: inspect_internal_port.is_some(),
+    desktop_bundle,
   };
 
   // Run the Ende runtime and Laufey event loop concurrently.

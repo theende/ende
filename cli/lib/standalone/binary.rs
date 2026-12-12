@@ -118,6 +118,46 @@ pub struct Metadata {
   /// Initial desktop window options from ende.json `desktop.initialWindow`.
   #[serde(default)]
   pub initial_window: InitialWindowConfig,
+  /// (Ende only.) Where a desktop app's `desktop.resources` and
+  /// `desktop.sidecars` are. Set for every app `ende desktop` builds.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub desktop_bundle: Option<DesktopBundleMetadata>,
+}
+
+/// (Ende only.) An allow-run entry `sidecar:<name>` grants a desktop app's
+/// sidecar `<name>`. The app replaces it with the sidecar's path when it
+/// starts; nothing else accepts it.
+pub const SIDECAR_GRANT_PREFIX: &str = "sidecar:";
+
+/// (Ende only.) The sidecar an allow-run entry `sidecar:<name>` names.
+pub fn sidecar_grant_name(entry: &str) -> Option<&str> {
+  entry.strip_prefix(SIDECAR_GRANT_PREFIX)
+}
+
+/// (Ende only.) Where a desktop app's `desktop.resources` and
+/// `desktop.sidecars` are, relative to the folder holding its runtime
+/// library, `/`-separated.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DesktopBundleMetadata {
+  /// `../Resources` in a macOS `.app`, whose library is in `Contents/MacOS`;
+  /// `resources` in a Windows or Linux app dir and in a dev run.
+  pub resource_dir: String,
+  /// Whether the app has any `desktop.resources`. Only then is it granted
+  /// read access to `resource_dir`.
+  pub has_resources: bool,
+  /// `.`: sidecars sit next to the library in every layout.
+  pub sidecar_dir: String,
+  /// In the config's order.
+  pub sidecars: Vec<DesktopSidecarMetadata>,
+}
+
+/// (Ende only.) A sidecar of a desktop app.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DesktopSidecarMetadata {
+  /// Its name in `desktop.sidecars`.
+  pub name: String,
+  /// Its file name in `sidecar_dir`: `<name>`, or `<name>.exe` on Windows.
+  pub file_name: String,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -436,5 +476,44 @@ fn check_has_len(input: &[u8], len: usize) -> std::io::Result<()> {
     ))
   } else {
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::DesktopBundleMetadata;
+  use super::DesktopSidecarMetadata;
+  use super::sidecar_grant_name;
+
+  #[test]
+  fn desktop_bundle_metadata_round_trips() {
+    let bundle = DesktopBundleMetadata {
+      resource_dir: "../Resources".to_string(),
+      has_resources: true,
+      sidecar_dir: ".".to_string(),
+      sidecars: vec![
+        DesktopSidecarMetadata {
+          name: "ffmpeg".to_string(),
+          file_name: "ffmpeg.exe".to_string(),
+        },
+        DesktopSidecarMetadata {
+          name: "tool".to_string(),
+          file_name: "tool.exe".to_string(),
+        },
+      ],
+    };
+    let json = serde_json::to_string(&bundle).unwrap();
+    assert_eq!(
+      serde_json::from_str::<DesktopBundleMetadata>(&json).unwrap(),
+      bundle
+    );
+  }
+
+  #[test]
+  fn sidecar_grant_names() {
+    assert_eq!(sidecar_grant_name("sidecar:ffmpeg"), Some("ffmpeg"));
+    assert_eq!(sidecar_grant_name("sidecar:"), Some(""));
+    assert_eq!(sidecar_grant_name("ffmpeg"), None);
+    assert_eq!(sidecar_grant_name("/bin/sidecar:x"), None);
   }
 }

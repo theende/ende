@@ -1,0 +1,13 @@
+{
+  "desktop": {
+    "app": { "identifier": "com.example.2048" },
+    "sidecars": {
+      "ffmpeg": { "path": "bin/ffmpeg" }
+    }
+  },
+  "compile": {
+    "permissions": {
+      "run": ["sidecar:ffmpeg"]
+    }
+  }
+}

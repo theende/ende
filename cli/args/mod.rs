@@ -41,6 +41,8 @@ use ende_core::anyhow::Context;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 use ende_lib::args::has_flag_env_var;
+use ende_lib::standalone::binary::SIDECAR_GRANT_PREFIX;
+use ende_lib::standalone::binary::sidecar_grant_name;
 use ende_lib::version::ENDE_VERSION_INFO;
 use ende_lib::worker::StorageKeyResolver;
 use ende_resolver::factory::resolve_jsr_url;
@@ -516,6 +518,13 @@ impl CliOptions {
   /// `InternalFlags::desktop_backend`). `None` outside `ende desktop`.
   pub fn desktop_backend(&self) -> Option<&str> {
     self.flags.internal.desktop_backend.as_deref()
+  }
+
+  /// Whether this builds a desktop app: `ende desktop`, or the compile it
+  /// runs.
+  pub fn is_desktop_build(&self) -> bool {
+    self.flags.internal.is_desktop
+      || matches!(self.flags.subcommand, EndeSubcommand::Desktop(_))
   }
 
   pub fn ts_type_lib_window(&self) -> TsTypeLib {
@@ -1119,10 +1128,23 @@ impl CliOptions {
     dir: &WorkspaceDirectory,
   ) -> Result<PermissionsOptions, AnyError> {
     let config_permissions = self.resolve_config_permissions_for_dir(dir)?;
-    let mut permissions_options = flags_to_permissions_options(
+    let permissions_options = flags_to_permissions_options(
       &self.flags.permissions,
       config_permissions,
     )?;
+    // (Ende only.)
+    let (mut permissions_options, dropped) =
+      drop_sidecar_grants(permissions_options, self.is_desktop_build())?;
+    if !dropped.is_empty() {
+      static WARNED: std::sync::Once = std::sync::Once::new();
+      WARNED.call_once(|| {
+        log::warn!(
+          "{} {}",
+          colors::yellow("Warning"),
+          sidecar_grants_ignored_message(&dropped)
+        );
+      });
+    }
     self.augment_import_permissions(&mut permissions_options);
     self.augment_extension_deny_write(&mut permissions_options);
     if let EndeSubcommand::Serve(serve_flags) = &self.flags.subcommand {
@@ -2089,6 +2111,71 @@ pub fn permission_names_to_options(names: &[String]) -> PermissionsOptions {
   }
 }
 
+/// (Ende only.) Errors on a `sidecar:<name>` run entry in a deny list, where
+/// it means nothing. Outside a desktop build, also drops those in the allow
+/// list, where only the app `ende desktop` builds can resolve them, and
+/// returns them. A desktop app replaces its own with the sidecar's path when
+/// it starts.
+fn drop_sidecar_grants(
+  options: PermissionsOptions,
+  desktop_build: bool,
+) -> Result<(PermissionsOptions, Vec<String>), AnyError> {
+  if let Some(entry) = options
+    .deny_run
+    .iter()
+    .flatten()
+    .find(|entry| sidecar_grant_name(entry).is_some())
+  {
+    bail!(
+      "\"{entry}\" can't be denied: \"{SIDECAR_GRANT_PREFIX}\" only grants \
+       a desktop app's sidecar. Leave it out of the run permission to deny it"
+    );
+  }
+  if desktop_build {
+    return Ok((options, Vec::new()));
+  }
+  let dropped = options
+    .allow_run
+    .iter()
+    .flatten()
+    .filter(|entry| sidecar_grant_name(entry).is_some())
+    .cloned()
+    .collect();
+  Ok((without_sidecar_grants(options), dropped))
+}
+
+/// (Ende only.) The warning for `sidecar:<name>` run entries dropped outside
+/// a desktop build.
+fn sidecar_grants_ignored_message(dropped: &[String]) -> String {
+  format!(
+    "Ignoring the run permission{} {}: only apps built with `ende desktop` \
+     have sidecars",
+    if dropped.len() == 1 { "" } else { "s" },
+    dropped
+      .iter()
+      .map(|entry| format!("\"{entry}\""))
+      .collect::<Vec<_>>()
+      .join(", ")
+  )
+}
+
+/// (Ende only.) `options` without its `sidecar:<name>` run entries, for the
+/// permissions a desktop build itself runs with: only the app it builds can
+/// resolve them. A list left empty grants nothing, rather than everything.
+pub fn without_sidecar_grants(
+  mut options: PermissionsOptions,
+) -> PermissionsOptions {
+  if let Some(allow_run) = &mut options.allow_run
+    && !allow_run.is_empty()
+  {
+    allow_run.retain(|entry| sidecar_grant_name(entry).is_none());
+    if allow_run.is_empty() {
+      options.allow_run = None;
+    }
+  }
+  options
+}
+
 fn augment_permissions_with_serve_flags(
   permissions_options: &mut PermissionsOptions,
   serve_flags: &ServeFlags,
@@ -2113,6 +2200,84 @@ fn augment_permissions_with_serve_flags(
 
 #[cfg(test)]
 mod test {
+  #[test]
+  fn sidecar_grants_are_dropped_outside_desktop_builds() {
+    use ende_runtime::ende_permissions::PermissionsOptions;
+
+    let svec = |v: &[&str]| v.iter().map(ToString::to_string).collect();
+    let allow = |list: &[&str]| PermissionsOptions {
+      allow_run: Some(svec(list)),
+      ..Default::default()
+    };
+    let both = allow(&["curl", "sidecar:ffmpeg"]);
+    // A desktop build keeps them for the app it builds.
+    assert_eq!(
+      super::drop_sidecar_grants(both.clone(), true).unwrap(),
+      (both.clone(), vec![])
+    );
+    assert_eq!(
+      super::drop_sidecar_grants(both, false).unwrap(),
+      (allow(&["curl"]), svec(&["sidecar:ffmpeg"]))
+    );
+    // A list left empty grants nothing, rather than everything.
+    let (options, dropped) =
+      super::drop_sidecar_grants(allow(&["sidecar:ffmpeg"]), false).unwrap();
+    assert_eq!(options.allow_run, None);
+    assert_eq!(dropped, svec(&["sidecar:ffmpeg"]));
+
+    let deny = PermissionsOptions {
+      deny_run: Some(svec(&["sidecar:ffmpeg"])),
+      ..Default::default()
+    };
+    for desktop_build in [true, false] {
+      assert_eq!(
+        super::drop_sidecar_grants(deny.clone(), desktop_build)
+          .unwrap_err()
+          .to_string(),
+        "\"sidecar:ffmpeg\" can't be denied: \"sidecar:\" only grants a \
+         desktop app's sidecar. Leave it out of the run permission to deny it"
+      );
+    }
+  }
+
+  #[test]
+  fn sidecar_grant_warning_names_the_entries() {
+    let svec =
+      |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+      super::sidecar_grants_ignored_message(&svec(&["sidecar:ffmpeg"])),
+      "Ignoring the run permission \"sidecar:ffmpeg\": only apps built with \
+       `ende desktop` have sidecars"
+    );
+    assert_eq!(
+      super::sidecar_grants_ignored_message(&svec(&["sidecar:a", "sidecar:b"])),
+      "Ignoring the run permissions \"sidecar:a\", \"sidecar:b\": only apps \
+       built with `ende desktop` have sidecars"
+    );
+  }
+
+  #[test]
+  fn desktop_builds_run_without_sidecar_grants() {
+    use ende_runtime::ende_permissions::PermissionsOptions;
+
+    let svec = |v: &[&str]| Some(v.iter().map(ToString::to_string).collect());
+    let allow_run = |list| {
+      super::without_sidecar_grants(PermissionsOptions {
+        allow_run: list,
+        ..Default::default()
+      })
+      .allow_run
+    };
+    assert_eq!(
+      allow_run(svec(&["curl", "sidecar:ffmpeg"])),
+      svec(&["curl"])
+    );
+    // Only sidecars: nothing left to run, not everything.
+    assert_eq!(allow_run(svec(&["sidecar:ffmpeg"])), None);
+    assert_eq!(allow_run(svec(&[])), svec(&[]));
+    assert_eq!(allow_run(None), None);
+  }
+
   #[test]
   fn http_timeout_env_is_whole_seconds() {
     assert_eq!(super::parse_http_timeout_env("0").unwrap(), 0);

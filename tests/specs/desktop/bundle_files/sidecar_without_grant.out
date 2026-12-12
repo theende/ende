@@ -1,0 +1,1 @@
+[WILDCARD]error: sidecar "ffmpeg" has no run permission, so the app couldn't start it. Build with --allow-run=sidecar:ffmpeg, or add "sidecar:ffmpeg" to the "run" permission in ende.json

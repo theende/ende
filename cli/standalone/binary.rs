@@ -25,6 +25,7 @@ use ende_core::serde_json;
 use ende_core::url::Url;
 use ende_lib::args::CaData;
 use ende_lib::args::UnstableConfig;
+use ende_lib::standalone::binary::DesktopBundleMetadata;
 use ende_lib::standalone::binary::InitialWindowConfig;
 use ende_lib::standalone::binary::MAGIC_BYTES;
 use ende_lib::standalone::binary::Metadata;
@@ -284,6 +285,8 @@ pub struct WriteBinOptions<'a> {
   pub include_paths: &'a [ModuleSpecifier],
   pub exclude_paths: Vec<PathBuf>,
   pub compile_flags: &'a CompileFlags,
+  /// (Ende only.) Set for a desktop app.
+  pub desktop_bundle: Option<&'a DesktopBundleMetadata>,
 }
 
 pub struct EndeCompileBinaryWriter<'a> {
@@ -634,6 +637,7 @@ impl<'a> EndeCompileBinaryWriter<'a> {
       include_paths,
       exclude_paths,
       compile_flags,
+      desktop_bundle,
     } = options;
     let ca_data = match self.cli_options.ca_data() {
       Some(CaData::File(ca_file)) => Some(
@@ -1042,6 +1046,7 @@ impl<'a> EndeCompileBinaryWriter<'a> {
         .desktop_backend()
         .map(ToString::to_string),
       initial_window,
+      desktop_bundle: desktop_bundle.cloned(),
     };
 
     let (data_section_bytes, section_sizes) = serialize_binary_data_section(

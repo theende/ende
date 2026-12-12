@@ -1,0 +1,1 @@
+[WILDCARD]error: "sidecar:ffmpeg" can't be denied: "sidecar:" only grants a desktop app's sidecar. Leave it out of the run permission to deny it

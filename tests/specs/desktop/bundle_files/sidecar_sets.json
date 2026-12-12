@@ -1,0 +1,6 @@
+{
+  "permissions": {
+    "with_tool": { "run": ["sidecar:ffmpeg", "./tool"] },
+    "sidecar_only": { "run": ["sidecar:ffmpeg"] }
+  }
+}

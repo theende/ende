@@ -31,6 +31,7 @@ use ende_lib::args::CaData;
 use ende_lib::args::RootCertStoreLoadError;
 use ende_lib::args::get_root_cert_store;
 use ende_lib::loader::module_type_from_media_and_requested_type;
+use ende_lib::standalone::binary::sidecar_grant_name;
 use ende_lib::util::hash::FastInsecureHasher;
 use ende_lib::util::v8::construct_v8_flags;
 use ende_lib::worker::CreateModuleLoaderResult;
@@ -855,6 +856,10 @@ pub struct RunOptions {
   /// Enables inspector-related setup in the worker (registers the runtime
   /// with the global inspector server). Mirrors `--inspect`/`-brk`/`-wait`.
   pub is_inspecting: bool,
+  /// (Ende only.) Where a desktop app's resources and sidecars are. `None`
+  /// outside desktop apps, or when the runtime library can't find its own
+  /// path.
+  pub desktop_bundle: Option<crate::desktop::DesktopBundlePaths>,
 }
 
 pub async fn run(
@@ -874,6 +879,7 @@ pub async fn run_with_options(
   let hmr_watch_dir = options.hmr_watch_dir;
   let hmr_on_reload = options.hmr_on_reload;
   let op_state_init = options.op_state_init;
+  let desktop_bundle = options.desktop_bundle;
   let StandaloneData {
     metadata,
     modules,
@@ -970,6 +976,9 @@ pub async fn run_with_options(
     let mut permissions = metadata.permissions;
     let desc_parser =
       Arc::new(RuntimePermissionDescriptorParser::new(sys.clone()));
+    // (Ende only.) `sidecar:<name>` grants become the sidecar's path before
+    // anything reads the allow lists, so they act as any path grant would.
+    resolve_sidecar_grants(&mut permissions, desktop_bundle.as_ref())?;
     // `ENDE_ALLOW_*` narrows the compiled-in allow lists for this host. This
     // runs first so the grants below still apply.
     permissions
@@ -981,6 +990,7 @@ pub async fn run_with_options(
     if has_desktop {
       apply_desktop_permission_defaults(&mut permissions);
     }
+    grant_resource_read_access(&mut permissions, desktop_bundle.as_ref());
 
     let permissions = Permissions::from_options_without_unresolved_run_log(
       desc_parser.as_ref(),
@@ -1149,6 +1159,16 @@ pub async fn run_with_options(
       .js_runtime()
       .lazy_load_es_module_with_code("ext:ende_desktop/auto_update.js", js)?;
 
+    // (Ende only.) `Ende.resourceDir`, `Ende.resourcePath` and
+    // `Ende.sidecarPath`.
+    if let Some(bundle) = &desktop_bundle {
+      let js = crate::desktop::desktop_bundle_js(bundle, cfg!(windows));
+      worker.js_runtime().lazy_load_es_module_with_code(
+        "ext:ende_desktop/bundle_files.js",
+        js,
+      )?;
+    }
+
     // Make the operator-configured reporting URL available to the native
     // op (and the panic hook) via `ERROR_REPORT_CONFIG`. The op reads the
     // destination from here rather than trusting a JS-supplied URL, so an
@@ -1304,6 +1324,44 @@ pub(crate) fn grant_vfs_read_access(
   }
 }
 
+/// (Ende only.) Replaces each `sidecar:<name>` run grant with the path of
+/// the desktop app's sidecar `<name>`, exactly as `Ende.sidecarPath` returns
+/// it: grants match paths as written. Errors on a name the app has no
+/// sidecar for, which `ende desktop` doesn't build.
+pub(crate) fn resolve_sidecar_grants(
+  permissions: &mut ende_runtime::ende_permissions::PermissionsOptions,
+  bundle: Option<&crate::desktop::DesktopBundlePaths>,
+) -> Result<(), AnyError> {
+  for entry in permissions.allow_run.iter_mut().flatten() {
+    let Some(name) = sidecar_grant_name(entry) else {
+      continue;
+    };
+    let path =
+      bundle.and_then(|bundle| bundle.sidecars.iter().find(|(n, _)| n == name));
+    match path {
+      Some((_, path)) => *entry = path.clone(),
+      None => anyhow::bail!(
+        "the run permission \"{entry}\" names no sidecar this app can find"
+      ),
+    }
+  }
+  Ok(())
+}
+
+/// (Ende only.) Grants read access to a desktop app's resources, when it
+/// has any.
+pub(crate) fn grant_resource_read_access(
+  permissions: &mut ende_runtime::ende_permissions::PermissionsOptions,
+  bundle: Option<&crate::desktop::DesktopBundlePaths>,
+) {
+  if let Some(bundle) = bundle
+    && bundle.has_resources
+  {
+    // Adds a read grant like the one for the VFS.
+    grant_vfs_read_access(permissions, Path::new(&bundle.resource_dir));
+  }
+}
+
 /// Loopback hosts a desktop runtime must be able to reach. The compiled
 /// app's renderer talks to its `Ende.serve()` over loopback HTTP on the
 /// backends that don't load it from `app://<host>`, and the WebSocket relay
@@ -1432,7 +1490,10 @@ mod tests {
   use super::desktop_origin_data_folder;
   use super::desktop_startup_error;
   use super::directory_url;
+  use super::grant_resource_read_access;
   use super::grant_vfs_read_access;
+  use super::resolve_sidecar_grants;
+  use crate::desktop::DesktopBundlePaths;
 
   fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
@@ -1686,6 +1747,122 @@ mod tests {
     grant_vfs_read_access(&mut p, std::path::Path::new("/data/vfs"));
     // Same path twice must not duplicate.
     assert_eq!(p.allow_read, Some(vec!["/data/vfs".to_string()]));
+  }
+
+  // --- sidecar and resource grants ---
+
+  fn bundle(dir: &std::path::Path, resources: bool) -> DesktopBundlePaths {
+    DesktopBundlePaths {
+      resource_dir: dir.join("resources").to_string_lossy().into_owned(),
+      has_resources: resources,
+      sidecars: vec![(
+        "ffmpeg".to_string(),
+        dir.join("ffmpeg").to_string_lossy().into_owned(),
+      )],
+    }
+  }
+
+  #[test]
+  fn sidecar_grants_become_the_sidecar_path() {
+    let dir = std::env::temp_dir();
+    let bundle = bundle(&dir, false);
+    let mut p = PermissionsOptions {
+      allow_run: Some(strs(&["curl", "sidecar:ffmpeg"])),
+      ..Default::default()
+    };
+    resolve_sidecar_grants(&mut p, Some(&bundle)).unwrap();
+    assert_eq!(
+      p.allow_run,
+      Some(vec!["curl".to_string(), bundle.sidecars[0].1.clone()])
+    );
+
+    // Allow-all and no grant stay as they are.
+    for allow_run in [Some(vec![]), None] {
+      let mut p = PermissionsOptions {
+        allow_run: allow_run.clone(),
+        ..Default::default()
+      };
+      resolve_sidecar_grants(&mut p, Some(&bundle)).unwrap();
+      assert_eq!(p.allow_run, allow_run);
+    }
+  }
+
+  #[test]
+  fn sidecar_grant_for_an_unknown_sidecar_fails() {
+    let dir = std::env::temp_dir();
+    for bundle in [Some(bundle(&dir, false)), None] {
+      let mut p = PermissionsOptions {
+        allow_run: Some(strs(&["sidecar:ffprobe"])),
+        ..Default::default()
+      };
+      assert_eq!(
+        resolve_sidecar_grants(&mut p, bundle.as_ref())
+          .unwrap_err()
+          .to_string(),
+        "the run permission \"sidecar:ffprobe\" names no sidecar this app can find"
+      );
+    }
+  }
+
+  #[test]
+  fn resolved_sidecar_grant_allows_only_the_sidecar() {
+    use ende_runtime::ende_permissions::PermissionDescriptorParser;
+    use ende_runtime::ende_permissions::Permissions;
+    use ende_runtime::ende_permissions::PermissionsContainer;
+    use ende_runtime::ende_permissions::RuntimePermissionDescriptorParser;
+
+    let dir = test_util::TempDir::new();
+    dir.write("ffmpeg", "x");
+    dir.write("other", "x");
+    let bundle = bundle(dir.path().as_path(), false);
+    let sidecar = bundle.sidecars[0].1.clone();
+    let mut p = PermissionsOptions {
+      allow_run: Some(strs(&["sidecar:ffmpeg"])),
+      ..Default::default()
+    };
+    resolve_sidecar_grants(&mut p, Some(&bundle)).unwrap();
+    let parser = std::sync::Arc::new(RuntimePermissionDescriptorParser::new(
+      sys_traits::impls::RealSys,
+    ));
+    // `ENDE_ALLOW_RUN` can narrow to the sidecar's path, as to any granted
+    // path.
+    let mut narrowed = p.clone();
+    narrowed
+      .narrow_from_env(parser.as_ref(), |name| {
+        (name == "ENDE_ALLOW_RUN").then(|| sidecar.clone().into())
+      })
+      .unwrap();
+    assert_eq!(narrowed.allow_run, Some(vec![sidecar.clone()]));
+
+    let permissions = PermissionsContainer::new(
+      parser.clone(),
+      Permissions::from_options(parser.as_ref(), &p).unwrap(),
+    );
+    let query = |path: &str| {
+      let desc = parser.parse_run_query(path).unwrap();
+      permissions.check_run(&desc, "Ende.Command()")
+    };
+    query(&sidecar).unwrap();
+    let other = dir.path().join("other").to_string_lossy().into_owned();
+    let message = query(&other).unwrap_err().to_string();
+    assert!(message.contains(&other), "{message}");
+  }
+
+  #[test]
+  fn resources_get_a_read_grant_only_when_there_are_some() {
+    let dir = std::env::temp_dir();
+    let mut p = PermissionsOptions::default();
+    grant_resource_read_access(&mut p, Some(&bundle(&dir, true)));
+    assert_eq!(
+      p.allow_read,
+      Some(vec![dir.join("resources").to_string_lossy().into_owned()])
+    );
+
+    for bundle in [Some(bundle(&dir, false)), None] {
+      let mut p = PermissionsOptions::default();
+      grant_resource_read_access(&mut p, bundle.as_ref());
+      assert_eq!(p.allow_read, None);
+    }
   }
 
   #[test]

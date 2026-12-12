@@ -1,0 +1,4 @@
+[WILDCARD]Ignoring the run permission "sidecar:ffmpeg": only apps built with `ende desktop` have sidecars
+./tool prompt
+./other prompt
+NotCapable

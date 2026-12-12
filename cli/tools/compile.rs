@@ -22,6 +22,7 @@ use ende_core::anyhow::anyhow;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
 use ende_core::futures::FutureExt;
+use ende_lib::standalone::binary::DesktopBundleMetadata;
 use ende_resolver::graph::format_range_with_colors;
 use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_permissions::ProjectFolder;
@@ -84,7 +85,7 @@ async fn compile_inner(
       .boxed_local()
       .await?;
   } else {
-    compile_binary(flags, compile_flags, false, watcher_communicator)
+    compile_binary(flags, compile_flags, None, watcher_communicator)
       .boxed_local()
       .await?;
   }
@@ -125,12 +126,16 @@ pub fn ensure_entrypoint_given(
   ))
 }
 
+/// Compiles the entrypoint into a binary, or into a desktop app's runtime
+/// library when `desktop_bundle` (where the app finds its resources and
+/// sidecars) is given.
 pub async fn compile_binary(
   flags: Arc<Flags>,
   compile_flags: CompileFlags,
-  is_desktop: bool,
+  desktop_bundle: Option<DesktopBundleMetadata>,
   watcher_communicator: Option<Arc<WatcherCommunicator>>,
 ) -> Result<PathBuf, AnyError> {
+  let is_desktop = desktop_bundle.is_some();
   let factory = if let Some(watcher_communicator) = watcher_communicator.clone()
   {
     CliFactory::from_flags_for_watcher(flags, watcher_communicator)
@@ -256,6 +261,7 @@ pub async fn compile_binary(
         .chain(exclude_path_forms(cli_options.initial_cwd(), &temp_path))
         .collect(),
       compile_flags: &compile_flags,
+      desktop_bundle: desktop_bundle.as_ref(),
     })
     .await
     .with_context(|| {

@@ -418,6 +418,50 @@ declare namespace Ende {
    * @category Desktop */
   export const desktopVersion: string | null;
 
+  /** The absolute path of the folder holding the files `desktop.resources`
+   * in `ende.json` bundles with the app: `Contents/Resources` in a macOS
+   * app, `resources` next to the app's executable on Windows and Linux.
+   * Set even when the app has no resources. The app can read the folder
+   * without a `--allow-read` grant when it has resources. Only available in
+   * apps compiled with `ende desktop`.
+   *
+   * @category Desktop */
+  export const resourceDir: string;
+
+  /** The absolute path of the resource at `path`, which is relative to
+   * {@linkcode Ende.resourceDir} and separated with `/` (or `\` on
+   * Windows).
+   *
+   * Throws a `TypeError` when `path` is absolute (starts with `/` or `\`,
+   * or a drive letter such as `C:`) or has a `..` component. Only available
+   * in apps compiled with `ende desktop`.
+   *
+   * ```ts
+   * const config = await Ende.readTextFile(
+   *   Ende.resourcePath("config/defaults.json"),
+   * );
+   * ```
+   *
+   * @category Desktop */
+  export function resourcePath(path: string): string;
+
+  /** The absolute path of the sidecar `name` from `desktop.sidecars` in
+   * `ende.json`. Running it needs the run permission `sidecar:<name>`
+   * (`--allow-run=sidecar:<name>` when building), which covers exactly this
+   * path.
+   *
+   * Throws a `TypeError` naming the app's sidecars when it has none called
+   * `name`. Only available in apps compiled with `ende desktop`.
+   *
+   * ```ts
+   * const output = await new Ende.Command(Ende.sidecarPath("ffmpeg"), {
+   *   args: ["-version"],
+   * }).output();
+   * ```
+   *
+   * @category Desktop */
+  export function sidecarPath(name: string): string;
+
   /** Options for {@linkcode Ende.autoUpdate}.
    *
    * @category Desktop */

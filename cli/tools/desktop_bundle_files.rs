@@ -20,6 +20,10 @@ use ende_config::glob::is_glob_pattern;
 use ende_core::anyhow::Context;
 use ende_core::anyhow::bail;
 use ende_core::error::AnyError;
+use ende_lib::standalone::binary::DesktopBundleMetadata;
+use ende_lib::standalone::binary::DesktopSidecarMetadata;
+use ende_lib::standalone::binary::SIDECAR_GRANT_PREFIX;
+use ende_lib::standalone::binary::sidecar_grant_name;
 
 use super::desktop::is_macho_header;
 use crate::sys::CliSys;
@@ -256,6 +260,107 @@ fn check_entitlements(name: &str, path: &Path) -> Result<(), AnyError> {
     );
   }
   Ok(())
+}
+
+/// Errors unless the run permission the app is built with, `allow_run`,
+/// covers each sidecar in `files` and each of its `sidecar:<name>` entries
+/// names one of them. Sidecars are never granted implicitly: the hint says
+/// what to add.
+pub fn check_sidecar_grants(
+  files: &BundleFiles,
+  allow_run: Option<&[String]>,
+) -> Result<(), AnyError> {
+  let declared = files
+    .sidecars
+    .iter()
+    .map(|s| format!("\"{}\"", s.name))
+    .collect::<Vec<_>>();
+  for entry in allow_run.into_iter().flatten() {
+    let Some(name) = sidecar_grant_name(entry) else {
+      continue;
+    };
+    if !files.sidecars.iter().any(|s| s.name == name) {
+      bail!(
+        "the run permission \"{entry}\" names no sidecar in \
+         \"desktop.sidecars\", which has {}",
+        if declared.is_empty() {
+          "none".to_string()
+        } else {
+          declared.join(", ")
+        }
+      );
+    }
+  }
+
+  // An empty list allows running anything.
+  if allow_run.is_some_and(|entries| entries.is_empty()) {
+    return Ok(());
+  }
+  let missing = files
+    .sidecars
+    .iter()
+    .map(|s| format!("{SIDECAR_GRANT_PREFIX}{}", s.name))
+    .filter(|grant| !allow_run.into_iter().flatten().any(|e| e == grant))
+    .collect::<Vec<_>>();
+  if missing.is_empty() {
+    return Ok(());
+  }
+  let names = missing
+    .iter()
+    .map(|grant| format!("\"{}\"", &grant[SIDECAR_GRANT_PREFIX.len()..]))
+    .collect::<Vec<_>>();
+  let (subject, pronoun) = match names.as_slice() {
+    [name] => (format!("sidecar {name} has"), "it"),
+    names => (format!("sidecars {} have", names.join(", ")), "them"),
+  };
+  // The whole list: a flag replaces the one in ende.json.
+  let allow_run_flag = allow_run
+    .into_iter()
+    .flatten()
+    .chain(&missing)
+    .map(String::as_str)
+    .collect::<Vec<_>>()
+    .join(",");
+  let grants = missing
+    .iter()
+    .map(|grant| format!("\"{grant}\""))
+    .collect::<Vec<_>>()
+    .join(", ");
+  bail!(
+    "{subject} no run permission, so the app couldn't start {pronoun}. Build \
+     with --allow-run={allow_run_flag}, or add {grants} to the \"run\" \
+     permission in ende.json"
+  );
+}
+
+/// The record of where `files` are that the app built for `target_triple`
+/// carries, relative to its runtime library: in `Contents/MacOS` of a macOS
+/// `.app`, next to the launcher in a Windows or Linux app dir, and in the
+/// dev dir of a dev run, laid out flat on every OS (see
+/// [`stage_dev_bundle_files`]).
+pub fn desktop_bundle_metadata(
+  files: &BundleFiles,
+  target_triple: &str,
+  dev_run: bool,
+) -> DesktopBundleMetadata {
+  let resource_dir = if target_triple.contains("apple-darwin") && !dev_run {
+    "../Resources"
+  } else {
+    FLAT_RESOURCES_DIR
+  };
+  DesktopBundleMetadata {
+    resource_dir: resource_dir.to_string(),
+    has_resources: !files.resources.is_empty(),
+    sidecar_dir: ".".to_string(),
+    sidecars: files
+      .sidecars
+      .iter()
+      .map(|s| DesktopSidecarMetadata {
+        name: s.name.clone(),
+        file_name: s.file_name.clone(),
+      })
+      .collect(),
+  }
 }
 
 /// The folder `desktop.resources` go in, in a Windows or Linux app dir and
@@ -1532,5 +1637,179 @@ mod tests {
     );
     assert!(message.contains(r#"sidecar "ffmpeg""#), "{message}");
     assert_eq!(std::fs::read(&library).unwrap(), b"x");
+  }
+
+  /// Joins `relative` (a `desktop_bundle` dir, `/`-separated) onto `dir`,
+  /// leaving `..` for the file system.
+  fn bundle_dir(dir: &Path, relative: &str) -> PathBuf {
+    relative
+      .split('/')
+      .fold(dir.to_path_buf(), |path, part| path.join(part))
+  }
+
+  #[test]
+  fn bundle_metadata_finds_the_files_from_the_runtime_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+
+    // macOS: the library is in Contents/MacOS, resources in
+    // Contents/Resources.
+    let app = macos_app(dir.path());
+    let files = bundle_files(&src, MACH_O, "ffmpeg");
+    stage_macos_bundle_files(&app, &files).unwrap();
+    let library_dir = app.join("Contents").join("MacOS");
+    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    assert_eq!(metadata.resource_dir, "../Resources");
+    assert!(
+      bundle_dir(&library_dir, &metadata.resource_dir)
+        .join("data")
+        .join("a.txt")
+        .is_file()
+    );
+    assert!(
+      bundle_dir(&library_dir, &metadata.sidecar_dir)
+        .join(&metadata.sidecars[0].file_name)
+        .is_file()
+    );
+
+    // Windows and Linux: the library is next to the launcher.
+    for (target, file_name) in [(LINUX, "ffmpeg"), (WINDOWS, "ffmpeg.exe")] {
+      let parent = dir.path().join(target);
+      let app = flat_app(&parent);
+      let files = bundle_files(&src, b"\x7fELF", file_name);
+      stage_flat_bundle_files(&app, &files, &[]).unwrap();
+      let metadata = desktop_bundle_metadata(&files, target, false);
+      assert_eq!(metadata.resource_dir, "resources");
+      assert!(
+        bundle_dir(&app, &metadata.resource_dir)
+          .join("data")
+          .join("a.txt")
+          .is_file()
+      );
+      assert_eq!(metadata.sidecars[0].file_name, file_name);
+      assert!(
+        bundle_dir(&app, &metadata.sidecar_dir)
+          .join(file_name)
+          .is_file()
+      );
+    }
+
+    // A dev run: next to the library in the dev dir, on macOS too.
+    let dev = dir.path().join("dev");
+    write(&dev, "libapp.dylib");
+    let files = bundle_files(&src, MACH_O, "ffmpeg");
+    stage_dev_bundle_files(&dev.join("libapp.dylib"), &files).unwrap();
+    for target in [MAC, LINUX] {
+      let metadata = desktop_bundle_metadata(&files, target, true);
+      assert_eq!(metadata.resource_dir, "resources");
+      assert!(
+        bundle_dir(&dev, &metadata.resource_dir)
+          .join("data")
+          .join("a.txt")
+          .is_file()
+      );
+      assert!(
+        bundle_dir(&dev, &metadata.sidecar_dir)
+          .join("ffmpeg")
+          .is_file()
+      );
+    }
+  }
+
+  #[test]
+  fn bundle_metadata_lists_sidecars_and_whether_there_are_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = bundle_files(dir.path(), MACH_O, "ffmpeg");
+    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    assert!(metadata.has_resources);
+    assert_eq!(
+      metadata.sidecars,
+      vec![DesktopSidecarMetadata {
+        name: "ffmpeg".to_string(),
+        file_name: "ffmpeg".to_string(),
+      }]
+    );
+    files.resources.clear();
+    files.sidecars.clear();
+    let metadata = desktop_bundle_metadata(&files, MAC, false);
+    assert!(!metadata.has_resources);
+    assert!(metadata.sidecars.is_empty());
+  }
+
+  fn sidecar_named(name: &str) -> BundleSidecar {
+    BundleSidecar {
+      name: name.to_string(),
+      source: PathBuf::from(name),
+      file_name: name.to_string(),
+      entitlements: None,
+    }
+  }
+
+  fn check_grants(
+    sidecars: &[&str],
+    allow_run: Option<&[&str]>,
+  ) -> Result<(), String> {
+    let files = BundleFiles {
+      resources: Vec::new(),
+      sidecars: sidecars.iter().map(|name| sidecar_named(name)).collect(),
+    };
+    let allow_run = allow_run.map(|entries| {
+      entries.iter().map(ToString::to_string).collect::<Vec<_>>()
+    });
+    check_sidecar_grants(&files, allow_run.as_deref())
+      .map_err(|err| format!("{err:#}"))
+  }
+
+  #[test]
+  fn sidecars_need_a_run_grant() {
+    assert_eq!(check_grants(&[], None), Ok(()));
+    assert_eq!(check_grants(&["ffmpeg"], Some(&["sidecar:ffmpeg"])), Ok(()));
+    // An empty list allows everything, sidecars included.
+    assert_eq!(check_grants(&["ffmpeg"], Some(&[])), Ok(()));
+
+    assert_eq!(
+      check_grants(&["ffmpeg"], None),
+      Err(
+        "sidecar \"ffmpeg\" has no run permission, so the app couldn't start \
+         it. Build with --allow-run=sidecar:ffmpeg, or add \"sidecar:ffmpeg\" \
+         to the \"run\" permission in ende.json"
+          .to_string()
+      )
+    );
+    // The hint keeps the entries the app already has.
+    assert_eq!(
+      check_grants(&["ffmpeg", "tool", "x"], Some(&["curl", "sidecar:x"])),
+      Err(
+        "sidecars \"ffmpeg\", \"tool\" have no run permission, so the app \
+         couldn't start them. Build with \
+         --allow-run=curl,sidecar:x,sidecar:ffmpeg,sidecar:tool, or add \
+         \"sidecar:ffmpeg\", \"sidecar:tool\" to the \"run\" permission in \
+         ende.json"
+          .to_string()
+      )
+    );
+    // Names match exactly, as the app's grant would.
+    assert!(check_grants(&["ffmpeg"], Some(&["sidecar:FFmpeg"])).is_err());
+  }
+
+  #[test]
+  fn sidecar_grants_must_name_a_sidecar() {
+    assert_eq!(
+      check_grants(&["ffmpeg", "tool"], Some(&["sidecar:ffprobe"])),
+      Err(
+        "the run permission \"sidecar:ffprobe\" names no sidecar in \
+         \"desktop.sidecars\", which has \"ffmpeg\", \"tool\""
+          .to_string()
+      )
+    );
+    // Also when the app has no sidecars at all.
+    assert_eq!(
+      check_grants(&[], Some(&["sidecar:ffmpeg"])),
+      Err(
+        "the run permission \"sidecar:ffmpeg\" names no sidecar in \
+         \"desktop.sidecars\", which has none"
+          .to_string()
+      )
+    );
   }
 }

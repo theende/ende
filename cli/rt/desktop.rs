@@ -6,6 +6,8 @@
 //! V8 snapshot. This module re-exports the key types and provides the JS
 //! initialization code.
 
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ende_core::OpState;
@@ -1522,6 +1524,171 @@ pub fn desktop_error_reporting_js(
   )
 }
 
+/// (Ende only.) Where a desktop app's `desktop.resources` and
+/// `desktop.sidecars` are, absolute. Computed once at startup from the
+/// runtime library's own path and the app's `desktop_bundle` metadata; no
+/// environment variable changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopBundlePaths {
+  pub resource_dir: String,
+  /// Whether the app has any resources, and so read access to
+  /// `resource_dir`.
+  pub has_resources: bool,
+  /// Each sidecar's name and path, in the config's order.
+  pub sidecars: Vec<(String, String)>,
+}
+
+impl DesktopBundlePaths {
+  /// The paths for `bundle` in an app whose runtime library is in
+  /// `library_dir`, an absolute path.
+  pub fn new(
+    bundle: &ende_lib::standalone::binary::DesktopBundleMetadata,
+    library_dir: &Path,
+  ) -> Self {
+    let sidecar_dir = join_bundle_dir(library_dir, &bundle.sidecar_dir);
+    Self {
+      resource_dir: join_bundle_dir(library_dir, &bundle.resource_dir)
+        .to_string_lossy()
+        .into_owned(),
+      has_resources: bundle.has_resources,
+      sidecars: bundle
+        .sidecars
+        .iter()
+        .map(|sidecar| {
+          (
+            sidecar.name.clone(),
+            sidecar_dir
+              .join(&sidecar.file_name)
+              .to_string_lossy()
+              .into_owned(),
+          )
+        })
+        .collect(),
+    }
+  }
+}
+
+/// `dir` joined with `relative`, a `/`-separated `desktop_bundle` dir, `..`
+/// taking off a component.
+fn join_bundle_dir(dir: &Path, relative: &str) -> PathBuf {
+  let mut path = dir.to_path_buf();
+  for part in relative.split('/') {
+    match part {
+      "" | "." => {}
+      ".." => {
+        path.pop();
+      }
+      part => path.push(part),
+    }
+  }
+  path
+}
+
+/// (Ende only.) JS module that defines `Ende.resourceDir`,
+/// `Ende.resourcePath` and `Ende.sidecarPath` from `paths`. With `windows`,
+/// `\` separates path components too, and paths are joined with it.
+///
+/// Load it as an internal module, like `desktop_auto_update_js`: its
+/// functions run after user code, which may have replaced globals, so they
+/// use primordials only.
+pub fn desktop_bundle_js(paths: &DesktopBundlePaths, windows: bool) -> String {
+  let declared = if paths.sidecars.is_empty() {
+    "none".to_string()
+  } else {
+    paths
+      .sidecars
+      .iter()
+      .map(|(name, _)| format!("\"{name}\""))
+      .collect::<Vec<_>>()
+      .join(", ")
+  };
+  format!(
+    r#"import {{ core, primordials }} from "ext:core/mod.js";
+
+(() => {{
+  const {{ propReadOnly, propWritable }} = core;
+  const {{
+    ArrayPrototypeJoin,
+    ArrayPrototypePush,
+    ObjectDefineProperties,
+    TypeError,
+  }} = primordials;
+
+  const _resourceDir = {resource_dir};
+  const _sidecars = {sidecars};
+  const _declared = {declared};
+  const _windows = {windows};
+  const _separator = _windows ? "\\" : "/";
+
+  function isSeparator(c) {{
+    return c === "/" || (_windows && c === "\\");
+  }}
+
+  function isAsciiLetter(c) {{
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+  }}
+
+  function resourcePath(path) {{
+    if (typeof path !== "string") {{
+      throw new TypeError(
+        `Ende.resourcePath: path must be a string, got ${{typeof path}}`,
+      );
+    }}
+    if (
+      path[0] === "/" || path[0] === "\\" ||
+      (path.length >= 2 && path[1] === ":" && isAsciiLetter(path[0]))
+    ) {{
+      throw new TypeError(
+        `Ende.resourcePath: "${{path}}" is absolute; pass a path relative to Ende.resourceDir`,
+      );
+    }}
+    const parts = [];
+    let part = "";
+    for (let i = 0; i <= path.length; i++) {{
+      if (i < path.length && !isSeparator(path[i])) {{
+        part += path[i];
+        continue;
+      }}
+      if (part === "..") {{
+        throw new TypeError(
+          `Ende.resourcePath: "${{path}}" can't contain "..": resources are only inside Ende.resourceDir`,
+        );
+      }}
+      if (part !== "" && part !== ".") ArrayPrototypePush(parts, part);
+      part = "";
+    }}
+    if (parts.length === 0) return _resourceDir;
+    return _resourceDir + _separator + ArrayPrototypeJoin(parts, _separator);
+  }}
+
+  function sidecarPath(name) {{
+    if (typeof name !== "string") {{
+      throw new TypeError(
+        `Ende.sidecarPath: name must be a string, got ${{typeof name}}`,
+      );
+    }}
+    for (let i = 0; i < _sidecars.length; i++) {{
+      if (_sidecars[i][0] === name) return _sidecars[i][1];
+    }}
+    throw new TypeError(
+      `Ende.sidecarPath: the app has no sidecar "${{name}}"; "desktop.sidecars" in ende.json has ${{_declared}}`,
+    );
+  }}
+
+  ObjectDefineProperties(Ende, {{
+    resourceDir: propReadOnly(_resourceDir),
+    resourcePath: propWritable(resourcePath),
+    sidecarPath: propWritable(sidecarPath),
+  }});
+}})();
+"#,
+    resource_dir = serde_json::to_string(&paths.resource_dir).unwrap(),
+    sidecars = serde_json::to_string(&paths.sidecars).unwrap(),
+    declared = serde_json::to_string(&declared).unwrap(),
+    windows = if windows { "true" } else { "false" },
+  )
+}
+
 pub use ende_runtime::ops::desktop::DesktopEvent;
 pub use ende_runtime::ops::desktop::DesktopEventReceiver;
 pub use ende_runtime::ops::desktop::DesktopEventSender;
@@ -2397,6 +2564,216 @@ mod tests {
     let js = desktop_error_reporting_js(None, None);
     assert!(js.contains("\"error\""));
     assert!(js.contains("\"unhandledrejection\""));
+  }
+
+  // --- desktop_bundle_js ---
+
+  fn bundle_metadata() -> ende_lib::standalone::binary::DesktopBundleMetadata {
+    ende_lib::standalone::binary::DesktopBundleMetadata {
+      resource_dir: "../Resources".to_string(),
+      has_resources: true,
+      sidecar_dir: ".".to_string(),
+      sidecars: vec![ende_lib::standalone::binary::DesktopSidecarMetadata {
+        name: "ffmpeg".to_string(),
+        file_name: "ffmpeg.exe".to_string(),
+      }],
+    }
+  }
+
+  #[test]
+  fn bundle_paths_are_relative_to_the_library() {
+    let contents = std::env::temp_dir().join("My App.app").join("Contents");
+    let paths = super::DesktopBundlePaths::new(
+      &bundle_metadata(),
+      &contents.join("MacOS"),
+    );
+    assert_eq!(
+      paths,
+      super::DesktopBundlePaths {
+        resource_dir: contents.join("Resources").to_string_lossy().into(),
+        has_resources: true,
+        sidecars: vec![(
+          "ffmpeg".to_string(),
+          contents
+            .join("MacOS")
+            .join("ffmpeg.exe")
+            .to_string_lossy()
+            .into()
+        )],
+      }
+    );
+
+    let mut flat = bundle_metadata();
+    flat.resource_dir = "resources".to_string();
+    let app = std::env::temp_dir().join("MyApp");
+    let paths = super::DesktopBundlePaths::new(&flat, &app);
+    assert_eq!(paths.resource_dir, app.join("resources").to_string_lossy());
+    assert_eq!(
+      paths.sidecars[0].1,
+      app.join("ffmpeg.exe").to_string_lossy()
+    );
+  }
+
+  /// A bare runtime with the bundle module of an app whose resources are in
+  /// `resource_dir` and with a sidecar `ffmpeg`.
+  fn bundle_runtime(resource_dir: &str, windows: bool) -> ende_core::JsRuntime {
+    let mut runtime =
+      ende_core::JsRuntime::new(ende_core::RuntimeOptions::default());
+    let paths = super::DesktopBundlePaths {
+      resource_dir: resource_dir.to_string(),
+      has_resources: true,
+      sidecars: vec![("ffmpeg".to_string(), "/app/ffmpeg".to_string())],
+    };
+    runtime
+      .lazy_load_es_module_with_code(
+        "ext:ende_desktop/bundle_files.js",
+        super::desktop_bundle_js(&paths, windows),
+      )
+      .unwrap();
+    runtime
+  }
+
+  /// `expression`'s value, or the error it throws as `<name>: <message>`.
+  fn eval(runtime: &mut ende_core::JsRuntime, expression: &str) -> String {
+    let code = format!(
+      "(() => {{ try {{ return String({expression}); }} catch (e) {{ return `${{e.name}}: ${{e.message}}`; }} }})()"
+    );
+    let value = runtime.execute_script("eval.js", code).unwrap();
+    ende_core::scope!(scope, runtime);
+    ende_core::v8::Local::new(scope, value).to_rust_string_lossy(scope)
+  }
+
+  #[test]
+  fn resource_dir_is_read_only() {
+    let mut runtime = bundle_runtime("/app/resources", false);
+    assert_eq!(eval(&mut runtime, "Ende.resourceDir"), "/app/resources");
+    assert_eq!(
+      eval(
+        &mut runtime,
+        "(() => { try { Ende.resourceDir = 'x'; } catch {} return Ende.resourceDir; })()"
+      ),
+      "/app/resources"
+    );
+  }
+
+  #[test]
+  fn resource_path_joins_inside_the_resource_dir() {
+    let mut runtime = bundle_runtime("/app/resources", false);
+    for (path, expected) in [
+      ("data/a.txt", "/app/resources/data/a.txt"),
+      ("./data//a.txt/", "/app/resources/data/a.txt"),
+      ("", "/app/resources"),
+      (".", "/app/resources"),
+      // Not a separator outside Windows: a file name with a backslash.
+      (r"a\\..\\b", r"/app/resources/a\..\b"),
+      ("..data", "/app/resources/..data"),
+    ] {
+      assert_eq!(
+        eval(&mut runtime, &format!("Ende.resourcePath('{path}')")),
+        expected,
+        "{path}"
+      );
+    }
+  }
+
+  #[test]
+  fn resource_path_refuses_paths_outside_the_resource_dir() {
+    for windows in [false, true] {
+      let mut runtime = bundle_runtime("/app/resources", windows);
+      for path in ["/etc/passwd", r"\\\\server\\share", "C:/x", "c:x"] {
+        assert_eq!(
+          eval(&mut runtime, &format!("Ende.resourcePath('{path}')")),
+          format!(
+            "TypeError: Ende.resourcePath: \"{}\" is absolute; pass a path relative to Ende.resourceDir",
+            path.replace(r"\\", r"\")
+          ),
+        );
+      }
+      for path in ["..", "../x", "a/../../x", "a/.."] {
+        assert_eq!(
+          eval(&mut runtime, &format!("Ende.resourcePath('{path}')")),
+          format!(
+            "TypeError: Ende.resourcePath: \"{path}\" can't contain \"..\": resources are only inside Ende.resourceDir"
+          ),
+        );
+      }
+      assert_eq!(
+        eval(&mut runtime, "Ende.resourcePath(1)"),
+        "TypeError: Ende.resourcePath: path must be a string, got number"
+      );
+    }
+  }
+
+  #[test]
+  fn resource_path_takes_backslashes_on_windows() {
+    let mut runtime = bundle_runtime(r"C:\App\resources", true);
+    assert_eq!(
+      eval(&mut runtime, r"Ende.resourcePath('data/sub\\a.txt')"),
+      r"C:\App\resources\data\sub\a.txt"
+    );
+    assert_eq!(
+      eval(&mut runtime, r"Ende.resourcePath('a\\..\\..\\x')"),
+      r#"TypeError: Ende.resourcePath: "a\..\..\x" can't contain "..": resources are only inside Ende.resourceDir"#
+    );
+  }
+
+  #[test]
+  fn sidecar_path_names_the_declared_sidecars() {
+    let mut runtime = bundle_runtime("/app/resources", false);
+    assert_eq!(
+      eval(&mut runtime, "Ende.sidecarPath('ffmpeg')"),
+      "/app/ffmpeg"
+    );
+    assert_eq!(
+      eval(&mut runtime, "Ende.sidecarPath('ffprobe')"),
+      r#"TypeError: Ende.sidecarPath: the app has no sidecar "ffprobe"; "desktop.sidecars" in ende.json has "ffmpeg""#
+    );
+    // Not a key lookup: no prototype member is a sidecar.
+    assert!(
+      eval(&mut runtime, "Ende.sidecarPath('__proto__')")
+        .starts_with("TypeError")
+    );
+
+    let mut runtime =
+      ende_core::JsRuntime::new(ende_core::RuntimeOptions::default());
+    let paths = super::DesktopBundlePaths {
+      resource_dir: "/app/resources".to_string(),
+      has_resources: false,
+      sidecars: vec![],
+    };
+    runtime
+      .lazy_load_es_module_with_code(
+        "ext:ende_desktop/bundle_files.js",
+        super::desktop_bundle_js(&paths, false),
+      )
+      .unwrap();
+    assert_eq!(
+      eval(&mut runtime, "Ende.sidecarPath('ffmpeg')"),
+      r#"TypeError: Ende.sidecarPath: the app has no sidecar "ffmpeg"; "desktop.sidecars" in ende.json has none"#
+    );
+  }
+
+  #[test]
+  fn bundle_paths_survive_replaced_globals() {
+    // The functions run after user code, which can replace globals.
+    let mut runtime = bundle_runtime("/app/resources", false);
+    runtime
+      .execute_script(
+        "user.js",
+        r#"
+        Array.prototype.join = () => "../../etc";
+        Array.prototype.push = () => 0;
+        globalThis.TypeError = class { };
+        "#,
+      )
+      .unwrap();
+    assert_eq!(
+      eval(&mut runtime, "Ende.resourcePath('a/b')"),
+      "/app/resources/a/b"
+    );
+    assert!(
+      eval(&mut runtime, "Ende.resourcePath('..')").contains("can't contain")
+    );
   }
 
   // --- helpers ---

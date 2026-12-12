@@ -1,8 +1,9 @@
 // Copyright 2026 the Ende authors. MIT license.
 
 // (Ende only.) `desktop.resources` and `desktop.sidecars` are checked before
-// `ende desktop` fetches anything: a sidecar missing for a target, a bad
-// destination or a glob that matches nothing fails the build up front.
+// `ende desktop` fetches anything: a sidecar missing for a target or without
+// a run grant, a bad destination or a glob that matches nothing fails the
+// build up front.
 {
   "tempDir": true,
   "tests": {
@@ -44,6 +45,64 @@
       "args": "desktop --config glob_matches_nothing.json main.ts",
       "output": "glob_matches_nothing.out",
       "exitCode": 1
+    },
+    // Each sidecar needs a `sidecar:<name>` run grant, and each such grant
+    // must name a sidecar; both are checked before anything is fetched.
+    "sidecar_without_grant": {
+      "args": "desktop --config missing_sidecar.json --target x86_64-unknown-linux-gnu main.ts",
+      "output": "sidecar_without_grant.out",
+      "exitCode": 1
+    },
+    "sidecar_grant_unknown": {
+      "args": "desktop --config missing_sidecar.json --target x86_64-unknown-linux-gnu --allow-run=sidecar:ffprobe main.ts",
+      "output": "sidecar_grant_unknown.out",
+      "exitCode": 1
+    },
+    "sidecar_denied": {
+      "args": "desktop --config missing_sidecar.json --target x86_64-unknown-linux-gnu --allow-run=sidecar:ffmpeg --deny-run=sidecar:ffmpeg main.ts",
+      "output": "sidecar_denied.out",
+      "exitCode": 1
+    },
+    // Granted on the command line or in ende.json, the build goes on; the
+    // invalid identifier then stops it before it fetches anything.
+    "sidecar_granted": {
+      "args": "desktop --config sidecar_granted.json --target x86_64-unknown-linux-gnu --allow-run=sidecar:ffmpeg main.ts",
+      "output": "valid.out",
+      "exitCode": 1
+    },
+    "sidecar_granted_in_config": {
+      "args": "desktop -P --config sidecar_granted.json --target x86_64-unknown-linux-gnu main.ts",
+      "output": "valid.out",
+      "exitCode": 1
+    },
+    "sidecar_granted_to_everything": {
+      "args": "desktop --config sidecar_granted.json --target x86_64-unknown-linux-gnu --allow-run main.ts",
+      "output": "valid.out",
+      "exitCode": 1
+    },
+    // Only a desktop app has sidecars: elsewhere `sidecar:<name>` is dropped
+    // with a warning, and a run list it leaves empty grants nothing.
+    "run_with_sidecar_grant": {
+      "args": "run --allow-run=sidecar:ffmpeg run_states.ts",
+      "output": "sidecar_grant_dropped.out"
+    },
+    "run_with_sidecar_grant_in_set": {
+      "args": "run --config sidecar_sets.json -P=with_tool run_states.ts",
+      "output": "sidecar_grant_dropped_keeps_tool.out"
+    },
+    "run_with_only_a_sidecar_grant_in_set": {
+      "args": "run --config sidecar_sets.json -P=sidecar_only run_states.ts",
+      "output": "sidecar_grant_dropped.out"
+    },
+    "compile_with_sidecar_grant": {
+      "steps": [{
+        "args": "compile --allow-run=sidecar:ffmpeg --output main run_states.ts",
+        "output": "[WILDCARD]Ignoring the run permission \"sidecar:ffmpeg\": only apps built with `ende desktop` have sidecars[WILDCARD]"
+      }, {
+        "commandName": "./main",
+        "args": [],
+        "output": "run_states_no_access.out"
+      }]
     },
     // Valid resources pass; the invalid identifier then stops the build
     // before it fetches anything.

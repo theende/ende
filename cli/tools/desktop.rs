@@ -23,6 +23,8 @@ use crate::factory::CliFactory;
 use crate::http_util::HttpClientProvider;
 use crate::tools::desktop_bundle_files::BundleFiles;
 use crate::tools::desktop_bundle_files::BundleSidecar;
+use crate::tools::desktop_bundle_files::check_sidecar_grants;
+use crate::tools::desktop_bundle_files::desktop_bundle_metadata;
 use crate::tools::desktop_bundle_files::resolve_bundle_files;
 use crate::tools::desktop_bundle_files::stage_dev_bundle_files;
 use crate::tools::desktop_bundle_files::stage_flat_bundle_files;
@@ -90,6 +92,12 @@ pub async fn desktop(
       laufey_target_for(&desktop_flags),
     )?]
   };
+  // (Ende only.) Each sidecar needs a `sidecar:<name>` run grant; every
+  // target has the same sidecars.
+  check_sidecar_grants(
+    &bundle_files[0],
+    cli_options.permissions_options()?.allow_run.as_deref(),
+  )?;
   let laufey_resolver = Arc::new(LaufeyBackendResolver::new(&factory)?);
   let ende_dir_root = factory.ende_dir()?.root.clone();
 
@@ -454,15 +462,22 @@ async fn compile_desktop(
       .unwrap_or_else(|| "webview".to_string()),
   );
 
+  // (Ende only.) Where the app finds its resources and sidecars.
+  let dev_run = desktop_flags.hmr || inspector_requested;
+  let desktop_bundle = desktop_bundle_metadata(
+    bundle_files,
+    laufey_target_for(&desktop_flags),
+    dev_run,
+  );
   let output_path = super::compile::compile_binary(
     Arc::new(temp_flags),
     compile_flags,
-    true,
+    Some(desktop_bundle),
     None,
   )
   .await?;
 
-  if desktop_flags.hmr || inspector_requested {
+  if dev_run {
     // (Ende only.) The dev run loads the library from the dev dir, so the
     // app's resources and sidecars go next to it.
     stage_dev_bundle_files(&output_path, bundle_files)?;
