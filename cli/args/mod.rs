@@ -520,6 +520,12 @@ impl CliOptions {
     self.flags.internal.desktop_backend.as_deref()
   }
 
+  /// (Ende only.) Whether the desktop app is built to be run by this
+  /// `ende desktop` (`--hmr`, `--inspect`).
+  pub fn is_desktop_dev_run(&self) -> bool {
+    self.flags.internal.is_desktop_dev_run
+  }
+
   /// Whether this builds a desktop app: `ende desktop`, or the compile it
   /// runs.
   pub fn is_desktop_build(&self) -> bool {

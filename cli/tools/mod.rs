@@ -9,6 +9,7 @@ pub mod coverage;
 pub mod desktop;
 pub mod desktop_bundle_files;
 pub mod desktop_devtools;
+pub mod desktop_hmr;
 pub mod doc;
 pub mod fmt;
 pub mod fmt_editorconfig;

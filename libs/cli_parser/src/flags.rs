@@ -811,6 +811,9 @@ pub struct InternalFlags {
   /// The render backend (`webview`, `cef` or `raw`) a desktop build is for,
   /// set by the desktop subcommand. Baked into the app's metadata.
   pub desktop_backend: Option<String>,
+  /// (Ende only.) Set by the desktop subcommand when it builds to run the app
+  /// (`--hmr`, `--inspect`) rather than to package it.
+  pub is_desktop_dev_run: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]

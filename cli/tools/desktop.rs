@@ -462,6 +462,8 @@ async fn compile_desktop(
       .clone()
       .unwrap_or_else(|| "webview".to_string()),
   );
+  temp_flags.internal.is_desktop_dev_run =
+    desktop_flags.hmr || inspector_requested;
 
   // (Ende only.) Where the app finds its resources and sidecars, and their
   // hash, which the updater compares with a release's `bundleHash`.
@@ -474,8 +476,8 @@ async fn compile_desktop(
     bundle_hash.clone(),
   );
   let output_path = super::compile::compile_binary(
-    Arc::new(temp_flags),
-    compile_flags,
+    Arc::new(temp_flags.clone()),
+    compile_flags.clone(),
     Some(desktop_bundle),
     None,
   )
@@ -486,6 +488,13 @@ async fn compile_desktop(
     // app's resources and sidecars go next to it.
     stage_dev_bundle_files(&output_path, bundle_files)?;
     let backend = desktop_flags.backend.as_deref().unwrap_or("webview");
+    let rebuild = DevRebuild::new(
+      &output_path,
+      temp_flags,
+      compile_flags,
+      bundle_files,
+      laufey_target_for(&desktop_flags),
+    )?;
     run_desktop_hmr(
       &output_path,
       &project_dir,
@@ -493,6 +502,7 @@ async fn compile_desktop(
       laufey_resolver,
       &flags,
       &desktop_flags,
+      &rebuild,
     )
     .await?;
   } else {
@@ -1257,6 +1267,160 @@ fn resolve_hmr_icon_path(
   Ok(crate::util::fs::canonicalize_path(&icon_path).unwrap_or(icon_path))
 }
 
+/// (Ende only.) Builds the library of a dev run again while the app runs the
+/// last one, and puts it in place once that app has stopped.
+struct DevRebuild<'a> {
+  /// The library the app is launched from.
+  library: PathBuf,
+  /// Where the next one is built. Its name is the same, because the app's
+  /// name, and with that where it keeps its storage, comes from it. Its
+  /// folder is another, next to the first one's, so the move is a rename and
+  /// no resource or sidecar can have the staged file's name.
+  staged: PathBuf,
+  flags: Flags,
+  compile_flags: CompileFlags,
+  bundle_files: &'a BundleFiles,
+  target: &'a str,
+}
+
+impl<'a> DevRebuild<'a> {
+  fn new(
+    library: &Path,
+    flags: Flags,
+    compile_flags: CompileFlags,
+    bundle_files: &'a BundleFiles,
+    target: &'a str,
+  ) -> Result<Self, AnyError> {
+    let dev_dir = library.parent().context("the library has no folder")?;
+    let name = library.file_name().context("the library has no name")?;
+    let mut staging_dir = dev_dir.as_os_str().to_owned();
+    staging_dir.push("-next");
+    let staged = PathBuf::from(staging_dir).join(name);
+    let mut rebuild = Self {
+      library: library.to_path_buf(),
+      flags,
+      compile_flags: CompileFlags {
+        output: Some(staged.to_string_lossy().into_owned()),
+        ..compile_flags
+      },
+      staged,
+      bundle_files,
+      target,
+    };
+    // The compile it runs reads this one.
+    rebuild.flags.subcommand =
+      EndeSubcommand::Compile(rebuild.compile_flags.clone());
+    Ok(rebuild)
+  }
+
+  /// Builds from what's on disk now: `compile_binary` starts from the flags,
+  /// so it reads the config, the module graph and the sources again.
+  async fn build(&self) -> Result<(), AnyError> {
+    let staging_dir = self.staged.parent().unwrap();
+    std::fs::create_dir_all(staging_dir)
+      .with_context(|| format!("failed to create {}", staging_dir.display()))?;
+    let desktop_bundle = desktop_bundle_metadata(
+      self.bundle_files,
+      self.target,
+      true,
+      bundle_hash(self.bundle_files)?,
+    );
+    super::compile::compile_binary(
+      Arc::new(self.flags.clone()),
+      self.compile_flags.clone(),
+      Some(desktop_bundle),
+      None,
+    )
+    .await?;
+    Ok(())
+  }
+
+  /// Replaces the library. The app must have stopped: this also replaces the
+  /// resources and sidecars it uses.
+  fn install(&self) -> Result<(), AnyError> {
+    remove_update_files(&self.library);
+    std::fs::rename(&self.staged, &self.library).with_context(|| {
+      format!(
+        "failed to move {} to {}",
+        self.staged.display(),
+        self.library.display()
+      )
+    })?;
+    stage_dev_bundle_files(&self.library, self.bundle_files)
+  }
+}
+
+/// (Ende only.) Removes what an auto-update left next to a dev run's library
+/// (see `UpdateLaunch` in cli/rt_desktop/lib.rs). It's about the library
+/// being replaced: at the next launch the runtime would swap a staged update
+/// in for the new build, or take the stopped app for an update that crashed
+/// and restore the library from before that.
+fn remove_update_files(library: &Path) {
+  let ext = library.extension().unwrap_or_default().to_string_lossy();
+  for suffix in ["update", "backup", "update-ok", "update-trial"] {
+    let _ =
+      std::fs::remove_file(library.with_extension(format!("{ext}.{suffix}")));
+  }
+}
+
+/// (Ende only.) How long the app of a dev run has to exit when it's asked to,
+/// before it's killed.
+#[cfg(unix)]
+const DEV_APP_EXIT_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(2);
+
+/// The running app of a dev run: the LAUFEY backend's process.
+struct DevApp {
+  #[cfg(target_os = "macos")]
+  child: disclaim_spawn::Child,
+  #[cfg(not(target_os = "macos"))]
+  child: tokio::process::Child,
+  // `kill_on_drop` only reaches the backend itself. On Windows its helper
+  // processes (CEF renderers, WebView2) go in a kill-on-close job, which
+  // ends them when this is dropped or when this process dies.
+  #[cfg(windows)]
+  job: Option<crate::util::job_object::KillOnCloseJob>,
+}
+
+impl super::desktop_hmr::App for DevApp {
+  async fn wait(&mut self) -> Result<std::process::ExitStatus, AnyError> {
+    self
+      .child
+      .wait()
+      .await
+      .context("Failed waiting for LAUFEY backend")
+  }
+
+  /// Also ends the processes the app started, its sidecars and CEF's
+  /// helpers, which may hold a port or a lock the next app needs.
+  #[cfg(unix)]
+  async fn stop(mut self) -> Result<(), AnyError> {
+    use crate::util::process_tree;
+
+    // Asked first, because the app saves its cookies when it exits. The app
+    // is the only process `ende desktop` has running now.
+    process_tree::terminate_descendants();
+    if tokio::time::timeout(DEV_APP_EXIT_TIMEOUT, self.wait())
+      .await
+      .is_err()
+    {
+      process_tree::kill_descendants();
+      self.wait().await?;
+    }
+    Ok(())
+  }
+
+  #[cfg(windows)]
+  async fn stop(mut self) -> Result<(), AnyError> {
+    // Closing the job ends every process in it. The backend is also killed
+    // by itself, in case it couldn't be put in one.
+    drop(self.job.take());
+    let _ = self.child.start_kill();
+    self.wait().await?;
+    Ok(())
+  }
+}
+
 /// Launch the desktop app with HMR enabled after compilation.
 async fn run_desktop_hmr(
   dylib_path: &Path,
@@ -1265,6 +1429,7 @@ async fn run_desktop_hmr(
   laufey_resolver: &LaufeyBackendResolver,
   flags: &Flags,
   desktop_flags: &DesktopFlags,
+  rebuild: &DevRebuild<'_>,
 ) -> Result<(), AnyError> {
   let laufey_backend = laufey_resolver
     .find_binary(backend, LAUFEY_NATIVE_TARGET)
@@ -1349,12 +1514,20 @@ async fn run_desktop_hmr(
   ) {
     cmd.env("LAUFEY_APP_ID", &id);
   }
-  // Only enable the file watcher + setScriptSource pipeline when the user
-  // actually asked for HMR. `ende desktop --inspect` alone used to spin up
-  // both, surprising users (and burning the inspector channel on hot
-  // reloads they didn't request).
+  // Only enable the file watcher when the user actually asked for HMR.
+  // `ende desktop --inspect` alone used to spin it up too, surprising users
+  // with reloads they didn't request.
+  let (restart_tx, restart_rx) = tokio::sync::mpsc::channel(1);
   if desktop_flags.hmr {
-    cmd.env("ENDE_DESKTOP_HMR", &source_abs);
+    let endpoint = super::desktop_hmr::listen_for_restarts(restart_tx).await?;
+    cmd
+      .env("ENDE_DESKTOP_HMR", &source_abs)
+      .env("ENDE_DESKTOP_HMR_ADDR", endpoint.addr.to_string())
+      .env("ENDE_DESKTOP_HMR_TOKEN", &endpoint.token);
+    // A rebuild can end this process (a module that fails its integrity
+    // check does), which mustn't leave the app running.
+    #[cfg(unix)]
+    ende_signals::before_exit(crate::util::process_tree::terminate_descendants);
   }
 
   // Wire up the unified DevTools multiplexer when --inspect is set.
@@ -1441,35 +1614,25 @@ async fn run_desktop_hmr(
   // to whatever started ende (typically the terminal), which has no bundle
   // id and causes `UNUserNotificationCenter.requestAuthorization` to fail
   // with UNErrorCodeNotificationsNotAllowed before any user prompt.
-  #[cfg(target_os = "macos")]
-  let status = {
-    let mut child = disclaim_spawn::spawn(&cmd).with_context(|| {
+  #[cfg(not(target_os = "macos"))]
+  let mut cmd = {
+    let mut cmd = tokio::process::Command::from(cmd);
+    cmd.kill_on_drop(true);
+    cmd
+  };
+  let launch = || {
+    #[cfg(target_os = "macos")]
+    let child = disclaim_spawn::spawn(&cmd);
+    #[cfg(not(target_os = "macos"))]
+    let child = cmd.spawn();
+    let child = child.with_context(|| {
       format!(
         "Failed to launch LAUFEY backend: {}",
         laufey_backend.display()
       )
     })?;
-    child
-      .wait()
-      .await
-      .context("Failed waiting for LAUFEY backend")?
-  };
-  #[cfg(not(target_os = "macos"))]
-  let status = {
-    let mut child = tokio::process::Command::from(cmd)
-      .kill_on_drop(true)
-      .spawn()
-      .with_context(|| {
-        format!(
-          "Failed to launch LAUFEY backend: {}",
-          laufey_backend.display()
-        )
-      })?;
-    // `kill_on_drop` only reaches the backend itself. On Windows its helper
-    // processes (CEF renderers, WebView2) go in a kill-on-close job, which
-    // ends them when this block ends or when this process dies.
     #[cfg(windows)]
-    let _job = crate::util::job_object::KillOnCloseJob::assign(&child)
+    let job = crate::util::job_object::KillOnCloseJob::assign(&child)
       .inspect_err(|e| {
         log::warn!(
           "Could not put the LAUFEY backend in a job object, so its helper \
@@ -1477,13 +1640,27 @@ async fn run_desktop_hmr(
         )
       })
       .ok();
-    child
-      .wait()
-      .await
-      .context("Failed waiting for LAUFEY backend")?
+    // (Ende only.) Only the first launch waits for a debugger. An edit
+    // restarts the app, which would then hang until DevTools is connected
+    // again.
+    cmd
+      .env_remove("ENDE_DESKTOP_INSPECT_BRK")
+      .env_remove("ENDE_DESKTOP_INSPECT_WAIT");
+    Ok(DevApp {
+      child,
+      #[cfg(windows)]
+      job,
+    })
   };
+  let status = super::desktop_hmr::run_app(
+    restart_rx,
+    launch,
+    async || rebuild.build().await,
+    || rebuild.install(),
+  )
+  .await?;
 
-  // Keep the mux alive until the subprocess exits, then drop it.
+  // Keep the mux alive until the last subprocess exits, then drop it.
   drop(mux_handle);
 
   if !status.success() {
@@ -6664,14 +6841,15 @@ mod disclaim_spawn {
 
   pub struct Child {
     pid: libc::pid_t,
-    exited: bool,
+    /// (Ende only.) The thread in `waitpid`. Kept here, not in the future of
+    /// `wait`, so that dropping the future doesn't lose the status.
+    waiter: tokio::task::JoinHandle<std::io::Result<ExitStatus>>,
   }
 
   impl Child {
-    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+    fn new(pid: libc::pid_t) -> Self {
       use std::os::unix::process::ExitStatusExt;
-      let pid = self.pid;
-      let status_raw = tokio::task::spawn_blocking(move || {
+      let waiter = tokio::task::spawn_blocking(move || {
         let mut status: libc::c_int = 0;
         loop {
           // Safety: waiting on our own child pid.
@@ -6683,13 +6861,16 @@ mod disclaim_spawn {
             }
             return Err(err);
           }
-          return Ok(status);
+          return Ok(ExitStatus::from_raw(status));
         }
-      })
-      .await
-      .map_err(std::io::Error::other)??;
-      self.exited = true;
-      Ok(ExitStatus::from_raw(status_raw))
+      });
+      Self { pid, waiter }
+    }
+
+    /// May be called again after its future was dropped, but not once it has
+    /// returned.
+    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+      (&mut self.waiter).await.map_err(std::io::Error::other)?
     }
   }
 
@@ -6698,7 +6879,7 @@ mod disclaim_spawn {
       // Mirrors tokio's kill_on_drop: if we didn't observe an exit, SIGKILL
       // the orphan. Polite escalation (TERM-then-KILL) isn't possible inside
       // sync Drop, and the existing tokio path uses SIGKILL too.
-      if !self.exited {
+      if !self.waiter.is_finished() {
         // SAFETY: `kill(2)` with a pid we spawned is always safe to call; a
         // stale pid simply returns ESRCH, which we ignore.
         unsafe {
@@ -6826,7 +7007,7 @@ mod disclaim_spawn {
       })();
       libc::posix_spawnattr_destroy(&mut attrs);
       let pid = res?;
-      Ok(Child { pid, exited: false })
+      Ok(Child::new(pid))
     }
   }
 }
@@ -6834,6 +7015,67 @@ mod disclaim_spawn {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  // --- dev run rebuilds ---
+
+  fn dev_rebuild<'a>(library: &Path, files: &'a BundleFiles) -> DevRebuild<'a> {
+    let compile_flags = CompileFlags {
+      source_file: "main.ts".to_string(),
+      output: Some(library.to_string_lossy().into_owned()),
+      app_name: None,
+      args: Vec::new(),
+      target: None,
+      no_terminal: false,
+      icon: None,
+      include: Vec::new(),
+      exclude: Vec::new(),
+      eszip: false,
+      self_extracting: false,
+      engine: Default::default(),
+    };
+    DevRebuild::new(
+      library,
+      Flags::default(),
+      compile_flags,
+      files,
+      LAUFEY_NATIVE_TARGET,
+    )
+    .unwrap()
+  }
+
+  #[test]
+  fn dev_rebuild_is_staged_under_the_same_name_in_another_folder() {
+    let files = BundleFiles::default();
+    let library = Path::new("dev").join("My App.dylib");
+    let rebuild = dev_rebuild(&library, &files);
+    assert_eq!(rebuild.staged, Path::new("dev-next").join("My App.dylib"));
+  }
+
+  #[test]
+  fn dev_rebuild_install_drops_the_update_state_of_the_old_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("dev").join("app.dylib");
+    let files = BundleFiles::default();
+    let rebuild = dev_rebuild(&library, &files);
+    std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(rebuild.staged.parent().unwrap()).unwrap();
+    std::fs::write(&library, "old").unwrap();
+    std::fs::write(&rebuild.staged, "new").unwrap();
+    // Left by an update whose trial launch was stopped: the next launch would
+    // restore the backup.
+    for suffix in ["update", "backup", "update-ok", "update-trial"] {
+      let path = library.with_extension(format!("dylib.{suffix}"));
+      std::fs::write(path, "old").unwrap();
+    }
+
+    rebuild.install().unwrap();
+    assert_eq!(std::fs::read_to_string(&library).unwrap(), "new");
+    let left = std::fs::read_dir(library.parent().unwrap())
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name())
+      .collect::<Vec<_>>();
+    assert_eq!(left, ["app.dylib"]);
+  }
 
   // --- codesign entitlements ---
 
