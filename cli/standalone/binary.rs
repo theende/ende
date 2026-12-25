@@ -1047,6 +1047,14 @@ impl<'a> EndeCompileBinaryWriter<'a> {
         .map(ToString::to_string),
       initial_window,
       desktop_bundle: desktop_bundle.cloned(),
+      dev_source_root: match &vfs.root_path {
+        WindowsSystemRootablePath::Path(dir)
+          if self.cli_options.is_desktop_dev_run() =>
+        {
+          Some(dir.clone())
+        }
+        _ => None,
+      },
     };
 
     let (data_section_bytes, section_sizes) = serialize_binary_data_section(

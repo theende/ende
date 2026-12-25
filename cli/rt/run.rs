@@ -829,10 +829,8 @@ pub struct RunOptions {
   pub auto_serve: bool,
   pub serve_port: Option<u16>,
   pub serve_host: Option<String>,
-  /// Enable HMR file watching from this directory.
-  pub hmr_watch_dir: Option<PathBuf>,
-  /// Callback invoked after each successful HMR replacement.
-  pub hmr_on_reload: Option<crate::hmr::HmrReloadCallback>,
+  /// Restart the app when the code it runs changes on disk (`--hmr`).
+  pub hmr: Option<crate::hmr::HmrOptions>,
   /// Callback to initialize additional OpState (e.g. desktop APIs).
   /// Called during worker creation to inject state without adding extensions.
   pub op_state_init: Option<OpStateInitFn>,
@@ -876,8 +874,7 @@ pub async fn run_with_options(
   data: StandaloneData,
   options: RunOptions,
 ) -> Result<i32, AnyError> {
-  let hmr_watch_dir = options.hmr_watch_dir;
-  let hmr_on_reload = options.hmr_on_reload;
+  let hmr = options.hmr;
   let op_state_init = options.op_state_init;
   let desktop_bundle = options.desktop_bundle;
   let StandaloneData {
@@ -894,8 +891,9 @@ pub async fn run_with_options(
     cell: Default::default(),
   });
   let root_dir_url = Arc::new(Url::from_directory_path(&root_path).unwrap());
-  let workspace_root_path =
-    hmr_watch_dir.clone().unwrap_or_else(|| root_path.clone());
+  let workspace_root_path = hmr
+    .as_ref()
+    .map_or_else(|| root_path.clone(), |hmr| hmr.watch_dir.clone());
   let workspace_root_dir_url = Arc::new(directory_url(&workspace_root_path)?);
   let entrypoint = root_dir_url.join(&metadata.entrypoint_key).unwrap();
   let main_module = entrypoint;
@@ -956,7 +954,7 @@ pub async fn run_with_options(
       blob_store: blob_store.clone(),
       code_cache: code_cache.clone(),
       modules,
-      vfs,
+      vfs: vfs.clone(),
       workspace_resolver,
     }),
     sys: sys.clone(),
@@ -1214,39 +1212,30 @@ pub async fn run_with_options(
     }
   }
 
-  if let Some(watch_dir) = hmr_watch_dir {
-    let mut hmr_runner =
-      crate::hmr::setup_desktop_hmr(&mut worker, watch_dir, root_path.clone())?;
-    if let Some(cb) = hmr_on_reload {
-      hmr_runner.set_on_reload(cb);
-    }
+  if let Some(hmr) = hmr {
+    let mut hmr_runner = crate::hmr::setup_desktop_hmr(&mut worker, hmr, vfs)?;
 
     // Run one event loop tick so the inspector processes the
     // Debugger.enable / Runtime.enable messages before we load modules.
     // This ensures scriptParsed notifications are emitted during module load.
     worker.run_event_loop(false).await?;
 
-    worker.execute_load_phase().await?;
-    confirm_update_trial(&mut worker).await?;
-
-    loop {
-      let hmr_fut = hmr_runner.run();
-      let event_loop_fut = worker.run_event_loop(false);
-
-      tokio::select! {
-        hmr_result = hmr_fut => {
-          if let Err(e) = hmr_result {
-            log::error!("HMR error: {:?}", e);
-          }
-        }
-        event_loop_result = event_loop_fut => {
-          event_loop_result?;
-          let web_continue = worker.dispatch_beforeunload_event()?;
-          if !web_continue {
-            break;
-          }
+    let run_app = async {
+      worker.execute_load_phase().await?;
+      confirm_update_trial(&mut worker).await?;
+      loop {
+        worker.run_event_loop(false).await?;
+        let web_continue = worker.dispatch_beforeunload_event()?;
+        if !web_continue {
+          break Ok::<_, ende_core::error::CoreError>(());
         }
       }
+    };
+    // (Ende only.) The runner also runs during the load phase, which lasts as
+    // long as the app does when its main module awaits forever.
+    tokio::select! {
+      result = run_app => result?,
+      () = hmr_runner.run() => {}
     }
 
     worker.dispatch_unload_event()?;

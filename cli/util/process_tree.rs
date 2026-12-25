@@ -1,7 +1,8 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 //! (Ende only.) Kills every process Ende started, and every process those
-//! started, however deep: the second Ctrl-C in `ende task`.
+//! started, however deep: the second Ctrl-C in `ende task`, and the app that
+//! `ende desktop --hmr` replaces.
 //!
 //! Killing only the processes `ende task` started itself leaves what they
 //! started running: a shell's `sleep`, a pipeline, a dev server's workers.
@@ -31,6 +32,13 @@ pub fn kill_descendants() {
   windows::kill_descendants();
 }
 
+/// Asks the processes [`kill_descendants`] would kill to end (SIGTERM), so
+/// they can save what they must first.
+#[cfg(unix)]
+pub fn terminate_descendants() {
+  unix::terminate_descendants();
+}
+
 #[cfg(unix)]
 mod unix {
   use std::collections::HashSet;
@@ -40,9 +48,27 @@ mod unix {
   use nix::unistd::Pid;
 
   pub fn kill_descendants() {
+    for process in stop_descendants() {
+      let _ = kill(process, Signal::SIGKILL);
+    }
+  }
+
+  pub fn terminate_descendants() {
+    let stopped = stop_descendants();
+    // All have the signal before any runs again, so none sees another end
+    // and starts it anew.
+    for signal in [Signal::SIGTERM, Signal::SIGCONT] {
+      for process in &stopped {
+        let _ = kill(*process, signal);
+      }
+    }
+  }
+
+  /// Stops (SIGSTOP) every descendant, and returns them.
+  fn stop_descendants() -> Vec<Pid> {
     let this = std::process::id() as i32;
     let Some(session) = session_of(this) else {
-      return;
+      return Vec::new();
     };
     // Ende, and the processes stopped below: whose children are this run's.
     let mut confirmed = HashSet::from([this]);
@@ -78,9 +104,7 @@ mod unix {
         stopped.push(process);
       }
     }
-    for process in stopped {
-      let _ = kill(process, Signal::SIGKILL);
-    }
+    stopped
   }
 
   /// (pid, parent pid) of each descendant in `session`, parents before

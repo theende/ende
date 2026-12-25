@@ -299,8 +299,7 @@ struct WefDesktopApi {
   /// times out hides them instead of destroying them under the surface.
   surface_windows: Arc<Mutex<HashSet<u32>>>,
   close_requests: Arc<CloseRequests>,
-  /// IDs of every window currently displayed. Shared with the HMR reload
-  /// callback so it can refresh all windows, not just the initial one.
+  /// IDs of every window currently displayed.
   open_windows: Arc<Mutex<HashSet<u32>>>,
   /// Windows the app has explicitly hidden (via `hide` or `{ visible: false }`)
   /// and not re-shown. The initial window's deferred first-paint reveal
@@ -2922,10 +2921,24 @@ async fn run_desktop(
     .map(|bridge| Arc::new(scheme_bridge::LostSchemeGuard::new(bridge)));
 
   // Enable HMR if ENDE_DESKTOP_HMR is set to a directory path
-  // (set by `ende compile --desktop --hmr`).
-  let hmr_watch_dir = env::var("ENDE_DESKTOP_HMR").ok().map(PathBuf::from);
+  // (set by `ende desktop --hmr`).
+  let hmr = env::var("ENDE_DESKTOP_HMR")
+    .ok()
+    .zip(endert::hmr::HmrParent::from_env()?)
+    .map(|(watch_dir, parent)| {
+      let watch_dir = PathBuf::from(watch_dir);
+      endert::hmr::HmrOptions {
+        source_root: data
+          .metadata
+          .dev_source_root
+          .clone()
+          .unwrap_or_else(|| watch_dir.clone()),
+        watch_dir,
+        parent,
+      }
+    });
 
-  // Shared initial window ID for navigate_fut and HMR reload.
+  // Shared initial window ID for navigate_fut.
   let initial_window_id = Arc::new(AtomicU32::new(0));
   let initial_window_id_for_navigate = initial_window_id.clone();
   // Set when the initial window's first load has finished, for the navigate
@@ -2934,13 +2947,9 @@ async fn run_desktop(
     Arc::new(std::sync::atomic::AtomicBool::new(false));
   let initial_window_loaded_for_api = initial_window_loaded.clone();
 
-  // Track every live window so HMR can refresh secondary windows too,
-  // not just the initial one. The same Arc is handed to WefDesktopApi
-  // below; create_window / close_window keep it in sync.
-  let open_windows: Arc<Mutex<HashSet<u32>>> =
+  // Every live window. create_window / close_window keep it in sync.
+  let open_windows_for_api: Arc<Mutex<HashSet<u32>>> =
     Arc::new(Mutex::new(HashSet::new()));
-  let open_windows_for_api = open_windows.clone();
-  let open_windows_for_hmr = open_windows.clone();
 
   // Windows the app hid via `hide` / `{ visible: false }`. Shared with the
   // WefDesktopApi below and the navigate fallback so neither the deferred
@@ -2949,27 +2958,6 @@ async fn run_desktop(
     Arc::new(Mutex::new(HashSet::new()));
   let hidden_by_app_for_api = hidden_by_app.clone();
   let hidden_by_app_for_navigate = hidden_by_app.clone();
-
-  let hmr_on_reload: Option<endert::hmr::HmrReloadCallback> =
-    if hmr_watch_dir.is_some() {
-      Some(Box::new(move || {
-        let ids: Vec<u32> = open_windows_for_hmr
-          .lock()
-          .unwrap()
-          .iter()
-          .copied()
-          .collect();
-        for id in ids {
-          laufey::Window::from_id(id)
-            .execute_js::<fn(Result<laufey::Value, laufey::Value>)>(
-              "location.reload()",
-              None,
-            );
-        }
-      }))
-    } else {
-      None
-    };
 
   // (Ende only.) The update key and URL built in: only a manifest signed
   // with the key, fetched from the URL, can stage an update. A key without a
@@ -3039,8 +3027,7 @@ async fn run_desktop(
     auto_serve: true,
     serve_port,
     serve_host,
-    hmr_watch_dir,
-    hmr_on_reload,
+    hmr,
     op_state_init: Some(Box::new(move |state| {
       let (event_tx, event_rx) =
         endert::desktop::create_desktop_event_channel();
@@ -4618,12 +4605,15 @@ mod tests {
     (requests, fired)
   }
 
-  /// Wait up to 5 s for the first timeout.
-  fn first_timeout(fired: &Fired) -> Option<(u32, Instant)> {
+  /// Wait up to 5 s for `window_id` to time out. Windows that expire in the
+  /// same pass of the watchdog do so in any order.
+  fn timeout_of(fired: &Fired, window_id: u32) -> Option<Instant> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-      if let Some(&first) = fired.lock().unwrap().first() {
-        return Some(first);
+      let fired = fired.lock().unwrap().clone();
+      if let Some((_, at)) = fired.into_iter().find(|(id, _)| *id == window_id)
+      {
+        return Some(at);
       }
       std::thread::sleep(Duration::from_millis(10));
     }
@@ -4635,8 +4625,7 @@ mod tests {
     let (requests, fired) = close_requests(100);
     let start = Instant::now();
     assert!(requests.begin(7));
-    let (window_id, at) = first_timeout(&fired).expect("no timeout");
-    assert_eq!(window_id, 7);
+    let at = timeout_of(&fired, 7).expect("no timeout");
     assert!(at - start >= Duration::from_millis(100));
   }
 
@@ -4690,8 +4679,7 @@ mod tests {
     );
     let closed_at = Instant::now();
     drop(dialog);
-    let (window_id, at) = first_timeout(&fired).expect("no timeout");
-    assert_eq!(window_id, 7);
+    let at = timeout_of(&fired, 7).expect("no timeout");
     // The rest of window 7's budget runs only once the dialog closed.
     assert!(
       at - closed_at >= BUDGET - used,
@@ -4711,6 +4699,6 @@ mod tests {
     std::thread::sleep(Duration::from_millis(400));
     assert!(fired.lock().unwrap().is_empty());
     drop(outer);
-    assert_eq!(first_timeout(&fired).map(|(id, _)| id), Some(7));
+    assert!(timeout_of(&fired, 7).is_some());
   }
 }

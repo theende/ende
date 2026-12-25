@@ -1,6 +1,7 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use deno_media_type::MediaType;
 use deno_semver::Version;
@@ -122,6 +123,12 @@ pub struct Metadata {
   /// `desktop.sidecars` are. Set for every app `ende desktop` builds.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub desktop_bundle: Option<DesktopBundleMetadata>,
+  /// (Ende only.) The directory the VFS root was made from, so `--hmr` can
+  /// tell which file on disk an embedded module is. Only set in a dev run of
+  /// `ende desktop`: a packaged app mustn't carry a path of the machine that
+  /// built it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dev_source_root: Option<PathBuf>,
 }
 
 /// (Ende only.) An allow-run entry `sidecar:<name>` grants a desktop app's

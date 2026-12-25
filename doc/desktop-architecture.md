@@ -263,32 +263,34 @@ What the app sees on `app://`:
   without it), the initial window shows an error page instead of staying blank
   (`LostSchemeGuard`).
 
-## HMR: what V8 accepts, and a reload of every window
+## HMR: a rebuild and a relaunch
 
-`ende desktop --hmr` launches the app with `ENDE_DESKTOP_HMR` set to the source
-dir. `cli/rt/hmr.rs` (`DesktopHmrRunner`) watches it (`notify`, debounced 50 ms)
-for `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs` and `.cjs` files only, and handles each
-changed file that V8 has loaded (one it has no script ID for is skipped):
+V8 15.8 removed `Debugger.setScriptSource`, so code can't be replaced in the
+running app. `ende desktop --hmr` restarts the app instead, and the work is
+split between two processes:
 
-- **Applied.** The edit is transpiled with `deno_ast` and V8 accepts it through
-  `Debugger.setScriptSource`: the backend's module is patched in place, an `hmr`
-  event (`detail.path`) is dispatched on the backend's `globalThis`, and every
-  window reloads.
-- **Rejected as a top-level change.** V8 refuses edits to a module's top level
-  (imports, exported bindings, top-level `let`/`const`) with
-  `BlockedByTopLevelEsModuleChange`. The backend keeps running the old code, the
-  rejection is logged, and every window reloads anyway, so the page side of the
-  edit isn't dropped. Restart the app to run the new backend code.
-- **Removed.** A loaded module that is deleted reloads every window.
-- **Anything else is logged, and nothing reloads:** a transpile error, a V8
-  compile error, a file that can't be read, or an edit blocked by an active
-  function or generator (retried twice, 100 ms apart, first).
+- **The app decides** (`DesktopHmrRunner` in `cli/rt/hmr.rs`), because it knows
+  what V8 has loaded. It watches the source dir (`ENDE_DESKTOP_HMR`; `notify`,
+  debounced 50 ms) for `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs` and `.cjs` files. A
+  loaded module whose content changed, or an embedded one that was removed, asks
+  for a restart. A file V8 hasn't loaded is ignored, so a framework's dev server
+  reloads its frontend without restarting the app.
+- **`ende desktop` acts** (`run_app` in `cli/tools/desktop_hmr.rs`). It builds
+  the library in a `-next` folder while the old app runs, stops that app and
+  everything it started, moves the library into place and launches it. A
+  relaunch alone isn't enough: the loader prefers embedded modules to the disk.
 
-"Every window" is `open_windows` in `cli/rt_desktop/lib.rs`: the reload callback
-it hands the runner runs `location.reload()` in each, so pages re-fetch from the
-server, which keeps running. Edits are coalesced per burst, so one burst reloads
-once. Uncaught errors the inspector reports while HMR is on are logged and sent
-to the error reporter (`DesktopEvent::RuntimeError`).
+The request is a random token sent to a loopback port. Both reach the app in
+environment variables that `Ende.env` and child processes don't see.
+
+- **A failed build** is printed and the old app keeps running. After that, any
+  change to a watched source file tries again.
+- **Changes during a build** cause one more build before the launch, at most.
+- **An app that exits by itself** ends the command with its status.
+- **With `--inspect`**, the DevTools port stays the same across relaunches. Only
+  the first launch waits for `--inspect-brk` and `--inspect-wait`.
+- **Uncaught errors** the inspector reports while HMR is on are logged and sent
+  to the error reporter (`DesktopEvent::RuntimeError`).
 
 ## Lifecycle edges worth knowing
 

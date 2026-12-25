@@ -284,10 +284,43 @@ pub fn keep_env_var_from_child_processes(key: impl Into<OsString>) {
   kept.push(key);
 }
 
+/// Names in the process environment that the runtime acts as if they weren't
+/// set. See [`hide_env_var`].
+static HIDDEN_ENV: LazyLock<Mutex<Vec<OsString>>> =
+  LazyLock::new(Mutex::default);
+
+fn hidden_env() -> MutexGuard<'static, Vec<OsString>> {
+  HIDDEN_ENV
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn is_hidden_env_var(key: &std::ffi::OsStr) -> bool {
+  hidden_env().iter().any(|k| env_key_eq(k, key))
+}
+
+/// Hide `key` of the process environment from everything that reads the
+/// environment through [`ProcessEnvGuard`] (`Ende.env`, `process.env`), and
+/// from child processes that inherit it.
+///
+/// For a secret an embedder is started with, once it has read it. It would
+/// call `unsetenv`, but that isn't thread-safe against a `getenv` on another
+/// thread, which the threads of a GUI host may be doing (see
+/// [`set_process_local_env_var`]). Native code that calls `getenv` still sees
+/// it. `Ende.env.set` / `Ende.env.delete` of the key end this: the value is
+/// then the app's own.
+pub fn hide_env_var(key: impl Into<OsString>) {
+  let key = key.into();
+  let mut hidden = hidden_env();
+  hidden.retain(|k| !env_key_eq(k, &key));
+  hidden.push(key);
+}
+
 /// What a child process that inherits the environment receives: the process
 /// environment without the names set with [`set_process_local_env_var`] or
-/// kept with [`keep_env_var_from_child_processes`], plus the process-local
-/// variables set with [`set_process_local_env_var_inherited_by_children`].
+/// kept with [`keep_env_var_from_child_processes`], or hidden with
+/// [`hide_env_var`], plus the process-local variables set with
+/// [`set_process_local_env_var_inherited_by_children`].
 pub fn env_vars_os_for_child_process() -> Vec<(OsString, OsString)> {
   let kept = kept_from_children();
   let local = process_local_env();
@@ -310,6 +343,7 @@ fn process_env_without(
 ) -> Vec<(OsString, OsString)> {
   env::vars_os()
     .filter(|(k, _)| !local.iter().any(|(lk, _)| env_key_eq(lk, k)))
+    .filter(|(k, _)| !is_hidden_env_var(k))
     .collect()
 }
 
@@ -334,12 +368,18 @@ impl ProcessEnvGuard {
   pub fn var(&self, key: &str) -> Result<String, env::VarError> {
     match process_local_env_get(key.as_ref()) {
       Some(value) => value.into_string().map_err(env::VarError::NotUnicode),
+      None if is_hidden_env_var(key.as_ref()) => Err(env::VarError::NotPresent),
       None => env::var(key),
     }
   }
 
   pub fn var_os(&self, key: impl AsRef<std::ffi::OsStr>) -> Option<OsString> {
-    process_local_env_get(key.as_ref()).or_else(|| env::var_os(key))
+    process_local_env_get(key.as_ref()).or_else(|| {
+      if is_hidden_env_var(key.as_ref()) {
+        return None;
+      }
+      env::var_os(key)
+    })
   }
 
   /// Only a variable the embedder provided with
@@ -368,6 +408,7 @@ impl ProcessEnvGuard {
     let key = key.as_ref();
     process_local_env_remove(key);
     kept_from_children().retain(|k| !env_key_eq(k, key));
+    hidden_env().retain(|k| !env_key_eq(k, key));
     // SAFETY: Ende exposes process environment mutation for compatibility.
     // This guard coordinates the runtime mutation paths with the native
     // timezone refresh below, but cannot coordinate arbitrary native readers.
@@ -396,6 +437,7 @@ impl ProcessEnvGuard {
     let key = key.as_ref();
     process_local_env_remove(key);
     kept_from_children().retain(|k| !env_key_eq(k, key));
+    hidden_env().retain(|k| !env_key_eq(k, key));
     // SAFETY: Ende exposes process environment mutation for compatibility.
     // This guard coordinates the runtime mutation paths with the native
     // timezone refresh below, but cannot coordinate arbitrary native readers.
@@ -763,6 +805,29 @@ mod tests {
     env.remove_var(key);
     env.set_var(key, "after-delete");
     assert!(inherited("after-delete"));
+    env.remove_var(key);
+  }
+
+  #[test]
+  fn hidden_env_var_is_seen_by_neither_the_runtime_nor_children() {
+    let key = "ENDE_OS_TEST_HIDDEN_KEY";
+    let env = ProcessEnvGuard::lock();
+    env.set_var(key, "secret");
+    super::hide_env_var(key);
+    let in_vars = |vars: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
+      vars.iter().any(|(k, _)| k == key)
+    };
+    // Still there for native code...
+    assert_eq!(std::env::var(key).unwrap(), "secret");
+    // ...but not for the runtime or a child.
+    assert_eq!(env.var(key), Err(std::env::VarError::NotPresent));
+    assert_eq!(env.var_os(key), None);
+    assert!(!in_vars(env.vars_os()));
+    assert!(!in_vars(super::env_vars_os_for_child_process()));
+    // What the app sets itself is its own.
+    env.set_var(key, "app");
+    assert_eq!(env.var(key).unwrap(), "app");
+    assert!(in_vars(super::env_vars_os_for_child_process()));
     env.remove_var(key);
   }
 
