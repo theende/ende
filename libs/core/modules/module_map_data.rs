@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -16,6 +17,7 @@ use crate::modules::ModuleLoadId;
 use crate::modules::ModuleName;
 use crate::modules::ModuleReference;
 use crate::modules::ModuleRequest;
+use crate::modules::ModuleSpecifier;
 use crate::modules::ModuleType;
 use crate::runtime::SnapshotDataId;
 use crate::runtime::SnapshotLoadDataStore;
@@ -33,6 +35,17 @@ pub(crate) enum SymbolicModule {
   Alias(ModuleName),
   /// This module associates with a V8 module by id.
   Mod(ModuleId),
+}
+
+impl SymbolicModule {
+  /// `ModuleName` isn't `Clone`, to keep copies of long sources visible. The
+  /// names a reload records are few and short. (Ende only.)
+  fn copy(&self) -> Self {
+    match self {
+      Self::Alias(name) => Self::Alias(name.as_str().to_string().into()),
+      Self::Mod(id) => Self::Mod(*id),
+    }
+  }
 }
 
 /// Map of [`ModuleName`] and [`RequestedModuleType`] to a data field.
@@ -96,6 +109,36 @@ impl<T> ModuleNameTypeMap<T> {
     {
       self.len += 1;
     }
+  }
+
+  /// Remove the entry for `name` and `module_type`, returning it if there was
+  /// one.
+  pub fn remove<Q>(
+    &mut self,
+    module_type: &RequestedModuleType,
+    name: &Q,
+  ) -> Option<T>
+  where
+    ModuleName: std::borrow::Borrow<Q>,
+    Q: std::cmp::Eq + std::hash::Hash + ?Sized,
+  {
+    let index = self.map_index(module_type)?;
+    let removed = self.submaps.get_mut(index)?.remove(name);
+    if removed.is_some() {
+      self.len -= 1;
+    }
+    removed
+  }
+
+  /// Every entry, in no particular order.
+  pub fn iter(
+    &self,
+  ) -> impl Iterator<Item = (&RequestedModuleType, &ModuleName, &T)> {
+    self.map_index.iter().flat_map(|(ty, index)| {
+      self.submaps[*index]
+        .iter()
+        .map(move |(name, value)| (ty, name, value))
+    })
   }
 
   /// Rather than providing an iterator, we provide a drain method. This is mainly because Rust
@@ -180,6 +223,34 @@ impl ModuleSourceKey {
       typ: ModuleSourceType::Loaded(loaded_source.module_type.clone()),
     }
   }
+
+  fn copy(&self) -> Self {
+    Self {
+      name: self.name.as_str().to_string().into(),
+      typ: self.typ.clone(),
+    }
+  }
+}
+
+/// One change a reload made to [`ModuleMapData::by_name`]. (Ende only.)
+struct NameChange {
+  requested_module_type: RequestedModuleType,
+  name: String,
+  before: Option<SymbolicModule>,
+  after: Option<SymbolicModule>,
+}
+
+/// What a reload in progress changed, to undo it if the new code fails. Only
+/// the lookups change: `handles` and `info` only ever grow, so ids stay valid
+/// and code from evicted modules keeps finding its own name. (Ende only.)
+struct ReloadJournal {
+  /// Whether changes are the reload's own. Other loads can run while a reload
+  /// waits for a top-level await, and theirs aren't undone.
+  recording: bool,
+  names: Vec<NameChange>,
+  removed_sources: Vec<(ModuleSourceKey, v8::Global<v8::Object>)>,
+  added_sources: Vec<ModuleSourceKey>,
+  main_module_id: Option<ModuleId>,
 }
 
 #[derive(Default)]
@@ -244,6 +315,13 @@ pub(crate) struct ModuleMapData {
   /// the module source.
   #[cfg(test)]
   pub(crate) dropped_requests: HashMap<ModuleId, Vec<ModuleRequest>>,
+  /// Import edges dropped by `ModuleMap::drop_instantiated_requests`, kept
+  /// only when HMR is enabled, for [`Self::direct_importers`]. They are kept
+  /// apart from `ModuleInfo::requests` so that loading works as it does
+  /// without HMR, where linked modules have no edges to follow. (Ende only.)
+  pub(crate) linked_requests: HashMap<ModuleId, Vec<ModuleRequest>>,
+  /// Set while modules are being reloaded. (Ende only.)
+  reload: Option<ReloadJournal>,
   /// Specifiers of `lazy_loaded_esm` / `lazy_loaded_js` files whose source
   /// was actually compiled by V8 during snapshot creation. Their bytes live
   /// in the snapshot blob; the binary does not need a separate copy.
@@ -374,9 +452,7 @@ impl ModuleMapData {
     }
     // TODO(bartlomieju): verify if we can store `ModuleType` here instead
     let requested_module_type = RequestedModuleType::from(module_type.clone());
-    data
-      .by_name
-      .insert(&requested_module_type, name1, SymbolicModule::Mod(id));
+    data.insert_name(&requested_module_type, name1, SymbolicModule::Mod(id));
     data.info.push(ModuleInfo {
       id,
       main,
@@ -423,7 +499,7 @@ impl ModuleMapData {
     target: FastString,
   ) {
     debug_assert_ne!(name, target);
-    self.by_name.insert(
+    self.insert_name(
       requested_module_type,
       name,
       SymbolicModule::Alias(target),
@@ -443,11 +519,48 @@ impl ModuleMapData {
     requested_module_type: &RequestedModuleType,
     module_id: ModuleId,
   ) {
-    self.by_name.insert(
+    self.insert_name(
       requested_module_type,
       name,
       SymbolicModule::Mod(module_id),
     );
+  }
+
+  fn insert_name(
+    &mut self,
+    requested_module_type: &RequestedModuleType,
+    name: ModuleName,
+    module: SymbolicModule,
+  ) {
+    if let Some(journal) = &mut self.reload
+      && journal.recording
+      && !crate::modules::map::is_internal_module_specifier(name.as_str())
+    {
+      journal.names.push(NameChange {
+        requested_module_type: requested_module_type.clone(),
+        name: name.as_str().to_string(),
+        before: self
+          .by_name
+          .get(requested_module_type, name.as_str())
+          .map(SymbolicModule::copy),
+        after: Some(module.copy()),
+      });
+    }
+    self.by_name.insert(requested_module_type, name, module);
+  }
+
+  pub(crate) fn insert_source(
+    &mut self,
+    key: ModuleSourceKey,
+    source: v8::Global<v8::Object>,
+  ) {
+    if let Some(journal) = &mut self.reload
+      && journal.recording
+      && !self.sources.contains_key(&key)
+    {
+      journal.added_sources.push(key.copy());
+    }
+    self.sources.insert(key, source);
   }
 
   #[cfg(test)]
@@ -502,15 +615,256 @@ impl ModuleMapData {
   }
 
   pub(crate) fn is_main_module(&self, global: &v8::Global<v8::Module>) -> bool {
+    // Not a comparison with `main_module_id`: V8 creates `import.meta` on first
+    // use, and a main module that was reloaded since is still a main module to
+    // its own code. (Ende only.)
     self
-      .main_module_id
-      .map(|id| self.handles_inverted.get(global) == Some(&id))
-      .unwrap_or_default()
+      .get_info_by_module(global)
+      .is_some_and(|info| info.main)
   }
 
   pub(crate) fn get_name_by_id(&self, id: ModuleId) -> Option<String> {
     // TODO(mmastrac): Don't clone
     self.info.get(id).map(|info| info.name.as_str().to_owned())
+  }
+
+  /// The name the module `name` refers to is registered under, following
+  /// redirects. The requested type doesn't matter: every module made from one
+  /// file has the file's name. A name nothing is registered under is returned
+  /// as it is. (Ende only.)
+  fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+    let mut name = name;
+    // Aliases of different types could form a loop, so don't follow more of
+    // them than there are.
+    for _ in 0..self.by_name.len() {
+      let mut target = None;
+      for map in &self.by_name.submaps {
+        match map.get(name) {
+          Some(SymbolicModule::Mod(id)) => return self.info[*id].name.as_str(),
+          Some(SymbolicModule::Alias(alias)) => target = Some(alias.as_str()),
+          None => {}
+        }
+      }
+      let Some(target) = target else { break };
+      name = target;
+    }
+    name
+  }
+
+  /// The modules that can be looked up by name, so without the ones a reload
+  /// replaced. A module registered more than once is repeated. (Ende only.)
+  fn live_modules(&self) -> impl Iterator<Item = &ModuleInfo> {
+    self
+      .by_name
+      .iter()
+      .filter_map(|(_, _, module)| match module {
+        SymbolicModule::Mod(id) => self.info.get(*id),
+        SymbolicModule::Alias(_) => None,
+      })
+  }
+
+  /// Ids of the live modules with one of these canonical names. (Ende only.)
+  pub(crate) fn live_module_ids(
+    &self,
+    names: &HashSet<String>,
+  ) -> BTreeSet<ModuleId> {
+    self
+      .live_modules()
+      .filter(|info| names.contains(info.name.as_str()))
+      .map(|info| info.id)
+      .collect()
+  }
+
+  /// See [`Self::canonical_name`]. (Ende only.)
+  pub(crate) fn canonical_names(
+    &self,
+    specifiers: &[ModuleSpecifier],
+  ) -> HashSet<String> {
+    specifiers
+      .iter()
+      .map(|specifier| self.canonical_name(specifier.as_str()).to_string())
+      .collect()
+  }
+
+  /// Specifiers of the loaded modules that can be reloaded, after redirects.
+  /// Includes files that were only imported with `import source`. (Ende only.)
+  pub(crate) fn loaded_module_specifiers(&self) -> Vec<ModuleSpecifier> {
+    let specifiers: BTreeSet<ModuleSpecifier> = self
+      .live_modules()
+      .filter(|info| !info.is_internal)
+      .map(|info| info.name.as_str())
+      .chain(
+        self
+          .sources
+          .keys()
+          .map(|key| self.canonical_name(key.name.as_str())),
+      )
+      .filter_map(|name| ModuleSpecifier::parse(name).ok())
+      .collect();
+    specifiers.into_iter().collect()
+  }
+
+  /// Specifiers of the live modules that import `specifier`, after redirects.
+  /// A module that imports itself isn't listed: Wasm modules always do.
+  /// (Ende only.)
+  pub(crate) fn direct_importers(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> Vec<ModuleSpecifier> {
+    let target = self.canonical_name(specifier.as_str());
+    let importers: BTreeSet<ModuleSpecifier> = self
+      .live_modules()
+      .filter(|info| info.name.as_str() != target)
+      .filter(|info| {
+        info
+          .requests
+          .iter()
+          .chain(self.linked_requests.get(&info.id).into_iter().flatten())
+          .any(|request| {
+            self.canonical_name(request.reference.specifier.as_str()) == target
+          })
+      })
+      .filter_map(|info| ModuleSpecifier::parse(info.name.as_str()).ok())
+      .collect();
+    importers.into_iter().collect()
+  }
+
+  /// The type to request `specifier` with to load again what is registered
+  /// under it. `Other` comes first because such a module can be registered
+  /// under the type the loader made of it as well (see
+  /// [`Self::register_under_type`]). (Ende only.)
+  pub(crate) fn registered_type(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> RequestedModuleType {
+    let target = self.canonical_name(specifier.as_str());
+    self
+      .by_name
+      .iter()
+      .filter(|(_, _, module)| match module {
+        SymbolicModule::Mod(id) => self.info[*id].name.as_str() == target,
+        SymbolicModule::Alias(_) => false,
+      })
+      .map(|(ty, _, _)| ty)
+      .min_by_key(|ty| match ty {
+        RequestedModuleType::Other(ty) => (0, ty.as_ref()),
+        RequestedModuleType::None => (1, ""),
+        RequestedModuleType::Json => (2, ""),
+        RequestedModuleType::Text => (3, ""),
+        RequestedModuleType::Bytes => (4, ""),
+      })
+      .cloned()
+      .unwrap_or(RequestedModuleType::None)
+  }
+
+  pub(crate) fn is_reloading(&self) -> bool {
+    self.reload.is_some()
+  }
+
+  /// Make lookups of the modules with these canonical names miss, whatever
+  /// name or type they were registered under, so that the next load compiles
+  /// them again. Redirects stay: they lead to the new copy once there is one.
+  ///
+  /// The evicted modules stay in `handles`, `handles_inverted` and `info`.
+  /// Their code may still run, and V8 callbacks go from handle to name.
+  /// [`Self::restore_evicted`] or [`Self::finish_reload`] must follow.
+  /// (Ende only.)
+  pub(crate) fn evict_modules(&mut self, names: &HashSet<String>) {
+    let mut journal = ReloadJournal {
+      recording: false,
+      names: vec![],
+      removed_sources: vec![],
+      added_sources: vec![],
+      main_module_id: self.main_module_id,
+    };
+    for (ty, name, module) in self.by_name.iter() {
+      if let SymbolicModule::Mod(id) = module
+        && names.contains(self.info[*id].name.as_str())
+      {
+        journal.names.push(NameChange {
+          requested_module_type: ty.clone(),
+          name: name.as_str().to_string(),
+          before: Some(module.copy()),
+          after: None,
+        });
+      }
+    }
+    let sources: Vec<ModuleSourceKey> = self
+      .sources
+      .keys()
+      .filter(|key| names.contains(self.canonical_name(key.name.as_str())))
+      .map(ModuleSourceKey::copy)
+      .collect();
+    for change in &journal.names {
+      self
+        .by_name
+        .remove(&change.requested_module_type, change.name.as_str());
+    }
+    for key in sources {
+      if let Some(source) = self.sources.remove(&key) {
+        journal.removed_sources.push((key, source));
+      }
+    }
+    self.reload = Some(journal);
+  }
+
+  /// Whether names and sources registered from now on belong to the reload in
+  /// progress. (Ende only.)
+  pub(crate) fn set_recording_reload(&mut self, recording: bool) {
+    if let Some(journal) = &mut self.reload {
+      journal.recording = recording;
+    }
+  }
+
+  /// If the reload in progress loaded the main module again, the new copy
+  /// becomes the main module. (Ende only.)
+  pub(crate) fn move_main_module(&mut self) {
+    let Some(old_id) = self.main_module_id else {
+      return;
+    };
+    let old = &self.info[old_id];
+    let ty = RequestedModuleType::from(old.module_type.clone());
+    if let Some(new_id) = self.get_id(old.name.as_str(), ty) {
+      self.info[new_id].main = true;
+      self.main_module_id = Some(new_id);
+    }
+  }
+
+  /// Keep what the reload in progress changed. (Ende only.)
+  pub(crate) fn finish_reload(&mut self) {
+    self.reload = None;
+  }
+
+  /// Undo what the reload in progress changed, if there is one. Returns the
+  /// names of the modules it registered. (Ende only.)
+  pub(crate) fn restore_evicted(&mut self) -> Vec<String> {
+    let Some(journal) = self.reload.take() else {
+      return vec![];
+    };
+    let mut registered = vec![];
+    for change in journal.names.into_iter().rev() {
+      if matches!(change.after, Some(SymbolicModule::Mod(_))) {
+        registered.push(change.name.clone());
+      }
+      let ty = &change.requested_module_type;
+      // Something else may have registered the name since. That is newer than
+      // what the reload replaced, so it stays.
+      if self.by_name.get(ty, change.name.as_str()) != change.after.as_ref() {
+        continue;
+      }
+      match change.before {
+        Some(module) => self.by_name.insert(ty, change.name.into(), module),
+        None => {
+          self.by_name.remove(ty, change.name.as_str());
+        }
+      }
+    }
+    for key in &journal.added_sources {
+      self.sources.remove(key);
+    }
+    self.sources.extend(journal.removed_sources);
+    self.main_module_id = journal.main_module_id;
+    registered
   }
 
   /// Serialize for snapshotting.
@@ -624,6 +978,19 @@ impl ModuleMapData {
       let value = data_store.get::<v8::Value>(scope, id);
       *self.captured_bootstrap.borrow_mut() = Some(value);
     }
+  }
+
+  /// Every entry of `by_name`, for comparing it before and after. (Ende only.)
+  #[cfg(test)]
+  pub(crate) fn name_entries(&self) -> Vec<String> {
+    let mut entries: Vec<String> = self
+      .by_name
+      .iter()
+      .map(|(ty, name, module)| format!("{ty} {name} {module:?}"))
+      .collect();
+    assert_eq!(entries.len(), self.by_name.len());
+    entries.sort();
+    entries
   }
 
   // TODO(mmastrac): this is better than giving the entire crate access to the internals.

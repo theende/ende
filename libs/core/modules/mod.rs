@@ -41,6 +41,7 @@ pub use loaders::ModuleResolveResponse;
 pub use loaders::NoopModuleLoader;
 pub use loaders::StaticModuleLoader;
 pub(crate) use map::ModuleMap;
+pub(crate) use map::ModuleReload;
 pub(crate) use map::is_internal_module_specifier;
 pub use map::loaded_module_name_of_script;
 pub(crate) use map::script_origin;
@@ -962,6 +963,10 @@ pub enum ModuleConcreteError {
   UnsupportedKind(String),
   #[error("Source code for Bytes module must be provided as bytes")]
   BytesNotBytes,
+  /// [`crate::JsRuntime::reload_es_modules`] can't reload the modules now or at
+  /// all. Nothing was changed and no code ran. (Ende only.)
+  #[error("Cannot reload modules: {0}")]
+  ReloadRefused(String),
 }
 
 #[derive(Debug)]
