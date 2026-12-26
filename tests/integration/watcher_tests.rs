@@ -2189,7 +2189,8 @@ async fn run_watch_kills_unrefed_children_on_restart() {
 
 /// Like [`run_watch_kills_unrefed_children_on_restart`], but for HMR mode
 /// (`--watch-hmr`), which runs through `worker.run()` rather than
-/// `run_for_watcher`. Changing top-level code forces a full restart.
+/// `run_for_watcher`. A change restarts it, because it doesn't use
+/// `import.meta.hot`.
 #[cfg(unix)]
 #[test(flaky)]
 async fn run_watch_hmr_kills_unrefed_children_on_restart() {
@@ -3258,93 +3259,127 @@ async fn run_watch_directory_with_excluded_subdirectory() {
   check_alive_then_kill(child);
 }
 
-#[test(flaky)]
-async fn run_hmr_server() {
-  let t = TempDir::new();
-  let file_to_watch = t.path().join("file_to_watch.js");
-  file_to_watch.write(
-    r#"
-globalThis.state = { i: 0 };
-
-function bar() {
-  globalThis.state.i = 0;
-  console.log("got request", globalThis.state.i);
-}
-
-function handler(_req) {
-  bar();
-  return new Response("Hello world!");
-}
-
-Deno.serve({ port: 11111 }, handler);
-console.log("Listening...")
-    "#,
-  );
-
-  let mut child = util::ende_cmd()
+/// Runs `main_file` with hot module replacement.
+fn hmr_cmd(
+  t: &TempDir,
+  subcommand: &str,
+  args: &str,
+  main_file: &str,
+) -> EndeChild {
+  util::ende_cmd()
     .current_dir(t.path())
-    .arg("run")
+    .arg(subcommand)
     .arg("--watch-hmr")
-    .arg("--allow-net")
+    .args_vec(args.split_whitespace())
     .arg("-L")
     .arg("debug")
-    .arg(&file_to_watch)
+    .arg(main_file)
     .env("NO_COLOR", "1")
     .piped_output()
     .spawn()
-    .unwrap();
-  let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
-  wait_contains("Process started", &mut stderr_lines).await;
-  wait_contains("Finished config loading.", &mut stderr_lines).await;
+    .unwrap()
+}
 
-  wait_for_watcher("file_to_watch.js", &mut stderr_lines).await;
-  wait_contains("Listening...", &mut stdout_lines).await;
+/// What the watcher says once it has dealt with a change.
+const HMR_OUTCOMES: &[&str] = &[
+  "Replaced changed module",
+  "Failed to reload",
+  "Restart needed",
+  "Restarting!",
+];
 
-  file_to_watch.write(
+/// The address in a "Listening on http://0.0.0.0:1234/" line.
+fn listening_url(line: &str) -> String {
+  let port = line.rsplit_once(':').unwrap().1;
+  let port: String = port.chars().take_while(|c| c.is_ascii_digit()).collect();
+  format!("http://127.0.0.1:{port}/")
+}
+
+async fn fetch_text(url: &str) -> String {
+  reqwest::get(url).await.unwrap().text().await.unwrap()
+}
+
+/// The server isn't started again, so it keeps its port, and what the old
+/// handler counted is handed over.
+#[test(flaky)]
+async fn run_hmr_server() {
+  let t = TempDir::new();
+  t.write(
+    "main.js",
     r#"
-globalThis.state = { i: 0 };
+import { handler } from "./handler.js";
 
-function bar() {
-  globalThis.state.i = 0;
-  console.error("got request1", globalThis.state.i);
-}
-
-function handler(_req) {
-  bar();
-  return new Response("Hello world!");
-}
-
-Deno.serve({ port: 11111 }, handler);
-console.log("Listening...")
-    "#,
+let current = handler;
+import.meta.hot.accept("./handler.js", (module) => {
+  if (module) current = module.handler;
+});
+Deno.serve({ port: 0 }, () => current());
+"#,
   );
+  let handler = |text: &str| {
+    format!(
+      r#"
+let count = import.meta.hot.data.count ?? 0;
+import.meta.hot.dispose((data) => data.count = count);
+export function handler() {{
+  return new Response(`{text} ${{++count}}`);
+}}
+"#
+    )
+  };
+  t.write("handler.js", handler("before"));
 
-  wait_contains("Hot module replacement is not supported", &mut stderr_lines)
-    .await;
-  // Re-evaluating the module calls `Ende.serve` again, so there is a window
-  // right after the module is replaced where the listener has been closed and
-  // not yet rebound and a connection is refused. Retry until it is accepting.
-  //
-  // This used to spawn a fire-and-forget `ende eval` child that fetched once
-  // and was never awaited: a refused connection there silently dropped the
-  // request (leaving this test to hang until `wait_contains` timed out) and
-  // printed `error sending request for url (http://localhost:11111/)` onto the
-  // inherited stderr, where it got attributed to whichever test happened to be
-  // reporting at the time.
-  let client = reqwest::Client::new();
-  let start = std::time::Instant::now();
-  loop {
-    match client.get("http://localhost:11111/").send().await {
-      Ok(_) => break,
-      Err(err) => {
-        if start.elapsed() > std::time::Duration::from_secs(30) {
-          panic!("could not reach the hmr server after 30 seconds: {err}");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-      }
-    }
-  }
-  wait_contains("got request1", &mut stderr_lines).await;
+  let mut child = hmr_cmd(&t, "run", "--allow-net", "main.js");
+  let (_stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  let line = wait_for_server_and_watcher("handler.js", &mut stderr_lines).await;
+  let url = listening_url(&line);
+  assert_eq!(fetch_text(&url).await, "before 1");
+
+  t.write("handler.js", handler("after"));
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
+  assert_contains!(line, "handler.js");
+  assert_eq!(fetch_text(&url).await, "after 2");
+
+  // An error keeps the program as it is, and can be fixed.
+  t.write("handler.js", "fnction handler() {}");
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Failed to reload");
+  assert_eq!(fetch_text(&url).await, "after 3");
+
+  t.write("handler.js", handler("fixed"));
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
+  assert_eq!(fetch_text(&url).await, "fixed 4");
+
+  check_alive_then_kill(child);
+}
+
+#[test(flaky)]
+async fn serve_hmr() {
+  let t = TempDir::new();
+  t.write(
+    "main.js",
+    r#"
+import { text } from "./text.js";
+
+let current = text;
+import.meta.hot.accept("./text.js", (module) => current = module.text);
+export default { fetch: () => new Response(current) };
+"#,
+  );
+  t.write("text.js", "export const text = 'before';");
+
+  let mut child = hmr_cmd(&t, "serve", "--port 0", "main.js");
+  let (_stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  let line = wait_for_server_and_watcher("text.js", &mut stderr_lines).await;
+  let url = listening_url(&line);
+  assert_eq!(fetch_text(&url).await, "before");
+
+  t.write("text.js", "export const text = 'after';");
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
+  assert_eq!(fetch_text(&url).await, "after");
 
   check_alive_then_kill(child);
 }
@@ -3352,121 +3387,220 @@ console.log("Listening...")
 #[test(flaky)]
 async fn run_hmr_jsx() {
   let t = TempDir::new();
-  let file_to_watch = t.path().join("file_to_watch.js");
-  file_to_watch.write(
+  t.write(
+    "main.js",
     r#"
 import { foo } from "./foo.jsx";
 
+let current = foo;
+import.meta.hot.accept("./foo.jsx", (module) => current = module.foo);
+addEventListener("hmr", (e) => console.log("hmr", e.detail.path));
 let i = 0;
 setInterval(() => {
-  console.log(i++, foo());
+  console.log(i++, current());
 }, 100);
 "#,
   );
-  let file_to_watch2 = t.path().join("foo.jsx");
-  file_to_watch2.write(
-    r#"
-export function foo() {
-  return `<h1>Hello</h1>`;
-}
-"#,
+  t.write(
+    "foo.jsx",
+    "export function foo() { return `<h1>Hello</h1>`; }",
   );
 
-  let mut child = util::ende_cmd()
-    .current_dir(t.path())
-    .arg("run")
-    .arg("--watch-hmr")
-    .arg("-L")
-    .arg("debug")
-    .arg(&file_to_watch)
-    .env("NO_COLOR", "1")
-    .piped_output()
-    .spawn()
-    .unwrap();
+  let mut child = hmr_cmd(&t, "run", "", "main.js");
   let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
-  wait_contains("Process started", &mut stderr_lines).await;
-  wait_contains("Finished config loading.", &mut stderr_lines).await;
-
-  wait_for_watcher("file_to_watch.js", &mut stderr_lines).await;
+  wait_for_watcher("foo.jsx", &mut stderr_lines).await;
   wait_contains("5 <h1>Hello</h1>", &mut stdout_lines).await;
 
-  file_to_watch2.write(
-    r#"
-export function foo() {
-  return `<h1>Hello world</h1>`;
-}
-    "#,
+  t.write(
+    "foo.jsx",
+    "export function foo() { return `<h1>Hello world</h1>`; }",
   );
-
-  wait_contains("Hot module replacement is not supported", &mut stderr_lines)
-    .await;
-  wait_contains("<h1>Hello world</h1>", &mut stdout_lines).await;
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
+  let line = wait_contains("hmr", &mut stdout_lines).await;
+  assert_contains!(line, "/foo.jsx");
+  let line = wait_contains("<h1>Hello world</h1>", &mut stdout_lines).await;
+  // A restart would have started counting again.
+  let count: u32 = line.split_once(' ').unwrap().0.parse().unwrap();
+  assert!(count > 5, "{line}");
 
   check_alive_then_kill(child);
 }
 
-/// With --inspect the first emit of a TypeScript module carries an inline
-/// source map, and the HMR emit doesn't. V8 rejected the patch as a
-/// top-level change, so every edit restarted the process.
 #[test(flaky)]
 async fn run_hmr_ts_with_inspect() {
   let t = TempDir::new();
-  let file_to_watch = t.path().join("main.ts");
-  file_to_watch.write(
+  t.write(
+    "main.ts",
     r#"
 import { fun } from "./fun.ts";
 
+let current = fun;
+import.meta.hot!.accept("./fun.ts", (module) => current = module!.fun);
 let i = 0;
 setInterval(() => {
-  console.log(i++, fun());
+  console.log(i++, current());
 }, 100);
 "#,
   );
-  let file_to_watch2 = t.path().join("fun.ts");
-  file_to_watch2.write(
-    r#"
-export function fun(): string {
-  return "before";
-}
-"#,
+  t.write(
+    "fun.ts",
+    "export function fun(): string { return 'before'; }",
   );
 
-  let mut child = util::ende_cmd()
-    .current_dir(t.path())
-    .arg("run")
-    .arg("--watch-hmr")
-    .arg("--inspect=127.0.0.1:0")
-    .arg("-L")
-    .arg("debug")
-    .arg(&file_to_watch)
-    .env("NO_COLOR", "1")
-    .piped_output()
-    .spawn()
-    .unwrap();
+  let mut child = hmr_cmd(&t, "run", "--inspect=127.0.0.1:0", "main.ts");
   let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
   wait_contains("Debugger listening", &mut stderr_lines).await;
-  wait_for_watcher("main.ts", &mut stderr_lines).await;
+  wait_for_watcher("fun.ts", &mut stderr_lines).await;
   wait_contains("5 before", &mut stdout_lines).await;
 
-  file_to_watch2.write(
-    r#"
-export function fun(): string {
-  return "after";
+  t.write(
+    "fun.ts",
+    "export function fun(): string { return 'after'; }",
+  );
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
+  wait_contains("after", &mut stdout_lines).await;
+
+  check_alive_then_kill(child);
 }
+
+#[test(flaky)]
+async fn run_hmr_without_accepting_module() {
+  let t = TempDir::new();
+  t.write(
+    "main.js",
+    r#"
+import "./foo.js";
+
+import.meta.hot.on("vite:beforeFullReload", () => console.log("goodbye"));
+setInterval(() => {}, 1000);
 "#,
   );
+  t.write("foo.js", "console.log('before');");
 
+  let mut child = hmr_cmd(&t, "run", "", "main.js");
+  let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  wait_for_watcher("foo.js", &mut stderr_lines).await;
+  wait_contains("before", &mut stdout_lines).await;
+
+  t.write("foo.js", "console.log('after');");
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Restart needed: no module accepts updates of");
+  assert_contains!(line, "foo.js");
+  wait_contains("Restarting! File change detected", &mut stderr_lines).await;
+  wait_contains("goodbye", &mut stdout_lines).await;
+  wait_contains("after", &mut stdout_lines).await;
+
+  check_alive_then_kill(child);
+}
+
+/// Files that an update imports are watched too.
+#[test(flaky)]
+async fn run_hmr_new_import() {
+  let t = TempDir::new();
+  t.write("main.js", "import './foo.js'; setInterval(() => {}, 1000);");
+  t.write(
+    "foo.js",
+    "import.meta.hot.accept(); console.log('no import');",
+  );
+  t.write("bar.js", "export const bar = 1;");
+
+  let mut child = hmr_cmd(&t, "run", "", "main.js");
+  let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  wait_for_watcher("foo.js", &mut stderr_lines).await;
+  wait_contains("no import", &mut stdout_lines).await;
+
+  t.write(
+    "foo.js",
+    "import { bar } from './bar.js';
+import.meta.hot.accept();
+console.log('bar is', bar);",
+  );
+  wait_for_watcher("bar.js", &mut stderr_lines).await;
+  wait_contains("bar is 1", &mut stdout_lines).await;
+
+  t.write("bar.js", "export const bar = 2;");
+  wait_contains("bar is 2", &mut stdout_lines).await;
   let line = wait_contains_any(
-    &[
-      "Hot module replacement is not supported",
-      "Replaced changed module",
-      "Failed to reload",
-    ],
+    &["bar.js", "Restart needed", "Restarting!"],
     &mut stderr_lines,
   )
   .await;
-  assert_contains!(line, "Hot module replacement is not supported");
-  wait_contains("after", &mut stdout_lines).await;
+  assert_not_contains!(line, "Restart");
+
+  check_alive_then_kill(child);
+}
+
+#[test(flaky)]
+async fn run_hmr_two_files_at_once() {
+  let t = TempDir::new();
+  t.write(
+    "main.js",
+    r#"
+import { a } from "./a.js";
+import { b } from "./b.js";
+
+console.log("started with", a, b);
+import.meta.hot.accept(["./a.js", "./b.js"], ([a, b]) => {
+  console.log("updated", a?.a, b?.b);
+});
+setInterval(() => {}, 1000);
+"#,
+  );
+  t.write("a.js", "export const a = 'a1';");
+  t.write("b.js", "export const b = 'b1';");
+
+  let mut child = hmr_cmd(&t, "run", "", "main.js");
+  let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  wait_for_watcher("b.js", &mut stderr_lines).await;
+  wait_contains("started with a1 b1", &mut stdout_lines).await;
+
+  t.write("a.js", "export const a = 'a2';");
+  t.write("b.js", "export const b = 'b2';");
+  // Both arrive, together or one after the other.
+  let line = wait_contains("updated", &mut stdout_lines).await;
+  if line != "updated a2 b2" {
+    let other = wait_contains("updated", &mut stdout_lines).await;
+    let mut lines = [line, other];
+    lines.sort();
+    assert_eq!(lines, ["updated a2 undefined", "updated undefined b2"]);
+  }
+
+  check_alive_then_kill(child);
+}
+
+#[test(flaky)]
+async fn run_hmr_invalidate() {
+  let t = TempDir::new();
+  t.write("main.js", "import './foo.js'; setInterval(() => {}, 1000);");
+  t.write(
+    "foo.js",
+    r#"
+import { bar } from "./bar.js";
+console.log("bar is", bar);
+import.meta.hot.accept();
+"#,
+  );
+  let bar = |version: u32| {
+    format!(
+      r#"
+export const bar = {version};
+import.meta.hot.accept(() => import.meta.hot.invalidate("ask foo.js"));
+"#
+    )
+  };
+  t.write("bar.js", bar(1));
+
+  let mut child = hmr_cmd(&t, "run", "", "main.js");
+  let (mut stdout_lines, mut stderr_lines) = child_lines(&mut child);
+  wait_for_watcher("bar.js", &mut stderr_lines).await;
+  wait_contains("bar is 1", &mut stdout_lines).await;
+
+  t.write("bar.js", bar(2));
+  wait_contains("bar is 2", &mut stdout_lines).await;
+  let line = wait_contains_any(HMR_OUTCOMES, &mut stderr_lines).await;
+  assert_contains!(line, "Replaced changed module");
 
   check_alive_then_kill(child);
 }
@@ -3648,8 +3782,11 @@ setInterval(() => {
 "#,
   );
 
-  wait_contains("Hot module replacement is not supported", &mut stderr_lines)
-    .await;
+  wait_contains(
+    "Restart needed: no module accepts updates of",
+    &mut stderr_lines,
+  )
+  .await;
   wait_contains("SyntaxError", &mut stderr_lines).await;
   check_alive_then_kill(child);
 }

@@ -1,5 +1,5 @@
-if (import.meta.hot) {
-  import.meta.hot.accept();
+if (import.meta.custom) {
+  import.meta.custom.accept();
 }
 
 export function hello(): string {

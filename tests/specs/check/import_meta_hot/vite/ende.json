@@ -1,0 +1,5 @@
+{
+  "compilerOptions": {
+    "types": ["./client.d.ts"]
+  }
+}

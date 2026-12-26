@@ -36,6 +36,7 @@ v8_static_strings!(
   RUN_IMMEDIATE_CALLBACKS = "runImmediateCallbacks",
   SET_TIMER_INFO = "__setTimerInfo",
   FILENAME = "filename",
+  HOT = "hot",
   INSTANCE = "Instance",
   MAIN = "main",
   MESSAGE = "message",

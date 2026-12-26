@@ -1,5 +1,5 @@
 interface ImportMeta {
-  hot: {
+  custom: {
     accept(): void;
   };
 }

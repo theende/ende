@@ -1510,6 +1510,14 @@ pub extern "C" fn host_initialize_import_meta_object_callback(
 
   maybe_add_import_meta_filename_dirname(scope, meta, &name);
 
+  if module_type == ModuleType::JavaScript
+    && let Some(hot) =
+      module_map.create_hot_context(scope, &module_global, &name)
+  {
+    let hot_key = HOT.v8_string(scope).unwrap();
+    meta.create_data_property(scope, hot_key.into(), hot);
+  }
+
   if name.starts_with("ext:")
     && let Some(proto) = state.ext_import_meta_proto.borrow().clone()
   {

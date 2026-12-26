@@ -37,7 +37,7 @@ impl ModuleMap {
     }
     let loaded_key = ModuleSourceKey::from_loaded_source(&mut loaded_source);
     if let Some(source) = self.data.borrow().sources.get(&loaded_key).cloned() {
-      self.data.borrow_mut().sources.insert(reference_key, source);
+      self.data.borrow_mut().insert_source(reference_key, source);
       return Ok(loaded_source);
     }
 
@@ -55,8 +55,8 @@ impl ModuleMap {
     let source = v8::Global::new(scope, wasm_module_object);
     {
       let mut data = self.data.borrow_mut();
-      data.sources.insert(reference_key, source.clone());
-      data.sources.insert(loaded_key, source);
+      data.insert_source(reference_key, source.clone());
+      data.insert_source(loaded_key, source);
     }
     Ok(loaded_source)
   }

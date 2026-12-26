@@ -24,6 +24,7 @@ use std::time::Instant;
 use deno_error::JsErrorBox;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::LocalBoxFuture;
 use futures::task::AtomicWaker;
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -109,9 +110,12 @@ use crate::modules::ExtModuleLoader;
 use crate::modules::IntoModuleCodeString;
 use crate::modules::IntoModuleName;
 use crate::modules::ModuleId;
+use crate::modules::ModuleImportPhase;
 use crate::modules::ModuleLoader;
 use crate::modules::ModuleMap;
 use crate::modules::ModuleName;
+use crate::modules::ModuleReload;
+use crate::modules::PreparedReload;
 use crate::modules::RequestedModuleType;
 use crate::modules::SideModuleKind;
 use crate::modules::ValidateImportAttributesCb;
@@ -716,6 +720,12 @@ pub struct RuntimeOptions {
   /// annotated with `stack_trace` attribute. Use wisely, as it's very expensive
   /// to collect stack traces on each op invocation.
   pub maybe_op_stack_trace_callback: Option<OpStackTraceCallback>,
+
+  /// Allow loaded modules to be replaced with [`JsRuntime::apply_hot_update`]
+  /// and [`JsRuntime::reload_es_modules`], and give `file:` modules an
+  /// `import.meta.hot`. Keeps the import edges of every module in memory.
+  /// Ignored when creating a snapshot. (Ende only.)
+  pub hmr: bool,
 }
 
 impl RuntimeOptions {
@@ -1204,6 +1214,7 @@ impl JsRuntime {
         state_rc.source_mapper.clone(),
         exception_state.clone(),
         will_snapshot,
+        options.hmr && !will_snapshot,
       ));
 
       let _phase = startup_phase_begin();
@@ -1432,7 +1443,6 @@ impl JsRuntime {
       .borrow_mut() = eval_context_set_code_cache_cb;
   }
 
-  #[cfg(test)]
   #[inline]
   pub(crate) fn module_map(&self) -> Rc<ModuleMap> {
     self.inner.main_realm.0.module_map()
@@ -3054,6 +3064,10 @@ impl JsRuntimeState {
   }
 }
 
+/// The namespaces of the reloaded roots, once they have run.
+type ReloadEvaluation =
+  LocalBoxFuture<'static, Result<Vec<v8::Global<v8::Object>>, CoreError>>;
+
 // Related to module loading
 impl JsRuntime {
   #[cfg(test)]
@@ -3184,14 +3198,6 @@ impl JsRuntime {
     let realm = JsRealm::clone(&self.inner.main_realm);
     let module_map_rc = realm.0.module_map();
 
-    // Only pump the V8 event loop alongside the load when the loader resolves
-    // modules through asynchronous JavaScript (e.g. Node
-    // `module.registerHooks()` load hooks). For ordinary loads pumping is
-    // unnecessary and would run unrelated event-loop work mid-load, so the
-    // load is driven on its own instead.
-    let pump_event_loop =
-      module_map_rc.loader.borrow().pump_event_loop_during_load();
-
     if let Some(code) = code {
       jsrealm::context_scope!(scope, &realm, self.v8_isolate());
       module_map_rc
@@ -3206,7 +3212,7 @@ impl JsRuntime {
         .map_err(|e| e.into_error(scope, false, false))?;
     }
 
-    let mut load = if is_main {
+    let load = if is_main {
       RecursiveModuleLoad::main(specifier.to_string(), module_map_rc.clone())
         .await?
     } else {
@@ -3218,6 +3224,37 @@ impl JsRuntime {
       )
       .await?
     };
+    let root_id = self.register_es_module_load(load, None).await?;
+
+    jsrealm::context_scope!(scope, &realm, self.v8_isolate());
+    realm.instantiate_module(scope, root_id).map_err(|e| {
+      let exception = v8::Local::new(scope, e);
+      CoreErrorKind::Js(crate::error::exception_to_err(
+        scope, exception, false, false,
+      ))
+      .into_box()
+    })?;
+
+    Ok(root_id)
+  }
+
+  /// Registers every module of a load, returning the id of its root. The
+  /// modules become part of `reload` if there is one.
+  async fn register_es_module_load(
+    &mut self,
+    mut load: RecursiveModuleLoad,
+    reload: Option<&ModuleReload>,
+  ) -> Result<ModuleId, CoreError> {
+    let realm = JsRealm::clone(&self.inner.main_realm);
+    let module_map_rc = realm.0.module_map();
+
+    // Only pump the V8 event loop alongside the load when the loader resolves
+    // modules through asynchronous JavaScript (e.g. Node
+    // `module.registerHooks()` load hooks). For ordinary loads pumping is
+    // unnecessary and would run unrelated event-loop work mid-load, so the
+    // load is driven on its own instead.
+    let pump_event_loop =
+      module_map_rc.loader.borrow().pump_event_loop_during_load();
 
     loop {
       // Drive the recursive load, optionally pumping the V8 event loop
@@ -3249,23 +3286,155 @@ impl JsRuntime {
       let (request, source) = load_result?;
 
       jsrealm::context_scope!(scope, &realm, self.v8_isolate());
-      load
-        .register_and_recurse(scope, &request, source)
-        .map_err(|e| e.into_error(scope, false, false))?;
+      let register = || load.register_and_recurse(scope, &request, source);
+      match reload {
+        Some(reload) => reload.record(register),
+        None => register(),
+      }
+      .map_err(|e| e.into_error(scope, false, false))?;
     }
 
-    let root_id = load.root_module_id().expect("Root module should be loaded");
+    Ok(load.root_module_id().expect("Root module should be loaded"))
+  }
+
+  /// Specifiers of the loaded modules that can be reloaded, after redirects.
+  /// (Ende only.)
+  pub fn loaded_module_specifiers(&self) -> Vec<ModuleSpecifier> {
+    let module_map = &self.inner.main_realm.0.module_map;
+    module_map.loaded_module_specifiers()
+  }
+
+  /// Specifiers of the loaded modules that import `specifier`, after
+  /// redirects. Always empty unless [`RuntimeOptions::hmr`] is set.
+  /// (Ende only.)
+  pub fn direct_importers(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> Vec<ModuleSpecifier> {
+    let module_map = &self.inner.main_realm.0.module_map;
+    module_map.direct_importers(specifier)
+  }
+
+  /// Runs `specifiers` and `roots` again with their current source, while every
+  /// other module keeps its state. Requires [`RuntimeOptions::hmr`].
+  ///
+  /// `specifiers` are the changed modules and the modules that import them, up
+  /// to the ones that are imported again: the `roots`. A module that isn't
+  /// listed but imports a listed one stays bound to the old copy, and a listed
+  /// one that no root imports any more isn't loaded again.
+  ///
+  /// First the new code is loaded and linked, without running anything else
+  /// (unless the loader needs the event loop, see
+  /// [`ModuleLoader::pump_event_loop_during_load`]). Then its evaluation is
+  /// started. The returned future settles when that has finished, with the new
+  /// namespaces of `roots`, in order. As with [`JsRuntime::mod_evaluate`], the
+  /// caller must run the event loop meanwhile, in case the modules use
+  /// top-level await.
+  ///
+  /// If the new code fails to load, link or evaluate, or if either future is
+  /// dropped before it has finished, all the old modules are put back: they are
+  /// what later imports of these specifiers get. Only the lookup is undone.
+  /// What the new code did before it failed (timers, listeners, changes to
+  /// other modules or globals) can't be, and modules that it imported with
+  /// `import()` or `require()` while running stay loaded.
+  ///
+  /// Fails with [`ModuleConcreteError::ReloadRefused`], having changed nothing,
+  /// if HMR isn't enabled, for modules that are part of the runtime, and while
+  /// a dynamic import is loading, one of the modules is still being evaluated
+  /// or another reload hasn't finished.
+  ///
+  /// If the main module is reloaded, `import.meta.main` is `true` in the new
+  /// copy too. The old copies are never freed, because code from them may still
+  /// be in use. (Ende only.)
+  ///
+  /// [`ModuleConcreteError::ReloadRefused`]: crate::error::ModuleConcreteError::ReloadRefused
+  pub async fn reload_es_modules(
+    &mut self,
+    specifiers: &[ModuleSpecifier],
+    roots: &[ModuleSpecifier],
+  ) -> Result<
+    LocalBoxFuture<'static, Result<Vec<v8::Global<v8::Object>>, CoreError>>,
+    CoreError,
+  > {
+    let prepared = self.prepare_reload(specifiers, roots).await?;
+    self.evaluate_reload(prepared)
+  }
+
+  /// The part of [`Self::reload_es_modules`] that runs none of the new code.
+  pub(crate) async fn prepare_reload(
+    &mut self,
+    specifiers: &[ModuleSpecifier],
+    roots: &[ModuleSpecifier],
+  ) -> Result<PreparedReload, CoreError> {
+    let realm = JsRealm::clone(&self.inner.main_realm);
+    let module_map_rc = realm.0.module_map();
+
+    // Eviction loses the types.
+    let root_types: Vec<_> = roots
+      .iter()
+      .map(|root| module_map_rc.registered_type(root))
+      .collect();
+    let reload = {
+      jsrealm::context_scope!(scope, &realm, self.v8_isolate());
+      module_map_rc.begin_reload(scope, &[specifiers, roots].concat())?
+    };
+
+    let mut root_ids = Vec::with_capacity(roots.len());
+    for (root, ty) in roots.iter().zip(root_types) {
+      let mut load = RecursiveModuleLoad::new_dynamic_import(
+        root.to_string(),
+        root.to_string(),
+        ty,
+        ModuleImportPhase::Evaluation,
+        module_map_rc.clone(),
+        Ok(root.clone()),
+      );
+      load.prepare().await?;
+      root_ids.push(self.register_es_module_load(load, Some(&reload)).await?);
+    }
+    reload.loaded();
 
     jsrealm::context_scope!(scope, &realm, self.v8_isolate());
-    realm.instantiate_module(scope, root_id).map_err(|e| {
-      let exception = v8::Local::new(scope, e);
-      CoreErrorKind::Js(crate::error::exception_to_err(
-        scope, exception, false, false,
-      ))
-      .into_box()
-    })?;
+    for id in &root_ids {
+      realm.instantiate_module(scope, *id).map_err(|e| {
+        let exception = v8::Local::new(scope, e);
+        CoreErrorKind::Js(crate::error::exception_to_err(
+          scope, exception, false, false,
+        ))
+        .into_box()
+      })?;
+    }
+    Ok(PreparedReload { reload, root_ids })
+  }
 
-    Ok(root_id)
+  /// The part of [`Self::reload_es_modules`] that runs the new code.
+  pub(crate) fn evaluate_reload(
+    &mut self,
+    PreparedReload { reload, root_ids }: PreparedReload,
+  ) -> Result<ReloadEvaluation, CoreError> {
+    let realm = JsRealm::clone(&self.inner.main_realm);
+    let module_map_rc = realm.0.module_map();
+    jsrealm::context_scope!(scope, &realm, self.v8_isolate());
+    reload.evaluating();
+    let mut namespaces = Vec::with_capacity(root_ids.len());
+    let mut evaluations = Vec::with_capacity(root_ids.len());
+    for id in root_ids {
+      let promise = module_map_rc.evaluate_reloaded_module(scope, id)?;
+      evaluations.push(Self::scoped_resolve(scope, promise));
+      scope.perform_microtask_checkpoint();
+      namespaces.push(module_map_rc.get_module_namespace(scope, id)?);
+    }
+
+    Ok(
+      async move {
+        for evaluation in evaluations {
+          evaluation.await?;
+        }
+        reload.commit();
+        Ok(namespaces)
+      }
+      .boxed_local(),
+    )
   }
 
   /// Load and evaluate an ES module provided the specifier and source code.

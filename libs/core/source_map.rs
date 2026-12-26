@@ -91,6 +91,10 @@ impl<K: std::hash::Hash + Eq + Clone, V> LruCache<K, V> {
     }
     self.entries.insert(key, (value, self.clock));
   }
+
+  fn clear(&mut self) {
+    self.entries.clear();
+  }
 }
 
 /// How many decoded source maps to keep. Stack traces walk a handful of
@@ -152,6 +156,29 @@ impl SourceMapper {
     source_map_url: String,
   ) {
     self.source_map_urls.insert(module_name, source_map_url);
+  }
+
+  /// Sets or removes the source map URL of a module, returning the old one.
+  /// For when a name is about to stand for different code. (Ende only.)
+  pub(crate) fn replace_source_map_url(
+    &mut self,
+    module_name: &str,
+    source_map_url: Option<String>,
+  ) -> Option<String> {
+    let old = self.source_map_urls.remove(module_name);
+    if let Some(source_map_url) = source_map_url {
+      self
+        .source_map_urls
+        .insert(module_name.to_string().into(), source_map_url);
+    }
+    old
+  }
+
+  /// Forgets decoded source maps and source lines. They are cached by file
+  /// name, and a map can name any file as its source. (Ende only.)
+  pub(crate) fn clear_caches(&mut self) {
+    self.maps.clear();
+    self.source_lines.clear();
   }
 
   /// Returns the decoded source map for `file_name`, decoding it on first

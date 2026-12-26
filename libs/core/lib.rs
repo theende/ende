@@ -134,6 +134,7 @@ pub use crate::modules::CustomModuleEvaluationCb;
 pub use crate::modules::CustomModuleEvaluationKind;
 pub use crate::modules::ExtCodeCache;
 pub use crate::modules::FsModuleLoader;
+pub use crate::modules::HotUpdate;
 pub use crate::modules::ImportAttributesContext;
 pub use crate::modules::ModuleCodeBytes;
 pub use crate::modules::ModuleCodeString;

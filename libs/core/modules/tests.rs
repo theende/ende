@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use deno_error::JsErrorBox;
 use deno_error::JsErrorClass;
 use ende_ops::op2;
@@ -3661,4 +3663,896 @@ fn script_lookups_index_each_module_once() {
   }
   assert_eq!(crate::loaded_module_name_of_script(scope, i32::MAX), None);
   assert_eq!(module_map.script_index_scans(), handles);
+}
+
+/// Serves modules from memory. Editing `sources` is like editing a file.
+#[derive(Default)]
+pub(super) struct ReloadLoader {
+  sources: RefCell<HashMap<String, String>>,
+  pub(super) redirects: RefCell<HashMap<String, String>>,
+  wasm: RefCell<HashMap<String, Vec<u8>>>,
+  loads: RefCell<Vec<String>>,
+}
+
+impl ModuleLoader for ReloadLoader {
+  fn resolve(
+    &self,
+    specifier: &str,
+    referrer: &str,
+    _kind: ResolutionKind,
+  ) -> ModuleResolveResponse {
+    let referrer = if referrer == "." {
+      "file:///"
+    } else {
+      referrer
+    };
+    resolve_import(specifier, referrer).map_err(JsErrorBox::from_err)
+  }
+
+  fn load(
+    &self,
+    module_specifier: &ModuleSpecifier,
+    _maybe_referrer: Option<&ModuleLoadReferrer>,
+    options: ModuleLoadOptions,
+  ) -> ModuleLoadResponse {
+    let specified = module_specifier.as_str();
+    self.loads.borrow_mut().push(specified.to_string());
+    if specified == "file:///never.js" {
+      return ModuleLoadResponse::Async(std::future::pending().boxed_local());
+    }
+    let found = self
+      .redirects
+      .borrow()
+      .get(specified)
+      .cloned()
+      .unwrap_or_else(|| specified.to_string());
+    let found_url = ModuleSpecifier::parse(&found).unwrap();
+    if let Some(bytes) = self.wasm.borrow().get(&found) {
+      return ModuleLoadResponse::Sync(Ok(ModuleSource::new_with_redirect(
+        ModuleType::Wasm,
+        ModuleSourceCode::Bytes(ModuleCodeBytes::Boxed(bytes.clone().into())),
+        module_specifier,
+        &found_url,
+        None,
+      )));
+    }
+    let Some(code) = self.sources.borrow().get(&found).cloned() else {
+      return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+        "not found: {found}"
+      ))));
+    };
+    let module_type = match options.requested_module_type {
+      RequestedModuleType::Json => ModuleType::Json,
+      RequestedModuleType::Text => ModuleType::Text,
+      // Like a `module.registerHooks()` hook that compiles CSS to JavaScript.
+      _ => ModuleType::JavaScript,
+    };
+    ModuleLoadResponse::Sync(Ok(ModuleSource::new_with_redirect(
+      module_type,
+      ModuleSourceCode::String(code.into()),
+      module_specifier,
+      &found_url,
+      None,
+    )))
+  }
+}
+
+pub(super) struct ReloadTest {
+  pub(super) runtime: JsRuntime,
+  pub(super) loader: Rc<ReloadLoader>,
+}
+
+pub(super) fn file_url(name: &str) -> ModuleSpecifier {
+  resolve_import(name, "file:///").unwrap()
+}
+
+impl ReloadTest {
+  pub(super) fn new(sources: &[(&str, &str)]) -> Self {
+    Self::with_options(sources, true)
+  }
+
+  pub(super) fn with_options(sources: &[(&str, &str)], hmr: bool) -> Self {
+    let loader = Rc::new(ReloadLoader::default());
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+      module_loader: Some(loader.clone()),
+      hmr,
+      ..Default::default()
+    });
+    runtime
+      .execute_script("setup.js", "globalThis.log = [];")
+      .unwrap();
+    let test = Self { runtime, loader };
+    for (name, code) in sources {
+      test.edit(name, code);
+    }
+    test
+  }
+
+  /// Sets the source of a module.
+  pub(super) fn edit(&self, name: &str, code: &str) {
+    self
+      .loader
+      .sources
+      .borrow_mut()
+      .insert(file_url(name).to_string(), code.to_string());
+  }
+
+  /// Loads and evaluates `main.js`.
+  pub(super) async fn run_main(&mut self) {
+    let id = self
+      .runtime
+      .load_main_es_module(&file_url("./main.js"))
+      .await
+      .unwrap();
+    let evaluation = self.runtime.mod_evaluate(id);
+    self
+      .runtime
+      .run_event_loop(Default::default())
+      .await
+      .unwrap();
+    evaluation.await.unwrap();
+  }
+
+  /// Reloads modules, returning the namespaces of `roots`.
+  async fn reload(
+    &mut self,
+    specifiers: &[&str],
+    roots: &[&str],
+  ) -> Result<Vec<v8::Global<v8::Object>>, String> {
+    let urls =
+      |names: &[&str]| names.iter().map(|n| file_url(n)).collect::<Vec<_>>();
+    let evaluation = self
+      .runtime
+      .reload_es_modules(&urls(specifiers), &urls(roots))
+      .await
+      .map_err(|e| e.to_string())?;
+    self
+      .runtime
+      .with_event_loop_promise(evaluation, Default::default())
+      .await
+      .map_err(|e| e.to_string())
+  }
+
+  /// Evaluates an expression, awaiting promises, to a string.
+  pub(super) async fn eval(&mut self, code: &str) -> String {
+    let value = self
+      .runtime
+      .execute_script(
+        "eval.js",
+        format!("(async () => String(await ({code})))()"),
+      )
+      .unwrap();
+    let value = self.runtime.resolve(value);
+    let value = self
+      .runtime
+      .with_event_loop_promise(value, Default::default())
+      .await
+      .unwrap();
+    ende_core::scope!(scope, self.runtime);
+    v8::Local::new(scope, value).to_rust_string_lossy(scope)
+  }
+
+  /// The modules that ran since the last call, in order.
+  pub(super) async fn take_log(&mut self) -> String {
+    self.eval("log.splice(0).join(' ')").await
+  }
+
+  /// The string export `name` of a namespace.
+  fn export(
+    &mut self,
+    namespace: &v8::Global<v8::Object>,
+    name: &str,
+  ) -> String {
+    ende_core::scope!(scope, self.runtime);
+    let namespace = v8::Local::new(scope, namespace);
+    let key = v8::String::new(scope, name).unwrap();
+    let value = namespace.get(scope, key.into()).unwrap();
+    value.to_rust_string_lossy(scope)
+  }
+
+  pub(super) fn importers(&self, name: &str) -> Vec<String> {
+    self
+      .runtime
+      .direct_importers(&file_url(name))
+      .into_iter()
+      .map(String::from)
+      .collect()
+  }
+}
+
+#[tokio::test]
+async fn reload_keeps_shared_dependency() {
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './mid.js'; import './shared.js';"),
+    (
+      "./shared.js",
+      "log.push('shared'); export const state = { n: 0 };",
+    ),
+    (
+      "./mid.js",
+      "import { state } from './shared.js'; state.n++; log.push('mid1'); export const v = `1:${state.n}`;",
+    ),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "shared mid1");
+
+  for (version, expected) in [(2, "2:2"), (3, "3:3")] {
+    test.edit(
+      "./mid.js",
+      &format!("import {{ state }} from './shared.js'; state.n++; log.push('mid{version}'); export const v = `{version}:${{state.n}}`;"),
+    );
+    let namespaces = test.reload(&["./mid.js"], &["./mid.js"]).await.unwrap();
+    assert_eq!(test.take_log().await, format!("mid{version}"));
+    assert_eq!(test.export(&namespaces[0], "v"), expected);
+    // Later imports get the new copy.
+    assert_eq!(
+      test.eval("import('file:///mid.js').then((m) => m.v)").await,
+      expected
+    );
+  }
+}
+
+#[tokio::test]
+async fn reload_chain_runs_once_in_dependency_order() {
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './a.js'; log.push('main');"),
+    (
+      "./a.js",
+      "import { b } from './b.js'; log.push('a'); export const a = 'a' + b;",
+    ),
+    (
+      "./b.js",
+      "import { c } from './c.js'; log.push('b'); export const b = 'b' + c;",
+    ),
+    ("./c.js", "log.push('c'); export const c = 'c1';"),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "c b a main");
+
+  test.edit("./c.js", "log.push('c'); export const c = 'c2';");
+  let namespaces = test
+    .reload(&["./c.js", "./b.js"], &["./a.js"])
+    .await
+    .unwrap();
+  assert_eq!(test.take_log().await, "c b a");
+  assert_eq!(test.export(&namespaces[0], "a"), "abc2");
+}
+
+/// The roots share the new copy of what they both import.
+#[tokio::test]
+async fn reload_diamond_with_two_roots() {
+  let mut test = ReloadTest::new(&[
+    (
+      "./main.js",
+      "import './left.js'; import './right.js'; log.push('main');",
+    ),
+    (
+      "./left.js",
+      "import { base } from './base.js'; log.push('left'); export { base };",
+    ),
+    (
+      "./right.js",
+      "import { base } from './base.js'; log.push('right'); export { base };",
+    ),
+    ("./base.js", "log.push('base'); export const base = 1;"),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "base left right main");
+
+  test.edit("./base.js", "log.push('base'); export const base = 2;");
+  let namespaces = test
+    .reload(&["./base.js"], &["./left.js", "./right.js"])
+    .await
+    .unwrap();
+  assert_eq!(test.take_log().await, "base left right");
+  assert_eq!(test.export(&namespaces[0], "base"), "2");
+  assert_eq!(test.export(&namespaces[1], "base"), "2");
+}
+
+#[tokio::test]
+async fn reload_import_cycle() {
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './a.js';"),
+    (
+      "./a.js",
+      "import { b } from './b.js'; log.push('a'); export const a = () => 'a1' + b();",
+    ),
+    (
+      "./b.js",
+      "import { a } from './a.js'; log.push('b'); export const b = () => 'b'; export const viaA = () => a();",
+    ),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "b a");
+  assert_eq!(
+    test.importers("./a.js"),
+    ["file:///b.js", "file:///main.js"]
+  );
+
+  test.edit(
+    "./a.js",
+    "import { b } from './b.js'; log.push('a'); export const a = () => 'a2' + b();",
+  );
+  test
+    .reload(&["./a.js", "./b.js"], &["./a.js"])
+    .await
+    .unwrap();
+  assert_eq!(test.take_log().await, "b a");
+  assert_eq!(
+    test
+      .eval("import('file:///b.js').then((m) => m.viaA())")
+      .await,
+    "a2b"
+  );
+}
+
+#[tokio::test]
+async fn reload_redirected_module() {
+  let mut test = ReloadTest::new(&[
+    (
+      "./main.js",
+      "import './alias.js'; import './real.js'; import './other.js';",
+    ),
+    ("./other.js", "import './alias.js';"),
+    ("./real.js", "log.push('real1'); export const v = 1;"),
+  ]);
+  test
+    .loader
+    .redirects
+    .borrow_mut()
+    .insert("file:///alias.js".into(), "file:///real.js".into());
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "real1");
+
+  const BOTH: &str = "Promise.all([import('file:///alias.js'), import('file:///real.js')]).then(([a, b]) => `${a.v} ${a === b}`)";
+  let importers = ["file:///main.js", "file:///other.js"];
+  // It doesn't matter which of the names is used.
+  for (version, name) in [(2, "./real.js"), (3, "./alias.js")] {
+    assert_eq!(test.importers("./real.js"), importers);
+    assert_eq!(test.importers("./alias.js"), importers);
+    test.edit(
+      "./real.js",
+      &format!("log.push('real{version}'); export const v = {version};"),
+    );
+    test.reload(&[name], &[name]).await.unwrap();
+    assert_eq!(test.take_log().await, format!("real{version}"));
+    assert_eq!(test.eval(BOTH).await, format!("{version} true"));
+
+    test.edit("./real.js", "export const v = 'broken'; throw 1;");
+    test.reload(&[name], &[name]).await.unwrap_err();
+    assert_eq!(test.eval(BOTH).await, format!("{version} true"));
+  }
+}
+
+#[tokio::test]
+async fn reload_module_with_two_types() {
+  const VALUES: &str = "Promise.all([import('file:///data.json', { with: { type: 'json' } }), import('file:///data.json', { with: { type: 'text' } })]).then(([a, b]) => `${a.default.v} ${b.default}`)";
+  let mut test = ReloadTest::new(&[
+    (
+      "./main.js",
+      "import json from './data.json' with { type: 'json' }; import './text.js'; export { json };",
+    ),
+    (
+      "./text.js",
+      "import text from './data.json' with { type: 'text' }; export { text };",
+    ),
+    ("./data.json", r#"{"v":1}"#),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.eval(VALUES).await, r#"1 {"v":1}"#);
+  assert_eq!(
+    test.importers("./data.json"),
+    ["file:///main.js", "file:///text.js"]
+  );
+
+  test.edit("./data.json", r#"{"v":2}"#);
+  let namespaces = test
+    .reload(&["./data.json"], &["./data.json"])
+    .await
+    .unwrap();
+  // JSON, as `main.js` imports it.
+  assert_eq!(test.export(&namespaces[0], "default"), "[object Object]");
+  assert_eq!(test.eval(VALUES).await, r#"2 {"v":2}"#);
+
+  test.edit("./data.json", "{");
+  test
+    .reload(&["./data.json"], &["./data.json"])
+    .await
+    .unwrap_err();
+  assert_eq!(test.eval(VALUES).await, r#"2 {"v":2}"#);
+}
+
+/// A module that is registered under the type its import asked for and under
+/// the type the loader made of it.
+#[tokio::test]
+async fn reload_module_with_custom_type() {
+  const VALUE: &str = "import('file:///style.css', { with: { type: 'x-css' } }).then((m) => m.default)";
+  let mut test = ReloadTest::new(&[
+    (
+      "./main.js",
+      "import './style.css' with { type: 'x-css' }; log.push('main');",
+    ),
+    ("./style.css", "log.push('css'); export default 'red';"),
+  ]);
+  test.run_main().await;
+  assert_eq!(test.take_log().await, "css main");
+
+  test.edit("./style.css", "log.push('css'); export default 'blue';");
+  test
+    .reload(&["./style.css"], &["./style.css"])
+    .await
+    .unwrap();
+  assert_eq!(test.take_log().await, "css");
+  assert_eq!(test.eval(VALUE).await, "blue");
+  assert_eq!(test.take_log().await, "");
+  assert_eq!(test.importers("./style.css"), ["file:///main.js"]);
+
+  test.edit("./style.css", "throw new Error('bad css');");
+  test
+    .reload(&["./style.css"], &["./style.css"])
+    .await
+    .unwrap_err();
+  assert_eq!(test.eval(VALUE).await, "blue");
+}
+
+/// A Wasm module exporting a function `f` that returns `value`.
+fn wasm_returning(value: u8) -> Vec<u8> {
+  assert!(value < 64);
+  vec![
+    0, b'a', b's', b'm', 1, 0, 0, 0, // header
+    1, 5, 1, 0x60, 0, 1, 0x7f, // type: () -> i32
+    3, 2, 1, 0, // function 0 has type 0
+    7, 5, 1, 1, b'f', 0, 0, // export function 0 as "f"
+    10, 6, 1, 4, 0, 0x41, value, 0x0b, // body: i32.const value
+  ]
+}
+
+#[tokio::test]
+async fn reload_wasm_source() {
+  // ende_core alone has no `WebAssembly.instantiate` glue for evaluating Wasm
+  // modules, so this only imports the source.
+  const VALUE: &str = "import.source('file:///f.wasm').then((m) => new WebAssembly.Instance(m).exports.f())";
+  let mut test = ReloadTest::new(&[(
+    "./main.js",
+    "import source f from './f.wasm'; export const v = new WebAssembly.Instance(f).exports.f();",
+  )]);
+  let set_wasm = |test: &ReloadTest, bytes: Vec<u8>| {
+    test
+      .loader
+      .wasm
+      .borrow_mut()
+      .insert("file:///f.wasm".into(), bytes);
+  };
+  set_wasm(&test, wasm_returning(1));
+  test.run_main().await;
+  assert_eq!(test.eval(VALUE).await, "1");
+  assert_eq!(test.importers("./f.wasm"), ["file:///main.js"]);
+  assert_eq!(
+    test.runtime.loaded_module_specifiers(),
+    [file_url("./f.wasm"), file_url("./main.js")]
+  );
+
+  set_wasm(&test, wasm_returning(2));
+  let namespaces = test.reload(&["./f.wasm"], &["./main.js"]).await.unwrap();
+  assert_eq!(test.export(&namespaces[0], "v"), "2");
+  assert_eq!(test.eval(VALUE).await, "2");
+
+  set_wasm(&test, vec![1, 2, 3]);
+  test
+    .reload(&["./f.wasm"], &["./main.js"])
+    .await
+    .unwrap_err();
+  assert_eq!(test.eval(VALUE).await, "2");
+
+  // Fails after the new source was compiled.
+  set_wasm(&test, wasm_returning(3));
+  test.edit(
+    "./main.js",
+    "import source f from './f.wasm'; throw new Error('failed');",
+  );
+  test
+    .reload(&["./f.wasm"], &["./main.js"])
+    .await
+    .unwrap_err();
+  assert_eq!(test.eval(VALUE).await, "2");
+}
+
+/// However a reload fails, the old modules are the ones that later imports
+/// find, and fixing the code works.
+#[tokio::test]
+async fn failed_reload_restores_modules() {
+  const VALUES: &str = "Promise.all([import('file:///a.js'), import('file:///b.js')]).then(([a, b]) => `${a.v} ${b.v}`)";
+  let cases = [
+    ("export const v = ;", "SyntaxError"),
+    ("import './missing.js';", "not found: file:///missing.js"),
+    (
+      "import { nope } from './shared.js'; export const v = 1;",
+      "does not provide an export named 'nope'",
+    ),
+    (
+      "export const v = 0; log.push('b'); throw new Error('while evaluating');",
+      "while evaluating",
+    ),
+    (
+      "export const v = 0; log.push('b'); await Promise.reject(new Error('after microtask'));",
+      "after microtask",
+    ),
+    (
+      "export const v = 0; log.push('b'); await Ende.core.ops.op_void_async_deferred(); throw new Error('after op');",
+      "after op",
+    ),
+    (
+      "export const v = 0; import './new.js'; throw new Error('after new import');",
+      "after new import",
+    ),
+    (
+      "export const v = 0; await new Promise(() => {});",
+      "still pending",
+    ),
+  ];
+  for (broken, message) in cases {
+    let mut test = ReloadTest::new(&[
+      ("./main.js", "import './a.js';"),
+      (
+        "./a.js",
+        "import { v as b } from './b.js'; log.push('a'); export const v = 'a' + b;",
+      ),
+      ("./b.js", "import './shared.js'; export const v = 1;"),
+      ("./shared.js", "export const s = 1;"),
+      ("./new.js", "export {};"),
+    ]);
+    test.run_main().await;
+    test
+      .eval("import('file:///a.js').then((m) => { globalThis.oldA = m; })")
+      .await;
+    test.take_log().await;
+    let loaded = test.runtime.loaded_module_specifiers();
+    let names = by_name_entries(&mut test.runtime);
+
+    test.edit("./b.js", broken);
+    let error = test.reload(&["./b.js"], &["./a.js"]).await.unwrap_err();
+    assert!(error.contains(message), "{broken}: {error}");
+    assert_eq!(test.eval(VALUES).await, "a1 1", "{broken}");
+    assert_eq!(
+      test
+        .eval("import('file:///a.js').then((m) => m === oldA)")
+        .await,
+      "true"
+    );
+    assert_eq!(test.runtime.loaded_module_specifiers(), loaded);
+    assert_eq!(by_name_entries(&mut test.runtime), names, "{broken}");
+    assert_eq!(test.importers("./b.js"), ["file:///a.js"]);
+
+    test.edit("./b.js", "export const v = 2;");
+    test.take_log().await;
+    test.reload(&["./b.js"], &["./a.js"]).await.unwrap();
+    assert_eq!(test.take_log().await, "a");
+    assert_eq!(test.eval(VALUES).await, "a2 2", "{broken}");
+  }
+}
+
+fn by_name_entries(runtime: &mut JsRuntime) -> Vec<String> {
+  runtime.module_map().get_data().borrow().name_entries()
+}
+
+/// A reload that is dropped while it awaits is undone too.
+#[tokio::test]
+async fn cancelled_reload_restores_modules() {
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './a.js';"),
+    ("./a.js", "export const v = 1;"),
+  ]);
+  test.run_main().await;
+  let a = [file_url("./a.js")];
+
+  test.edit("./a.js", "export const v = 2; await new Promise(() => {});");
+  let evaluation = test.runtime.reload_es_modules(&a, &a).await.unwrap();
+  let error = test.reload(&["./a.js"], &["./a.js"]).await.unwrap_err();
+  assert!(error.contains("another reload hasn't finished"), "{error}");
+  drop(evaluation);
+  assert_eq!(
+    test.eval("import('file:///a.js').then((m) => m.v)").await,
+    "1"
+  );
+
+  // While loading.
+  test.edit("./a.js", "import './never.js';");
+  {
+    let mut reload = Box::pin(test.runtime.reload_es_modules(&a, &a));
+    assert!((&mut reload).now_or_never().is_none());
+  }
+  assert_eq!(
+    test.eval("import('file:///a.js').then((m) => m.v)").await,
+    "1"
+  );
+}
+
+/// Modules that failed the first time can be fixed.
+#[tokio::test]
+async fn reload_previously_failed_module() {
+  for broken in [
+    "throw new Error('first');",
+    "import { nope } from './shared.js';",
+  ] {
+    let mut test = ReloadTest::new(&[
+      ("./main.js", ""),
+      ("./shared.js", ""),
+      ("./a.js", "import { b } from './b.js'; export const a = b;"),
+      ("./b.js", broken),
+    ]);
+    test.run_main().await;
+    const VALUE: &str =
+      "import('file:///a.js').then((m) => m.a, (e) => 'failed')";
+    assert_eq!(test.eval(VALUE).await, "failed");
+    assert_eq!(test.importers("./b.js"), ["file:///a.js"]);
+
+    test.edit("./b.js", "export const b = 'fixed';");
+    // Without a reload it stays broken.
+    assert_eq!(test.eval(VALUE).await, "failed");
+    test.reload(&["./b.js"], &["./a.js"]).await.unwrap();
+    assert_eq!(test.eval(VALUE).await, "fixed");
+  }
+}
+
+#[tokio::test]
+async fn importers_ignore_evicted_modules() {
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './a.js'; import './dep.js';"),
+    ("./a.js", "import './dep.js';"),
+    ("./dep.js", ""),
+  ]);
+  test.run_main().await;
+  assert_eq!(
+    test.importers("./dep.js"),
+    ["file:///a.js", "file:///main.js"]
+  );
+  assert!(test.importers("./main.js").is_empty());
+
+  test.edit("./a.js", "");
+  test.reload(&["./a.js"], &["./a.js"]).await.unwrap();
+  assert_eq!(test.importers("./dep.js"), ["file:///main.js"]);
+  assert_eq!(test.importers("./a.js"), ["file:///main.js"]);
+
+  test.edit("./a.js", "import './dep.js';");
+  test.reload(&["./a.js"], &["./a.js"]).await.unwrap();
+  assert_eq!(
+    test.importers("./dep.js"),
+    ["file:///a.js", "file:///main.js"]
+  );
+}
+
+#[tokio::test]
+async fn import_edges_are_only_kept_with_hmr() {
+  for hmr in [false, true] {
+    let mut test = ReloadTest::with_options(
+      &[("./main.js", "import './a.js';"), ("./a.js", "")],
+      hmr,
+    );
+    test.run_main().await;
+    let module_map = test.runtime.module_map();
+    let id = module_map
+      .get_id("file:///main.js", RequestedModuleType::None)
+      .unwrap();
+    // Loading never sees them.
+    assert!(module_map.get_requested_modules(id).unwrap().is_empty());
+    let kept = module_map.get_data().borrow().linked_requests.len();
+    assert_eq!(kept, if hmr { 1 } else { 0 });
+    assert_eq!(test.importers("./a.js").is_empty(), !hmr);
+  }
+}
+
+#[tokio::test]
+async fn reload_refusals() {
+  async fn assert_refused(test: &mut ReloadTest, url: &str, reason: &str) {
+    let urls = [ModuleSpecifier::parse(url).unwrap()];
+    let names = by_name_entries(&mut test.runtime);
+    let Err(error) = test.runtime.reload_es_modules(&urls, &urls).await else {
+      panic!("{url} was reloaded");
+    };
+    assert!(
+      matches!(
+        error.as_kind(),
+        CoreErrorKind::Module(ModuleConcreteError::ReloadRefused(_))
+      ),
+      "{error}"
+    );
+    assert!(error.to_string().contains(reason), "{error}");
+    assert_eq!(by_name_entries(&mut test.runtime), names);
+  }
+
+  let sources = [
+    ("./main.js", "import './a.js';"),
+    ("./a.js", "log.push('a');"),
+    (
+      "./waits.js",
+      "import './inner.js'; await new Promise((r) => globalThis.release = r);",
+    ),
+    ("./inner.js", ""),
+    ("./outer.js", "import './waits.js';"),
+  ];
+  let mut test = ReloadTest::with_options(&sources, false);
+  test.run_main().await;
+  assert_refused(&mut test, "file:///a.js", "not enabled").await;
+  assert_eq!(test.take_log().await, "a");
+
+  let mut test = ReloadTest::new(&sources);
+  test.run_main().await;
+  assert_refused(&mut test, "ext:core/mod.js", "part of the runtime").await;
+  assert_refused(&mut test, "node:fs", "part of the runtime").await;
+  assert_eq!(
+    test.runtime.loaded_module_specifiers(),
+    [file_url("./a.js"), file_url("./main.js")]
+  );
+
+  // A module that is awaiting.
+  test
+    .runtime
+    .execute_script("wait.js", "import('file:///outer.js').catch(() => {});")
+    .unwrap();
+  let mut context = Context::from_waker(std::task::Waker::noop());
+  for _ in 0..2 {
+    let _ = test
+      .runtime
+      .poll_event_loop(&mut context, Default::default());
+  }
+  for url in ["file:///waits.js", "file:///outer.js"] {
+    assert_refused(&mut test, url, "still being evaluated").await;
+  }
+  // What it imports has finished.
+  test.reload(&["./inner.js"], &["./inner.js"]).await.unwrap();
+  test
+    .runtime
+    .execute_script("release.js", "release()")
+    .unwrap();
+  test
+    .runtime
+    .run_event_loop(Default::default())
+    .await
+    .unwrap();
+  test.reload(&["./inner.js"], &["./inner.js"]).await.unwrap();
+
+  test
+    .runtime
+    .execute_script("load.js", "import('file:///never.js').catch(() => {});")
+    .unwrap();
+  let _ = test
+    .runtime
+    .poll_event_loop(&mut context, Default::default());
+  assert_refused(&mut test, "file:///a.js", "still loading").await;
+}
+
+/// Functions from replaced modules still work, including the parts of
+/// `import.meta` and `import()` that look the module up.
+#[tokio::test]
+async fn code_of_evicted_modules_keeps_working() {
+  let mut test = ReloadTest::new(&[
+    (
+      "./main.js",
+      "import { a } from './dir/a.js'; globalThis.oldA = a;",
+    ),
+    (
+      "./dir/a.js",
+      "export const a = async () => `1 ${import.meta.url} ${import.meta.main} ${(await import('./sibling.js')).s}`;",
+    ),
+    ("./dir/sibling.js", "export const s = 'sibling';"),
+  ]);
+  test.run_main().await;
+  let script_id = |test: &mut ReloadTest| {
+    let value = test.runtime.execute_script("get.js", "oldA").unwrap();
+    ende_core::scope!(scope, test.runtime);
+    let function: v8::Local<v8::Function> =
+      v8::Local::new(scope, value).try_into().unwrap();
+    crate::loaded_module_name_of_script(scope, function.script_id())
+  };
+  let name = Some("file:///dir/a.js".to_string());
+  assert_eq!(script_id(&mut test), name);
+
+  test.edit("./dir/a.js", "export const a = 2;");
+  test.reload(&["./dir/a.js"], &["./dir/a.js"]).await.unwrap();
+  assert_eq!(
+    test.eval("oldA()").await,
+    "1 file:///dir/a.js false sibling"
+  );
+  assert_eq!(script_id(&mut test), name);
+}
+
+/// V8 uses one script for copies of a module with the same source. If the new
+/// copy fails, functions of the old one still belong to the module.
+#[tokio::test]
+async fn script_lookup_after_unchanged_module_failed() {
+  fn name_of_fn(test: &mut ReloadTest) -> Option<String> {
+    let value = test.runtime.execute_script("get.js", "fn").unwrap();
+    ende_core::scope!(scope, test.runtime);
+    let function: v8::Local<v8::Function> =
+      v8::Local::new(scope, value).try_into().unwrap();
+    crate::loaded_module_name_of_script(scope, function.script_id())
+  }
+  let mut test = ReloadTest::new(&[
+    ("./main.js", "import './a.js';"),
+    (
+      "./a.js",
+      "globalThis.fn ??= () => {}; await Ende.core.ops.op_void_async_deferred(); if (globalThis.fail) throw new Error('fail');",
+    ),
+  ]);
+  test.run_main().await;
+  test
+    .runtime
+    .execute_script("fail.js", "globalThis.fail = true;")
+    .unwrap();
+  let a = [file_url("./a.js")];
+  let evaluation = test.runtime.reload_es_modules(&a, &a).await.unwrap();
+  // Indexes the new copy, before it fails.
+  let name = Some("file:///a.js".to_string());
+  assert_eq!(name_of_fn(&mut test), name);
+  test
+    .runtime
+    .with_event_loop_promise(evaluation, Default::default())
+    .await
+    .unwrap_err();
+  assert_eq!(name_of_fn(&mut test), name);
+}
+
+#[tokio::test]
+async fn reload_main_module() {
+  let mut test = ReloadTest::new(&[(
+    "./main.js",
+    "log.push(import.meta.main); globalThis.isMain = () => import.meta.main;",
+  )]);
+  test.run_main().await;
+  test.edit(
+    "./main.js",
+    "log.push(import.meta.main, 'again'); export const f = () => import.meta.main;",
+  );
+  test.reload(&["./main.js"], &["./main.js"]).await.unwrap();
+  assert_eq!(test.take_log().await, "true true again");
+
+  test.edit("./main.js", "throw new Error('failed');");
+  test
+    .reload(&["./main.js"], &["./main.js"])
+    .await
+    .unwrap_err();
+  assert_eq!(
+    test
+      .eval("import('file:///main.js').then((m) => m.f() + ' ' + isMain())")
+      .await,
+    "true true"
+  );
+}
+
+/// Stack traces map to the source that is current, also when a reload is
+/// undone.
+#[tokio::test]
+async fn reload_replaces_source_map() {
+  // Maps line 1 of the module to line `line` of `original.ts`.
+  fn code(line: u32) -> String {
+    // VLQ of `line - 1`, for a value below 16.
+    let digit = b"ACEGIKMOQSUWYace"[line as usize - 1] as char;
+    let map = format!(
+      r#"{{"version":3,"sources":["file:///original.ts"],"names":[],"mappings":"AA{digit}A"}}"#
+    );
+    format!(
+      "export const stack = () => {{ try {{ null.x }} catch (e) {{ return e.stack }} }};\n//# sourceMappingURL=data:application/json;base64,{}",
+      BASE64_STANDARD.encode(map)
+    )
+  }
+  const LINE: &str = "import('file:///a.js').then((m) => m.stack().match(/(original\\.ts|a\\.js):\\d+/)[0])";
+
+  let mut test =
+    ReloadTest::new(&[("./main.js", "import './a.js';"), ("./a.js", &code(3))]);
+  test.run_main().await;
+  assert_eq!(test.eval(LINE).await, "original.ts:3");
+
+  test.edit("./a.js", &code(7));
+  test.reload(&["./a.js"], &["./a.js"]).await.unwrap();
+  assert_eq!(test.eval(LINE).await, "original.ts:7");
+
+  let broken = format!("await 0; throw new Error('failed');\n{}", code(9));
+  test.edit("./a.js", &broken);
+  test.reload(&["./a.js"], &["./a.js"]).await.unwrap_err();
+  assert_eq!(test.eval(LINE).await, "original.ts:7");
+
+  // The new source has no source map.
+  test.edit("./a.js", code(1).split_once('\n').unwrap().0);
+  test.reload(&["./a.js"], &["./a.js"]).await.unwrap();
+  assert_eq!(test.eval(LINE).await, "a.js:1");
 }

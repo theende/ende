@@ -10,7 +10,6 @@ use ende_core::Extension;
 use ende_core::OpState;
 use ende_core::error::CoreError;
 use ende_core::error::JsError;
-use ende_core::futures::FutureExt;
 use ende_core::v8;
 use ende_lib::worker::LibMainWorker;
 use ende_lib::worker::LibMainWorkerFactory;
@@ -25,18 +24,14 @@ use ende_runtime::ende_os::WatcherExited;
 use ende_runtime::ende_permissions::PermissionsContainer;
 use ende_runtime::ende_process::KillUnrefedChildrenOnDrop;
 use ende_runtime::worker::MainWorker;
-use tokio::select;
 
 use crate::sys::CliSys;
+use crate::tools::run::hmr::HmrOptions;
 use crate::tools::run::hmr::HmrRunner;
-use crate::tools::run::hmr::HmrRunnerState;
 use crate::util::file_watcher::WatcherCommunicator;
-use crate::util::file_watcher::WatcherRestartMode;
-
-pub type CreateHmrRunnerCb = Box<dyn Fn() -> HmrRunnerState + Send + Sync>;
 
 pub struct CliMainWorkerOptions {
-  pub create_hmr_runner: Option<CreateHmrRunnerCb>,
+  pub hmr: Option<HmrOptions>,
   pub maybe_coverage_dir: Option<PathBuf>,
   pub maybe_cpu_prof_config: Option<CpuProfilerConfig>,
   pub needs_test_modules: bool,
@@ -45,7 +40,7 @@ pub struct CliMainWorkerOptions {
 
 /// Data shared between the factory and workers.
 struct SharedState {
-  pub create_hmr_runner: Option<CreateHmrRunnerCb>,
+  pub hmr: Option<HmrOptions>,
   pub maybe_coverage_dir: Option<PathBuf>,
   pub maybe_cpu_prof_config: Option<CpuProfilerConfig>,
   pub maybe_file_watcher_communicator: Option<Arc<WatcherCommunicator>>,
@@ -54,6 +49,7 @@ struct SharedState {
 
 pub struct CliMainWorker {
   worker: LibMainWorker,
+  hmr_runner: Option<HmrRunner>,
   shared: Arc<SharedState>,
 }
 
@@ -71,7 +67,6 @@ impl CliMainWorker {
   pub async fn run(&mut self) -> Result<i32, CoreError> {
     let maybe_coverage_collector = self.maybe_setup_coverage_collector();
     let maybe_cpu_profiler = self.maybe_setup_cpu_profiler();
-    let mut maybe_hmr_runner = self.maybe_setup_hmr_runner();
 
     // Wrap profiler and coverage in Rc<RefCell<Option<...>>> so that
     // both the normal cleanup path and the Ende.exit() op_exit path
@@ -143,9 +138,7 @@ impl CliMainWorker {
     #[cfg(unix)]
     self.spawn_sigusr1_inspector_listener();
 
-    let mut result = self
-      .run_to_completion(&mut maybe_hmr_runner, has_coverage)
-      .await;
+    let mut result = self.run_to_completion(has_coverage).await;
 
     // If the script called `Ende.exit()` under a watcher, `op_exit` terminated
     // the isolate instead of the process. Treat it as a normal end of run:
@@ -161,9 +154,6 @@ impl CliMainWorker {
     }
     if let Some(mut cpu_profiler) = profiler_cell.borrow_mut().take() {
       cpu_profiler.stop_profiling()?;
-    }
-    if let Some(hmr_runner) = maybe_hmr_runner.as_mut() {
-      hmr_runner.stop();
     }
 
     result?;
@@ -212,11 +202,10 @@ impl CliMainWorker {
   }
 
   /// Runs the main module to completion: preload + main module, lifecycle
-  /// events, and the event loop (including the HMR loop when `maybe_hmr_runner`
-  /// is set).
+  /// events, and the event loop (including the HMR loop when `hmr_runner` is
+  /// set).
   async fn run_to_completion(
     &mut self,
-    maybe_hmr_runner: &mut Option<HmrRunner>,
     has_coverage: bool,
   ) -> Result<(), CoreError> {
     log::debug!("main_module {}", self.worker.main_module());
@@ -227,28 +216,9 @@ impl CliMainWorker {
     self.worker.dispatch_load_event()?;
 
     loop {
-      if let Some(hmr_runner) = maybe_hmr_runner.as_mut() {
-        let hmr_future = hmr_runner.run().boxed_local();
-        let event_loop_future = self.worker.run_event_loop(false).boxed_local();
-
-        let result;
-        select! {
-          hmr_result = hmr_future => {
-            result = hmr_result;
-          },
-          event_loop_result = event_loop_future => {
-            result = event_loop_result;
-          }
-        }
-        if let Err(e) = result {
-          self
-            .shared
-            .maybe_file_watcher_communicator
-            .as_ref()
-            .unwrap()
-            .change_restart_mode(WatcherRestartMode::Automatic);
-          return Err(e);
-        }
+      if let Some(hmr_runner) = &mut self.hmr_runner {
+        // Boxed because it's large, and rarely used.
+        Box::pin(hmr_runner.run_event_loop(&mut self.worker)).await?;
       } else {
         // TODO(bartlomieju): this might not be needed anymore
         self.worker.run_event_loop(!has_coverage).await?;
@@ -412,20 +382,6 @@ impl CliMainWorker {
     self.op_state().borrow().has::<WatcherExited>()
   }
 
-  pub fn maybe_setup_hmr_runner(&mut self) -> Option<HmrRunner> {
-    let setup_hmr_runner = self.shared.create_hmr_runner.as_ref()?;
-
-    let hmr_runner_state = setup_hmr_runner();
-    let state = hmr_runner_state.clone();
-
-    let callback = Box::new(move |message| hmr_runner_state.callback(message));
-    let session = self.worker.create_inspector_session(callback);
-    let mut hmr_runner = HmrRunner::new(state, session);
-    hmr_runner.start();
-
-    Some(hmr_runner)
-  }
-
   pub fn maybe_setup_coverage_collector(
     &mut self,
   ) -> Option<CoverageCollector> {
@@ -491,7 +447,7 @@ impl CliMainWorkerFactory {
       lib_main_worker_factory,
       root_permissions,
       shared: Arc::new(SharedState {
-        create_hmr_runner: options.create_hmr_runner,
+        hmr: options.hmr,
         maybe_coverage_dir: options.maybe_coverage_dir,
         maybe_cpu_prof_config: options.maybe_cpu_prof_config,
         maybe_file_watcher_communicator,
@@ -547,6 +503,9 @@ impl CliMainWorkerFactory {
     stdio: ende_runtime::ende_io::Stdio,
     unconfigured_runtime: Option<ende_runtime::UnconfiguredRuntime>,
   ) -> Result<CliMainWorker, CreateCustomWorkerError> {
+    let mut entry_points = preload_modules.clone();
+    entry_points.push(main_module.clone());
+    let hmr_permissions = permissions.clone();
     let mut worker = self.lib_main_worker_factory.create_custom_worker(
       mode,
       main_module,
@@ -582,8 +541,16 @@ impl CliMainWorkerFactory {
       self.shared.initial_cwd.clone(),
     ));
 
+    let hmr_runner = self
+      .shared
+      .hmr
+      .clone()
+      .filter(|_| worker.has_hmr())
+      .map(|options| HmrRunner::new(options, entry_points, hmr_permissions));
+
     Ok(CliMainWorker {
       worker,
+      hmr_runner,
       shared: self.shared.clone(),
     })
   }

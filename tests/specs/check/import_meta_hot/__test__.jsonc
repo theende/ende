@@ -1,0 +1,53 @@
+// Copyright 2026 the Ende authors. MIT license.
+// The types of `import.meta.hot`. (Ende only.)
+{
+  "tests": {
+    "forms": {
+      "args": "check --quiet forms.ts",
+      "output": ""
+    },
+    "errors": {
+      "args": "check --quiet errors.ts",
+      "output": "errors.out",
+      "exitCode": 1
+    },
+    // Vite declares `hot` too, and its type wins.
+    "vite_reference": {
+      "args": "check --quiet vite/reference.ts",
+      "output": ""
+    },
+    "vite_reference_all": {
+      "args": "check --quiet --all vite/reference.ts",
+      "output": ""
+    },
+    "vite_config": {
+      "args": "check --quiet --config=vite/ende.json vite/config.ts",
+      "output": ""
+    },
+    // So does any other declaration, even if it isn't compatible with ours.
+    "own_declaration": {
+      "args": "check --quiet own_declaration.ts",
+      "output": ""
+    },
+    "forms_tsc7": {
+      "if": "tsc7",
+      "args": "check --quiet --unstable-tsc7 forms.ts",
+      "output": ""
+    },
+    "vite_reference_tsc7": {
+      "if": "tsc7",
+      "args": "check --quiet --unstable-tsc7 vite/reference.ts",
+      "output": ""
+    },
+    "vite_config_tsc7": {
+      "if": "tsc7",
+      "args": "check --quiet --unstable-tsc7 --config=vite/ende.json vite/config.ts",
+      "output": ""
+    },
+    "own_declaration_tsc7": {
+      "if": "tsc7",
+      "args": "check --quiet --unstable-tsc7 own_declaration.ts",
+      "output": ""
+    }
+  }
+}

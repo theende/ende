@@ -11915,7 +11915,7 @@ fn lsp_notebook_completions() {
       },
       "documentation": {
         "kind": "markdown",
-        "value": "Asynchronously reads and returns the entire contents of a file as an UTF-8\ndecoded string.\n\n```ts\nconst data = await Ende.readTextFile(\"hello.txt\");\nconsole.log(data);\n```\n\nThe returned promise rejects if the operation fails, for example with\n[`Ende.errors.NotFound`](ende:/asset/lib.ende.ns.d.ts#173,5-173,43) if the file does not exist,\n[`Ende.errors.IsADirectory`](ende:/asset/lib.ende.ns.d.ts#306,5-306,47) if `path` refers to a directory, or\n[`Ende.errors.PermissionDenied`](ende:/asset/lib.ende.ns.d.ts#184,5-184,51) if the required permission has not\nbeen granted.\n\nRequires `allow-read` permission.\n\n*@tags* — allow-read\n\n\n*@category* — File System\n",
+        "value": "Asynchronously reads and returns the entire contents of a file as an UTF-8\ndecoded string.\n\n```ts\nconst data = await Ende.readTextFile(\"hello.txt\");\nconsole.log(data);\n```\n\nThe returned promise rejects if the operation fails, for example with\n[`Ende.errors.NotFound`](ende:/asset/lib.ende.ns.d.ts#329,5-329,43) if the file does not exist,\n[`Ende.errors.IsADirectory`](ende:/asset/lib.ende.ns.d.ts#462,5-462,47) if `path` refers to a directory, or\n[`Ende.errors.PermissionDenied`](ende:/asset/lib.ende.ns.d.ts#340,5-340,51) if the required permission has not\nbeen granted.\n\nRequires `allow-read` permission.\n\n*@tags* — allow-read\n\n\n*@category* — File System\n",
       },
       "sortText": "11",
     }),

@@ -1089,6 +1089,7 @@ pub async fn run_with_options(
     ),
     extension_worker_provider: None,
     sandbox_worker_provider: None,
+    hmr: false,
   };
   let worker_factory = LibMainWorkerFactory::new(
     blob_store,

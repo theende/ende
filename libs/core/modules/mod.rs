@@ -26,6 +26,8 @@ mod module_map_data;
 pub(crate) mod recursive_load;
 
 #[cfg(all(test, not(miri)))]
+mod hot_tests;
+#[cfg(all(test, not(miri)))]
 mod tests;
 
 pub use loaders::ExtCodeCache;
@@ -40,7 +42,10 @@ pub use loaders::ModuleLoaderError;
 pub use loaders::ModuleResolveResponse;
 pub use loaders::NoopModuleLoader;
 pub use loaders::StaticModuleLoader;
+pub use map::HotUpdate;
 pub(crate) use map::ModuleMap;
+pub(crate) use map::ModuleReload;
+pub(crate) use map::PreparedReload;
 pub(crate) use map::is_internal_module_specifier;
 pub use map::loaded_module_name_of_script;
 pub(crate) use map::script_origin;
@@ -962,6 +967,19 @@ pub enum ModuleConcreteError {
   UnsupportedKind(String),
   #[error("Source code for Bytes module must be provided as bytes")]
   BytesNotBytes,
+  /// [`crate::JsRuntime::reload_es_modules`] can't reload the modules now or at
+  /// all. Nothing was changed and no code ran. (Ende only.)
+  #[error("Cannot reload modules: {0}")]
+  ReloadRefused(ReloadRefusal),
+}
+
+/// See [`ModuleConcreteError::ReloadRefused`]. (Ende only.)
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct ReloadRefusal {
+  pub reason: String,
+  /// Whether the same reload may work a little later.
+  pub is_temporary: bool,
 }
 
 #[derive(Debug)]
