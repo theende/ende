@@ -248,7 +248,10 @@ pub fn exec(env: &Tsc7Env, request: Request) -> Result<Response, AnyError> {
       if ignored {
         log::debug!("tsc7: ignored {d}");
       }
-      !ignored && !is_provided_lib_not_found(d) && !is_known_script_name(d)
+      !ignored
+        && !is_provided_lib_not_found(d)
+        && !is_known_script_name(d)
+        && !is_own_import_meta_hot(d)
     })
     .map(|mut d| {
       d.message_text = d.message_text.map(|m| format_message(m, d.code));
@@ -566,6 +569,19 @@ fn is_known_script_name(d: &Diagnostic) -> bool {
     && TS6_SCRIPT_NAMES.contains(String::from_utf16_lossy(name).as_str())
 }
 
+/// Whether `d` is tsc rejecting a declaration of `import.meta.hot` that isn't
+/// compatible with the one `ImportMeta` inherits from Ende. Such a declaration
+/// replaces Ende's. The TS 6 checker reports this in a lib file, where it is
+/// ignored. (Ende only.)
+fn is_own_import_meta_hot(d: &Diagnostic) -> bool {
+  d.code == 2430
+    && d.message_text.as_deref().is_some_and(|m| {
+      m.starts_with(
+        "Interface 'ImportMeta' incorrectly extends interface 'HotImportMeta'.",
+      )
+    })
+}
+
 /// Orders mapped diagnostics by module specifier, then start position;
 /// those without a file (global or option errors) come first. tsc sorts by
 /// the paths it read, which name copies by a hash of the module's URL and
@@ -847,6 +863,20 @@ mod tests {
         "{line}"
       );
     }
+  }
+
+  #[test]
+  fn drops_own_import_meta_hot() {
+    let own = |code, message| {
+      is_own_import_meta_hot(&diagnostic(code, "file:///a.ts", 0, message))
+    };
+    let message = "Interface 'ImportMeta' incorrectly extends interface 'HotImportMeta'.\n  Types of property 'hot' are incompatible.";
+    assert!(own(2430, message));
+    assert!(!own(2322, message));
+    assert!(!own(
+      2430,
+      "Interface 'ImportMeta' incorrectly extends interface 'Mine'."
+    ));
   }
 
   #[test]

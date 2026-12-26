@@ -1,460 +1,420 @@
 // Copyright 2018-2026 the Deno authors. MIT license.
 
+//! Hot module replacement for `ende watch` and `--watch-hmr`: tells a running
+//! program about changed files, through `import.meta.hot`. (Ende only.)
+
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicI32;
-use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use deno_error::JsErrorBox;
-use deno_terminal::colors;
-use ende_core::LocalInspectorSession;
+use ende_core::HotUpdate;
+use ende_core::ModuleSpecifier;
 use ende_core::error::CoreError;
-use ende_core::parking_lot::Mutex;
-use ende_core::serde_json::json;
-use ende_core::serde_json::{self};
-use ende_core::url::Url;
+use ende_core::error::CoreErrorKind;
+use ende_core::futures::FutureExt;
+use ende_core::serde_json;
+use ende_lib::worker::LibMainWorker;
+use ende_runtime::ende_os::WatcherExited;
+use ende_runtime::ende_permissions::PermissionsContainer;
 use tokio::select;
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::broadcast;
 
-use crate::cdp;
-use crate::module_loader::CliEmitter;
+use crate::module_loader::HotGraph;
+use crate::module_loader::HotGraphUpdate;
 use crate::util::file_watcher::WatcherCommunicator;
 use crate::util::file_watcher::WatcherRestartMode;
 use crate::util::fs::canonicalize_path;
 
-static NEXT_MSG_ID: AtomicI32 = AtomicI32::new(0);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_RETRIES: usize = 20;
+/// How long an update may still take when files change again.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the program may delay a restart.
+const FULL_RELOAD_TIMEOUT: Duration = Duration::from_millis(500);
 
-static LIVE_EDIT_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-
-fn next_id() -> i32 {
-  NEXT_MSG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+#[derive(Clone)]
+pub struct HmrOptions {
+  pub watcher: Arc<WatcherCommunicator>,
+  pub graph: HotGraph,
+  /// Watched files that aren't modules, such as the config file.
+  pub other_paths: Vec<PathBuf>,
 }
 
-fn explain(response: &cdp::SetScriptSourceResponse) -> String {
-  match response.status {
-    cdp::Status::Ok => "OK".to_string(),
-    cdp::Status::CompileError => {
-      if let Some(details) = &response.exception_details {
-        let (message, description) = details.get_message_and_description();
-        format!(
-          "compile error: {}{}",
-          message,
-          if description == "undefined" {
-            "".to_string()
-          } else {
-            format!(" - {}", description)
-          }
-        )
-      } else {
-        "compile error: No exception details available".to_string()
-      }
-    }
-    cdp::Status::BlockedByActiveGenerator => {
-      "blocked by active generator".to_string()
-    }
-    cdp::Status::BlockedByActiveFunction => {
-      "blocked by active function".to_string()
-    }
-    cdp::Status::BlockedByTopLevelEsModuleChange => {
-      "blocked by top-level ES module change".to_string()
-    }
-  }
-}
-
-fn should_retry(status: &cdp::Status) -> bool {
-  match status {
-    cdp::Status::Ok => false,
-    cdp::Status::CompileError => false,
-    cdp::Status::BlockedByActiveGenerator => true,
-    cdp::Status::BlockedByActiveFunction => true,
-    cdp::Status::BlockedByTopLevelEsModuleChange => false,
-  }
-}
-
-#[derive(Debug)]
-enum InspectorMessageState {
-  Ready(serde_json::Value),
-  WaitingFor(oneshot::Sender<serde_json::Value>),
-}
-
-#[derive(Clone, Debug)]
-struct ScriptInfo {
-  script_id: String,
-  source_map_url: Option<String>,
-}
-
-fn maybe_append_source_map_url(
-  mut source_code: String,
-  source_map_url: Option<&str>,
-) -> String {
-  let Some(source_map_url) = source_map_url else {
-    return source_code;
-  };
-  if source_map_url.is_empty()
-    || source_map_url.contains('\n')
-    || source_map_url.contains('\r')
-    || source_code.contains("sourceMappingURL=")
-  {
-    return source_code;
-  }
-  if !source_code.ends_with('\n') {
-    source_code.push('\n');
-  }
-  source_code.push_str("//# sourceMappingURL=");
-  source_code.push_str(source_map_url);
-  source_code
-}
-
-#[derive(Debug)]
-pub struct HmrRunnerInner {
-  watcher_communicator: Arc<WatcherCommunicator>,
-  script_ids: HashMap<String, ScriptInfo>,
-  messages: HashMap<i32, InspectorMessageState>,
-  emitter: Arc<CliEmitter>,
-  exception_tx: UnboundedSender<JsErrorBox>,
-  exception_rx: Option<UnboundedReceiver<JsErrorBox>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct HmrRunnerState(Arc<Mutex<HmrRunnerInner>>);
-
-impl HmrRunnerState {
-  pub fn new(
-    emitter: Arc<CliEmitter>,
-    watcher_communicator: Arc<WatcherCommunicator>,
-  ) -> Self {
-    let (exception_tx, exception_rx) = mpsc::unbounded_channel();
-
-    Self(Arc::new(Mutex::new(HmrRunnerInner {
-      emitter,
-      watcher_communicator,
-      script_ids: HashMap::new(),
-      messages: HashMap::new(),
-      exception_tx,
-      exception_rx: Some(exception_rx),
-    })))
-  }
-
-  pub fn callback(&self, msg: ende_core::InspectorMsg) {
-    let ende_core::InspectorMsgKind::Message(msg_id) = msg.kind else {
-      let notification = serde_json::from_str(&msg.content).unwrap();
-      self.handle_notification(notification);
-      return;
-    };
-
-    let message: serde_json::Value =
-      serde_json::from_str(&msg.content).unwrap();
-    let mut state = self.0.lock();
-    let Some(message_state) = state.messages.remove(&msg_id) else {
-      state
-        .messages
-        .insert(msg_id, InspectorMessageState::Ready(message));
-      return;
-    };
-    let InspectorMessageState::WaitingFor(sender) = message_state else {
-      return;
-    };
-    let _ = sender.send(message);
-  }
-
-  fn handle_notification(&self, notification: cdp::Notification) {
-    if notification.method == "Runtime.exceptionThrown" {
-      let exception_thrown =
-        serde_json::from_value::<cdp::ExceptionThrown>(notification.params)
-          .unwrap();
-      // .map_err(JsErrorBox::from_err)?;
-      let (message, description) = exception_thrown
-        .exception_details
-        .get_message_and_description();
-      let _ = self
-        .0
-        .lock()
-        .exception_tx
-        .send(JsErrorBox::generic(format!("{} {}", message, description)));
-    } else if notification.method == "Debugger.scriptParsed" {
-      let params =
-        serde_json::from_value::<cdp::ScriptParsed>(notification.params)
-          .unwrap();
-      // .map_err(JsErrorBox::from_err)?;
-      if params.url.starts_with("file://") {
-        let file_url = Url::parse(&params.url).unwrap();
-        let file_path = file_url.to_file_path().unwrap();
-        if let Ok(canonicalized_file_path) = canonicalize_path(&file_path) {
-          let canonicalized_file_url =
-            Url::from_file_path(canonicalized_file_path).unwrap();
-          self.0.lock().script_ids.insert(
-            canonicalized_file_url.into(),
-            ScriptInfo {
-              script_id: params.script_id,
-              source_map_url: params.source_map_url,
-            },
-          );
-        }
-      }
-    }
-  }
-}
-
-/// This structure is responsible for providing Hot Module Replacement
-/// functionality.
-///
-/// It communicates with V8 inspector over a local session and waits for
-/// notifications about changed files from the `FileWatcher`.
-///
-/// Upon receiving such notification, the runner decides if the changed
-/// path should be handled the `FileWatcher` itself (as if we were running
-/// in `--watch` mode), or if the path is eligible to be hot replaced in the
-/// current program.
-///
-/// Even if the runner decides that a path will be hot-replaced, the V8 isolate
-/// can refuse to perform hot replacement, eg. a top-level variable/function
-/// of an ES module cannot be hot-replaced. In such situation the runner will
-/// force a full restart of a program by notifying the `FileWatcher`.
+/// Runs the event loop of a program and updates its modules when files change.
+/// Asks the file watcher for a restart when that isn't possible.
 pub struct HmrRunner {
-  session: LocalInspectorSession,
-  state: HmrRunnerState,
+  watcher: Arc<WatcherCommunicator>,
+  graph: HotGraph,
+  other_paths: Vec<PathBuf>,
+  entry_points: Vec<ModuleSpecifier>,
+  permissions: PermissionsContainer,
+  changes: Changes,
+  /// Changed modules whose new code isn't in use, because it failed or because
+  /// the program couldn't be updated yet.
+  unapplied: BTreeSet<ModuleSpecifier>,
+  /// Files that `unapplied` would add to the program. The fix may be in them.
+  awaited: Vec<ModuleSpecifier>,
+  retry: Option<Retry>,
+  is_restarting: bool,
+}
+
+struct Retry {
+  count: usize,
+  /// Whether it is about changed files, not only about `invalidate()`.
+  has_files: bool,
+}
+
+enum Outcome {
+  Continue,
+  Restart(String),
 }
 
 impl HmrRunner {
-  pub fn new(state: HmrRunnerState, session: LocalInspectorSession) -> Self {
-    Self { session, state }
+  /// `entry_points` are the modules named on the command line.
+  pub fn new(
+    options: HmrOptions,
+    entry_points: Vec<ModuleSpecifier>,
+    permissions: PermissionsContainer,
+  ) -> Self {
+    Self {
+      changes: Changes::new(options.watcher.subscribe_to_changed_paths()),
+      watcher: options.watcher,
+      graph: options.graph,
+      other_paths: options
+        .other_paths
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect(),
+      entry_points,
+      permissions,
+      unapplied: Default::default(),
+      awaited: Default::default(),
+      retry: None,
+      is_restarting: false,
+    }
   }
 
-  pub fn start(&mut self) {
-    self
-      .session
-      .post_message::<()>(next_id(), "Debugger.enable", None);
-    self
-      .session
-      .post_message::<()>(next_id(), "Runtime.enable", None);
+  /// Like [`LibMainWorker::run_event_loop`].
+  pub async fn run_event_loop(
+    &mut self,
+    worker: &mut LibMainWorker,
+  ) -> Result<(), CoreError> {
+    if !self.is_restarting {
+      self.watcher.change_restart_mode(WatcherRestartMode::Manual);
+      let result = self.run_until_restart(worker).await;
+      // Whether the program finished or failed, the next change starts it.
+      self
+        .watcher
+        .change_restart_mode(WatcherRestartMode::Automatic);
+      self.changes.receive_pending();
+      if self.is_restarting || !self.changes.is_empty() || self.retry.is_some()
+      {
+        self.is_restarting = true;
+        let _ = self.watcher.force_restart();
+      }
+      if result.is_err() || !self.is_restarting {
+        return result;
+      }
+    }
+    // The watcher drops the program, maybe after it has handled a signal.
+    worker.run_event_loop(false).await
   }
 
-  fn watcher(&self) -> Arc<WatcherCommunicator> {
-    self.state.0.lock().watcher_communicator.clone()
-  }
-
-  pub fn stop(&mut self) {
-    self
-      .watcher()
-      .change_restart_mode(WatcherRestartMode::Automatic);
-  }
-
-  pub async fn run(&mut self) -> Result<(), CoreError> {
-    self
-      .watcher()
-      .change_restart_mode(WatcherRestartMode::Manual);
-    let watcher = self.watcher();
-    let mut exception_rx = self.state.0.lock().exception_rx.take().unwrap();
+  /// Returns when the program finished or needs to be restarted.
+  async fn run_until_restart(
+    &mut self,
+    worker: &mut LibMainWorker,
+  ) -> Result<(), CoreError> {
     loop {
-      select! {
-        biased;
-
-        maybe_error = exception_rx.recv() => {
-          if let Some(err) = maybe_error {
-            break Err(err.into());
-          }
-        },
-
-        changed_paths = watcher.watch_for_changed_paths() => {
-          let changed_paths = changed_paths.map_err(JsErrorBox::from_err)?;
-
-          let Some(changed_paths) = changed_paths else {
-            let _ = self.watcher().force_restart();
-            continue;
-          };
-
-          let filtered_paths: Vec<PathBuf> = changed_paths.into_iter().filter(|p| p.extension().is_some_and(|ext| {
-            let ext_str = ext.to_str().unwrap();
-            matches!(ext_str, "js" | "ts" | "jsx" | "tsx")
-          })).collect();
-
-          // If after filtering there are no paths it means it's either a file
-          // we can't HMR or an external file that was passed explicitly to
-          // `--watch-hmr=<file>` path.
-          if filtered_paths.is_empty() {
-            let _ = self.watcher().force_restart();
-            continue;
-          }
-
-          if LIVE_EDIT_UNAVAILABLE.load(Ordering::Relaxed) {
-            let _ = self.watcher().force_restart();
-            continue;
-          }
-
-          for path in filtered_paths {
-            if LIVE_EDIT_UNAVAILABLE.load(Ordering::Relaxed) {
-              break;
-            }
-            let Some(path_str) = path.to_str() else {
-              let _ = self.watcher().force_restart();
-              continue;
-            };
-            let Ok(module_url) = Url::from_file_path(path_str) else {
-              let _ = self.watcher().force_restart();
-              continue;
-            };
-
-            let Some(script_info) = self.state.0.lock().script_ids.get(module_url.as_str()).cloned() else {
-              let _ = self.watcher().force_restart();
-              continue;
-            };
-
-            let source_code = tokio::fs::read_to_string(deno_path_util::url_to_file_path(&module_url).unwrap()).await?;
-            let source_code = self.state.0.lock().emitter.emit_for_hmr(
-              &module_url,
-              source_code,
-            )?;
-            let source_code = maybe_append_source_map_url(
-              source_code,
-              script_info.source_map_url.as_deref(),
-            );
-
-            let mut tries = 1;
-            loop {
-              let msg_id = self.set_script_source(&script_info.script_id, source_code.as_str());
-              let response = self.wait_for_response(msg_id).await;
-              if response.get("error").is_some() {
-                if !LIVE_EDIT_UNAVAILABLE.swap(true, Ordering::Relaxed) {
-                  self.watcher().print(format!(
-                    "Hot module replacement is not supported by this version of V8; restarting on changes instead. {}",
-                    colors::gray("Use --watch to skip this message."),
-                  ));
-                }
-                let _ = self.watcher().force_restart();
-                break;
-              }
-              let value = Self::extract_result(response);
-              let result: cdp::SetScriptSourceResponse = serde_json::from_value(value).map_err(|e| {
-                JsErrorBox::from_err(e)
-              })?;
-
-
-              if matches!(result.status, cdp::Status::Ok) {
-                self.dispatch_hmr_event(module_url.as_str());
-                self.watcher().print(format!("Replaced changed module {}", module_url.as_str()));
-                break;
-              }
-
-              self.watcher().print(format!("Failed to reload module {}: {}.", module_url, colors::gray(&explain(&result))));
-              if should_retry(&result.status) && tries <= 2 {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-              }
-
-              let _ = self.watcher().force_restart();
-              break;
+      // There are some left if they arrived near the end of the last update.
+      if self.changes.is_empty() {
+        let invalidated = worker.js_runtime().hot_invalidated();
+        select! {
+          biased;
+          result = worker.run_event_loop(false) => {
+            result?;
+            let is_invalidated =
+              worker.js_runtime().hot_invalidated().now_or_never().is_some();
+            if !is_invalidated || self.retry.is_some() {
+              return Ok(());
             }
           }
+          _ = self.changes.wait() => {}
+          _ = invalidated, if self.retry.is_none() => {}
+          _ = tokio::time::sleep(RETRY_INTERVAL), if self.retry.is_some() => {}
+        }
+      }
+      let outcome = self.update(worker).await?;
+      // An exit after an `await` looks like an error of the new code.
+      if worker
+        .js_runtime()
+        .op_state()
+        .borrow()
+        .has::<WatcherExited>()
+      {
+        return Err(CoreErrorKind::ExecutionTerminated.into_box());
+      }
+      match outcome {
+        Outcome::Continue => {}
+        Outcome::Restart(reason) => {
+          self.is_restarting = true;
+          self.watcher.print(format!("Restart needed: {reason}"));
+          let result = tokio::time::timeout(
+            FULL_RELOAD_TIMEOUT,
+            worker.js_runtime().dispatch_hot_full_reload(),
+          )
+          .await;
+          return result.unwrap_or(Ok(()));
         }
       }
     }
   }
 
-  async fn wait_for_response(&self, msg_id: i32) -> serde_json::Value {
-    let rx = {
-      let mut state = self.state.0.lock();
-      if let Some(message_state) = state.messages.remove(&msg_id) {
-        let InspectorMessageState::Ready(value) = message_state else {
-          unreachable!();
-        };
-        return value;
+  /// Follows the documentation of `JsRuntime::apply_hot_update`.
+  async fn update(
+    &mut self,
+    worker: &mut LibMainWorker,
+  ) -> Result<Outcome, CoreError> {
+    self.changes.receive_pending();
+    let mut changed = vec![];
+    if !self.changes.is_empty() {
+      match self.changed_modules(worker) {
+        Ok(modules) => changed = modules,
+        Err(reason) => return Ok(Outcome::Restart(reason)),
       }
-      let (tx, rx) = oneshot::channel();
-      state
-        .messages
-        .insert(msg_id, InspectorMessageState::WaitingFor(tx));
-      rx
-    };
-
-    rx.await.unwrap()
-  }
-
-  #[allow(clippy::print_stderr, reason = "diagnostic for flaky CDP responses")]
-  fn extract_result(mut value: serde_json::Value) -> serde_json::Value {
-    let result = value["result"].take();
-    if result.is_null() {
-      eprintln!(
-        "CDP response has null result. Full response: {}",
-        serde_json::to_string(&value).unwrap_or_default()
-      );
     }
-    result
+    self.unapplied.extend(changed.iter().cloned());
+
+    let has_files =
+      !changed.is_empty() || self.retry.as_ref().is_some_and(|r| r.has_files);
+    let mut graph_update = None;
+    if has_files {
+      // This may have to wait for an `import()` of the program.
+      let update = self.graph.update(
+        &self.unapplied,
+        &self.entry_points,
+        &self.permissions,
+      );
+      match run_event_loop_until(worker, update).await? {
+        Ok(update) => graph_update = Some(update),
+        Err(error) => return Ok(Outcome::Restart(error.to_string())),
+      }
+    }
+
+    let result = select! {
+      biased;
+      result = worker.js_runtime().apply_hot_update(&changed) => result?,
+      _ = async {
+        self.changes.wait().await;
+        tokio::time::sleep(UPDATE_TIMEOUT).await;
+      } => {
+        return Ok(Outcome::Restart(
+          "files changed again while an update was still running".to_string(),
+        ));
+      }
+    };
+    match result {
+      HotUpdate::Updated(modules) => {
+        self.retry = None;
+        if let Some(update) = graph_update {
+          // At least one module runs again unless the new code failed, which
+          // the program has reported.
+          if modules.is_empty() {
+            self.undo(update);
+          } else {
+            self.unapplied.clear();
+            self.awaited.clear();
+          }
+        }
+        for module in modules {
+          dispatch_hmr_event(worker, &module)?;
+          self
+            .watcher
+            .print(format!("Replaced changed module {module}"));
+        }
+        Ok(Outcome::Continue)
+      }
+      HotUpdate::Retry { reason } => {
+        if let Some(update) = graph_update {
+          self.undo(update);
+        }
+        let count = self.retry.as_ref().map_or(0, |retry| retry.count) + 1;
+        if count > MAX_RETRIES {
+          return Ok(Outcome::Restart(reason));
+        }
+        self.retry = Some(Retry { count, has_files });
+        Ok(Outcome::Continue)
+      }
+      HotUpdate::Restart { reason } => Ok(Outcome::Restart(reason)),
+    }
   }
 
-  fn set_script_source(&mut self, script_id: &str, source: &str) -> i32 {
-    let msg_id = next_id();
-    self.session.post_message(
-      msg_id,
-      "Debugger.setScriptSource",
-      Some(json!({
-        "scriptId": script_id,
-        "scriptSource": source,
-        "allowTopFrameEditing": true,
-      })),
-    );
-    msg_id
+  fn undo(&mut self, update: HotGraphUpdate) {
+    self.awaited = update.added();
+    self.graph.undo(update);
   }
 
-  fn dispatch_hmr_event(&mut self, script_id: &str) {
-    let expr = format!(
-      "dispatchEvent(new CustomEvent(\"hmr\", {{ detail: {{ path: \"{}\" }} }}));",
-      script_id
-    );
+  /// The modules to update for the paths in `changes`, or why the program needs
+  /// to be restarted.
+  fn changed_modules(
+    &mut self,
+    worker: &mut LibMainWorker,
+  ) -> Result<Vec<ModuleSpecifier>, String> {
+    let Some(paths) = self.changes.take() else {
+      return Err("a watched file was removed".to_string());
+    };
+    let used_elsewhere = self.graph.used_elsewhere();
+    // The watcher doesn't tell which files are gone.
+    let files = self.graph.files();
+    if let Some(path) = files
+      .iter()
+      .chain(&used_elsewhere)
+      .filter_map(|s| deno_path_util::url_to_file_path(s).ok())
+      .chain(self.other_paths.iter().cloned())
+      .find(|path| !path.exists())
+    {
+      return Err(format!("{} was removed", path.display()));
+    }
+    let modules: Vec<_> = worker
+      .js_runtime()
+      .loaded_module_specifiers()
+      .into_iter()
+      .filter(|specifier| self.graph.is_code(specifier))
+      .chain(self.awaited.iter().cloned())
+      .collect();
+    modules_at_paths(&paths, &modules, &used_elsewhere)
+  }
+}
 
-    self.session.post_message(
-      next_id(),
-      "Runtime.evaluate",
-      Some(json!({
-        "expression": expr,
-        "contextId": Some(1),
-      })),
-    );
+/// Finds the modules to update for changed `paths`, which are canonical like
+/// the watcher's. A file can be several modules: through symlinks, or with
+/// different queries. Fails if there is a path that isn't one of `modules`, or
+/// that is also `used_elsewhere`.
+fn modules_at_paths(
+  paths: &BTreeSet<PathBuf>,
+  modules: &[ModuleSpecifier],
+  used_elsewhere: &[ModuleSpecifier],
+) -> Result<Vec<ModuleSpecifier>, String> {
+  let modules = by_canonical_path(modules);
+  let used_elsewhere = by_canonical_path(used_elsewhere);
+  let mut found = vec![];
+  for path in paths {
+    if used_elsewhere.contains_key(path) {
+      return Err(format!("{} is used by a worker or as data", path.display()));
+    }
+    let Some(specifiers) = modules.get(path) else {
+      return Err(format!("{} isn't a loaded module", path.display()));
+    };
+    found.extend(specifiers.iter().map(|specifier| (*specifier).clone()));
+  }
+  Ok(found)
+}
+
+fn by_canonical_path(
+  specifiers: &[ModuleSpecifier],
+) -> HashMap<PathBuf, Vec<&ModuleSpecifier>> {
+  let canonical_path = |specifier: &ModuleSpecifier| {
+    let path = deno_path_util::url_to_file_path(specifier).ok()?;
+    canonicalize_path(Path::new(&path)).ok()
+  };
+  let mut by_path: HashMap<PathBuf, Vec<&ModuleSpecifier>> = HashMap::new();
+  for specifier in specifiers {
+    if let Some(path) = canonical_path(specifier) {
+      by_path.entry(path).or_default().push(specifier);
+    }
+  }
+  by_path
+}
+
+/// Runs the event loop only as long as the program has something to do.
+async fn run_event_loop_until<T>(
+  worker: &mut LibMainWorker,
+  future: impl Future<Output = T>,
+) -> Result<T, CoreError> {
+  let mut future = pin!(future);
+  select! {
+    biased;
+    output = &mut future => return Ok(output),
+    result = worker.run_event_loop(false) => result?,
+  }
+  Ok(future.await)
+}
+
+fn dispatch_hmr_event(
+  worker: &mut LibMainWorker,
+  module: &ModuleSpecifier,
+) -> Result<(), CoreError> {
+  let path = serde_json::Value::from(module.as_str());
+  worker.js_runtime().execute_script(
+    "[ende:hmr]",
+    format!(
+      "dispatchEvent(new CustomEvent(\"hmr\", {{ detail: {{ path: {path} }} }}));"
+    ),
+  )?;
+  Ok(())
+}
+
+/// The changes that the watcher reported and that aren't dealt with yet.
+struct Changes {
+  receiver: broadcast::Receiver<Option<Vec<PathBuf>>>,
+  paths: BTreeSet<PathBuf>,
+  /// Whether something changed that the watcher has no path for, which is so
+  /// for removed files.
+  has_unknown: bool,
+}
+
+impl Changes {
+  fn new(receiver: broadcast::Receiver<Option<Vec<PathBuf>>>) -> Self {
+    Self {
+      receiver,
+      paths: Default::default(),
+      has_unknown: false,
+    }
+  }
+
+  /// Waits for more changes. Nothing is lost if the future is dropped.
+  async fn wait(&mut self) {
+    match self.receiver.recv().await {
+      Ok(paths) => self.add(paths),
+      // Too many changes to remember. There is always a sender.
+      Err(_) => self.has_unknown = true,
+    }
+  }
+
+  fn receive_pending(&mut self) {
+    loop {
+      match self.receiver.try_recv() {
+        Ok(paths) => self.add(paths),
+        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+          self.has_unknown = true;
+        }
+        Err(_) => break,
+      }
+    }
+  }
+
+  fn add(&mut self, paths: Option<Vec<PathBuf>>) {
+    match paths {
+      Some(paths) if !paths.is_empty() => self.paths.extend(paths),
+      _ => self.has_unknown = true,
+    }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.paths.is_empty() && !self.has_unknown
+  }
+
+  /// Returns nothing if there are unknown changes.
+  fn take(&mut self) -> Option<BTreeSet<PathBuf>> {
+    let paths = std::mem::take(&mut self.paths);
+    (!std::mem::take(&mut self.has_unknown)).then_some(paths)
   }
 }
 
 #[cfg(test)]
-mod tests {
-  use super::maybe_append_source_map_url;
-
-  #[test]
-  fn appends_original_source_map_url() {
-    assert_eq!(
-      maybe_append_source_map_url(
-        "console.log(1);".to_string(),
-        Some("data:application/json;base64,abc")
-      ),
-      "console.log(1);\n//# sourceMappingURL=data:application/json;base64,abc"
-    );
-  }
-
-  #[test]
-  fn keeps_existing_source_map_url() {
-    let source =
-      "console.log(1);\n//# sourceMappingURL=data:application/json;base64,new";
-    assert_eq!(
-      maybe_append_source_map_url(
-        source.to_string(),
-        Some("data:application/json;base64,old")
-      ),
-      source
-    );
-  }
-
-  #[test]
-  fn skips_empty_or_multiline_source_map_url() {
-    assert_eq!(
-      maybe_append_source_map_url("console.log(1);".to_string(), Some("")),
-      "console.log(1);"
-    );
-    assert_eq!(
-      maybe_append_source_map_url("console.log(1);".to_string(), Some("a\nb")),
-      "console.log(1);"
-    );
-  }
-}
+mod tests;

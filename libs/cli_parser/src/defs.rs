@@ -570,7 +570,7 @@ static RUN_ARGS: &[ArgDef] = &[
     .require_equals()
     .value_delimiter(',')
     .conflicts_with(&["watch"])
-.help("Watch for file changes and hot-replace modules. The process restarts if hot replacement fails.\n  Local files from entry point module graph are watched by default.\n  Additional paths might be watched by passing them as arguments to this flag."),
+.help("Watch for file changes and replace changed modules in the running process, if the program accepts that with import.meta.hot, as in Vite. Otherwise the process restarts.\n  Local files from entry point module graph are watched by default.\n  Additional paths might be watched by passing them as arguments to this flag."),
   ArgDef::new("watch-exclude")
     .long("watch-exclude")
     .action(ArgAction::Append)
@@ -650,7 +650,7 @@ pub static WATCH_SUBCOMMAND: CommandDef = CommandDef {
   name: "watch",
   about: "Run a JavaScript or TypeScript program, watching for file changes and hot-replacing modules",
   examples: &[Example {
-    about: "Run a file, hot-replacing modules as they change",
+    about: "Run a file, replacing modules or restarting it as files change",
     command: "ende watch main.ts",
   }],
   docs: Some("https://docs.ende.sh/runtime/reference/cli/watch/"),
@@ -725,7 +725,7 @@ pub static SERVE_SUBCOMMAND: CommandDef = CommandDef {
       .require_equals()
       .value_delimiter(',')
       .conflicts_with(&["watch"])
-.help("Watch for file changes and hot-replace modules. The process restarts if hot replacement fails.\n  Local files from entry point module graph are watched by default.\n  Additional paths might be watched by passing them as arguments to this flag."),
+.help("Watch for file changes and replace changed modules in the running process, if the program accepts that with import.meta.hot, as in Vite. Otherwise the process restarts.\n  Local files from entry point module graph are watched by default.\n  Additional paths might be watched by passing them as arguments to this flag."),
     ArgDef::new("watch-exclude")
       .long("watch-exclude")
       .action(ArgAction::Append)

@@ -75,7 +75,7 @@ use crate::standalone::binary::EndeCompileBinaryWriter;
 use crate::sys::CliSys;
 use crate::tools::installer::BinNameResolver;
 use crate::tools::lint::LintRuleProvider;
-use crate::tools::run::hmr::HmrRunnerState;
+use crate::tools::run::hmr::HmrOptions;
 use crate::type_checker::TypeChecker;
 use crate::util::file_watcher::WatcherCommunicator;
 use crate::util::progress_bar::ProgressBar;
@@ -1214,10 +1214,19 @@ impl CliFactory {
     // it is under a watcher and route `Ende.exit()` through isolate termination
     // instead of `std::process::exit()`, which keeps `ende serve --watch` (which
     // goes through `run()` rather than `run_for_watcher`) alive across exits.
-    // HMR-specific behaviour is gated separately on `create_hmr_runner`. See
+    // HMR-specific behaviour is gated separately on `hmr`. See
     // issue #7590.
     let maybe_file_watcher_communicator = self.watcher_communicator.clone();
     let module_loader_factory = self.create_module_loader_factory().await?;
+    let hmr = if cli_options.has_hmr() {
+      Some(HmrOptions {
+        watcher: maybe_file_watcher_communicator.clone().unwrap(),
+        graph: module_loader_factory.hot_graph(),
+        other_paths: cli_options.watch_paths(),
+      })
+    } else {
+      None
+    };
     self.set_labelled_write_guard().await?;
     self.maybe_start_inspector_server()?;
 
@@ -1265,7 +1274,7 @@ impl CliFactory {
     Ok(CliMainWorkerFactory::new(
       lib_main_worker_factory,
       maybe_file_watcher_communicator,
-      self.create_cli_main_worker_options()?,
+      self.create_cli_main_worker_options(hmr)?,
       self.root_permissions_container()?.clone(),
     ))
   }
@@ -1319,23 +1328,15 @@ impl CliFactory {
       ),
       extension_worker_provider: None,
       sandbox_worker_provider: None,
+      hmr: cli_options.has_hmr(),
     })
   }
 
   fn create_cli_main_worker_options(
     &self,
+    hmr: Option<HmrOptions>,
   ) -> Result<CliMainWorkerOptions, AnyError> {
     let cli_options = self.cli_options()?;
-    let create_hmr_runner = if cli_options.has_hmr() {
-      let watcher_communicator = self.watcher_communicator.clone().unwrap();
-      let emitter = self.emitter()?.clone();
-      let fn_: crate::worker::CreateHmrRunnerCb = Box::new(move || {
-        HmrRunnerState::new(emitter.clone(), watcher_communicator.clone())
-      });
-      Some(fn_)
-    } else {
-      None
-    };
     let maybe_coverage_dir = cli_options.coverage_dir();
     let maybe_cpu_prof_config =
       cli_options.cpu_prof_dir().map(|dir| CpuProfilerConfig {
@@ -1351,7 +1352,7 @@ impl CliFactory {
 
     Ok(CliMainWorkerOptions {
       needs_test_modules: cli_options.sub_command().needs_test(),
-      create_hmr_runner,
+      hmr,
       maybe_coverage_dir,
       maybe_cpu_prof_config,
       initial_cwd: Arc::new(initial_cwd),

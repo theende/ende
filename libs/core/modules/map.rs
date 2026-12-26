@@ -65,6 +65,8 @@ use crate::source_map::SourceMapper;
 mod dynamic;
 mod evaluation;
 mod ext_script;
+mod hot;
+mod reload;
 mod tracked;
 mod wasm;
 
@@ -72,6 +74,10 @@ use dynamic::DynImportModEvaluate;
 use dynamic::DynImportState;
 use dynamic::PrepareLoadFuture;
 pub use ext_script::wrap_lazy_ext_script;
+use hot::HotState;
+pub use hot::HotUpdate;
+pub(crate) use reload::ModuleReload;
+pub(crate) use reload::PreparedReload;
 use tracked::TrackedFutures;
 use tracked::TrackedVec;
 
@@ -129,6 +135,10 @@ pub(crate) struct ModuleMap {
   module_waker: AtomicWaker,
   data: RefCell<ModuleMapData>,
   will_snapshot: bool,
+  /// Whether modules can be reloaded. (Ende only.)
+  hmr_enabled: bool,
+  /// For `import.meta.hot`. (Ende only.)
+  hot: HotState,
   loading_internal_modules: Cell<bool>,
 
   /// A counter used to delay our dynamic import deadlock detection by one spin
@@ -197,6 +207,7 @@ impl ModuleMap {
     self.pending_dyn_mod_evaluations.clear();
     self.pending_tla_waiters.borrow_mut().clear();
     self.code_cache_ready_futs.clear();
+    self.hot.destroy();
     std::mem::take(&mut *self.data.borrow_mut());
   }
 
@@ -247,9 +258,12 @@ impl ModuleMap {
     source_mapper: Rc<RefCell<SourceMapper>>,
     exception_state: Rc<ExceptionState>,
     will_snapshot: bool,
+    hmr_enabled: bool,
   ) -> Self {
     Self {
       will_snapshot,
+      hmr_enabled,
+      hot: Default::default(),
       loader: loader.into(),
       source_mapper,
       exception_state,
@@ -1336,6 +1350,9 @@ impl ModuleMap {
           stack.push(child);
         }
       }
+      if self.hmr_enabled {
+        data.linked_requests.insert(id, requests);
+      }
     }
   }
 
@@ -1883,11 +1900,19 @@ pub fn loaded_module_name_of_script(
     index.indexed += 1;
     index.scans += 1;
   }
-  let at = *index.by_script.get(&script_id)?;
+  let mut at = *index.by_script.get(&script_id)?;
   // Still that module, and not errored since it was indexed.
   let module = v8::Local::new(scope, &data.handles[at]);
   if module.script_id() != Some(script_id) {
-    return None;
+    if !module_map.hmr_enabled {
+      return None;
+    }
+    // Copies of a module with the same source share a script. The one that was
+    // indexed last failed, but the one it was to replace may not have.
+    at = data.handles.iter().position(|handle| {
+      v8::Local::new(scope, handle).script_id() == Some(script_id)
+    })?;
+    index.by_script.insert(script_id, at);
   }
   data.info.get(at).map(|info| info.name.as_str().to_string())
 }

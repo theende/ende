@@ -9,7 +9,7 @@
  *
  * @category Platform
  */
-interface ImportMeta {
+interface ImportMeta extends Ende.HotImportMeta {
   /** A string representation of the fully qualified module URL. When the
    * module is loaded locally, the value will be a file URL (e.g.
    * `file:///path/module.ts`).
@@ -143,6 +143,162 @@ interface PerformanceMeasureOptions {
 
 /** The global namespace where Ende specific, non-standard APIs are located. */
 declare namespace Ende {
+  /** The part of `import.meta` for hot module replacement. (Ende only.)
+   *
+   * `ImportMeta` inherits it, instead of having the property itself, so that a
+   * declaration of `hot` elsewhere takes precedence. The one of `vite/client`
+   * for example, whose type is compatible.
+   *
+   * @category Runtime
+   */
+  export interface HotImportMeta {
+    /** Lets a module that is replaced while the program runs say what to do
+     * about it, like in Vite. (Ende only.)
+     *
+     * It is `undefined` unless the program runs with `ende watch` or
+     * `--watch-hmr`, in workers, and in modules that aren't local files, so
+     * check it first:
+     *
+     * ```ts
+     * export let count: number = import.meta.hot?.data.count ?? 0;
+     * const timer = setInterval(() => count++, 1000);
+     *
+     * if (import.meta.hot) {
+     *   import.meta.hot.accept();
+     *   import.meta.hot.dispose((data) => {
+     *     clearInterval(timer);
+     *     data.count = count;
+     *   });
+     * }
+     * ```
+     */
+    readonly hot?: HotContext;
+  }
+
+  /** A module that was replaced, as `import()` returns it. (Ende only.)
+   *
+   * @category Runtime
+   */
+  export type HotModule =
+    // deno-lint-ignore no-explicit-any
+    & Record<string, any>
+    & { [Symbol.toStringTag]: "Module" };
+
+  /** The events of {@linkcode Ende.HotContext.on}, with what listeners
+   * receive. Modules are named by their URL. (Ende only.)
+   *
+   * @category Runtime
+   */
+  export interface HotEventMap {
+    /** Modules are about to be replaced. */
+    "vite:beforeUpdate": HotUpdatePayload;
+    /** Modules were replaced, or failed to be. */
+    "vite:afterUpdate": HotUpdatePayload;
+    /** The program is about to be restarted. */
+    "vite:beforeFullReload": { type: "full-reload"; path?: string };
+    /** Modules that nothing imports any more are about to be removed. */
+    "vite:beforePrune": { type: "prune"; paths: string[] };
+    /** A module called {@linkcode Ende.HotContext.invalidate}. */
+    "vite:invalidate": {
+      path: string;
+      message: string | undefined;
+      firstInvalidatedBy: string;
+    };
+    /** The new code failed to load or run. The old code stays in use. */
+    "vite:error": { type: "error"; err: { message: string; stack: string } };
+  }
+
+  /** @category Runtime */
+  export interface HotUpdatePayload {
+    type: "update";
+    updates: {
+      type: "js-update" | "css-update";
+      /** The module that accepts the update. */
+      path: string;
+      /** The module that is replaced: `path` itself, or one it imports. */
+      acceptedPath: string;
+      timestamp: number;
+      /** The module whose `invalidate()` led to this update, if any. */
+      firstInvalidatedBy?: string;
+    }[];
+  }
+
+  /** `import.meta.hot`, the API of Vite for hot module replacement.
+   *
+   * When a file changes, the modules that import it are run again too, up to
+   * the ones that accept the update. If there is an importer that no accepting
+   * module is in between of, the program is restarted. (Ende only.)
+   *
+   * @category Runtime
+   */
+  export interface HotContext {
+    /** An object that is kept when the module is replaced. It can be changed,
+     * but not assigned to. */
+    // deno-lint-ignore no-explicit-any
+    readonly data: any;
+
+    /** Accept updates of this module. */
+    accept(): void;
+    /** Accept updates of this module.
+     *
+     * `cb` receives the new module, or `undefined` if the new code failed. It
+     * is the callback of the old module that is called. */
+    accept(cb: (mod: HotModule | undefined) => void): void;
+    /** Accept updates of a module that this one imports, without running this
+     * one again. */
+    accept(dep: string, cb: (mod: HotModule | undefined) => void): void;
+    /** Accept updates of modules that this one imports. `cb` is called once
+     * for each that was updated, with `undefined` in place of the others. */
+    accept(
+      deps: readonly string[],
+      cb: (mods: Array<HotModule | undefined>) => void,
+    ): void;
+
+    /** Accept updates of this module if nothing uses other exports than these.
+     *
+     * Ende can't tell what importers use. Unless these are all the exports,
+     * the importers have to accept the update as well. */
+    acceptExports(
+      exportNames: string | readonly string[],
+      cb?: (mod: HotModule | undefined) => void,
+    ): void;
+
+    /** Set what to call before this module is replaced, to clean up what it
+     * leaves behind. A promise is awaited. The last call counts. */
+    // deno-lint-ignore no-explicit-any
+    dispose(cb: (data: any) => void): void;
+
+    /** Set what to call after `dispose` when nothing imports this module any
+     * more. The last call counts. */
+    // deno-lint-ignore no-explicit-any
+    prune(cb: (data: any) => void): void;
+
+    /** Pass the update on to the modules that import this one, for when it
+     * turns out that this one can't handle it. The program is restarted if
+     * they don't accept it. Usually called in the callback of `accept`. */
+    invalidate(message?: string): void;
+
+    /** Listen to an event. Listeners are removed when the module is
+     * replaced. */
+    on<T extends keyof HotEventMap>(
+      event: T,
+      cb: (payload: HotEventMap[T]) => void,
+    ): void;
+    // deno-lint-ignore no-explicit-any
+    on(event: string, cb: (payload: any) => void): void;
+
+    /** Stop listening to an event. */
+    off<T extends keyof HotEventMap>(
+      event: T,
+      cb: (payload: HotEventMap[T]) => void,
+    ): void;
+    // deno-lint-ignore no-explicit-any
+    off(event: string, cb: (payload: any) => void): void;
+
+    /** Does nothing, because there is no Vite server to send events to. */
+    send(event: string, data?: unknown): void;
+  }
+
   /** A set of error constructors that are raised by Ende APIs.
    *
    * Can be used to provide more specific handling of failures within code

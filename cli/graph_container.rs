@@ -76,6 +76,19 @@ impl MainModuleGraphContainer {
     }
   }
 
+  /// Puts `before` back, which `after` replaced. Does nothing if other modules
+  /// were added since. (Ende only.)
+  pub fn undo_update(&self, after: &ModuleGraph, before: Arc<ModuleGraph>) {
+    let mut graph = self.inner.write();
+    // Every dynamic import replaces the graph, even if it adds nothing.
+    let specifiers = |graph: &ModuleGraph| -> Vec<ModuleSpecifier> {
+      graph.specifiers().map(|(s, _)| s.clone()).collect()
+    };
+    if specifiers(&graph) == specifiers(after) {
+      *graph = before;
+    }
+  }
+
   pub async fn check_specifiers(
     &self,
     specifiers: &[ModuleSpecifier],
