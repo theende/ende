@@ -217,7 +217,8 @@ impl CliMainWorker {
 
     loop {
       if let Some(hmr_runner) = &mut self.hmr_runner {
-        hmr_runner.run_event_loop(&mut self.worker).await?;
+        // Boxed because it's large, and rarely used.
+        Box::pin(hmr_runner.run_event_loop(&mut self.worker)).await?;
       } else {
         // TODO(bartlomieju): this might not be needed anymore
         self.worker.run_event_loop(!has_coverage).await?;
