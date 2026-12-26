@@ -247,6 +247,9 @@ struct ReloadJournal {
   /// Whether changes are the reload's own. Other loads can run while a reload
   /// waits for a top-level await, and theirs aren't undone.
   recording: bool,
+  /// Whether the new modules have started to run, see
+  /// [`ModuleMapData::is_current`].
+  evaluating: bool,
   names: Vec<NameChange>,
   removed_sources: Vec<(ModuleSourceKey, v8::Global<v8::Object>)>,
   added_sources: Vec<ModuleSourceKey>,
@@ -320,6 +323,9 @@ pub(crate) struct ModuleMapData {
   /// apart from `ModuleInfo::requests` so that loading works as it does
   /// without HMR, where linked modules have no edges to follow. (Ende only.)
   pub(crate) linked_requests: HashMap<ModuleId, Vec<ModuleRequest>>,
+  /// What each module imported with `import()` so far, resolved. Only kept
+  /// when HMR is enabled. (Ende only.)
+  pub(crate) dynamic_requests: HashMap<ModuleId, BTreeSet<ModuleSpecifier>>,
   /// Set while modules are being reloaded. (Ende only.)
   reload: Option<ReloadJournal>,
   /// Specifiers of `lazy_loaded_esm` / `lazy_loaded_js` files whose source
@@ -632,7 +638,7 @@ impl ModuleMapData {
   /// redirects. The requested type doesn't matter: every module made from one
   /// file has the file's name. A name nothing is registered under is returned
   /// as it is. (Ende only.)
-  fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+  pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
     let mut name = name;
     // Aliases of different types could form a loop, so don't follow more of
     // them than there are.
@@ -704,9 +710,9 @@ impl ModuleMapData {
     specifiers.into_iter().collect()
   }
 
-  /// Specifiers of the live modules that import `specifier`, after redirects.
-  /// A module that imports itself isn't listed: Wasm modules always do.
-  /// (Ende only.)
+  /// Specifiers of the live modules that import `specifier`, after redirects,
+  /// including the ones that did with `import()`. A module that imports itself
+  /// isn't listed: Wasm modules always do. (Ende only.)
   pub(crate) fn direct_importers(
     &self,
     specifier: &ModuleSpecifier,
@@ -716,17 +722,68 @@ impl ModuleMapData {
       .live_modules()
       .filter(|info| info.name.as_str() != target)
       .filter(|info| {
-        info
-          .requests
-          .iter()
-          .chain(self.linked_requests.get(&info.id).into_iter().flatten())
-          .any(|request| {
-            self.canonical_name(request.reference.specifier.as_str()) == target
-          })
+        self
+          .static_requests(info)
+          .chain(self.dynamic_requests.get(&info.id).into_iter().flatten())
+          .any(|request| self.canonical_name(request.as_str()) == target)
       })
       .filter_map(|info| ModuleSpecifier::parse(info.name.as_str()).ok())
       .collect();
     importers.into_iter().collect()
+  }
+
+  /// What the module imports with import statements. (Ende only.)
+  fn static_requests<'a>(
+    &'a self,
+    info: &'a ModuleInfo,
+  ) -> impl Iterator<Item = &'a ModuleSpecifier> {
+    info
+      .requests
+      .iter()
+      .chain(self.linked_requests.get(&info.id).into_iter().flatten())
+      .map(|request| &request.reference.specifier)
+  }
+
+  /// What the module imports with import statements, after redirects.
+  /// (Ende only.)
+  pub(crate) fn static_imports(&self, id: ModuleId) -> Vec<ModuleSpecifier> {
+    let Some(info) = self.info.get(id) else {
+      return vec![];
+    };
+    self
+      .static_requests(info)
+      .map(|request| self.canonical_specifier(request))
+      .collect()
+  }
+
+  /// See [`Self::canonical_name`]. (Ende only.)
+  pub(crate) fn canonical_specifier(
+    &self,
+    specifier: &ModuleSpecifier,
+  ) -> ModuleSpecifier {
+    ModuleSpecifier::parse(self.canonical_name(specifier.as_str()))
+      .unwrap_or_else(|_| specifier.clone())
+  }
+
+  /// Whether this is the copy of a module that is in use: the one its name
+  /// stands for, except that the old copy stays in use during a reload until
+  /// the new one starts to run. (Ende only.)
+  pub(crate) fn is_current(&self, id: ModuleId) -> bool {
+    let is_id = |module: &Option<SymbolicModule>| {
+      *module == Some(SymbolicModule::Mod(id))
+    };
+    if let Some(journal) = &self.reload {
+      if journal.names.iter().any(|change| is_id(&change.after)) {
+        return journal.evaluating;
+      }
+      if journal.names.iter().any(|change| is_id(&change.before)) {
+        return !journal.evaluating;
+      }
+    }
+    self.info.get(id).is_some_and(|info| {
+      let ty = RequestedModuleType::from(info.module_type.clone());
+      self.get_id(info.name.as_str(), ty) == Some(id)
+    })
   }
 
   /// The type to request `specifier` with to load again what is registered
@@ -772,6 +829,7 @@ impl ModuleMapData {
   pub(crate) fn evict_modules(&mut self, names: &HashSet<String>) {
     let mut journal = ReloadJournal {
       recording: false,
+      evaluating: false,
       names: vec![],
       removed_sources: vec![],
       added_sources: vec![],
@@ -813,6 +871,13 @@ impl ModuleMapData {
   pub(crate) fn set_recording_reload(&mut self, recording: bool) {
     if let Some(journal) = &mut self.reload {
       journal.recording = recording;
+    }
+  }
+
+  /// To be called when the new modules start to run. (Ende only.)
+  pub(crate) fn set_evaluating_reload(&mut self) {
+    if let Some(journal) = &mut self.reload {
+      journal.evaluating = true;
     }
   }
 

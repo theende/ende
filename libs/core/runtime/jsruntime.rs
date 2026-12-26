@@ -115,6 +115,7 @@ use crate::modules::ModuleLoader;
 use crate::modules::ModuleMap;
 use crate::modules::ModuleName;
 use crate::modules::ModuleReload;
+use crate::modules::PreparedReload;
 use crate::modules::RequestedModuleType;
 use crate::modules::SideModuleKind;
 use crate::modules::ValidateImportAttributesCb;
@@ -720,9 +721,10 @@ pub struct RuntimeOptions {
   /// to collect stack traces on each op invocation.
   pub maybe_op_stack_trace_callback: Option<OpStackTraceCallback>,
 
-  /// Allow loaded modules to be reloaded with
-  /// [`JsRuntime::reload_es_modules`]. Keeps the import edges of every module
-  /// in memory. Ignored when creating a snapshot. (Ende only.)
+  /// Allow loaded modules to be replaced with [`JsRuntime::apply_hot_update`]
+  /// and [`JsRuntime::reload_es_modules`], and give `file:` modules an
+  /// `import.meta.hot`. Keeps the import edges of every module in memory.
+  /// Ignored when creating a snapshot. (Ende only.)
   pub hmr: bool,
 }
 
@@ -1441,7 +1443,6 @@ impl JsRuntime {
       .borrow_mut() = eval_context_set_code_cache_cb;
   }
 
-  #[cfg(test)]
   #[inline]
   pub(crate) fn module_map(&self) -> Rc<ModuleMap> {
     self.inner.main_realm.0.module_map()
@@ -3063,6 +3064,10 @@ impl JsRuntimeState {
   }
 }
 
+/// The namespaces of the reloaded roots, once they have run.
+type ReloadEvaluation =
+  LocalBoxFuture<'static, Result<Vec<v8::Global<v8::Object>>, CoreError>>;
+
 // Related to module loading
 impl JsRuntime {
   #[cfg(test)]
@@ -3351,6 +3356,16 @@ impl JsRuntime {
     LocalBoxFuture<'static, Result<Vec<v8::Global<v8::Object>>, CoreError>>,
     CoreError,
   > {
+    let prepared = self.prepare_reload(specifiers, roots).await?;
+    self.evaluate_reload(prepared)
+  }
+
+  /// The part of [`Self::reload_es_modules`] that runs none of the new code.
+  pub(crate) async fn prepare_reload(
+    &mut self,
+    specifiers: &[ModuleSpecifier],
+    roots: &[ModuleSpecifier],
+  ) -> Result<PreparedReload, CoreError> {
     let realm = JsRealm::clone(&self.inner.main_realm);
     let module_map_rc = realm.0.module_map();
 
@@ -3389,6 +3404,18 @@ impl JsRuntime {
         .into_box()
       })?;
     }
+    Ok(PreparedReload { reload, root_ids })
+  }
+
+  /// The part of [`Self::reload_es_modules`] that runs the new code.
+  pub(crate) fn evaluate_reload(
+    &mut self,
+    PreparedReload { reload, root_ids }: PreparedReload,
+  ) -> Result<ReloadEvaluation, CoreError> {
+    let realm = JsRealm::clone(&self.inner.main_realm);
+    let module_map_rc = realm.0.module_map();
+    jsrealm::context_scope!(scope, &realm, self.v8_isolate());
+    reload.evaluating();
     let mut namespaces = Vec::with_capacity(root_ids.len());
     let mut evaluations = Vec::with_capacity(root_ids.len());
     for id in root_ids {

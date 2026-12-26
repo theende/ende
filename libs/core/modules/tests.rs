@@ -3667,9 +3667,9 @@ fn script_lookups_index_each_module_once() {
 
 /// Serves modules from memory. Editing `sources` is like editing a file.
 #[derive(Default)]
-struct ReloadLoader {
+pub(super) struct ReloadLoader {
   sources: RefCell<HashMap<String, String>>,
-  redirects: RefCell<HashMap<String, String>>,
+  pub(super) redirects: RefCell<HashMap<String, String>>,
   wasm: RefCell<HashMap<String, Vec<u8>>>,
   loads: RefCell<Vec<String>>,
 }
@@ -3737,21 +3737,21 @@ impl ModuleLoader for ReloadLoader {
   }
 }
 
-struct ReloadTest {
-  runtime: JsRuntime,
-  loader: Rc<ReloadLoader>,
+pub(super) struct ReloadTest {
+  pub(super) runtime: JsRuntime,
+  pub(super) loader: Rc<ReloadLoader>,
 }
 
-fn file_url(name: &str) -> ModuleSpecifier {
+pub(super) fn file_url(name: &str) -> ModuleSpecifier {
   resolve_import(name, "file:///").unwrap()
 }
 
 impl ReloadTest {
-  fn new(sources: &[(&str, &str)]) -> Self {
+  pub(super) fn new(sources: &[(&str, &str)]) -> Self {
     Self::with_options(sources, true)
   }
 
-  fn with_options(sources: &[(&str, &str)], hmr: bool) -> Self {
+  pub(super) fn with_options(sources: &[(&str, &str)], hmr: bool) -> Self {
     let loader = Rc::new(ReloadLoader::default());
     let mut runtime = JsRuntime::new(RuntimeOptions {
       module_loader: Some(loader.clone()),
@@ -3769,7 +3769,7 @@ impl ReloadTest {
   }
 
   /// Sets the source of a module.
-  fn edit(&self, name: &str, code: &str) {
+  pub(super) fn edit(&self, name: &str, code: &str) {
     self
       .loader
       .sources
@@ -3778,7 +3778,7 @@ impl ReloadTest {
   }
 
   /// Loads and evaluates `main.js`.
-  async fn run_main(&mut self) {
+  pub(super) async fn run_main(&mut self) {
     let id = self
       .runtime
       .load_main_es_module(&file_url("./main.js"))
@@ -3814,7 +3814,7 @@ impl ReloadTest {
   }
 
   /// Evaluates an expression, awaiting promises, to a string.
-  async fn eval(&mut self, code: &str) -> String {
+  pub(super) async fn eval(&mut self, code: &str) -> String {
     let value = self
       .runtime
       .execute_script(
@@ -3833,7 +3833,7 @@ impl ReloadTest {
   }
 
   /// The modules that ran since the last call, in order.
-  async fn take_log(&mut self) -> String {
+  pub(super) async fn take_log(&mut self) -> String {
     self.eval("log.splice(0).join(' ')").await
   }
 
@@ -3850,7 +3850,7 @@ impl ReloadTest {
     value.to_rust_string_lossy(scope)
   }
 
-  fn importers(&self, name: &str) -> Vec<String> {
+  pub(super) fn importers(&self, name: &str) -> Vec<String> {
     self
       .runtime
       .direct_importers(&file_url(name))

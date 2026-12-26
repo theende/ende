@@ -1,0 +1,28 @@
+TS2532 [ERROR]: Object is possibly 'undefined'.
+import.meta.hot.accept();
+~~~~~~~~~~~~~~~
+    at file:///[WILDLINE]/errors.ts:1:1
+
+TS2345 [ERROR]: Argument of type 'number' is not assignable to parameter of type '(mod: HotModule | undefined) => void'.
+import.meta.hot?.accept(1);
+                        ^
+    at file:///[WILDLINE]/errors.ts:2:25
+
+TS18048 [ERROR]: 'mod' is possibly 'undefined'.
+import.meta.hot?.accept((mod) => mod.count);
+                                 ~~~
+    at file:///[WILDLINE]/errors.ts:3:34
+
+TS2339 [ERROR]: Property 'updates' does not exist on type '{ type: "prune"; paths: string[]; }'.
+import.meta.hot?.on("vite:beforePrune", (event) => event.updates);
+                                                         ~~~~~~~
+    at file:///[WILDLINE]/errors.ts:4:58
+
+TS2540 [ERROR]: Cannot assign to 'data' because it is a read-only property.
+import.meta.hot!.data = {};
+                 ~~~~
+    at file:///[WILDLINE]/errors.ts:5:18
+
+Found 5 errors.
+
+error: Type checking failed.

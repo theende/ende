@@ -61,6 +61,12 @@ impl ModuleMap {
       &HashMap::new(),
     );
 
+    if self.hmr_enabled
+      && let Ok(module_specifier) = &resolve_response
+    {
+      self.record_dynamic_import(scope, &referrer, module_specifier);
+    }
+
     // Fast path: if the module is already loaded, resolve the import
     // immediately without async work.
     if phase == ModuleImportPhase::Evaluation

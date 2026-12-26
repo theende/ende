@@ -13,6 +13,7 @@ use crate::error::CoreErrorKind;
 use crate::error::JsError;
 use crate::modules::ModuleConcreteError;
 use crate::modules::ModuleId;
+use crate::modules::ReloadRefusal;
 use crate::modules::RequestedModuleType;
 use crate::runtime::JsRealm;
 
@@ -42,6 +43,15 @@ impl ModuleReload {
     self.module_map.source_mapper.borrow_mut().clear_caches();
   }
 
+  /// To be called before the new modules run.
+  pub(crate) fn evaluating(&self) {
+    self
+      .module_map
+      .get_data()
+      .borrow_mut()
+      .set_evaluating_reload();
+  }
+
   /// Keep the new modules.
   pub(crate) fn commit(self) {
     self.module_map.get_data().borrow_mut().finish_reload();
@@ -65,6 +75,12 @@ impl Drop for ModuleReload {
     }
     source_mapper.clear_caches();
   }
+}
+
+/// New modules that are loaded and linked, but haven't run.
+pub(crate) struct PreparedReload {
+  pub(crate) reload: ModuleReload,
+  pub(crate) root_ids: Vec<ModuleId>,
 }
 
 impl ModuleMap {
@@ -95,10 +111,15 @@ impl ModuleMap {
     scope: &mut v8::PinScope,
     specifiers: &[ModuleSpecifier],
   ) -> Result<ModuleReload, CoreError> {
-    let refuse = |reason: String| {
-      CoreErrorKind::Module(ModuleConcreteError::ReloadRefused(reason))
-        .into_box()
+    let refusal = |reason: String, is_temporary: bool| {
+      CoreErrorKind::Module(ModuleConcreteError::ReloadRefused(ReloadRefusal {
+        reason,
+        is_temporary,
+      }))
+      .into_box()
     };
+    let refuse = |reason: String| refusal(reason, false);
+    let refuse_for_now = |reason: String| refusal(reason, true);
     if !self.hmr_enabled {
       return Err(refuse("hot module replacement is not enabled".into()));
     }
@@ -109,17 +130,17 @@ impl ModuleMap {
       return Err(refuse(format!("{name} is part of the runtime")));
     }
     if self.get_data().borrow().is_reloading() {
-      return Err(refuse("another reload hasn't finished".into()));
+      return Err(refuse_for_now("another reload hasn't finished".into()));
     }
     // An import that is still loading may have found modules that are about to
     // be evicted, and links to them by name later.
     if self.has_pending_dynamic_imports() {
-      return Err(refuse("a dynamic import is still loading".into()));
+      return Err(refuse_for_now("a dynamic import is still loading".into()));
     }
     let ids = self.get_data().borrow().live_module_ids(&names);
     for id in ids {
       if self.is_evaluation_pending(scope, id) {
-        return Err(refuse(format!(
+        return Err(refuse_for_now(format!(
           "{} is still being evaluated",
           self.get_name_by_id(id).unwrap()
         )));

@@ -1,0 +1,6 @@
+// Copyright 2026 the Ende authors. MIT license.
+// Without hot module replacement there is no `import.meta.hot`. (Ende only.)
+{
+  "args": "run main.ts",
+  "output": "main.out"
+}
