@@ -273,6 +273,9 @@ pub struct WorkerOptions {
   pub stdio: Stdio,
   pub enable_raw_imports: bool,
   pub enable_stack_trace_arg_in_ops: bool,
+  /// See [`RuntimeOptions::hmr`]. Can't be used with `unconfigured_runtime`.
+  /// (Ende only.)
+  pub hmr: bool,
 
   pub unconfigured_runtime: Option<UnconfiguredRuntime>,
 }
@@ -301,6 +304,7 @@ impl Default for WorkerOptions {
       stdio: Default::default(),
       enable_raw_imports: false,
       enable_stack_trace_arg_in_ops: false,
+      hmr: false,
       unconfigured_runtime: None,
     }
   }
@@ -476,6 +480,7 @@ impl MainWorker {
         extensions,
         op_metrics_factory_fn,
         enable_stack_trace_arg_in_ops: options.enable_stack_trace_arg_in_ops,
+        hmr: options.hmr,
       })
     };
 
@@ -1033,6 +1038,7 @@ struct CommonRuntimeOptions {
   extensions: Vec<Extension>,
   op_metrics_factory_fn: Option<OpMetricsFactoryFn>,
   enable_stack_trace_arg_in_ops: bool,
+  hmr: bool,
 }
 
 struct EnableRawImports(Arc<AtomicBool>);
@@ -1075,7 +1081,7 @@ fn common_runtime(opts: CommonRuntimeOptions) -> JsRuntime {
       create_custom_module_evaluation_callback(),
     ),
     eval_context_code_cache_cbs: None,
-    hmr: false,
+    hmr: opts.hmr,
   });
 
   js_runtime
@@ -1138,6 +1144,7 @@ impl UnconfiguredRuntime {
       extensions,
       op_metrics_factory_fn: None,
       enable_stack_trace_arg_in_ops: false,
+      hmr: false,
     });
 
     UnconfiguredRuntime {

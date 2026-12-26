@@ -1023,6 +1023,40 @@ async fn errors_in_callbacks_are_reported() {
   assert_eq!(test.take_log().await, "invalidate beforeFullReload");
 }
 
+/// Like `Ende.exit()` under a file watcher.
+#[tokio::test]
+async fn termination_is_not_a_failed_update() {
+  fn terminate(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+  ) {
+    scope.terminate_execution();
+  }
+  for source in [
+    "terminate();",
+    "terminate(); throw new Error('unreachable');",
+  ] {
+    let mut test = HotTest::new(&[
+      ("./main.js", "import './a.js';"),
+      ("./a.js", "import.meta.hot.accept();"),
+    ])
+    .await;
+    {
+      crate::scope!(scope, &mut test.0.runtime);
+      let name = v8::String::new(scope, "terminate").unwrap();
+      let function = v8::Function::new(scope, terminate).unwrap();
+      let global = scope.get_current_context().global(scope);
+      global.set(scope, name.into(), function.into());
+    }
+    test.0.edit("./a.js", source);
+    let result = test.0.runtime.apply_hot_update(&[file_url("./a.js")]).await;
+    test.0.runtime.v8_isolate().cancel_terminate_execution();
+    assert!(result.is_err(), "{source}: {result:?}");
+    test.run("if (errors.length > 0) throw errors[0];");
+  }
+}
+
 /// A disposer that never finishes, when nothing else is going on.
 #[tokio::test]
 async fn callback_that_never_settles() {

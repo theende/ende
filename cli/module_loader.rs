@@ -102,6 +102,11 @@ use crate::util::progress_bar::ProgressBar;
 use crate::util::text_encoding::code_without_source_map;
 use crate::util::text_encoding::source_map_from_code;
 
+mod hot;
+
+pub use hot::HotGraph;
+pub use hot::HotGraphUpdate;
+
 pub type CliEmitter = ende_resolver::emit::Emitter<CliSys>;
 pub type CliEndeResolverModuleLoader =
   ende_resolver::loader::ModuleLoader<CliSys>;
@@ -359,6 +364,8 @@ impl ModuleLoadPreparer {
     specifiers: Vec<ModuleSpecifier>,
     is_dynamic: bool,
     permissions: PermissionsContainer,
+    // (Ende only.) As in `PrepareModuleLoadOptions`, with the entry points.
+    project_folder: Option<(ProjectFolder, Vec<ModuleSpecifier>)>,
   ) -> Result<(), PrepareModuleLoadError> {
     log::debug!(
       "Reloading modified files: {}",
@@ -370,9 +377,12 @@ impl ModuleLoadPreparer {
     );
     let _pb_clear_guard = self.progress_bar.deferred_keep_initialize_alive();
 
-    let loader = self
+    let mut loader = self
       .module_graph_builder
       .create_graph_loader_with_permissions(permissions, None);
+    if let Some((project_folder, entry_points)) = project_folder {
+      loader.set_project_folder(project_folder, entry_points);
+    }
     self
       .module_graph_builder
       .build_graph(
@@ -433,6 +443,9 @@ struct SharedCliModuleLoaderState {
   /// Where the app's imports need no read access (see
   /// `CliOptions::project_folder`).
   project_folder: ProjectFolder,
+  /// (Ende only.) With hot module replacement, the files that are in use other
+  /// than as a module of the main thread: in workers, or as data.
+  used_elsewhere: Option<Mutex<FxHashSet<ModuleSpecifier>>>,
 }
 
 struct InFlightModuleLoadsTracker {
@@ -520,8 +533,14 @@ impl CliModuleLoaderFactory {
         extensions,
         sandboxes,
         pin_checks,
+        used_elsewhere: options.has_hmr().then(Default::default),
       }),
     }
+  }
+
+  /// (Ende only.) For hot module replacement in the main thread.
+  pub fn hot_graph(&self) -> HotGraph {
+    HotGraph::new(self.shared.clone())
   }
 
   #[allow(clippy::too_many_arguments, reason = "construction")]
@@ -1120,6 +1139,7 @@ impl<TGraphContainer: ModuleGraphContainer>
         specifiers_to_reload,
         /* is dynamic */ true,
         permissions.clone(),
+        None,
       )
       .await?;
     graph_permit.commit();
@@ -1868,6 +1888,13 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
     }
 
     self.0.loaded_files.borrow_mut().insert(specifier.clone());
+    if let Some(used_elsewhere) = &inner.shared.used_elsewhere
+      && specifier.scheme() == "file"
+      && (inner.is_worker
+        || options.requested_module_type != RequestedModuleType::None)
+    {
+      used_elsewhere.lock().insert(specifier.clone());
+    }
 
     let specifier = specifier.clone();
     let maybe_referrer = maybe_referrer.cloned();

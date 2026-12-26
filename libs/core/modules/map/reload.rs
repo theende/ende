@@ -207,6 +207,13 @@ impl ModuleMap {
     let Some(value) = value else {
       return Err(CoreErrorKind::ExecutionTerminated.into_box());
     };
+    // A termination that was requested only takes effect when more code runs.
+    // Until then, it looks as if the module had thrown an error.
+    let source = v8::String::empty(scope);
+    let script = v8::Script::compile(scope, source, None);
+    if script.and_then(|script| script.run(scope)).is_none() {
+      return Err(CoreErrorKind::ExecutionTerminated.into_box());
+    }
     let promise = v8::Local::<v8::Promise>::try_from(value)
       .expect("Expected to get promise as module evaluation result");
     if promise.state() == v8::PromiseState::Rejected {

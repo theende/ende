@@ -21,8 +21,10 @@ Options:
                             watched by default.
                             Additional paths might be watched by passing them as
                             arguments to this flag.
-      --hmr[=VALUE...]    Watch for file changes and hot-replace modules. The
-                          process restarts if hot replacement fails.
+      --hmr[=VALUE...]    Watch for file changes and replace changed modules in
+                          the running process, if the program accepts that with
+                          import.meta.hot, as in Vite. Otherwise the process
+                          restarts.
                             Local files from entry point module graph are
                             watched by default.
                             Additional paths might be watched by passing them as

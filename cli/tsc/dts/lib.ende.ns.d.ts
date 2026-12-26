@@ -155,8 +155,9 @@ declare namespace Ende {
     /** Lets a module that is replaced while the program runs say what to do
      * about it, like in Vite. (Ende only.)
      *
-     * It is `undefined` unless hot module replacement is enabled, and in
-     * modules that aren't local files, so check it first:
+     * It is `undefined` unless the program runs with `ende watch` or
+     * `--watch-hmr`, in workers, and in modules that aren't local files, so
+     * check it first:
      *
      * ```ts
      * export let count: number = import.meta.hot?.data.count ?? 0;

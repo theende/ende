@@ -367,6 +367,9 @@ pub struct LibMainWorkerOptions {
   /// it.
   pub sandbox_worker_provider:
     Option<Arc<dyn ende_runtime::ops::worker_host::SandboxWorkerProvider>>,
+  /// Whether main workers support hot module replacement. Web Workers never
+  /// do. (Ende only.)
+  pub hmr: bool,
 }
 
 #[derive(Default, Clone)]
@@ -753,6 +756,13 @@ impl<TSys: EndeLibSys> LibMainWorkerFactory<TSys> {
     };
 
     let maybe_initial_cwd = shared.options.maybe_initial_cwd.clone();
+    // The threads of `ende serve --parallel` would no longer run the same code.
+    let hmr = shared.options.hmr
+      && matches!(
+        mode,
+        WorkerExecutionMode::Run
+          | WorkerExecutionMode::ServeMain { worker_count: 0 }
+      );
 
     let options = WorkerOptions {
       bootstrap: BootstrapOptions {
@@ -803,6 +813,7 @@ impl<TSys: EndeLibSys> LibMainWorkerFactory<TSys> {
       skip_op_registration: shared.options.skip_op_registration,
       enable_raw_imports: shared.options.enable_raw_imports,
       enable_stack_trace_arg_in_ops: has_trace_permissions_enabled(&shared.sys),
+      hmr,
       unconfigured_runtime,
     };
 
@@ -829,6 +840,7 @@ impl<TSys: EndeLibSys> LibMainWorkerFactory<TSys> {
       main_module,
       preload_modules,
       worker,
+      hmr,
     })
   }
 }
@@ -864,6 +876,7 @@ pub struct LibMainWorker {
   main_module: Url,
   preload_modules: Vec<Url>,
   worker: MainWorker,
+  hmr: bool,
 }
 
 impl LibMainWorker {
@@ -873,6 +886,11 @@ impl LibMainWorker {
 
   pub fn main_module(&self) -> &Url {
     &self.main_module
+  }
+
+  /// Whether modules can be replaced while this worker runs. (Ende only.)
+  pub fn has_hmr(&self) -> bool {
+    self.hmr
   }
 
   pub fn js_runtime(&mut self) -> &mut JsRuntime {
