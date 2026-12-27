@@ -563,6 +563,22 @@ pub struct StandaloneModules {
 }
 
 impl StandaloneModules {
+  /// Only local modules.
+  #[cfg(test)]
+  pub(crate) fn from_vfs(vfs: Arc<FileBackedVfs>) -> Self {
+    Self {
+      modules: RemoteModulesStore::new(
+        SpecifierStore {
+          data: Default::default(),
+          reverse: Default::default(),
+        },
+        SpecifierDataStore::with_capacity(0),
+        SpecifierDataStore::with_capacity(0),
+      ),
+      vfs,
+    }
+  }
+
   pub fn resolve_specifier<'a>(
     &'a self,
     specifier: &'a Url,
@@ -730,39 +746,35 @@ fn runtime_transpile_options(
     let Ok(path) = deno_path_util::url_to_file_path(specifier) else {
       return fallback;
     };
-    let Some(mut dir) = path.parent().map(|p| p.to_path_buf()) else {
+    let Some(json) = nearest_config(&path) else {
       return fallback;
     };
-    let cfg_path = 'outer: loop {
-      for name in ende_config::ende_json::CONFIG_FILE_NAMES {
-        let candidate = dir.join(name);
-        if candidate.exists() {
-          break 'outer Some(candidate);
-        }
-      }
-      if !dir.pop() {
-        break 'outer None;
-      }
-    };
-    let Some(cfg_path) = cfg_path else {
-      return fallback;
-    };
-    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
-      return fallback;
-    };
-    let Some(json) =
-      jsonc_parser::parse_to_serde_value(&text, &Default::default())
-        .ok()
-        .flatten()
-    else {
-      return fallback;
-    };
-    let json: &serde_json::Value = &json;
     transpile_options_from_compiler_options(
       json.get("compilerOptions"),
       &fallback,
     )
   })
+}
+
+/// The content of the `ende.json` or `ende.jsonc` that is nearest to the file at
+/// `path`, in its directory or above. `None` if there is none or it's invalid.
+pub(crate) fn nearest_config(path: &Path) -> Option<serde_json::Value> {
+  let mut dir = path.parent()?.to_path_buf();
+  let config_path = 'outer: loop {
+    for name in ende_config::ende_json::CONFIG_FILE_NAMES {
+      let candidate = dir.join(name);
+      if candidate.exists() {
+        break 'outer candidate;
+      }
+    }
+    if !dir.pop() {
+      return None;
+    }
+  };
+  let text = std::fs::read_to_string(config_path).ok()?;
+  jsonc_parser::parse_to_serde_value(&text, &Default::default())
+    .ok()
+    .flatten()
 }
 
 /// Lower the relevant subset of `compilerOptions` (the same one

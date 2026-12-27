@@ -17,7 +17,6 @@ use ende_core::ModuleSpecifier;
 use ende_core::error::CoreError;
 use ende_core::error::CoreErrorKind;
 use ende_core::futures::FutureExt;
-use ende_core::serde_json;
 use ende_lib::worker::LibMainWorker;
 use ende_runtime::ende_os::WatcherExited;
 use ende_runtime::ende_permissions::PermissionsContainer;
@@ -232,7 +231,7 @@ impl HmrRunner {
           }
         }
         for module in modules {
-          dispatch_hmr_event(worker, &module)?;
+          worker.dispatch_hmr_event(&module)?;
           self
             .watcher
             .print(format!("Replaced changed module {module}"));
@@ -343,20 +342,6 @@ async fn run_event_loop_until<T>(
     result = worker.run_event_loop(false) => result?,
   }
   Ok(future.await)
-}
-
-fn dispatch_hmr_event(
-  worker: &mut LibMainWorker,
-  module: &ModuleSpecifier,
-) -> Result<(), CoreError> {
-  let path = serde_json::Value::from(module.as_str());
-  worker.js_runtime().execute_script(
-    "[ende:hmr]",
-    format!(
-      "dispatchEvent(new CustomEvent(\"hmr\", {{ detail: {{ path: {path} }} }}));"
-    ),
-  )?;
-  Ok(())
 }
 
 /// The changes that the watcher reported and that aren't dealt with yet.

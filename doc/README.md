@@ -22,6 +22,9 @@ live, the kind of background that saves a lot of exploration time up front.
 - [`desktop-architecture.md`](./desktop-architecture.md) — how `ende desktop`
   wires a native window to an Ende runtime: the load model, the ABI handshake,
   the two transports, and the lifecycle edges.
+- [`hot-module-replacement.md`](./hot-module-replacement.md) — how to use
+  `import.meta.hot` with `ende watch`, `--watch-hmr` and `ende desktop --hmr`:
+  an example, the API, when a restart happens, and how it differs from Vite.
 - [`package-management.md`](./package-management.md) — how `ende add` /
   `ende install <pkg>` add dependencies: the two flag parsers, the config
   writer, the shared install path, and the `--dev` / `--save-optional` /

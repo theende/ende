@@ -277,24 +277,16 @@ impl<TSys: EmitterSys> Emitter<TSys> {
       .compiler_options_resolver
       .for_specifier(specifier)
       .transpile_options()?;
-    let mut emit_options = transpile_and_emit_options.emit.clone();
-    emit_options.inline_sources = false;
-    emit_options.source_map = SourceMapOption::Separate;
-    // strip off the path to have more deterministic builds as we don't care
-    // about the source name because we manually provide the source map to v8
-    emit_options.source_map_base = Some(deno_path_util::url_parent(specifier));
     let parsed_source = self.parsed_source_cache.remove_or_parse_module(
       specifier,
       media_type,
       source.clone(),
     )?;
-    let source = transpile(
+    Ok(transpile_for_ende_compile(
       parsed_source,
       module_kind,
-      &transpile_and_emit_options.transpile,
-      &emit_options,
-    )?;
-    Ok((source.text, source.source_map.unwrap()))
+      transpile_and_emit_options,
+    )?)
   }
 
   /// A hashing function that takes the source code and uses the global emit
@@ -432,6 +424,34 @@ impl<TSys: EmitterSys> EmitParsedSourceHelper<'_, TSys> {
       transpiled_source.as_bytes(),
     );
   }
+}
+
+/// The code of a module as `ende compile` embeds it, and its source map.
+/// `ende desktop --hmr` calls this in the running app too, where the output has
+/// to be the same.
+#[allow(
+  clippy::result_large_err,
+  reason = "EmitParsedSourceHelperError is intentionally large"
+)]
+pub fn transpile_for_ende_compile(
+  parsed_source: ParsedSource,
+  module_kind: deno_ast::ModuleKind,
+  options: &TranspileAndEmitOptions,
+) -> Result<(String, String), EmitParsedSourceHelperError> {
+  let mut emit_options = options.emit.clone();
+  emit_options.inline_sources = false;
+  emit_options.source_map = SourceMapOption::Separate;
+  // strip off the path to have more deterministic builds as we don't care
+  // about the source name because we manually provide the source map to v8
+  emit_options.source_map_base =
+    Some(deno_path_util::url_parent(parsed_source.specifier()));
+  let source = transpile(
+    parsed_source,
+    module_kind,
+    &options.transpile,
+    &emit_options,
+  )?;
+  Ok((source.text, source.source_map.unwrap()))
 }
 
 #[allow(

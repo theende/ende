@@ -48,7 +48,7 @@ ende_config = { workspace = true, features = ["sync", "workspace"] }
 ende_core.workspace = true
 ende_env.workspace = true
 ende_lib.workspace = true
-ende_resolver = { workspace = true, features = ["sync"] }
+ende_resolver = { workspace = true, features = ["deno_ast", "sync"] }
 ende_runtime.workspace = true
 ende_snapshots.workspace = true
 import_map.workspace = true
