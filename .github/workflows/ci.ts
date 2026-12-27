@@ -1366,6 +1366,7 @@ const lintJob = job("lint", {
 // exercise there. Add a crate here when it gains a Windows-only test.
 const windowsTestLibCrates = [
   "ende", // job_object, path, transpile, net flags (+ desktop's Windows code)
+  "endert", // hot updates of desktop apps: paths and file watching
   "endert_desktop", // WebView2 user data folder, dev-run console attach
   "ende_os", // env vars kept from child processes (case-insensitive keys)
   "ende_fs", // Windows file ops, and their race tests (verified.rs)
