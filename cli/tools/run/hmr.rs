@@ -224,7 +224,7 @@ impl HmrRunner {
           // At least one module runs again unless the new code failed, which
           // the program has reported.
           if modules.is_empty() {
-            self.undo(update);
+            self.undo(worker, update);
           } else {
             self.unapplied.clear();
             self.awaited.clear();
@@ -240,7 +240,7 @@ impl HmrRunner {
       }
       HotUpdate::Retry { reason } => {
         if let Some(update) = graph_update {
-          self.undo(update);
+          self.undo(worker, update);
         }
         let count = self.retry.as_ref().map_or(0, |retry| retry.count) + 1;
         if count > MAX_RETRIES {
@@ -253,9 +253,12 @@ impl HmrRunner {
     }
   }
 
-  fn undo(&mut self, update: HotGraphUpdate) {
+  fn undo(&mut self, worker: &mut LibMainWorker, update: HotGraphUpdate) {
     self.awaited = update.added();
     self.graph.undo(update);
+    // The program may have made stack traces since the update failed.
+    let source_mapper = worker.js_runtime().source_mapper();
+    source_mapper.borrow_mut().clear_caches();
   }
 
   /// The modules to update for the paths in `changes`, or why the program needs

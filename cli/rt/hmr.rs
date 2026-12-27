@@ -637,9 +637,12 @@ impl DesktopHmrRunner {
       },
     };
     // Unless all of it is in use.
+    let source_mapper = worker.js_runtime().source_mapper();
     let undo_update = |runner: &Self| {
       if let (Some(hot), Some(undo)) = (runner.hot(), undo) {
         hot.undo(undo);
+        // The app may have made stack traces since the update failed.
+        source_mapper.borrow_mut().clear_caches();
       }
     };
     match result {
