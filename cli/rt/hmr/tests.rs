@@ -995,6 +995,19 @@ async fn a_removed_file_is_a_restart() {
   assert!(matches!(decision, Decision::Restart(r) if r.contains("removed")));
 }
 
+/// The watcher may name it differently, and it can't be canonicalized any more.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removed_file_is_found_by_another_path() {
+  let mut files = Files::new(&[("a.ts", "a")]).await;
+  let link = files.app.dir.join("../link");
+  std::os::unix::fs::symlink(&files.app.dir, &link).unwrap();
+  std::fs::remove_file(files.app.dir.join("a.ts")).unwrap();
+  let events = vec![HmrEvent::Changed(link.join("a.ts"))];
+  let decision = files.files.take_in(events);
+  assert!(matches!(decision, Decision::Restart(r) if r.contains("removed")));
+}
+
 #[tokio::test]
 async fn a_file_that_is_also_used_otherwise_is_a_restart() {
   let mut files = Files::new(&[("a.ts", "a")]).await;

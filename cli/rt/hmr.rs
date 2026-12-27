@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deno_error::JsErrorBox;
+use deno_path_util::fs::canonicalize_path_maybe_not_exists;
 use ende_core::HotUpdate;
 use ende_core::LocalInspectorSession;
 use ende_core::error::CoreError;
@@ -489,12 +490,11 @@ pub struct DesktopHmrRunner {
   desktop_event_tx: Option<crate::desktop::DesktopEventSender>,
 }
 
-#[allow(
-  clippy::disallowed_methods,
-  reason = "endert has no canonicalize helper; falls back to the original path"
-)]
+/// Without the `\\?\` prefix on Windows, which the paths from URLs don't have.
+/// Of a removed file, the directory is canonicalized.
 fn canonicalize_or_same(path: PathBuf) -> PathBuf {
-  path.canonicalize().unwrap_or(path)
+  let sys = sys_traits::impls::RealSys;
+  canonicalize_path_maybe_not_exists(&sys, &path).unwrap_or(path)
 }
 
 impl DesktopHmrRunner {
