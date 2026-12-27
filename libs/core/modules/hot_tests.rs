@@ -505,6 +505,27 @@ async fn update_is_all_or_nothing() {
   assert_eq!(test.take_log().await, "a 2 b 3");
 }
 
+/// The port is held by an older copy of the module, and no edit can free it.
+#[tokio::test]
+async fn restarts_if_an_address_is_in_use() {
+  const ACCEPT: &str = "import.meta.hot.accept();
+    import.meta.hot.on('vite:error', () => log.push('error'));";
+  let error = "Object.assign(new Error('in use'), { name: 'AddrInUse' })";
+  for failing in ["throw", "await null; throw"] {
+    let mut test =
+      HotTest::new(&[("./main.js", "import './a.js';"), ("./a.js", ACCEPT)])
+        .await;
+    // Other errors are about the new code, so the old code stays.
+    let update = test.save(&[("./a.js", "throw new Error('other');")]).await;
+    assert_eq!(update, updated(&[]));
+    let update = test
+      .save(&[("./a.js", &format!("{failing} {error};"))])
+      .await;
+    assert_restart(update, "address that is still in use");
+    assert_eq!(test.take_log().await, "error error");
+  }
+}
+
 /// The file with the error isn't loaded, because of the error.
 #[tokio::test]
 async fn error_is_fixed_in_a_file_that_is_not_loaded() {

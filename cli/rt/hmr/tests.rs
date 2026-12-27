@@ -260,6 +260,7 @@ impl App {
         seed: None,
         code_cache_key: None,
         permissions: PermissionsOptions {
+          allow_net: allow_all(),
           allow_read: allow_all(),
           allow_write: allow_all(),
           ..Default::default()
@@ -413,6 +414,33 @@ async fn an_error_in_new_code_keeps_the_old_code() {
       })
       .await;
   }
+}
+
+/// The failed copy keeps the port, so it can't be fixed without a restart.
+#[tokio::test]
+async fn restarts_if_failed_code_left_a_server_behind() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  drop(listener);
+  let server = format!(
+    "const server = Ende.serve(
+       {{ port: {port}, hostname: '127.0.0.1', onListen: () => log('listening') }},
+       () => new Response(),
+     );
+     import.meta.hot!.accept();
+     import.meta.hot!.dispose(() => server.shutdown());"
+  );
+  let app = App::new(&[("main.ts", MAIN), ("counter.ts", &server)]).await;
+  app
+    .test(async {
+      app.wait_for("ready").await;
+      let broken = format!("{server} throw new Error('oh no');");
+      app.save(&[("counter.ts", &broken)]);
+      app.wait_for("Failed to reload").await;
+      app.save(&[("counter.ts", &format!("{server} log('fixed');"))]);
+      app.wait_for_restart().await;
+    })
+    .await;
 }
 
 /// The build would only fail with the same error.
