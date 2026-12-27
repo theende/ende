@@ -417,13 +417,16 @@ const TRACE_MAIN: &str = r#"
   import { fail } from "./a.ts";
   let current = fail;
   import.meta.hot.accept("./a.ts", (m) => { if (m) current = m.fail; });
-  setInterval(() => {
+  const trace = () => {
     try {
       current();
     } catch (error) {
       log("at", error.stack.match(/a\.ts:\d+/)[0]);
     }
-  }, 20);
+  };
+  setInterval(trace, 20);
+  // The old code isn't back yet. What this looks up must not be remembered.
+  import.meta.hot.on("vite:error", trace);
 "#;
 
 /// Emitted without the interface, so `fail` moves up.
@@ -445,8 +448,7 @@ async fn stack_traces_have_the_positions_of_the_code_that_runs() {
     app.wait_for("at a.ts:8").await;
     app.save(&[("a.ts", "fnction foo() {}")]);
     app.wait_for("console.error: Failed to reload").await;
-    let log = app.wait_for("at a.ts").await;
-    assert!(log.contains("at a.ts:8"), "{log}");
+    app.wait_for("at a.ts:8").await;
   };
   app.test("main.js", &[], test).await;
 }

@@ -749,6 +749,37 @@ async fn stack_traces_have_the_positions_of_the_code_that_runs() {
     .await;
 }
 
+#[tokio::test]
+async fn stack_traces_are_right_again_after_a_failed_update() {
+  let main = r#"
+    import { fail } from "./a.ts";
+    const trace = () => {
+      try {
+        fail();
+      } catch (error) {
+        log("at", (error as Error).stack!.match(/a\.ts:\d+/)![0]);
+      }
+    };
+    setInterval(trace, 20);
+    import.meta.hot!.accept("./a.ts", () => {});
+    // The old code isn't back yet. What this looks up must not be remembered.
+    import.meta.hot!.on("vite:error", trace);
+  "#;
+  // Transpiling removes the interface and its lines.
+  let module = "interface A {\n  a: string;\n}\nexport function fail() {
+    throw new Error();\n}";
+  let app = App::new(&[("main.ts", main), ("a.ts", module)]).await;
+  app
+    .test(async {
+      app.wait_for("ready").await;
+      app.wait_for("at a.ts:5").await;
+      app.save(&[("a.ts", "const = ;")]);
+      app.wait_for("Failed to reload").await;
+      app.wait_for("at a.ts:5").await;
+    })
+    .await;
+}
+
 const JSX: &str = "
   const h = (...args) => args.join();
   const view: string = <p class=\"VERSION\">text</p>;
@@ -961,6 +992,19 @@ async fn a_removed_file_is_a_restart() {
   let path = files.app.dir.join("a.ts");
   std::fs::remove_file(&path).unwrap();
   let decision = files.files.take_in(vec![HmrEvent::Changed(path)]);
+  assert!(matches!(decision, Decision::Restart(r) if r.contains("removed")));
+}
+
+/// The watcher may name it differently, and it can't be canonicalized any more.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removed_file_is_found_by_another_path() {
+  let mut files = Files::new(&[("a.ts", "a")]).await;
+  let link = files.app.dir.join("../link");
+  std::os::unix::fs::symlink(&files.app.dir, &link).unwrap();
+  std::fs::remove_file(files.app.dir.join("a.ts")).unwrap();
+  let events = vec![HmrEvent::Changed(link.join("a.ts"))];
+  let decision = files.files.take_in(events);
   assert!(matches!(decision, Decision::Restart(r) if r.contains("removed")));
 }
 

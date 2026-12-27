@@ -175,8 +175,9 @@ impl SourceMapper {
   }
 
   /// Forgets decoded source maps and source lines. They are cached by file
-  /// name, and a map can name any file as its source. (Ende only.)
-  pub(crate) fn clear_caches(&mut self) {
+  /// name, and a map can name any file as its source. To be called when the
+  /// module loader goes back to other code. (Ende only.)
+  pub fn clear_caches(&mut self) {
     self.maps.clear();
     self.source_lines.clear();
   }
