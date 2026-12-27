@@ -1749,6 +1749,21 @@ impl JsxImportSourceConfigResolver {
   }
 }
 
+/// How modules are transpiled that these `compilerOptions` of an ende.json
+/// apply to, without the options that a workspace or flags add. (Ende only.)
+#[cfg(feature = "deno_ast")]
+pub fn transpile_options_from_ende_json(
+  compiler_options: serde_json::Map<String, serde_json::Value>,
+) -> Result<TranspileAndEmitOptions, serde_json::Error> {
+  let mut result = get_base_compiler_options_for_emit(
+    CompilerOptionsType::Emit,
+    CompilerOptionsSourceKind::EndeJson,
+  );
+  result
+    .merge_object_mut(parse_compiler_options(compiler_options, None).options);
+  compiler_options_to_transpile_and_emit_options(result, &Default::default())
+}
+
 #[cfg(feature = "deno_ast")]
 fn compiler_options_to_transpile_and_emit_options(
   config: ende_config::ende_json::CompilerOptions,

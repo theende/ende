@@ -21,6 +21,7 @@ mod code_cache;
 pub mod desktop;
 pub mod file_system;
 pub mod hmr;
+mod hot;
 pub mod run;
 
 pub fn unstable_exit_cb(feature: &str, api_name: &str) {

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::time::Instant;
 
+use ende_core::serde_json;
 use ende_core::url::Url;
 use ende_runtime::WorkerExecutionMode;
 use tokio::io::AsyncReadExt;

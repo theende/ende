@@ -63,6 +63,7 @@ use ende_runtime::ende_web::BlobStore;
 use ende_runtime::permissions::RuntimePermissionDescriptorParser;
 use sys_traits::EnvCurrentDir;
 
+use crate::binary::EndeCompileModuleData;
 use crate::binary::EndeCompileModuleSource;
 use crate::binary::StandaloneData;
 use crate::binary::StandaloneModules;
@@ -70,16 +71,42 @@ use crate::binary::transpile_runtime_module;
 use crate::code_cache::EndeCompileCodeCache;
 use crate::file_system::EndeRtSys;
 use crate::file_system::FileBackedVfs;
+use crate::hmr::HmrEvent;
+use crate::hmr::LoadedFile;
+use crate::hmr::hash_source;
+use crate::hot::HotModule;
+use crate::hot::HotModules;
+use crate::hot::is_code;
 
-struct SharedModuleLoaderState {
+pub(crate) struct SharedModuleLoaderState {
   blob_store: Arc<BlobStore>,
   code_cache: Option<Arc<EndeCompileCodeCache>>,
-  modules: Arc<StandaloneModules>,
-  vfs: Arc<FileBackedVfs>,
+  pub(crate) modules: Arc<StandaloneModules>,
+  pub(crate) vfs: Arc<FileBackedVfs>,
   workspace_resolver: WorkspaceResolver<EndeRtSys>,
+  /// Only in a dev run with `--hmr`. (Ende only.)
+  pub(crate) hot: Option<HotModules>,
 }
 
 impl SharedModuleLoaderState {
+  #[cfg(test)]
+  pub(crate) fn for_testing(vfs: Arc<FileBackedVfs>, hot: HotModules) -> Self {
+    Self {
+      blob_store: Default::default(),
+      code_cache: None,
+      modules: Arc::new(StandaloneModules::from_vfs(vfs.clone())),
+      workspace_resolver: WorkspaceResolver::new_raw(
+        None,
+        vec![],
+        SloppyImportsOptions::Unspecified,
+        Default::default(),
+        EndeRtSys::new(vfs.clone()),
+      ),
+      vfs,
+      hot: Some(hot),
+    }
+  }
+
   fn get_code_cache(
     &self,
     specifier: &Url,
@@ -104,6 +131,47 @@ impl SharedModuleLoaderState {
       hash,
       data: data.map(Cow::Owned),
     })
+  }
+
+  pub(crate) fn resolve(
+    &self,
+    raw_specifier: &str,
+    referrer: &Url,
+  ) -> Result<Url, ModuleLoaderError> {
+    let mapped_resolution = self.workspace_resolver.resolve(
+      raw_specifier,
+      referrer,
+      ende_resolver::workspace::ResolutionKind::Execution,
+    );
+
+    match mapped_resolution {
+      Ok(MappedResolution::WorkspaceJsrPackage { specifier, .. }) => {
+        Ok(specifier)
+      }
+      Ok(MappedResolution::Normal { specifier, .. }) => {
+        ende_resolver::check_specifier_supported(&specifier)
+          .map_err(JsErrorBox::from_err)?;
+
+        if specifier.scheme() == "jsr"
+          && let Some(specifier) = self
+            .modules
+            .resolve_specifier(&specifier)
+            .map_err(JsErrorBox::from_err)?
+        {
+          return Ok(specifier.clone());
+        }
+
+        Ok(specifier)
+      }
+      Err(_) if ende_resolver::is_node_builtin_module_name(raw_specifier) => {
+        Err(JsErrorBox::from_err(
+          ende_resolver::UnsupportedSpecifierError::NodeBuiltin(
+            raw_specifier.to_string(),
+          ),
+        ))
+      }
+      Err(err) => Err(JsErrorBox::from_err(err)),
+    }
   }
 }
 
@@ -271,41 +339,41 @@ impl EmbeddedModuleLoader {
         ))
       })?
     };
-    let mapped_resolution = self.shared.workspace_resolver.resolve(
-      raw_specifier,
-      &referrer,
-      ende_resolver::workspace::ResolutionKind::Execution,
-    );
+    self.shared.resolve(raw_specifier, &referrer)
+  }
 
-    match mapped_resolution {
-      Ok(MappedResolution::WorkspaceJsrPackage { specifier, .. }) => {
-        Ok(specifier)
-      }
-      Ok(MappedResolution::Normal { specifier, .. }) => {
-        ende_resolver::check_specifier_supported(&specifier)
-          .map_err(JsErrorBox::from_err)?;
+  /// The code that `--hmr` replaced an embedded module with. Workers don't get
+  /// it: a change of what they use restarts the app. (Ende only.)
+  fn hot_module(&self, specifier: &Url) -> Option<HotModule> {
+    let hot = self.shared.hot.as_ref().filter(|_| !self.is_worker)?;
+    hot.get(specifier)
+  }
 
-        if specifier.scheme() == "jsr"
-          && let Some(specifier) = self
-            .shared
-            .modules
-            .resolve_specifier(&specifier)
-            .map_err(JsErrorBox::from_err)?
-        {
-          return Ok(specifier.clone());
-        }
-
-        Ok(specifier)
-      }
-      Err(_) if ende_resolver::is_node_builtin_module_name(raw_specifier) => {
-        Err(JsErrorBox::from_err(
-          ende_resolver::UnsupportedSpecifierError::NodeBuiltin(
-            raw_specifier.to_string(),
-          ),
-        ))
-      }
-      Err(err) => Err(JsErrorBox::from_err(err)),
+  /// Tells `--hmr` which local file is in use, and how. (Ende only.)
+  fn record_load(
+    &self,
+    module: &EndeCompileModuleData,
+    requested_type: &RequestedModuleType,
+  ) {
+    let Some(hot) = &self.shared.hot else {
+      return;
+    };
+    if module.specifier.scheme() != "file" {
+      return;
     }
+    let Ok(path) = deno_path_util::url_to_file_path(module.specifier) else {
+      return;
+    };
+    let is_embedded = self.shared.vfs.file_entry(&path).is_ok();
+    let _ = hot.event_tx.send(HmrEvent::Loaded(LoadedFile {
+      specifier: module.specifier.clone(),
+      hash: hash_source(&module.data),
+      is_embedded,
+      is_replaceable: is_embedded
+        && !self.is_worker
+        && *requested_type == RequestedModuleType::None
+        && is_code(module.media_type),
+    }));
   }
 
   /// Load a module using the default embedded/filesystem logic. Used by
@@ -315,6 +383,14 @@ impl EmbeddedModuleLoader {
     original_specifier: &Url,
     options: ModuleLoadOptions,
   ) -> ende_core::ModuleLoadResponse {
+    if options.requested_module_type == RequestedModuleType::None
+      && let Some(module) = self.hot_module(original_specifier)
+    {
+      return ende_core::ModuleLoadResponse::Sync(
+        module.load(original_specifier),
+      );
+    }
+
     let checked = match self.check_host_fs_read_permission(
       original_specifier,
       options.is_dynamic_import,
@@ -343,6 +419,7 @@ impl EmbeddedModuleLoader {
     };
     match read {
       Ok(Some(module)) => {
+        self.record_load(&module, &options.requested_module_type);
         match options.requested_module_type {
           RequestedModuleType::Text | RequestedModuleType::Bytes => {
             let module_source = EndeCompileModuleSource::Bytes(module.data);
@@ -650,6 +727,9 @@ impl ModuleLoader for EmbeddedModuleLoader {
 
   fn get_source_map(&self, file_name: &str) -> Option<Cow<'_, [u8]>> {
     let url = Url::parse(file_name).ok()?;
+    if let Some(module) = self.hot_module(&url) {
+      return module.source_map().map(Cow::Owned);
+    }
     // (Ende only.) A host file has no map here (it isn't transpiled with
     // one): not opened.
     if url.scheme() == "file"
@@ -684,7 +764,10 @@ impl ModuleLoader for EmbeddedModuleLoader {
     line_number: usize,
   ) -> Option<String> {
     let specifier = Url::parse(file_name).ok()?;
-    let data = self.read_for_source_map(&specifier)?;
+    let data = match self.hot_module(&specifier) {
+      Some(module) => Cow::Owned(module.source.as_bytes().to_vec()),
+      None => self.read_for_source_map(&specifier)?,
+    };
 
     let source = String::from_utf8_lossy(&data);
     // Do NOT use .lines(): it skips the terminating empty line.
@@ -829,7 +912,7 @@ pub struct RunOptions {
   pub auto_serve: bool,
   pub serve_port: Option<u16>,
   pub serve_host: Option<String>,
-  /// Restart the app when the code it runs changes on disk (`--hmr`).
+  /// Update or restart the app when the code it runs changes on disk (`--hmr`).
   pub hmr: Option<crate::hmr::HmrOptions>,
   /// Callback to initialize additional OpState (e.g. desktop APIs).
   /// Called during worker creation to inject state without adding extensions.
@@ -949,14 +1032,23 @@ pub async fn run_with_options(
     }
   };
   let blob_store = Arc::new(BlobStore::default());
+  let (hot, hmr) = match hmr {
+    Some(hmr) => {
+      let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+      (Some(HotModules::new(event_tx)), Some((hmr, event_rx)))
+    }
+    None => (None, None),
+  };
+  let shared_loader_state = Arc::new(SharedModuleLoaderState {
+    blob_store: blob_store.clone(),
+    code_cache: code_cache.clone(),
+    modules,
+    vfs,
+    workspace_resolver,
+    hot,
+  });
   let module_loader_factory = StandaloneModuleLoaderFactory {
-    shared: Arc::new(SharedModuleLoaderState {
-      blob_store: blob_store.clone(),
-      code_cache: code_cache.clone(),
-      modules,
-      vfs: vfs.clone(),
-      workspace_resolver,
-    }),
+    shared: shared_loader_state.clone(),
     sys: sys.clone(),
   };
 
@@ -1089,7 +1181,7 @@ pub async fn run_with_options(
     ),
     extension_worker_provider: None,
     sandbox_worker_provider: None,
-    hmr: false,
+    hmr: hmr.is_some(),
   };
   let worker_factory = LibMainWorkerFactory::new(
     blob_store,
@@ -1213,30 +1305,35 @@ pub async fn run_with_options(
     }
   }
 
-  if let Some(hmr) = hmr {
-    let mut hmr_runner = crate::hmr::setup_desktop_hmr(&mut worker, hmr, vfs)?;
+  if let Some((hmr, event_rx)) = hmr {
+    let mut hmr_runner = crate::hmr::setup_desktop_hmr(
+      &mut worker,
+      hmr,
+      shared_loader_state,
+      event_rx,
+    )?;
 
-    // Run one event loop tick so the inspector processes the
-    // Debugger.enable / Runtime.enable messages before we load modules.
-    // This ensures scriptParsed notifications are emitted during module load.
+    // Run one event loop tick so the inspector processes the Runtime.enable
+    // message before we load modules, and reports the errors in them.
     worker.run_event_loop(false).await?;
 
-    let run_app = async {
+    let load = async {
       worker.execute_load_phase().await?;
-      confirm_update_trial(&mut worker).await?;
-      loop {
-        worker.run_event_loop(false).await?;
-        let web_continue = worker.dispatch_beforeunload_event()?;
-        if !web_continue {
-          break Ok::<_, ende_core::error::CoreError>(());
-        }
-      }
+      confirm_update_trial(&mut worker).await
     };
     // (Ende only.) The runner also runs during the load phase, which lasts as
     // long as the app does when its main module awaits forever.
     tokio::select! {
-      result = run_app => result?,
-      () = hmr_runner.run() => {}
+      result = load => result?,
+      () = hmr_runner.run_during_load() => {}
+    }
+    loop {
+      // Boxed, because updating modules makes it large.
+      hmr_runner.run_event_loop(&mut worker).boxed_local().await?;
+      let web_continue = worker.dispatch_beforeunload_event()?;
+      if !web_continue {
+        break;
+      }
     }
 
     worker.dispatch_unload_event()?;

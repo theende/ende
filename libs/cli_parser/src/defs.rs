@@ -3130,7 +3130,7 @@ pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
       command: "ende desktop main.ts",
     },
     Example {
-      about: "Run it, restarting it when its code changes (network)",
+      about: "Run it, updating or restarting it when its code changes (network)",
       command: "ende desktop --hmr main.ts",
     },
     Example {
@@ -3196,7 +3196,7 @@ pub static DESKTOP_SUBCOMMAND: CommandDef = CommandDef {
       .num_args(NumArgs::Exact(1))
 .help("Set the application icon (.ico on Windows, .icns or .png on macOS)"),
     ArgDef::new("hmr").long("hmr").set_true()
-.help("Run the desktop app, and rebuild and restart it when code it has loaded changes"),
+.help("Run the desktop app, and when code it has loaded changes, replace the changed modules in the running app, if it accepts that with import.meta.hot, as in Vite. Otherwise the app is rebuilt and restarted"),
     ArgDef::new("backend")
       .long("backend")
       .action(ArgAction::Set)

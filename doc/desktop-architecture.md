@@ -263,25 +263,56 @@ What the app sees on `app://`:
   without it), the initial window shows an error page instead of staying blank
   (`LostSchemeGuard`).
 
-## HMR: a rebuild and a relaunch
+## HMR: an update, or a rebuild and a relaunch
 
-V8 15.8 removed `Debugger.setScriptSource`, so code can't be replaced in the
-running app. `ende desktop --hmr` restarts the app instead, and the work is
-split between two processes:
+With `ende desktop --hmr`, a changed module is first replaced in the running
+app, through `import.meta.hot`
+([`hot-module-replacement.md`](./hot-module-replacement.md)). The process and
+its state survive. If that isn't possible, the app is rebuilt and relaunched.
+The work is split between two processes:
 
 - **The app decides** (`DesktopHmrRunner` in `cli/rt/hmr.rs`), because it knows
-  what V8 has loaded. It watches the source dir (`ENDE_DESKTOP_HMR`; `notify`,
-  debounced 50 ms) for `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs` and `.cjs` files. A
-  loaded module whose content changed, or an embedded one that was removed, asks
-  for a restart. A file V8 hasn't loaded is ignored, so a framework's dev server
-  reloads its frontend without restarting the app.
-- **`ende desktop` acts** (`run_app` in `cli/tools/desktop_hmr.rs`). It builds
-  the library in a `-next` folder while the old app runs, stops that app and
-  everything it started, moves the library into place and launches it. A
-  relaunch alone isn't enough: the loader prefers embedded modules to the disk.
+  what it has loaded: the module loader reports each local file, also those of
+  workers and data such as JSON. The runner watches the source dir
+  (`ENDE_DESKTOP_HMR`; `notify`, debounced 50 ms). A file the app hasn't loaded
+  is ignored, so a framework's dev server reloads its frontend without
+  restarting the app. A save that changes nothing is ignored too.
+- **`ende desktop` acts** when a restart is needed (`run_app` in
+  `cli/tools/desktop_hmr.rs`). It builds the library in a `-next` folder while
+  the old app runs, stops that app and everything it started, moves the library
+  into place and launches it. A relaunch alone isn't enough: the loader prefers
+  embedded modules to the disk.
 
-The request is a random token sent to a loopback port. Both reach the app in
-environment variables that `Ende.env` and child processes don't see.
+**The update** (`cli/rt/hot.rs`). The runner transpiles the new source and gives
+it to the module loader in place of the embedded code, then calls
+`JsRuntime::apply_hot_update`. If the app refuses the new code, the loader gets
+the old one back, so stack traces match what runs. After an update every open
+window reloads its page, because it shows what the old code served.
+
+The app has no module graph, lockfile or type checker, so in doubt it restarts:
+
+- The compiler options come from the nearest `ende.json` on disk. The runner
+  transpiles the embedded original with them first. If the result isn't the
+  embedded code, the build had other options (a flag, a workspace root).
+- New code may import only modules that are loaded or embedded and unchanged. A
+  literal `import()` counts, also of a file that is missing on purpose.
+- Modules that aren't embedded, removed files, and files that a worker uses or
+  that are imported as data always restart.
+- So does any change until the main module has finished, for example while it
+  awaits at the top level.
+- Files that the app reads itself (`Ende.readTextFile`) aren't tracked.
+
+**Errors.** New code with a syntax error, or that throws, is logged and the old
+code stays; there is no build. This isn't sent as `DesktopEvent::RuntimeError`,
+because the default handler of that event shows a dialog and exits the app.
+Uncaught errors of the app are logged and do become a `RuntimeError`. They are
+the one thing that still comes from the inspector (`Runtime.exceptionThrown`):
+`ende_core` reports them nowhere else without the app noticing.
+
+**The restart request** is a random token sent to a loopback port. Both reach
+the app in environment variables that `Ende.env` and child processes don't see.
+`vite:beforeFullReload` fires before the request, so also when the build then
+fails.
 
 - **A failed build** is printed and the old app keeps running. After that, any
   change to a watched source file tries again.
@@ -289,8 +320,6 @@ environment variables that `Ende.env` and child processes don't see.
 - **An app that exits by itself** ends the command with its status.
 - **With `--inspect`**, the DevTools port stays the same across relaunches. Only
   the first launch waits for `--inspect-brk` and `--inspect-wait`.
-- **Uncaught errors** the inspector reports while HMR is on are logged and sent
-  to the error reporter (`DesktopEvent::RuntimeError`).
 
 ## Lifecycle edges worth knowing
 

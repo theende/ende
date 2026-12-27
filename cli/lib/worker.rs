@@ -893,6 +893,19 @@ impl LibMainWorker {
     self.hmr
   }
 
+  /// Tells the program that `module` was replaced, with the global `hmr` event.
+  /// (Ende only.)
+  pub fn dispatch_hmr_event(&mut self, module: &Url) -> Result<(), CoreError> {
+    let path = ende_core::serde_json::Value::from(module.as_str());
+    self.js_runtime().execute_script(
+      "[ende:hmr]",
+      format!(
+        "dispatchEvent(new CustomEvent(\"hmr\", {{ detail: {{ path: {path} }} }}));"
+      ),
+    )?;
+    Ok(())
+  }
+
   pub fn js_runtime(&mut self) -> &mut JsRuntime {
     &mut self.worker.js_runtime
   }

@@ -2920,8 +2920,13 @@ async fn run_desktop(
     .filter(|_| cfg!(windows))
     .map(|bridge| Arc::new(scheme_bridge::LostSchemeGuard::new(bridge)));
 
+  // Every live window. create_window / close_window keep it in sync.
+  let open_windows_for_api: Arc<Mutex<HashSet<u32>>> =
+    Arc::new(Mutex::new(HashSet::new()));
+
   // Enable HMR if ENDE_DESKTOP_HMR is set to a directory path
   // (set by `ende desktop --hmr`).
+  let open_windows_for_hmr = open_windows_for_api.clone();
   let hmr = env::var("ENDE_DESKTOP_HMR")
     .ok()
     .zip(endert::hmr::HmrParent::from_env()?)
@@ -2935,6 +2940,18 @@ async fn run_desktop(
           .unwrap_or_else(|| watch_dir.clone()),
         watch_dir,
         parent,
+        // The pages show what the old code served.
+        on_update: Box::new(move || {
+          // Not locked meanwhile, because a window may close.
+          let ids = open_windows_for_hmr.lock().unwrap().clone();
+          for id in ids {
+            laufey::Window::from_id(id)
+              .execute_js::<fn(Result<laufey::Value, laufey::Value>)>(
+                "location.reload()",
+                None,
+              );
+          }
+        }),
       }
     });
 
@@ -2946,10 +2963,6 @@ async fn run_desktop(
   let initial_window_loaded =
     Arc::new(std::sync::atomic::AtomicBool::new(false));
   let initial_window_loaded_for_api = initial_window_loaded.clone();
-
-  // Every live window. create_window / close_window keep it in sync.
-  let open_windows_for_api: Arc<Mutex<HashSet<u32>>> =
-    Arc::new(Mutex::new(HashSet::new()));
 
   // Windows the app hid via `hide` / `{ visible: false }`. Shared with the
   // WefDesktopApi below and the navigate fallback so neither the deferred
