@@ -174,7 +174,14 @@ fn v8_init(
     // `queueMicrotask` in `01_core.js`.
     " --enable-queue-microtask"
   );
-  let snapshot_flags = "--predictable --random-seed=42";
+  let snapshot_flags = concat!(
+    "--predictable --random-seed=42",
+    // V8 has one read-only heap per process, from the snapshot of the first
+    // isolate, and never checks that the next isolate's snapshot fits to it.
+    // Unless snapshots extend that heap, they all do. Otherwise a runtime with
+    // a snapshot next to one without crashes, or reads wrong objects.
+    " --no-extensible-ro-snapshot"
+  );
   let expose_natives_flags = "--expose_gc --allow_natives_syntax";
   let lazy_flags = if cfg!(feature = "snapshot_flags_eager_parse") {
     "--no-lazy --no-lazy-eval --no-lazy-streaming"
