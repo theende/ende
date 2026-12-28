@@ -6,8 +6,6 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::Once;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::task::AtomicWaker;
@@ -268,27 +266,10 @@ pub fn create_isolate(
     )
   } else {
     params = params.external_references(external_refs);
-    let has_snapshot = maybe_startup_snapshot.is_some();
     if let Some(snapshot) = maybe_startup_snapshot {
       params = params.snapshot_blob(v8::StartupData::from(snapshot.0));
     }
-    static FIRST_SNAPSHOT_INIT: AtomicBool = AtomicBool::new(false);
-    static SNAPSHOW_INIT_MUT: Mutex<()> = Mutex::new(());
-
-    // On Windows, the snapshot deserialization code appears to be crashing and we are not
-    // certain of the reason. We take a mutex the first time an isolate with a snapshot to
-    // prevent this. https://github.com/denoland/deno/issues/15590
-    if cfg!(windows)
-      && has_snapshot
-      && FIRST_SNAPSHOT_INIT.load(Ordering::SeqCst)
-    {
-      let _g = SNAPSHOW_INIT_MUT.lock().unwrap();
-      let res = v8::Isolate::new(params);
-      FIRST_SNAPSHOT_INIT.store(true, Ordering::SeqCst);
-      res
-    } else {
-      v8::Isolate::new(params)
-    }
+    v8::Isolate::new(params)
   };
 
   isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
