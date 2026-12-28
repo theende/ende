@@ -246,8 +246,7 @@ async fn replaces_the_handler_of_a_running_server() {
     ),
   ]);
   let test = async {
-    app.wait_for("port").await;
-    let log = std::fs::read_to_string(app.log_path()).unwrap();
+    let log = app.wait_for("port").await;
     let port = log.trim().rsplit_once(' ').unwrap().1.parse().unwrap();
     app.wait_for("ready").await;
     assert!(get(port).await.contains("old 1"));
@@ -387,6 +386,35 @@ async fn keeps_running_after_an_error_while_running_new_code() {
     app.wait_for("run 2 after 1").await;
   };
   app.test("main.js", &[], test).await;
+}
+
+/// The failed copy keeps the port, so it can't be fixed without a restart.
+#[tokio::test]
+async fn restarts_if_failed_code_left_a_server_behind() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  drop(listener);
+  let server = format!(
+    "const server = Ende.serve(
+       {{ port: {port}, hostname: '127.0.0.1', onListen: () => log('listening') }},
+       () => new Response(),
+     );
+     import.meta.hot.accept();
+     import.meta.hot.dispose(() => server.shutdown());"
+  );
+  let app = App::new(&[
+    ("main.js", &format!("import './a.js'; {KEEP_ALIVE}")),
+    ("a.js", &server),
+  ]);
+  let test = async {
+    app.wait_for("ready").await;
+    app.save(&[("a.js", &format!("{server} throw new Error('oh no');"))]);
+    app.wait_for("listening").await;
+    app.wait_for("console.error: Failed to reload").await;
+    app.save(&[("a.js", &format!("{server} log('fixed');"))]);
+    app.wait_for_restart().await;
+  };
+  app.test("main.js", &["--allow-net"], test).await;
 }
 
 #[tokio::test]

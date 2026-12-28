@@ -573,6 +573,14 @@ impl ModuleMap {
   }
 }
 
+/// Whether this is an `Ende.errors.AddrInUse`.
+fn is_address_in_use(error: &CoreError) -> bool {
+  matches!(
+    error.as_kind(),
+    CoreErrorKind::Js(error) if error.name.as_deref() == Some("AddrInUse")
+  )
+}
+
 fn to_v8<'s>(
   scope: &mut v8::PinScope<'s, '_>,
   value: impl Serialize,
@@ -828,7 +836,7 @@ impl JsRuntime {
       })
       .await?;
 
-    if result.is_err() {
+    if let Err(error) = &result {
       let is_circular = failed_to_run && {
         let data = module_map.get_data().borrow();
         boundaries
@@ -838,9 +846,19 @@ impl JsRuntime {
       let mut updates = module_map.hot.updates.borrow_mut();
       updates.changed.clear();
       updates.failed.extend(starts);
-      // As in browsers: a fresh start may get the order right.
-      return Ok(is_circular.then(|| HotUpdate::Restart {
-        reason: "modules that import each other failed to reload".to_string(),
+      let reason = if is_circular {
+        // As in browsers: a fresh start may get the order right.
+        "modules that import each other failed to reload"
+      } else if is_address_in_use(error) {
+        // Most likely by an older copy, which failed after it had started a
+        // server or has no disposer. No new code can stop that one. Vite has
+        // no such case, because pages don't listen.
+        "the new code needs an address that is still in use"
+      } else {
+        return Ok(None);
+      };
+      return Ok(Some(HotUpdate::Restart {
+        reason: reason.to_string(),
       }));
     }
     {

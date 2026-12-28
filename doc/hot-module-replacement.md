@@ -80,7 +80,8 @@ if (import.meta.hot) {
 
 **Clean up in `dispose`.** Ende doesn't stop what the old copy started. Its
 timers, event listeners and servers keep running, next to those of the new copy.
-A second `Ende.serve` on the same port fails, for example.
+A second `Ende.serve` on the same port fails, for example, and the program
+restarts.
 
 **Old copies use memory.** They stay loaded until the program restarts, so
 memory use grows a little with each update. That is fine for development.
@@ -117,12 +118,18 @@ The types are in `Ende.HotContext`.
 If the new code has a syntax error or throws while it loads, the error is
 printed and the old code stays in use. Save a fixed version to try again.
 
+If it throws, `dispose` of the old copy has already run, so what that cleaned up
+is gone. What the new copy started before the error isn't cleaned up. If that is
+a server, it keeps its port, and the fixed version can't use it. The program
+then restarts.
+
 ## When it restarts
 
 - Nothing accepts the update, or `invalidate()` reaches the main module.
 - The file was removed.
 - A worker uses the file.
 - The file is imported as data: JSON, text or bytes. The same goes for Wasm.
+- The new code fails because an address is in use (`Ende.errors.AddrInUse`).
 - Modules are still loading and don't finish within about 2 seconds, or files
   change again while an update hangs.
 
