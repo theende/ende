@@ -5,6 +5,28 @@ https://github.com/theende/ende/releases
 
 We also have one-line install commands at: https://ende.sh
 
+### 2027.01.01 / 2027.01.01
+
+- Merge pull request #23 from theende/ende_lock_v2026.12.12
+- Merge pull request #25 from vagmi/upgrade-v8-158
+- Merge pull request #26 from theende/feat/desktop-hmr-restart
+- Merge pull request #27 from theende/feat/module-reload-engine
+- Merge pull request #28 from theende/feat/desktop-module-hmr
+- Merge pull request #29 from theende/fix/hmr-stale-source-maps
+- Merge pull request #31 from theende/fix/v8-snapshot-read-only-heap
+- Merge pull request #32 from theende/fix/hmr-restart-port-in-use
+- Merge pull request #33 from theende/refactor/remove-dead-windows-isolate-lock
+- feat(core): add import.meta.hot with Vite's behaviour
+- feat(core): reload loaded modules in a running isolate
+- feat(desktop): rebuild and restart the app under --hmr
+- feat(desktop): replace changed modules in the running app under --hmr
+- feat(watch): replace changed modules through import.meta.hot
+- fix(core): keep snapshots compatible with V8's shared read-only heap
+- fix(desktop): match changed files by the same path on Windows
+- fix(watch): box the hot reload loop and update LSP line numbers
+- fix(watch): keep stack traces right after a failed hot update
+- fix(watch): restart if a failed update left its port in use
+
 ### 2026.12.12 / 2026.12.12
 
 - Merge pull request #21 from theende/ende_lock_v2026.12.07
